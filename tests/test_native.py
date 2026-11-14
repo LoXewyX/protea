@@ -1,0 +1,803 @@
+"""End-to-end native tests; run automatically when NASM and ld are installed."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
+class NativeProteaTests(unittest.TestCase):
+    CASES = {
+        "fibonacci": "8\n",
+        "hello": "42\n",
+        "text": "Hello, Protea! λ\nλ ✓ 😀\nPEB\n123456789\n",
+        "bytes_pointers": "90\nλ\n",
+        "borrowing": "42\n\n42\n42\n\n",
+        "modern": "8\n",
+        "pointers_arrays": "3\n28\n5\n",
+        "register_pressure": "21\n42\n",
+        "register_loops": "5\n",
+        "for_match_guards": "54\n2\n",
+        "match_guard_spill": "22\n",
+        "cpu_dispatch": "1\n64\n63\n3\n64\n-1\n-1\n",
+        "simd_avx": "11\n22\n33\n44\n\n3\n6\n8\n8\n",
+        "null_safety": "0\n99\n",
+        "error_handling": "write_str succeeded: 10λ\n",
+        "drop_ownership": "21",
+    }
+
+    def test_drop_struct_move_and_replacement_run_exactly_one_drop_per_live_value(self):
+        source_text = """
+            use std::io;
+            type Guard { value: i64 }
+            trait Guard: Drop {
+                fn drop(self: &mut Self) { io::print(self.value); }
+            }
+            fn main() {
+                var source: Guard = Guard { value: 1 };
+                var destination: Guard = Guard { value: 2 };
+                destination = source;
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-drop-move-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "drop_move.p"
+            executable = tempdir / "drop_move"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            # Assignment drops the previous destination (2); function exit
+            # drops its moved-in replacement (1). The source was moved and
+            # therefore must not run its destructor a second time.
+            self.assertEqual(result.stdout, "21")
+
+    def test_dynamic_array_struct_field_move_and_cleanup_execute(self):
+        source_text = """
+            use std::array;
+            use std::io;
+            type Bag { values: i64[] }
+            fn main() {
+                var source: Bag = Bag { values: array::new_i64(1) };
+                var moved: Bag = source;
+                moved.values.push(3);
+                io::println(moved.values.len());
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-array-field-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "array_field.p"
+            executable = tempdir / "array_field"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+            self.assertEqual(result.stdout, "1\n")
+
+    def test_arena_allocator_supports_alignment_marks_and_drop_cleanup(self):
+        source_text = """
+            use std::arena;
+            use std::io;
+            type ArenaOwner { handle: *u8 }
+            trait ArenaOwner: Drop {
+                fn drop(self: &mut Self) { arena::free(self.handle); }
+            }
+            fn main() {
+                var owner: ArenaOwner = ArenaOwner { handle: arena::new(4096) };
+                var first: *u8 = arena::alloc(owner.handle, 8, 8);
+                var mark: i64 = arena::mark(owner.handle);
+                var second: *u8 = arena::alloc(owner.handle, 4, 4);
+                *first = 65;
+                *second = 66;
+                io::println(arena::remaining(owner.handle));
+                io::print(*first);
+                io::print(*second);
+                io::println();
+                io::println(arena::contains(owner.handle, first));
+                io::println(arena::rewind(owner.handle, mark));
+                io::println(arena::used(owner.handle));
+                io::println(arena::alloc(owner.handle, 3, 3) == null);
+                arena::reset(owner.handle);
+                io::println(arena::used(owner.handle));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-arena-allocator-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "arena.p"
+            executable = tempdir / "arena"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+            self.assertEqual(result.stdout, "4084\n6566\ntrue\ntrue\n8\ntrue\n0\n")
+
+    def test_spsc_spin_send_and_recv_preserve_order_and_drain_after_close(self):
+        source_text = """
+            use std::channel;
+            use std::io;
+            fn main() {
+                var queue: *u8 = channel::spsc_new(4);
+                io::println(channel::spsc_spin_send(queue, 10));
+                io::println(channel::spsc_spin_send(queue, 20));
+                io::println(channel::spsc_spin_send(queue, 30));
+                var value: i64;
+                var ok: bool;
+                value, ok = channel::spsc_spin_recv(queue);
+                io::println(value, ":", ok);
+                value, ok = channel::spsc_spin_recv(queue);
+                io::println(value, ":", ok);
+                channel::close(queue);
+                value, ok = channel::spsc_spin_recv(queue);
+                io::println(value, ":", ok);
+                value, ok = channel::spsc_spin_recv(queue);
+                io::println(value, ":", ok);
+                io::println(channel::spsc_spin_send(queue, 40));
+                channel::free(queue);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-spsc-spin-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "spsc_spin.p"
+            executable = tempdir / "spsc_spin"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+            self.assertEqual(result.stdout, (
+                "true\ntrue\ntrue\n10:true\n20:true\n30:true\n0:false\nfalse\n"
+            ))
+
+    def test_spsc_try_send_and_recv_are_nonblocking_and_preserve_order(self):
+        source_text = """
+            use std::channel;
+            use std::io;
+            fn main() {
+                var queue: *u8 = channel::spsc_new(2);
+                var value: i64;
+                var ok: bool;
+                io::println(channel::spsc_try_send(queue, 10));
+                io::println(channel::spsc_try_send(queue, 20));
+                io::println(channel::spsc_try_send(queue, 30));
+                value, ok = channel::spsc_try_recv(queue);
+                io::println(value, ":", ok);
+                value, ok = channel::spsc_try_recv(queue);
+                io::println(value, ":", ok);
+                value, ok = channel::spsc_try_recv(queue);
+                io::println(value, ":", ok);
+                io::println(channel::spsc_try_send(queue, 30));
+                value, ok = channel::spsc_try_recv(queue);
+                io::println(value, ":", ok);
+                channel::close(queue);
+                io::println(channel::spsc_try_send(queue, 40));
+                value, ok = channel::spsc_try_recv(queue);
+                io::println(value, ":", ok);
+                channel::free(queue);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-spsc-try-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "spsc_try.p"
+            executable = tempdir / "spsc_try"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+            self.assertEqual(result.stdout, (
+                "true\ntrue\nfalse\n10:true\n20:true\n0:false\n"
+                "true\n30:true\nfalse\n0:false\n"
+            ))
+
+    def test_first_class_range_values_execute(self):
+        with tempfile.TemporaryDirectory(prefix="protea-range-values-") as temp:
+            executable = Path(temp) / "range_values"
+            source = ROOT / "examples" / "range_values.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, (
+                "type: Range<i64>\n"
+                "stored range: 2..=4\n"
+                "stored sum: 9\n"
+                "literal sum: 15\n"
+                "adjusted range: 10..=12\n"
+                "adjusted sum: 33\n"
+                "iteration:\n2\n3\n4\n"
+            ))
+
+    def test_integer_float_bool_and_char_cast_semantics(self):
+        source_text = """
+            use std::io;
+            fn main() {
+                let signed: i8 = 255 as i8;
+                let wide: i64 = signed as i64;
+                let unsigned: u8 = wide as u8;
+                let upper: i8 = 1000.0 as i8;
+                let lower: i8 = (-1000.0) as i8;
+                let clamped: u8 = (-10.0) as u8;
+                let nan: f64 = 0.0 / 0.0;
+                let nan_integer: i64 = nan as i64;
+                let nan_bool: bool = nan as bool;
+                let maximum: u64 = 18446744073709551615;
+                let rounded: f64 = maximum as f64;
+                let roundtrip: u64 = rounded as u64;
+                let roundtrip_signed: i64 = roundtrip as i64;
+                let replacement: char = 0xd800 as char;
+                io::println("signed=", wide,
+                            " unsigned=", unsigned,
+                            " upper=", upper as i64,
+                            " lower=", lower as i64,
+                            " clamped=", clamped,
+                            " nan=", nan_integer,
+                            " nan_bool=", nan_bool,
+                            " u64_roundtrip=", roundtrip_signed,
+                            " replacement=", replacement);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-casts-native-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "casts.p"
+            executable = tempdir / "casts"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, (
+                "signed=-1 unsigned=255 upper=127 lower=-128 clamped=0 "
+                "nan=0 nan_bool=true u64_roundtrip=-1 replacement=�\n"
+            ))
+
+    def test_examples_execute(self):
+        with tempfile.TemporaryDirectory(prefix="protea-native-") as temp:
+            tempdir = Path(temp)
+            for example, expected in self.CASES.items():
+                with self.subTest(example=example):
+                    executable = tempdir / example
+                    source = ROOT / "examples" / f"{example}.p"
+                    subprocess.run(
+                        [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                        cwd=ROOT,
+                        check=True,
+                        text=True,
+                        capture_output=True,
+                    )
+                    result = subprocess.run(
+                        [str(executable)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.stdout, expected)
+
+    def test_scalar_tail_recursion_reuses_the_same_stack_frame(self):
+        source_text = """
+            use std::io;
+            noinline fn accumulate(n: i64, total: i64) -> i64 {
+                if n <= 0 { ret total; }
+                ret accumulate(n - 1, total + n);
+            }
+            fn main() { io::println(accumulate(1000000, 0)); }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-tail-recursion-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "tail_recursion.p"
+            executable = tempdir / "tail_recursion"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "500000500000\n")
+
+    def test_function_call_argument_register_fastpath_checksum(self):
+        source = ROOT / "benchmarks" / "rust_protea" / "benchmark_calls.p"
+        with tempfile.TemporaryDirectory(prefix="protea-call-args-native-") as temp:
+            executable = Path(temp) / "benchmark-calls"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            lines = result.stdout.splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertRegex(lines[0], r"^\d+$")
+            self.assertEqual(lines[1], "5500001730000000")
+
+    def test_time_example_displays_utc_and_monotonic_elapsed_nanoseconds(self):
+        with tempfile.TemporaryDirectory(prefix="protea-time-native-") as temp:
+            executable = Path(temp) / "time"
+            source = ROOT / "examples" / "time.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            lines = result.stdout.splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertRegex(lines[0], r"^\d{2}:\d{2}:\d{2} UTC$")
+            self.assertRegex(lines[1], r"^\d+$")
+
+    def test_dynamic_array_example_executes_and_prints_types(self):
+        with tempfile.TemporaryDirectory(prefix="protea-dynamic-array-") as temp:
+            executable = Path(temp) / "dynamic_arrays"
+            source = ROOT / "examples" / "dynamic_arrays.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, (
+                "values:\n5\n15\n25\nlength = 3\ncapacity = 4\n"
+                "element type = i64[]\ntrue\nindex 1 = 15\nremoved = 15\n"
+                "popped = 25\noriginal after clone = 5\nmutable copy = 99\n"
+                "snapshot type = i64[]\nsnapshot length = 1\n0\n"
+            ))
+
+    def test_typed_dynamic_arrays_execute_for_all_supported_scalar_widths(self):
+        with tempfile.TemporaryDirectory(prefix="protea-typed-arrays-") as temp:
+            executable = Path(temp) / "dynamic_array_types"
+            source = ROOT / "examples" / "dynamic_array_types.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, "")
+
+    def test_namespaced_arrays_variadic_print_and_type_directed_array_formatting(self):
+        with tempfile.TemporaryDirectory(prefix="protea-namespaced-array-") as temp:
+            executable = Path(temp) / "namespaced_arrays"
+            source = ROOT / "examples" / "namespaced_arrays_and_print.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable), "arg with spaces"], check=True,
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, (
+                "values = [10, 15, 20]\n3\ni64[]\n"
+                f"argv = [{executable}, arg with spaces]\n"
+                "original = [10, 15, 20]\nclone = [99, 15, 20]\n"
+            ))
+
+    def test_command_line_arguments_are_available_as_immutable_string_slice(self):
+        with tempfile.TemporaryDirectory(prefix="protea-argv-") as temp:
+            executable = Path(temp) / "command_line_args"
+            source = ROOT / "examples" / "command_line_args.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable), "first", "second"], check=True,
+                capture_output=True, text=True,
+            )
+            lines = result.stdout.splitlines()
+            self.assertEqual(lines[:5], [
+                "argument slice type:", "&str[]", "argument count:", "3", "arguments:",
+            ])
+            self.assertEqual(lines[5:], [str(executable), "first", "second", "first user argument:", "first"])
+
+    def test_command_line_arguments_can_return_an_error_from_main(self):
+        with tempfile.TemporaryDirectory(prefix="protea-argv-error-") as temp:
+            executable = Path(temp) / "command_line_args_error"
+            source = ROOT / "examples" / "command_line_args_error.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            success = subprocess.run([str(executable)], capture_output=True, text=True)
+            self.assertEqual(success.returncode, 0)
+            failure = subprocess.run([str(executable), "unexpected"], capture_output=True, text=True)
+            self.assertEqual(failure.returncode, 1)
+            self.assertEqual(failure.stderr, "Error: unexpected command-line argument\n")
+
+    def test_fallible_main_dynamic_array_error_exits_one_and_uses_stderr(self):
+        with tempfile.TemporaryDirectory(prefix="protea-array-error-") as temp:
+            executable = Path(temp) / "array_error_exit"
+            source = ROOT / "examples" / "array_error_exit.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(result.stderr, "Error: array: index out of bounds\n")
+
+    def test_o3_sse2_fixed_array_reduction_matches_scalar_sum_with_tail(self):
+        values = ", ".join(str(value) for value in range(1, 66))
+        source_text = f"""
+            import "lib/std/io.asm" {{ fn print_i64(value: i64); }}
+            fn main() {{
+                var values: i64[65] = [{values}];
+                var total: i64 = 0;
+                for value in values {{ total = total + value; }}
+                io::print_i64(total);
+                ret;
+            }}
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-simd-array-sum-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "array_sum.p"
+            executable = tempdir / "array_sum"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "2145\n")
+
+    def test_o3_affine_sse2_recurrence_matches_wrapping_scalar_results(self):
+        source_text = """
+            use std::io;
+            noinline fn affine_sum(base: i64, span: i64) -> i64 {
+                var total: i64 = 0;
+                var i: i64 = 0;
+                while i < span {
+                    total = total + ((base + i * 17) ^ (i << 3));
+                    i = i + 1;
+                }
+                total
+            }
+            fn main() {
+                io::println(affine_sum(5, 0));
+                io::println(affine_sum(-7, 7));
+                io::println(affine_sum(123, 9));
+                io::println(affine_sum(9223372036854775757, 23));
+                io::println(affine_sum(-9223372036854775608, 24));
+            }
+        """
+
+        mask = (1 << 64) - 1
+        sign = 1 << 63
+        cases = [
+            (5, 0),
+            (-7, 7),
+            (123, 9),
+            ((1 << 63) - 1 - 50, 23),
+            (-(1 << 63) + 200, 24),
+        ]
+
+        def signed_i64(value: int) -> int:
+            value &= mask
+            return value - (1 << 64) if value & sign else value
+
+        expected = "".join(
+            f"{signed_i64(sum(((base + i * 17) ^ (i << 3)) for i in range(span)))}\n"
+            for base, span in cases
+        )
+        with tempfile.TemporaryDirectory(prefix="protea-affine-simd-wrap-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "affine_simd.p"
+            executable = tempdir / "affine_simd"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+            self.assertEqual(result.stdout, expected)
+
+    def test_o3_sse2_array_reduction_uses_unaligned_safe_loads_for_256_elements(self):
+        values = ", ".join(str(1 + 3 * index) for index in range(256))
+        source_text = f"""
+            import "lib/std/io.asm" {{ fn print_i64(value: i64); }}
+            fn main() {{
+                var values: i64[256] = [{values}];
+                var total: i64 = 0;
+                var round: i64 = 0;
+                while round < 20000 {{
+                    for value in values {{ total = total + value; }}
+                    round = round + 1;
+                }}
+                io::print_i64(total);
+                ret;
+            }}
+        """
+        expected = str(20000 * sum(1 + 3 * index for index in range(256))) + "\n"
+        with tempfile.TemporaryDirectory(prefix="protea-simd-array-256-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "array_sum_256.p"
+            executable = tempdir / "array_sum_256"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, expected)
+
+    def test_array_range_registers_survive_calls_inside_the_loop(self):
+        source_text = """
+            import "lib/std/io.asm" { fn print_i64(value: i64); }
+            fn increment(value: i64) -> i64 { value + 1 }
+            fn main() {
+                var values: i64[4] = [1, 2, 3, 4];
+                var total: i64 = 0;
+                for value in values {
+                    total += increment(value);
+                }
+                io::print_i64(total);
+                0
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-for-in-call-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "for_in_call.p"
+            executable = tempdir / "for_in_call"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "14\n")
+
+    def test_o3_tail_recursive_triangular_sum_matches_wrapping_i64_edges(self):
+        source_text = """
+            use std::io;
+            noinline fn accumulate(n: i64, total: i64) -> i64 {
+                if n <= 0 { ret total; }
+                ret accumulate(n - 1, total + n);
+            }
+            fn main() {
+                io::println(accumulate(-7, 11));
+                io::println(accumulate(0, 12));
+                io::println(accumulate(1, 5));
+                io::println(accumulate(2, 10));
+                io::println(accumulate(3, 0));
+                io::println(accumulate(50000000, 0));
+                io::println(accumulate(9223372036854775807, 0));
+                io::println(accumulate(9223372036854775807, 42));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-tail-sum-formula-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "tail_sum.p"
+            executable = tempdir / "tail_sum"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, (
+                "11\n12\n6\n13\n6\n1250000025000000\n"
+                "-4611686018427387904\n-4611686018427387862\n"
+            ))
+
+    def test_signed_constant_division_and_remainder_match_i64_semantics(self):
+        divisors = [3, -3, 5, -5, 7, -7, 10, -10, 13, -13]
+        numerators = [
+            -(1 << 63), -(1 << 63) + 1, -100, -10, -1, 0, 1, 10, 100,
+            (1 << 63) - 2, (1 << 63) - 1,
+        ]
+        source_lines = ['import "lib/std/io.asm" { fn print_i64(value: i64); }']
+        for index, divisor in enumerate(divisors):
+            source_lines.append(f"fn divide_{index}(value: i64) -> i64 {{ value / ({divisor}) }}")
+            source_lines.append(f"fn remainder_{index}(value: i64) -> i64 {{ value % ({divisor}) }}")
+        source_lines.append("fn main() {")
+
+        def protea_literal(value: int) -> str:
+            if value == -(1 << 63):
+                return "(-9223372036854775807 - 1)"
+            return str(value)
+
+        expected_lines: list[str] = []
+        for index, divisor in enumerate(divisors):
+            for numerator in numerators:
+                argument = protea_literal(numerator)
+                source_lines.append(f"    io::print_i64(divide_{index}({argument}));")
+                source_lines.append(f"    io::print_i64(remainder_{index}({argument}));")
+                quotient = abs(numerator) // abs(divisor)
+                if (numerator < 0) != (divisor < 0):
+                    quotient = -quotient
+                expected_lines.extend((str(quotient), str(numerator - quotient * divisor)))
+        source_lines.extend(("    ret;", "}"))
+
+        with tempfile.TemporaryDirectory(prefix="protea-constant-div-anti-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "constant_division.p"
+            executable = tempdir / "constant_division"
+            source.write_text("\n".join(source_lines), encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "".join(line + "\n" for line in expected_lines))
+
+    def test_o3_affine_recurrence_exponentiation_matches_scalar_results(self):
+        iterations = (0, 1, 7, 8, 9, 15, 16, 17, -1, -9, 31, 32, 33)
+        source_lines = [
+            'import "lib/std/io.asm" { fn print_i64(value: i64); }',
+            "fn workload(iterations: i64) -> i64 {",
+            "    var state: i64 = 1;",
+            "    var i: i64 = 0;",
+            "    while i < iterations {",
+            "        state = state * 6364136223846793005 + 1442695040888963407;",
+            "        i = i + 1;",
+            "    }",
+            "    state",
+            "}",
+            "fn main() {",
+        ]
+        source_lines.extend(f"    io::print_i64(workload({count}));" for count in iterations)
+        source_lines.append("    ret;")
+        source_lines.append("}")
+        source_text = "\n".join(source_lines)
+
+        def scalar_result(count: int) -> int:
+            value = 1
+            for _ in range(max(0, count)):
+                value = (value * 6364136223846793005 + 1442695040888963407) & ((1 << 64) - 1)
+            return value - (1 << 64) if value >= (1 << 63) else value
+
+        with tempfile.TemporaryDirectory(prefix="protea-affine-exponentiation-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "affine.p"
+            executable = tempdir / "affine"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "".join(f"{scalar_result(count)}\n" for count in iterations))
+
+    def test_cross_statement_cse_reuses_values_and_invalidates_after_writes(self):
+        source_text = """
+            import "lib/std/io.asm" { fn print_i64(value: i64); }
+            fn reuse(a: i64, b: i64, c: i64) -> i64 {
+                let first: i64 = a * b + c;
+                let unrelated: i64 = a + 1;
+                let second: i64 = a * b + c;
+                first + second + unrelated
+            }
+            fn invalidate(a: i64, b: i64, c: i64) -> i64 {
+                var input: i64 = a;
+                let first: i64 = input * b + c;
+                input = input + 1;
+                let second: i64 = input * b + c;
+                first + second
+            }
+            fn main() {
+                io::print_i64(reuse(3, 4, 5));
+                io::print_i64(invalidate(3, 4, 5));
+                ret;
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-cse-native-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "cse.p"
+            executable = tempdir / "cse"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, text=True, capture_output=True)
+            self.assertEqual(result.stdout, "38\n38\n")
+
+    def test_error_returning_main_reports_error_on_stderr(self):
+        with tempfile.TemporaryDirectory(prefix="protea-errors-native-") as temp:
+            executable = Path(temp) / "error_handling"
+            source = ROOT / "examples" / "error_handling.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, self.CASES["error_handling"])
+            self.assertEqual(result.stderr, "division by zero\n")
+
+    def test_error_returning_main_reports_write_error_on_stdout_failure(self):
+        full_device = Path("/dev/full")
+        if not full_device.exists():
+            self.skipTest("requires Linux /dev/full to simulate an ENOSPC write error")
+        with tempfile.TemporaryDirectory(prefix="protea-write-error-") as temp:
+            executable = Path(temp) / "error_handling"
+            source = ROOT / "examples" / "error_handling.p"
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            with full_device.open("wb") as sink:
+                result = subprocess.run([str(executable)], stdout=sink, stderr=subprocess.PIPE, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, "division by zero\nError: write: system call failed\n")
+
+    def test_cpu_dispatch_matches_baseline_at_all_optimization_levels(self):
+        cases = (("cpu_dispatch", self.CASES["cpu_dispatch"]),
+                 ("simd_avx", self.CASES["simd_avx"]))
+        with tempfile.TemporaryDirectory(prefix="protea-cpu-modes-") as temp:
+            tempdir = Path(temp)
+            for example, expected in cases:
+                source = ROOT / "examples" / f"{example}.p"
+                for level in range(4):
+                    for mode in ("auto", "baseline"):
+                        with self.subTest(example=example, level=level, cpu=mode):
+                            executable = tempdir / f"{example}-{level}-{mode}"
+                            subprocess.run(
+                                [str(ROOT / "proteac.py"), str(source), f"-O{level}",
+                                 f"--cpu={mode}", "-o", str(executable)],
+                                cwd=ROOT,
+                                check=True,
+                                text=True,
+                                capture_output=True,
+                            )
+                            result = subprocess.run(
+                                [str(executable)], check=True, capture_output=True, text=True,
+                            )
+                            self.assertEqual(result.stdout, expected)
+
+    def test_runtime_traps_use_documented_exit_statuses(self):
+        expected = {
+            "null_dereference_trap": 102,
+            "division_trap": 103,
+            "assert_trap": 104,
+            "power_trap": 103,
+        }
+        with tempfile.TemporaryDirectory(prefix="protea-traps-") as temp:
+            tempdir = Path(temp)
+            for example, status in expected.items():
+                with self.subTest(example=example):
+                    executable = tempdir / example
+                    source = ROOT / "examples" / f"{example}.p"
+                    subprocess.run(
+                        [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                        cwd=ROOT, check=True, text=True, capture_output=True,
+                    )
+                    result = subprocess.run([str(executable)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status)
+
+
+if __name__ == "__main__":
+    unittest.main()

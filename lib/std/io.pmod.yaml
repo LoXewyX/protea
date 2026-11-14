@@ -1,0 +1,199 @@
+# Protea standard-library module manifest (YAML 1.2)
+assembly:
+- io.asm
+- io_array.asm
+dependencies:
+- std::array
+functions:
+  printf:
+    lowering: display
+    return: void
+    newline: false
+    stream: stdout
+    error_only: false
+    formatters:
+      i8: __protea_io_print_i64
+      i16: __protea_io_print_i64
+      i32: __protea_io_print_i64
+      i64: __protea_io_print_i64
+      u8: __protea_io_print_i64
+      u16: __protea_io_print_i64
+      u32: __protea_io_print_i64
+      u64: __protea_io_print_u64
+      bool: __protea_io_print_bool
+      char: __protea_io_print_char
+      '&str': __protea_io_print_str
+      error: __protea_io_print_error
+      f32: __protea_io_print_f32
+      f64: __protea_io_print_f64
+    array_formatters:
+      i8: __protea_io_print_i8_array
+      i64: __protea_io_print_i64_array
+      '&str': __protea_io_print_str_array
+    newline_symbol: io_write_newline
+    flush_symbol: io_flush
+    stderr_symbol: io_write_stderr_error
+  print:
+    lowering: display
+    return: void
+    newline: false
+    stream: stdout
+    error_only: false
+    formatters:
+      i8: __protea_io_print_i64
+      i16: __protea_io_print_i64
+      i32: __protea_io_print_i64
+      i64: __protea_io_print_i64
+      u8: __protea_io_print_i64
+      u16: __protea_io_print_i64
+      u32: __protea_io_print_i64
+      u64: __protea_io_print_u64
+      bool: __protea_io_print_bool
+      char: __protea_io_print_char
+      '&str': __protea_io_print_str
+      error: __protea_io_print_error
+      f32: __protea_io_print_f32
+      f64: __protea_io_print_f64
+    array_formatters:
+      i8: __protea_io_print_i8_array
+      i64: __protea_io_print_i64_array
+      '&str': __protea_io_print_str_array
+    newline_symbol: io_write_newline
+    flush_symbol: io_flush
+    stderr_symbol: io_write_stderr_error
+  println:
+    lowering: display
+    return: void
+    newline: true
+    stream: stdout
+    error_only: false
+    formatters:
+      i8: __protea_io_print_i64
+      i16: __protea_io_print_i64
+      i32: __protea_io_print_i64
+      i64: __protea_io_print_i64
+      u8: __protea_io_print_i64
+      u16: __protea_io_print_i64
+      u32: __protea_io_print_i64
+      u64: __protea_io_print_u64
+      bool: __protea_io_print_bool
+      char: __protea_io_print_char
+      '&str': __protea_io_print_str
+      error: __protea_io_print_error
+      f32: __protea_io_print_f32
+      f64: __protea_io_print_f64
+    array_formatters:
+      i8: __protea_io_print_i8_array
+      i64: __protea_io_print_i64_array
+      '&str': __protea_io_print_str_array
+    newline_symbol: io_write_newline
+    flush_symbol: io_flush
+    stderr_symbol: io_write_stderr_error
+  eprintln:
+    lowering: display
+    return: void
+    newline: true
+    stream: stderr
+    error_only: true
+    formatters:
+      i8: __protea_io_print_i64
+      i16: __protea_io_print_i64
+      i32: __protea_io_print_i64
+      i64: __protea_io_print_i64
+      u8: __protea_io_print_i64
+      u16: __protea_io_print_i64
+      u32: __protea_io_print_i64
+      u64: __protea_io_print_u64
+      bool: __protea_io_print_bool
+      char: __protea_io_print_char
+      '&str': __protea_io_print_str
+      error: __protea_io_print_error
+      f32: __protea_io_print_f32
+      f64: __protea_io_print_f64
+    array_formatters:
+      i8: __protea_io_print_i8_array
+      i64: __protea_io_print_i64_array
+      '&str': __protea_io_print_str_array
+    newline_symbol: io_write_newline
+    flush_symbol: io_flush
+    stderr_symbol: io_write_stderr_error
+  write_str:
+    symbol: io_write_str
+    params:
+    - - value
+      - '&str'
+    return: (i64, error)
+  write:
+    symbol: io_write_str
+    params:
+    - - value
+      - '&str'
+    return: (i64, error)
+  write_i64:
+    symbol: io_write_i64
+    params:
+    - - value
+      - i64
+    return: (i64, error)
+  write_char:
+    symbol: io_write_char
+    params:
+    - - value
+      - char
+    return: (i64, error)
+  write_newline:
+    symbol: io_write_newline
+    params: []
+    return: (i64, error)
+  flush:
+    symbol: io_flush
+    params: []
+    return: (i64, error)
+  read_line:
+    symbol: io_read_line
+    params: []
+    return: i8[]
+  input:
+    symbol: io_read_line
+    params: []
+    return: i8[]
+  read_all:
+    symbol: io_read_all
+    params: []
+    return: i8[]
+  read_file:
+    symbol: io_read_file
+    params:
+    - - path
+      - '&str'
+    return: i8[]
+  write_file:
+    symbol: io_write_file
+    params:
+    - - path
+      - '&str'
+    - - contents
+      - '&str'
+    return: (i64, error)
+  write_file_bytes:
+    symbol: io_write_file_bytes
+    params:
+    - - path
+      - '&str'
+    - - data
+      - '*i8'
+    - - count
+      - i64
+    return: (i64, error)
+  append_file:
+    symbol: io_append_file
+    params:
+    - - path
+      - '&str'
+    - - contents
+      - '&str'
+    return: (i64, error)
+process_exit:
+- symbol: io_flush
+  error_register: rdx
+  error_exit_status: 1

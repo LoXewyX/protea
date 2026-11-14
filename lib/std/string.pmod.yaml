@@ -1,0 +1,356 @@
+dependencies:
+- std::array
+- std::convert
+assembly:
+- string.asm
+functions:
+  new:
+    symbol: string_new
+    params:
+    - - capacity
+      - i64
+    return: i8[]
+  from_str:
+    symbol: string_from_str
+    params:
+    - - value
+      - '&str'
+    return: i8[]
+  concat:
+    symbol: string_concat
+    params:
+    - - left
+      - '&str'
+    - - right
+      - '&str'
+    return: i8[]
+  format:
+    lowering: format
+traits:
+- name: StringBuilder
+  methods:
+  - name: as_str
+    params:
+    - - self
+      - Self
+    return: '&str'
+  - name: append_str
+    params:
+    - - self
+      - Self
+    - - value
+      - '&str'
+    return: bool
+  - name: append_i64
+    params:
+    - - self
+      - Self
+    - - value
+      - i64
+    return: bool
+  - name: append_bool
+    params:
+    - - self
+      - Self
+    - - value
+      - bool
+    return: bool
+  - name: append_char
+    params:
+    - - self
+      - Self
+    - - value
+      - char
+    return: bool
+  - name: append_error
+    params:
+    - - self
+      - Self
+    - - value
+      - error
+    return: bool
+- name: StrView
+  methods:
+  - name: byte_len
+    params:
+    - - self
+      - '&str'
+    return: i64
+  - name: is_empty
+    params:
+    - - self
+      - '&str'
+    return: bool
+  - name: starts_with
+    params:
+    - - self
+      - '&str'
+    - - prefix
+      - '&str'
+    return: bool
+  - name: has_substring
+    params:
+    - - self
+      - '&str'
+    - - needle
+      - '&str'
+    return: bool
+  - name: ends_with
+    params:
+    - - self
+      - '&str'
+    - - suffix
+      - '&str'
+    return: bool
+  - name: strip_prefix
+    params:
+    - - self
+      - '&str'
+    - - prefix
+      - '&str'
+    return: '&str'
+  - name: strip_suffix
+    params:
+    - - self
+      - '&str'
+    - - suffix
+      - '&str'
+    return: '&str'
+  - name: trim_ascii
+    params:
+    - - self
+      - '&str'
+    return: '&str'
+  - name: eq_ignore_ascii_case
+    params:
+    - - self
+      - '&str'
+    - - other
+      - '&str'
+    return: bool
+  - name: find_substring
+    params:
+    - - self
+      - '&str'
+    - - needle
+      - '&str'
+    return: i64
+  - name: rfind_substring
+    params:
+    - - self
+      - '&str'
+    - - needle
+      - '&str'
+    return: i64
+  - name: count_substring
+    params:
+    - - self
+      - '&str'
+    - - needle
+      - '&str'
+    return: i64
+  - name: is_ascii
+    params:
+    - - self
+      - '&str'
+    return: bool
+  - name: contains_ascii_whitespace
+    params:
+    - - self
+      - '&str'
+    return: bool
+impls:
+- trait: StringBuilder
+  target: i8[]
+  methods:
+    as_str:
+      symbol: string_as_str
+      params:
+      - - self
+        - i8[]
+      return: '&str'
+    append_str:
+      symbol: string_append_str
+      lowering: string_append
+      params:
+      - - self
+        - i8[]
+      - - value
+        - '&str'
+      return: bool
+      mutates_first_arg: true
+    append_i64:
+      symbol: string_append_i64
+      params:
+      - - self
+        - i8[]
+      - - value
+        - i64
+      return: bool
+      mutates_first_arg: true
+    append_bool:
+      symbol: string_append_bool
+      params:
+      - - self
+        - i8[]
+      - - value
+        - bool
+      return: bool
+      mutates_first_arg: true
+    append_char:
+      symbol: string_append_char
+      params:
+      - - self
+        - i8[]
+      - - value
+        - char
+      return: bool
+      mutates_first_arg: true
+    append_error:
+      symbol: string_append_error
+      params:
+      - - self
+        - i8[]
+      - - value
+        - error
+      return: bool
+      mutates_first_arg: true
+- trait: AsPtr
+  target: '&str'
+  associated_types:
+    Target: i8
+  methods:
+    as_ptr:
+      symbol: string_str_as_ptr
+      params:
+      - - self
+        - '&str'
+      return: '*i8'
+- trait: AsRef
+  target: i8[]
+  associated_types:
+    Target: str
+  methods:
+    as_ref:
+      symbol: string_as_str
+      params:
+      - - self
+        - i8[]
+      return: '&str'
+- trait: Deref
+  target: i8[]
+  associated_types:
+    Target: str
+  methods:
+    deref:
+      symbol: string_as_str
+      params:
+      - - self
+        - i8[]
+      return: '&str'
+
+- trait: StrView
+  target: '&str'
+  methods:
+    byte_len:
+      symbol: string_str_byte_len
+      params:
+      - - self
+        - '&str'
+      return: i64
+    is_empty:
+      symbol: string_str_is_empty
+      params:
+      - - self
+        - '&str'
+      return: bool
+    starts_with:
+      symbol: string_str_starts_with
+      params:
+      - - self
+        - '&str'
+      - - prefix
+        - '&str'
+      return: bool
+    has_substring:
+      symbol: string_str_contains
+      params:
+      - - self
+        - '&str'
+      - - needle
+        - '&str'
+      return: bool
+    ends_with:
+      symbol: string_str_ends_with
+      params:
+      - - self
+        - '&str'
+      - - suffix
+        - '&str'
+      return: bool
+    strip_prefix:
+      symbol: string_str_strip_prefix
+      params:
+      - - self
+        - '&str'
+      - - prefix
+        - '&str'
+      return: '&str'
+    strip_suffix:
+      symbol: string_str_strip_suffix
+      params:
+      - - self
+        - '&str'
+      - - suffix
+        - '&str'
+      return: '&str'
+    trim_ascii:
+      symbol: string_str_trim_ascii
+      params:
+      - - self
+        - '&str'
+      return: '&str'
+    eq_ignore_ascii_case:
+      symbol: string_str_eq_ignore_ascii_case
+      params:
+      - - self
+        - '&str'
+      - - other
+        - '&str'
+      return: bool
+    find_substring:
+      symbol: string_str_find_substring
+      params:
+      - - self
+        - '&str'
+      - - needle
+        - '&str'
+      return: i64
+    rfind_substring:
+      symbol: string_str_rfind_substring
+      params:
+      - - self
+        - '&str'
+      - - needle
+        - '&str'
+      return: i64
+    count_substring:
+      symbol: string_str_count_substring
+      params:
+      - - self
+        - '&str'
+      - - needle
+        - '&str'
+      return: i64
+    is_ascii:
+      symbol: string_str_is_ascii
+      params:
+      - - self
+        - '&str'
+      return: bool
+    contains_ascii_whitespace:
+      symbol: string_str_contains_ascii_whitespace
+      params:
+      - - self
+        - '&str'
+      return: bool

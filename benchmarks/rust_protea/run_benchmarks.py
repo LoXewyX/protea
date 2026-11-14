@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+"""Build and compare Rust/Protea optimization workloads on Linux x86-64."""
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+TARGET = HERE / "target"
+# Suite-to-suite drift came mostly from the same benchmark landing on a
+# performance core in one run and an efficiency core in the next. Workloads that
+# do not place their own threads are pinned to the same two physical P-cores
+# (CPUs 0 and 2; 1 and 3 are their SMT siblings on this host).
+DEFAULT_PIN_CPUS = "0,2"
+WORKLOADS = {
+    "tail-recursive-sum": {
+        "rust": HERE / "benchmark_tail_recursive_sum.rs",
+        "protea": HERE / "benchmark_tail_recursive_sum.p",
+        "checksum": 2_341_325_580_707_438_496,
+        "description": "1M independent tail-recursive triangular sums with varying 50M..51M inputs",
+    },
+    "recurrence": {
+        "rust": HERE / "benchmark.rs",
+        "protea": HERE / "benchmark.p",
+        "checksum": 2_852_019_822_306_277_376,
+        "description": "4,096 independent 100M-step affine recurrences (Protea uses O(log n) affine exponentiation)",
+    },
+    "constant-division": {
+        "rust": HERE / "benchmark_division.rs",
+        "protea": HERE / "benchmark_division.p",
+        "checksum": 68_000_000,
+        "description": "signed constant division/remainder plus non-inlined function calls",
+    },
+    "array-range": {
+        "rust": HERE / "benchmark_array.rs",
+        "protea": HERE / "benchmark_array.p",
+        "checksum": 1_963_520_000,
+        "description": "repeated fixed-array range traversal and reduction",
+    },
+    "loop-invariant": {
+        "rust": HERE / "benchmark_invariant.rs",
+        "protea": HERE / "benchmark_invariant.p",
+        "checksum": 1_813_231_650_597_248,
+        "description": "loop-invariant scalar arithmetic in a 20M-iteration accumulation loop",
+    },
+    "function-calls": {
+        "rust": HERE / "benchmark_calls.rs",
+        "protea": HERE / "benchmark_calls.p",
+        "checksum": 5_500_001_730_000_000,
+        "description": "10M non-inlined two-argument calls with scalar arithmetic at the call site",
+    },
+    "common-subexpression": {
+        "rust": HERE / "benchmark_cse.rs",
+        "protea": HERE / "benchmark_cse.p",
+        "checksum": 4_175_310_997_484_872_816,
+        "description": "repeated multiply-add subexpression consumed twice per stateful 5M-iteration loop",
+    },
+    "branching": {
+        "rust": HERE / "benchmark_branching.rs",
+        "protea": HERE / "benchmark_branching.p",
+        "checksum": 7_376_928,
+        "description": "branch-heavy scalar loop with bit tests and three hot paths",
+    },
+    "bitmix": {
+        "rust": HERE / "benchmark_bitmix.rs",
+        "protea": HERE / "benchmark_bitmix.p",
+        "checksum": -7_755_028_274_581_573_727,
+        "description": "xorshift-style shifts, XORs, multiplication, and wrapping accumulation",
+    },
+    "dynamic-array": {
+        "rust": HERE / "benchmark_dynamic.rs",
+        "protea": HERE / "benchmark_dynamic.p",
+        "checksum": 1_999_996_276_224,
+        "description": "dynamic-array construction, owned iteration, XOR mixing, and automatic cleanup",
+    },
+    "string-concat": {
+        "rust": HERE / "benchmark_string_concat.rs",
+        "protea": HERE / "benchmark_string_concat.p",
+        "checksum": 27_200_113,
+        "description": "200,000 UTF-8 string appends into a geometrically grown buffer",
+    },
+    "string-concat-reserved": {
+        "rust": HERE / "benchmark_string_concat_reserved.rs",
+        "protea": HERE / "benchmark_string_concat_reserved.p",
+        "checksum": 27_200_113,
+        "description": "200,000 UTF-8 string appends with equal pre-reserved output capacity",
+    },
+    "register-pressure": {
+        "rust": HERE / "benchmark_register_pressure.rs",
+        "protea": HERE / "benchmark_register_pressure.p",
+        "checksum": -4_329_707_022_258_827_072,
+        "description": "8M-iteration loop with four independent carried states and mixed shifts/XORs",
+    },
+    "nested-loops": {
+        "rust": HERE / "benchmark_nested.rs",
+        "protea": HERE / "benchmark_nested.p",
+        "checksum": 380_872_878_528,
+        "description": "6M-iteration nested scalar loops with two induction variables and mixed arithmetic",
+    },
+    "nested-loops-low": {
+        "rust": HERE / "benchmark_nested.rs",
+        "protea": HERE / "benchmark_nested_low.p",
+        "args": ["--low"],
+        "checksum": 23_773_568,
+        "description": "10,000 nested scalar iterations for measuring low-trip-count overhead",
+    },
+    "threads": {
+        "rust": HERE / "benchmark_threads.rs",
+        "protea": HERE / "benchmark_threads.p",
+        "checksum": 1_024,
+        "pin": "0,1,2,3",
+        "clock": "monotonic wall clock",
+        "description": "1,024 native thread creations, joins, and no-op task bodies",
+    },
+    "task-pool": {
+        "rust": HERE / "benchmark_task_pool.rs",
+        "protea": HERE / "benchmark_task_pool.p",
+        "checksum": 1_024,
+        "clock": "monotonic wall clock",
+        "description": "1,024 no-op tasks submitted to a reusable Protea worker pool versus a Rust worker pool",
+    },
+    "async-spawn": {
+        "rust": HERE / "benchmark_async.rs",
+        "protea": HERE / "benchmark_async.p",
+        "checksum": 1_024,
+        "pin": "0,1,2,3",
+        "clock": "monotonic wall clock",
+        "description": "Protea async facade (currently OS threads) versus Rust std::thread lifecycle",
+    },
+    "channel-throughput": {
+        "rust": HERE / "benchmark_channel.rs",
+        "protea": HERE / "benchmark_channel.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through a bounded producer/consumer channel",
+    },
+    "channel-small-throughput": {
+        "rust": HERE / "benchmark_channel_small.rs",
+        "protea": HERE / "benchmark_channel_small.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through a bounded channel with a 128-slot ring, whose derived tail publication stride is 16 between the 8 of the 64-slot default and the 32 of the 256-slot workload",
+    },
+    "channel-medium-throughput": {
+        "rust": HERE / "benchmark_channel_medium.rs",
+        "protea": HERE / "benchmark_channel_medium.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through a bounded channel with a 256-slot ring, where the derived tail publication stride is 32 and still below its cap",
+    },
+    "channel-capped-throughput": {
+        "rust": HERE / "benchmark_channel_capped.rs",
+        "protea": HERE / "benchmark_channel_capped.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through a bounded channel with a 512-slot ring, the smallest capacity whose derived tail publication stride reaches the 64-value cap",
+    },
+    "channel-large-throughput": {
+        "rust": HERE / "benchmark_channel_large.rs",
+        "protea": HERE / "benchmark_channel_large.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through a bounded channel with a 4096-slot ring, so the capacity-scaled tail publication stride stays measured",
+    },
+    "channel-mpmc-roundtrip": {
+        "rust": HERE / "benchmark_channel_roundtrip.rs",
+        "protea": HERE / "benchmark_channel_roundtrip.p",
+        "checksum": 339_998_300_000,
+        "description": "200,000 send/receive pairs on one thread; isolates uncontended MPMC lock and ring cost",
+    },
+    "channel-capacity-1": {
+        "rust": HERE / "benchmark_channel_capacity1.rs",
+        "protea": HERE / "benchmark_channel_capacity1.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values over a bounded MPMC channel with capacity one; stresses full/empty handoff",
+    },
+    "channel-mpsc-throughput": {
+        "rust": HERE / "benchmark_channel_mpsc.rs",
+        "protea": HERE / "benchmark_channel_mpsc.p",
+        "checksum": 169_998_300_000,
+        "pin": "0,2,3",
+        "clock": "monotonic wall clock",
+        "description": "200,000 values from two producers to one consumer; uses the specialized single-consumer MPSC receive path",
+    },
+    "channel-mpsc-generic-control": {
+        "rust": HERE / "benchmark_channel_mpsc.rs",
+        "protea": HERE / "benchmark_channel_mpsc_generic.p",
+        "checksum": 169_998_300_000,
+        "pin": "0,2,3",
+        "clock": "monotonic wall clock",
+        "description": "Same two-producer/one-consumer workload using Protea's general MPMC send/receive API as a same-run control",
+    },
+    "channel-mpsc-affinity-p-balanced-mpsc": {
+        "rust": HERE / "benchmark_channel_mpsc_affinity_p_balanced.rs",
+        "protea": HERE / "benchmark_channel_mpsc_affinity_p_balanced_mpsc.p",
+        "checksum": 169_998_300_000,
+        "placement": True,
+        "clock": "monotonic wall clock",
+        "description": "P-core placement: producers on separate physical P-cores; consumer on CPU 1 (SMT sibling of CPU 0); specialized MPSC API",
+    },
+    "channel-mpsc-affinity-p-balanced-generic": {
+        "rust": HERE / "benchmark_channel_mpsc_affinity_p_balanced.rs",
+        "protea": HERE / "benchmark_channel_mpsc_affinity_p_balanced_generic.p",
+        "checksum": 169_998_300_000,
+        "placement": True,
+        "clock": "monotonic wall clock",
+        "description": "P-core placement: producers on separate physical P-cores; consumer on CPU 1 (SMT sibling of CPU 0); generic MPMC API",
+    },
+    "channel-mpsc-affinity-p-producers-together-mpsc": {
+        "rust": HERE / "benchmark_channel_mpsc_affinity_p_producers_together.rs",
+        "protea": HERE / "benchmark_channel_mpsc_affinity_p_producers_together_mpsc.p",
+        "checksum": 169_998_300_000,
+        "placement": True,
+        "clock": "monotonic wall clock",
+        "description": "P-core placement: both producers share P-core 0; consumer on P-core 1; specialized MPSC API",
+    },
+    "channel-mpsc-affinity-p-producers-together-generic": {
+        "rust": HERE / "benchmark_channel_mpsc_affinity_p_producers_together.rs",
+        "protea": HERE / "benchmark_channel_mpsc_affinity_p_producers_together_generic.p",
+        "checksum": 169_998_300_000,
+        "placement": True,
+        "clock": "monotonic wall clock",
+        "description": "P-core placement: both producers share P-core 0; consumer on P-core 1; generic MPMC API",
+    },
+    "channel-mpsc-affinity-e-distributed-mpsc": {
+        "rust": HERE / "benchmark_channel_mpsc_affinity_e_distributed.rs",
+        "protea": HERE / "benchmark_channel_mpsc_affinity_e_distributed_mpsc.p",
+        "checksum": 169_998_300_000,
+        "placement": True,
+        "clock": "monotonic wall clock",
+        "description": "E-core placement: each worker pinned to a distinct E-core; specialized MPSC API",
+    },
+    "channel-mpsc-affinity-e-distributed-generic": {
+        "rust": HERE / "benchmark_channel_mpsc_affinity_e_distributed.rs",
+        "protea": HERE / "benchmark_channel_mpsc_affinity_e_distributed_generic.p",
+        "checksum": 169_998_300_000,
+        "placement": True,
+        "clock": "monotonic wall clock",
+        "description": "E-core placement: each worker pinned to a distinct E-core; generic MPMC API",
+    },
+    "channel-spsc-throughput": {
+        "rust": HERE / "benchmark_channel_spsc.rs",
+        "protea": HERE / "benchmark_channel_spsc.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through a bounded single-producer/single-consumer channel",
+    },
+    "channel-spsc-try-throughput": {
+        "rust": HERE / "benchmark_channel_spsc_try.rs",
+        "protea": HERE / "benchmark_channel_spsc_try.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through a bounded SPSC channel using nonblocking try_send/try_recv spin loops",
+    },
+    "channel-spsc-custom-ring-throughput": {
+        "rust": HERE / "benchmark_channel_spsc_ring.rs",
+        "protea": HERE / "benchmark_channel_spsc_ring.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through equivalent bounded SPSC rings; Protea uses close-independent try-send to match Rust's externally managed ring lifetime",
+    },
+    "channel-spsc-custom-ring-large-throughput": {
+        "rust": HERE / "benchmark_channel_spsc_ring_large.rs",
+        "protea": HERE / "benchmark_channel_spsc_ring_large.p",
+        "checksum": 3_399_999_830_000_000,
+        "clock": "monotonic wall clock",
+        "description": "20 million values through equivalent bounded SPSC rings; Rust uses a custom Acquire/Release ring and Protea uses close-independent spsc_try_send plus spsc_try_recv",
+    },
+    "channel-spsc-spin-throughput": {
+        "rust": HERE / "benchmark_channel_spsc_ring.rs",
+        "protea": HERE / "benchmark_channel_spsc_spin.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through equivalent busy-waiting SPSC rings; Protea uses close-independent fused spin operations, matching Rust's fixed-count ring lifetime",
+    },
+    "channel-spsc-spin-large-throughput": {
+        "rust": HERE / "benchmark_channel_spsc_spin_large.rs",
+        "protea": HERE / "benchmark_channel_spsc_spin_large.p",
+        "checksum": 3_399_999_830_000_000,
+        "clock": "monotonic wall clock",
+        "description": "20 million values through equivalent busy-waiting SPSC rings; compares fused close-independent Protea operations with Rust's cached Acquire/Release ring",
+    },
+    "channel-spsc-large-throughput": {
+        "rust": HERE / "benchmark_channel_spsc_large.rs",
+        "protea": HERE / "benchmark_channel_spsc_large.p",
+        "checksum": 3_399_999_830_000_000,
+        "clock": "monotonic wall clock",
+        "description": "20 million scalar values through a bounded SPSC channel",
+    },
+    "channel-spsc-batch-throughput": {
+        "rust": HERE / "benchmark_channel_spsc_batch.rs",
+        "protea": HERE / "benchmark_channel_spsc_batch.p",
+        "checksum": 107_100_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values transferred 64 at a time through an SPSC ring",
+    },
+    "channel-spsc-batch-large-throughput": {
+        "rust": HERE / "benchmark_channel_spsc_batch_large.rs",
+        "protea": HERE / "benchmark_channel_spsc_batch_large.p",
+        "checksum": 10_710_000_000,
+        "clock": "monotonic wall clock",
+        "description": "20 million values transferred in batches of 64 through a four-batch (256-value) SPSC ring",
+    },
+    "channel-batch-throughput": {
+        "rust": HERE / "benchmark_channel_batch.rs",
+        "protea": HERE / "benchmark_channel_batch.p",
+        "checksum": 339_998_300_000,
+        "clock": "monotonic wall clock",
+        "description": "200,000 values transferred in batches of 64 through bounded channels",
+    },
+    "waitgroup-fan-in": {
+        "rust": HERE / "benchmark_waitgroup.rs",
+        "protea": HERE / "benchmark_waitgroup.p",
+        "checksum": 512,
+        "pin": "0,1,2,3",
+        "clock": "monotonic wall clock",
+        "description": "128 four-worker completion fan-ins using Protea waitgroup versus Rust Barrier",
+    },
+}
+
+
+def run_checked(command: list[str], *, cwd: Path = ROOT) -> None:
+    subprocess.run(command, cwd=cwd, check=True)
+
+
+def parse_result(stdout: str, language: str) -> tuple[int, int]:
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    try:
+        if language == "rust":
+            values = dict(line.split("=", 1) for line in lines if "=" in line)
+            return int(values["elapsed_ns"]), int(values["checksum"])
+        if len(lines) < 2:
+            raise ValueError("expected two integer output lines")
+        return int(lines[-2]), int(lines[-1])
+    except (KeyError, ValueError) as exc:
+        raise RuntimeError(f"Could not parse {language} output: {stdout!r}") from exc
+
+
+def taskset_prefix(pin: str | None) -> list[str]:
+    return ["taskset", "-c", pin] if pin else []
+
+
+def resolve_pin(args: argparse.Namespace, config: dict[str, object]) -> str | None:
+    """CPU list to pin the benchmark process to, or None to leave placement alone."""
+    if args.pin == "none":
+        return None
+    if args.pin != "auto":
+        return args.pin
+    if "pin" in config:
+        return config["pin"]
+    if config.get("placement"):
+        return None
+    allowed = set(os.sched_getaffinity(0))
+    requested = [int(cpu) for cpu in DEFAULT_PIN_CPUS.split(",")]
+    if all(cpu in allowed for cpu in requested):
+        return DEFAULT_PIN_CPUS
+    fallback = sorted(allowed)[:2]
+    return ",".join(str(cpu) for cpu in fallback) if fallback else None
+
+
+def run_once(
+    executable: Path, language: str, argv: list[str] | None = None,
+    pin: str | None = None,
+) -> tuple[int, int, int]:
+    before = time.perf_counter_ns()
+    completed = subprocess.run(
+        [*taskset_prefix(pin), str(executable), *(argv or [])], text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    )
+    process_ns = time.perf_counter_ns() - before
+    elapsed_ns, checksum = parse_result(completed.stdout, language)
+    return elapsed_ns, checksum, process_ns
+
+
+def measure_peak_rss_kib(
+    executable: Path, language: str, argv: list[str], pin: str | None = None
+) -> tuple[int, int]:
+    """Run in an isolated wrapper and ret child peak RSS in KiB and checksum."""
+    wrapper = (
+        "import resource, subprocess, sys; "
+        "p = subprocess.run(sys.argv[1:], text=True, stdout=subprocess.PIPE, "
+        "stderr=subprocess.PIPE); "
+        "sys.stdout.write(p.stdout); sys.stderr.write(p.stderr); "
+        "print('PROTEA_MAX_RSS_KIB=' + str(resource.getrusage(" 
+        "resource.RUSAGE_CHILDREN).ru_maxrss), file=sys.stderr); "
+        "sys.exit(p.returncode)"
+    )
+    completed = subprocess.run(
+        [*taskset_prefix(pin), sys.executable, "-c", wrapper, str(executable), *argv],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    _elapsed_ns, checksum = parse_result(completed.stdout, language)
+    rss_lines = [
+        line for line in completed.stderr.splitlines()
+        if line.startswith("PROTEA_MAX_RSS_KIB=")
+    ]
+    if not rss_lines:
+        raise RuntimeError(f"Could not parse peak RSS from GNU time: {completed.stderr!r}")
+    return int(rss_lines[-1].split("=", 1)[1]), checksum
+
+
+def summarize(name: str, values: list[int]) -> None:
+    median = statistics.median(values)
+    mad = statistics.median(abs(value - median) for value in values)
+    spread = (100.0 * mad / median) if median else 0.0
+    print(
+        f"{name:16} median {median / 1_000_000:10.3f} ms  "
+        f"min {min(values) / 1_000_000:10.3f} ms  "
+        f"max {max(values) / 1_000_000:10.3f} ms  MAD {spread:5.1f}%"
+    )
+
+
+def run_workload(
+    name: str,
+    config: dict[str, object],
+    rustc: str,
+    args: argparse.Namespace,
+) -> tuple[float, float]:
+    rust_source = Path(config["rust"])
+    protea_source = Path(config["protea"])
+    expected_checksum = int(config["checksum"])
+    run_args = [str(value) for value in config.get("args", [])]
+    pin = resolve_pin(args, config)
+    rust_exe = TARGET / f"benchmark-{name}-rust"
+    protea_exe = TARGET / f"benchmark-{name}-protea"
+
+    print(f"\n=== {name} ===")
+    print(str(config["description"]))
+    print(f"Process CPU affinity: {pin or 'unmanaged'}")
+    print("Building Rust (optimized, x86-64 baseline)...")
+    run_checked([
+        rustc, "--edition=2021", "-C", "opt-level=3", "-C", "codegen-units=1",
+        "-C", "target-cpu=x86-64", "-C", "panic=abort",
+        str(rust_source), "-o", str(rust_exe),
+    ])
+
+    print("Building Protea (-O3, x86-64 baseline)...")
+    protea_command = [
+        sys.executable, str(ROOT / "proteac.py"), str(protea_source),
+        "-O3", "--cpu", "baseline",
+    ]
+    if args.std_path is not None:
+        protea_command.extend(["--std-path", str(args.std_path)])
+    protea_command.extend(["-o", str(protea_exe)])
+    run_checked(protea_command)
+
+    samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
+    checksums: dict[str, set[int]] = {"Rust": set(), "Protea": set()}
+    process_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
+    executables = [("Rust", rust_exe, "rust"), ("Protea", protea_exe, "protea")]
+
+    for _ in range(args.warmups):
+        for label, exe, language in executables:
+            elapsed, checksum, _ = run_once(exe, language, run_args, pin=pin)
+            checksums[label].add(checksum)
+
+    paired_ratios: list[float] = []
+    for run_index in range(args.runs):
+        order = executables if run_index % 2 == 0 else list(reversed(executables))
+        pair: dict[str, int] = {}
+        for label, exe, language in order:
+            elapsed, checksum, process_ns = run_once(exe, language, run_args, pin=pin)
+            samples[label].append(elapsed)
+            process_samples[label].append(process_ns)
+            checksums[label].add(checksum)
+            pair[label] = elapsed
+        if pair.get("Rust", 0):
+            paired_ratios.append(pair["Protea"] / pair["Rust"])
+
+    if len(checksums["Rust"]) != 1 or len(checksums["Protea"]) != 1:
+        raise SystemExit(f"Non-deterministic checksum(s) for {name}: {checksums}")
+    rust_checksum = next(iter(checksums["Rust"]))
+    protea_checksum = next(iter(checksums["Protea"]))
+    if rust_checksum != protea_checksum or rust_checksum != expected_checksum:
+        raise SystemExit(
+            f"Checksum mismatch for {name}: Rust={rust_checksum}, Protea={protea_checksum}, "
+            f"expected={expected_checksum}"
+        )
+
+    clock_description = str(config.get("clock", "per-thread CPU clock; excludes scheduler wait"))
+    print(f"\nTimed workload ({clock_description}):")
+    summarize("Rust", samples["Rust"])
+    summarize("Protea", samples["Protea"])
+    rust_median = statistics.median(samples["Rust"])
+    protea_median = statistics.median(samples["Protea"])
+    if rust_median:
+        print(f"Ratio of medians: {protea_median / rust_median:.3f}x (above 1.0 means Protea took longer)")
+    print(f"Median paired ratio: {statistics.median(paired_ratios):.3f}x")
+
+    print("\nWhole-process wall time (includes process startup and output):")
+    summarize("Rust", process_samples["Rust"])
+    summarize("Protea", process_samples["Protea"])
+    wall_ratio = statistics.median(process_samples["Protea"]) / statistics.median(
+        process_samples["Rust"]
+    )
+    print(f"Matching checksum: {rust_checksum}")
+
+    if args.memory_runs:
+        memory_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
+        for _ in range(args.memory_runs):
+            for label, exe, language in executables:
+                rss_kib, checksum = measure_peak_rss_kib(exe, language, run_args, pin=pin)
+                if checksum != expected_checksum:
+                    raise SystemExit(
+                        f"Memory-run checksum mismatch for {name}/{label}: {checksum}"
+                    )
+                memory_samples[label].append(rss_kib)
+        print("\nPeak resident memory (isolated child process RSS):")
+        for label in ("Rust", "Protea"):
+            print(
+                f"{label:16} median {statistics.median(memory_samples[label]):8.0f} KiB  "
+                f"min {min(memory_samples[label]):8d} KiB  max {max(memory_samples[label]):8d} KiB"
+            )
+    return protea_median / rust_median, wall_ratio
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs", type=int, default=9, help="measured runs per executable (default: 9)")
+    parser.add_argument("--warmups", type=int, default=2, help="warm-up runs per executable (default: 2)")
+    parser.add_argument(
+        "--memory-runs", type=int, default=0,
+        help="additional peak-RSS runs per executable (default: 0)",
+    )
+    parser.add_argument(
+        "--workload", choices=[*WORKLOADS, "all"], default="recurrence",
+        help="benchmark to run; 'all' runs every configured workload",
+    )
+    parser.add_argument(
+        "--std-path", type=Path, default=None,
+        help="optional alternate Protea standard-library root (for isolated runtime experiments)",
+    )
+    parser.add_argument(
+        "--pin", default="auto",
+        help="CPU list passed to taskset; 'auto' (default) pins every workload that does "
+             f"not place its own threads to CPUs {DEFAULT_PIN_CPUS}, 'none' disables pinning",
+    )
+    args = parser.parse_args()
+    if args.runs < 1 or args.warmups < 0 or args.memory_runs < 0:
+        parser.error("--runs must be >= 1; --warmups and --memory-runs must be >= 0")
+    tool_paths = {name: shutil.which(name) for name in ("rustc", "nasm", "ld")}
+    missing = [name for name, path in tool_paths.items() if path is None]
+    if missing:
+        raise SystemExit(
+            "Missing required tools: " + ", ".join(missing) +
+            ". Install Rust, NASM, and GNU binutils before running the benchmark."
+        )
+    if not (ROOT / "proteac.py").is_file():
+        raise SystemExit(f"Protea compiler not found: {ROOT / 'proteac.py'}")
+    if args.pin not in ("auto", "none"):
+        try:
+            selected = [int(cpu) for cpu in args.pin.split(",")]
+        except ValueError:
+            parser.error("--pin expects a comma-separated CPU list, 'auto', or 'none'")
+        unavailable = [cpu for cpu in selected if cpu not in set(os.sched_getaffinity(0))]
+        if unavailable:
+            parser.error(f"--pin lists CPUs unavailable to this process: {unavailable}")
+    if args.pin != "none" and shutil.which("taskset") is None:
+        parser.error("--pin requires taskset (util-linux); pass '--pin none' to disable")
+
+    TARGET.mkdir(parents=True, exist_ok=True)
+    print(f"Host: {platform.platform()} ({platform.machine()})")
+    print(f"Measured runs: {args.runs}; warm-ups: {args.warmups}")
+    pin_summary = {
+        "none": "disabled",
+        "auto": f"auto ({DEFAULT_PIN_CPUS}) except workloads that place their own threads",
+    }.get(args.pin, f"CPUs {args.pin}")
+    print(f"CPU pinning: {pin_summary}")
+    names = list(WORKLOADS) if args.workload == "all" else [args.workload]
+    ratios: list[tuple[float, float]] = []
+    for name in names:
+        config = WORKLOADS[name]
+        for key in ("rust", "protea"):
+            if not Path(config[key]).is_file():
+                raise SystemExit(f"Benchmark source missing: {config[key]}")
+        ratios.append(run_workload(name, config, tool_paths["rustc"], args))
+
+    if len(ratios) > 1:
+        cpu_geomean = math.exp(sum(math.log(cpu) for cpu, _wall in ratios) / len(ratios))
+        wall_geomean = math.exp(sum(math.log(wall) for _cpu, wall in ratios) / len(ratios))
+        cpu_wins = sum(cpu <= 1.0 for cpu, _wall in ratios)
+        wall_wins = sum(wall <= 1.0 for _cpu, wall in ratios)
+        print("\nAggregate efficiency (geometric mean; Protea/Rust):")
+        print(f"CPU workload ratio: {cpu_geomean:.3f}x ({cpu_wins}/{len(ratios)} workloads <= Rust)")
+        print(f"Whole-process ratio: {wall_geomean:.3f}x ({wall_wins}/{len(ratios)} workloads <= Rust)")
+
+    print("\nNote: these are targeted microbenchmarks, not a general language ranking.")
+    print("MAD is median absolute deviation as a percentage of each median; lower is more stable.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(f"Command failed ({exc.returncode}): {exc.cmd}") from exc

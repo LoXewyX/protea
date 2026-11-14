@@ -1,0 +1,886 @@
+; Linux x86-64 thread runtime for Protea.
+;
+; This is a deliberately small 1:1 OS-thread layer: each spawn creates one
+; Linux task with CLONE_VM/CLONE_THREAD and a dedicated mmap stack. The handle
+; is a context page at the start of the stack mapping. Its child_tid field is
+; cleared by the kernel at exit; join waits on that futex word and releases
+; the combined mapping.
+;
+; thread_spawn(task: fn(i64)->void, arg: i64) -> context* (or null)
+; thread_join(context*) -> bool
+; runtime_cpu_count() -> online CPUs in the calling process affinity mask
+; runtime_parallelism()/runtime_set_parallelism() -> scheduler worker limit
+;
+; A caller must join each successful handle exactly once. Do not free or reuse
+; an argument's storage before the child has completed.
+
+bits 64
+default rel
+
+%define SYS_MMAP             9
+%define SYS_MUNMAP           11
+%define SYS_SCHED_YIELD      24
+%define SYS_NANOSLEEP        35
+%define SYS_CLONE            56
+%define SYS_EXIT             60
+%define SYS_SCHED_GETAFFINITY 204
+%define SYS_SCHED_SETAFFINITY 203
+%define SYS_GETTID           186
+%define SYS_SCHED_GETCPU     309
+%define SYS_FUTEX             202
+%define FUTEX_WAIT            0
+%define FUTEX_WAKE            1
+%define FUTEX_WAKE_ALL        2147483647
+%define TASK_POOL_WORKER_BATCH 8
+
+%define PROT_READ_WRITE      3
+%define MAP_PRIVATE_ANON     0x22
+%define THREAD_STACK_SIZE    1048576
+%define THREAD_CONTEXT_PAGE   4096
+%define THREAD_MAP_SIZE       (THREAD_STACK_SIZE + THREAD_CONTEXT_PAGE)
+
+%define CLONE_VM             0x00000100
+%define CLONE_FS             0x00000200
+%define CLONE_FILES          0x00000400
+%define CLONE_SIGHAND        0x00000800
+%define CLONE_THREAD         0x00010000
+%define CLONE_SYSVSEM        0x00040000
+%define CLONE_PARENT_SETTID  0x00100000
+%define CLONE_CHILD_SETTID   0x01000000
+%define CLONE_CHILD_CLEARTID 0x00200000
+
+section .data
+align 8
+protea_thread_active:      dq 0
+protea_runtime_max_threads: dq 0
+
+section .text
+
+global protea_thread_spawn
+global protea_thread_join
+global protea_thread_yield
+global protea_thread_spin_loop
+global protea_thread_sleep_ms
+global protea_runtime_cpu_count
+global protea_runtime_parallelism
+global protea_runtime_set_parallelism
+global protea_runtime_maxprocs
+global protea_thread_current_id
+global protea_thread_pin_cpu
+global protea_runtime_current_cpu
+global protea_task_pool_new
+global protea_task_pool_submit
+global protea_task_pool_submit_ptr
+global protea_task_pool_submit_batch
+global protea_task_pool_submit_ptr_batch
+global protea_task_pool_wait
+global protea_task_pool_free
+
+; RDI=function pointer RSI=argument. Returns opaque context pointer in RAX.
+protea_thread_spawn:
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8                     ; align before the runtime_cpu_count call
+    mov r12, rdi                   ; task function pointer
+    mov r13, rsi                   ; task argument
+    test r12, r12
+    jz .spawn_fail_no_reservation
+
+    ; Initialize the default parallelism from the process affinity mask.
+    mov rcx, qword [rel protea_runtime_max_threads]
+    test rcx, rcx
+    jnz .reserve_slot
+    call protea_runtime_cpu_count
+    test rax, rax
+    jnz .have_cpu_count
+    mov eax, 1
+.have_cpu_count:
+    mov rcx, rax
+    xor eax, eax
+    lock cmpxchg qword [rel protea_runtime_max_threads], rcx
+    mov rcx, qword [rel protea_runtime_max_threads]
+
+.reserve_slot:
+    ; Reserve a slot atomically. At most parallelism() child threads run at
+    ; once; callers can join a completed task and retry after a null result.
+    mov rax, qword [rel protea_thread_active]
+.reserve_retry:
+    cmp rax, rcx
+    jae .spawn_fail_no_reservation
+    lea rdx, [rax + 1]
+    lock cmpxchg qword [rel protea_thread_active], rdx
+    je .reserved
+    jmp .reserve_retry
+
+.reserved:
+    ; Allocate one mapping containing a private context page followed by the
+    ; child stack. This avoids a second mmap/munmap pair for every task.
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, THREAD_MAP_SIZE
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .spawn_release_slot
+    mov r14, rax
+    mov qword [r14], r12
+    mov qword [r14 + 8], r13
+    mov qword [r14 + 16], 0
+    mov qword [r14 + 24], THREAD_MAP_SIZE
+    mov qword [r14 + 32], 0          ; kernel child_tid word
+    mov qword [r14 + 40], 0          ; reserved
+
+    ; Keep the first page for the context and use the remaining mapping as a
+    ; private 1 MiB stack.
+    lea r15, [r14 + THREAD_CONTEXT_PAGE]
+    mov qword [r14 + 16], r15
+
+    ; Linux clone's child resumes after syscall with RSP set to child_stack.
+    ; R12 is callee-saved and carries the context address into the child.
+    lea rsi, [r15 + THREAD_STACK_SIZE]
+    and rsi, -16
+    mov rdi, (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)
+    lea rdx, [r14 + 32]            ; initialize handle TID before parent returns
+    lea r10, [r14 + 32]            ; kernel clears and futex-wakes this on exit
+    xor r8d, r8d
+    mov r12, r14
+    mov eax, SYS_CLONE
+    syscall
+    test rax, rax
+    jz .thread_child
+    test rax, rax
+    js .spawn_free_stack
+
+    ; Parent returns the context handle. The child_tid word is initialized by
+    ; the kernel because CLONE_CHILD_SETTID was requested.
+    mov rax, r14
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+.thread_child:
+    ; Entry is on a fresh stack, so do not run the parent's epilogue.
+    mov rdi, qword [r12 + 8]
+    call qword [r12]
+    lock dec qword [rel protea_thread_active]
+    mov eax, SYS_EXIT
+    xor edi, edi
+    syscall
+    ud2
+
+.spawn_free_stack:
+    mov rdi, r14
+    mov esi, THREAD_MAP_SIZE
+    mov eax, SYS_MUNMAP
+    syscall
+.spawn_release_slot:
+    lock dec qword [rel protea_thread_active]
+.spawn_fail_no_reservation:
+    xor eax, eax
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+; RDI=context. Waits for kernel to clear child_tid and wakes on futex. Handles
+; exactly one joiner; success frees the combined context/stack mapping.
+protea_thread_join:
+    test rdi, rdi
+    jz .join_fail
+    push r12
+    mov r12, rdi
+.join_wait:
+    mov eax, dword [r12 + 32]
+    test eax, eax
+    jz .join_done
+    lea rdi, [r12 + 32]
+    xor esi, esi                   ; FUTEX_WAIT (shared)
+    mov edx, eax                   ; expected TID
+    xor r10d, r10d                 ; timeout = NULL
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .join_wait                 ; EAGAIN/EINTR and spurious wake are safe
+.join_done:
+    mov rdi, r12
+    mov rsi, qword [r12 + 24]
+    mov eax, SYS_MUNMAP
+    syscall
+    mov eax, 1
+    pop r12
+    ret
+.join_fail:
+    xor eax, eax
+    ret
+
+protea_thread_yield:
+    mov eax, SYS_SCHED_YIELD
+    syscall
+    xor eax, eax
+    ret
+
+; CPU spin-loop hint for nonblocking algorithms. Does not yield the OS thread.
+protea_thread_spin_loop:
+    pause
+    ret
+
+; RDI=milliseconds. Returns true if nanosleep completed, false on invalid
+; duration or interruption. Negative durations are rejected.
+protea_thread_sleep_ms:
+    test rdi, rdi
+    js .sleep_fail
+    push r12
+    sub rsp, 16
+    mov rax, rdi
+    xor edx, edx
+    mov ecx, 1000
+    div rcx
+    mov qword [rsp], rax            ; seconds
+    imul rdx, rdx, 1000000
+    mov qword [rsp + 8], rdx        ; nanoseconds
+    mov rdi, rsp
+    xor esi, esi
+    mov eax, SYS_NANOSLEEP
+    syscall
+    test rax, rax
+    setns al
+    movzx eax, al
+    add rsp, 16
+    pop r12
+    ret
+.sleep_fail:
+    xor eax, eax
+    ret
+
+; Count CPUs in the process affinity mask (sched_getaffinity), not the host's
+; total online CPUs. Baseline x86-64 instructions only.
+protea_runtime_cpu_count:
+    sub rsp, 128
+    xor edi, edi                   ; pid=0 (calling thread)
+    mov esi, 128                   ; cpusetsize
+    mov rdx, rsp                   ; cpu_set_t buffer
+    mov eax, SYS_SCHED_GETAFFINITY
+    syscall
+    test rax, rax
+    js .cpu_count_fallback
+    xor eax, eax                   ; count
+    mov rsi, rsp
+    mov ecx, 16
+.cpu_word:
+    mov rdx, qword [rsi]
+.cpu_bit:
+    test rdx, rdx
+    jz .cpu_next_word
+    lea r8, [rdx - 1]
+    and rdx, r8                    ; clear lowest set bit
+    inc rax
+    jmp .cpu_bit
+.cpu_next_word:
+    add rsi, 8
+    dec ecx
+    jnz .cpu_word
+    test rax, rax
+    jnz .cpu_count_done
+.cpu_count_fallback:
+    mov eax, 1
+.cpu_count_done:
+    add rsp, 128
+    ret
+
+; Current effective max number of concurrent Protea child threads. Lazy default
+; is the CPU affinity count. A positive set_parallelism(n) overrides it.
+protea_runtime_parallelism:
+    mov rax, qword [rel protea_runtime_max_threads]
+    test rax, rax
+    jnz .parallelism_done
+    sub rsp, 8
+    call protea_runtime_cpu_count
+    add rsp, 8
+.parallelism_done:
+    ret
+
+; RDI=new positive limit. Returns previous configured/effective limit; zero or
+; negative values are rejected and return zero without changing the setting.
+protea_runtime_set_parallelism:
+    test rdi, rdi
+    jle .set_parallelism_fail
+    mov rax, qword [rel protea_runtime_max_threads]
+    test rax, rax
+    jnz .set_parallelism_store
+    push rdi
+    call protea_runtime_cpu_count
+    pop rdi
+.set_parallelism_store:
+    mov qword [rel protea_runtime_max_threads], rdi
+    ret
+.set_parallelism_fail:
+    xor eax, eax
+    ret
+
+
+; Query the effective child-thread limit with zero, or set a positive limit.
+; Returns the previous effective limit when setting it.
+protea_runtime_maxprocs:
+    test rdi, rdi
+    jg protea_runtime_set_parallelism
+    sub rsp, 8
+    call protea_runtime_parallelism
+    add rsp, 8
+    ret
+
+; Return the Linux thread ID for the calling Protea thread.
+protea_thread_current_id:
+    mov eax, SYS_GETTID
+    syscall
+    ret
+
+; Pin the calling OS thread to one logical CPU ID (0..1023). Returns bool.
+; The CPU must already be permitted by the process/container affinity mask.
+protea_thread_pin_cpu:
+    test rdi, rdi
+    js .pin_cpu_fail
+    cmp rdi, 1023
+    ja .pin_cpu_fail
+    push r12
+    sub rsp, 128
+    mov r12, rdi
+    ; Zero the 1024-CPU affinity mask.
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 16
+    rep stosq
+    ; Set exactly one bit in the requested CPU's 64-bit word.
+    mov rax, r12
+    mov ecx, r12d
+    and ecx, 63
+    mov edx, 1
+    shl rdx, cl
+    shr rax, 6
+    mov qword [rsp + rax * 8], rdx
+    xor edi, edi                   ; pid=0 means calling thread
+    mov esi, 128
+    mov rdx, rsp
+    mov eax, SYS_SCHED_SETAFFINITY
+    syscall
+    test rax, rax
+    setns al
+    movzx eax, al
+    add rsp, 128
+    pop r12
+    ret
+.pin_cpu_fail:
+    xor eax, eax
+    ret
+
+; Return the CPU on which this OS thread is currently running, or -1.
+protea_runtime_current_cpu:
+    mov eax, SYS_SCHED_GETCPU
+    syscall
+    ret
+
+
+; ---------------------------------------------------------------------------
+; Reusable task pool.
+;
+; Pool layout (all offsets relative to the mmap base):
+;   0 workers, 8 capacity, 16 head, 24 tail, 32 queued, 40 outstanding,
+;   48 stopping, 56 spin lock (dword), 60 work sequence (dword),
+;   64 idle sequence (dword), 72 mapping size, 80 handles*, 88 queue*.
+; Queue entries are { function pointer, argument } pairs.
+; Submission is non-blocking and returns false when the bounded queue is full.
+; pool_free stops accepting work, drains queued work, joins workers and unmaps.
+; Do not race submit/wait/free against pool destruction.
+; ---------------------------------------------------------------------------
+
+; RDI=worker count, RSI=queue capacity. Returns pool* or null.
+protea_task_pool_new:
+    test rdi, rdi
+    jle .pool_new_fail
+    cmp rdi, 1024
+    ja .pool_new_fail
+    test rsi, rsi
+    jle .pool_new_fail
+    cmp rsi, 1048576
+    ja .pool_new_fail
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov r13, rdi                    ; worker count
+    mov r14, rsi                    ; queue capacity
+
+    ; map_size = page_align(96 + workers*8 + capacity*16)
+    mov rax, r13
+    shl rax, 3
+    mov rdx, r14
+    shl rdx, 4
+    add rax, rdx
+    add rax, 96 + 4095
+    and rax, -4096
+    mov r15, rax
+
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov rsi, r15
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .pool_new_fail_stack
+    mov r12, rax
+
+    mov qword [r12], r13
+    mov qword [r12 + 8], r14
+    mov qword [r12 + 72], r15
+    lea rax, [r12 + 96]
+    mov qword [r12 + 80], rax
+    lea rdx, [rax + r13 * 8]
+    mov qword [r12 + 88], rdx
+
+    xor r15d, r15d                 ; workers created
+.pool_new_spawn_loop:
+    cmp r15, r13
+    jae .pool_new_success
+    lea rdi, [rel protea_task_pool_worker]
+    mov rsi, r12
+    call protea_thread_spawn
+    test rax, rax
+    jz .pool_new_rollback
+    mov rdx, qword [r12 + 80]
+    mov qword [rdx + r15 * 8], rax
+    inc r15
+    jmp .pool_new_spawn_loop
+
+.pool_new_success:
+    mov rax, r12
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+.pool_new_rollback:
+    mov dword [r12 + 48], 1
+    lock inc dword [r12 + 60]
+    lea rdi, [r12 + 60]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+    xor r14d, r14d
+.pool_new_join_created:
+    cmp r14, r15
+    jae .pool_new_unmap
+    mov rdx, qword [r12 + 80]
+    mov rdi, qword [rdx + r14 * 8]
+    call protea_thread_join
+    inc r14
+    jmp .pool_new_join_created
+.pool_new_unmap:
+    mov rdi, r12
+    mov rsi, qword [r12 + 72]
+    mov eax, SYS_MUNMAP
+    syscall
+.pool_new_fail_stack:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+.pool_new_fail:
+    xor eax, eax
+    ret
+
+; RDI=pool, RSI=fn(i64)->void, RDX=argument. Returns bool.
+protea_task_pool_submit:
+    test rdi, rdi
+    jz .pool_submit_fail
+    test rsi, rsi
+    jz .pool_submit_fail
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+.pool_submit_lock:
+    mov eax, 1
+    xchg eax, dword [r12 + 56]
+    test eax, eax
+    jz .pool_submit_locked
+    pause
+    jmp .pool_submit_lock
+.pool_submit_locked:
+    cmp dword [r12 + 48], 0
+    jne .pool_submit_unlock_fail
+    mov rax, qword [r12 + 32]
+    cmp rax, qword [r12 + 8]
+    jae .pool_submit_unlock_fail
+    ; Only the empty->non-empty transition needs to notify sleeping workers.
+    ; Keep the decision while holding the queue lock to avoid lost wakeups.
+    test rax, rax
+    setz r11b
+    mov r15, qword [r12 + 88]
+    mov rax, qword [r12 + 24]
+    shl rax, 4
+    add r15, rax
+    mov qword [r15], r13
+    mov qword [r15 + 8], r14
+    inc qword [r12 + 24]
+    mov rax, qword [r12 + 24]
+    cmp rax, qword [r12 + 8]
+    jb .pool_submit_tail_ok
+    mov qword [r12 + 24], 0
+.pool_submit_tail_ok:
+    inc qword [r12 + 32]
+    lock inc qword [r12 + 40]
+    lock inc dword [r12 + 60]
+    mov dword [r12 + 56], 0
+    test r11b, r11b
+    jz .pool_submit_accepted
+    ; A single broadcast per empty->non-empty transition lets the whole
+    ; worker set participate in a newly arrived batch without waking them
+    ; once per individual task.
+    lea rdi, [r12 + 60]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+.pool_submit_accepted:
+    mov eax, 1
+    jmp .pool_submit_return
+.pool_submit_unlock_fail:
+    mov dword [r12 + 56], 0
+    xor eax, eax
+.pool_submit_return:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+.pool_submit_fail:
+    xor eax, eax
+    ret
+
+; Pointer-signature alias; ABI is identical to pool_submit.
+protea_task_pool_submit_ptr:
+    jmp protea_task_pool_submit
+
+; RDI=pool, RSI=fn, RDX=shared argument, RCX=count. Atomically enqueue
+; count copies of the same task. The batch is all-or-nothing and non-blocking.
+; Returns false if count is zero, exceeds capacity, the pool is stopping, or
+; the entire batch does not fit in the currently available queue slots.
+protea_task_pool_submit_batch:
+    test rdi, rdi
+    jz .pool_batch_fail_no_stack
+    test rsi, rsi
+    jz .pool_batch_fail_no_stack
+    test rcx, rcx
+    jz .pool_batch_fail_no_stack
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+.pool_batch_lock:
+    mov eax, 1
+    xchg eax, dword [r12 + 56]
+    test eax, eax
+    jz .pool_batch_locked
+    pause
+    jmp .pool_batch_lock
+.pool_batch_locked:
+    cmp dword [r12 + 48], 0
+    jne .pool_batch_unlock_fail
+    ; Reject atomically if the complete batch cannot fit.
+    mov rax, qword [r12 + 8]
+    cmp r15, rax
+    ja .pool_batch_unlock_fail
+    sub rax, r15
+    mov rdx, qword [r12 + 32]
+    cmp rdx, rax
+    ja .pool_batch_unlock_fail
+
+    ; Remember whether workers may be asleep before publishing the batch.
+    test rdx, rdx
+    setz r11b
+    mov rbx, qword [r12 + 24]
+    mov rdx, r15
+.pool_batch_insert_loop:
+    mov rax, qword [r12 + 88]
+    mov rcx, rbx
+    shl rcx, 4
+    add rax, rcx
+    mov qword [rax], r13
+    mov qword [rax + 8], r14
+    inc rbx
+    cmp rbx, qword [r12 + 8]
+    jb .pool_batch_tail_ok
+    xor ebx, ebx
+.pool_batch_tail_ok:
+    dec rdx
+    jnz .pool_batch_insert_loop
+
+    mov qword [r12 + 24], rbx
+    add qword [r12 + 32], r15
+    lock add qword [r12 + 40], r15
+    lock inc dword [r12 + 60]
+    mov dword [r12 + 56], 0
+    test r11b, r11b
+    jz .pool_batch_accepted
+    ; One broadcast wakes the worker set for the newly published batch.
+    lea rdi, [r12 + 60]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+.pool_batch_accepted:
+    mov eax, 1
+    jmp .pool_batch_return
+.pool_batch_unlock_fail:
+    mov dword [r12 + 56], 0
+    xor eax, eax
+.pool_batch_return:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.pool_batch_fail_no_stack:
+    xor eax, eax
+    ret
+
+; Pointer-signature alias; task and shared argument are pointer-typed in the
+; manifest, while the machine-level ABI is identical to the integer variant.
+protea_task_pool_submit_ptr_batch:
+    jmp protea_task_pool_submit_batch
+
+; RDI=pool. Wait until all accepted tasks have completed. Returns bool.
+protea_task_pool_wait:
+    test rdi, rdi
+    jz .pool_wait_fail
+    push r12
+    push r13
+    mov r12, rdi
+.pool_wait_loop:
+.pool_wait_lock:
+    mov eax, 1
+    xchg eax, dword [r12 + 56]
+    test eax, eax
+    jz .pool_wait_locked
+    pause
+    jmp .pool_wait_lock
+.pool_wait_locked:
+    cmp qword [r12 + 40], 0
+    je .pool_wait_done_locked
+    mov r13d, dword [r12 + 64]
+    mov dword [r12 + 56], 0
+    lea rdi, [r12 + 64]
+    mov esi, FUTEX_WAIT
+    mov edx, r13d
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .pool_wait_loop
+.pool_wait_done_locked:
+    mov dword [r12 + 56], 0
+    mov eax, 1
+    pop r13
+    pop r12
+    ret
+.pool_wait_fail:
+    xor eax, eax
+    ret
+
+; RDI=pool. Stop, drain, join all workers and release the mapping.
+protea_task_pool_free:
+    test rdi, rdi
+    jz .pool_free_fail
+    push r12
+    push r13
+    push r14
+    mov r12, rdi
+.pool_free_lock:
+    mov eax, 1
+    xchg eax, dword [r12 + 56]
+    test eax, eax
+    jz .pool_free_locked
+    pause
+    jmp .pool_free_lock
+.pool_free_locked:
+    mov dword [r12 + 48], 1
+    lock inc dword [r12 + 60]
+    mov dword [r12 + 56], 0
+    lea rdi, [r12 + 60]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+
+    xor r14d, r14d
+    mov r13, qword [r12]
+.pool_free_join_loop:
+    cmp r14, r13
+    jae .pool_free_unmap
+    mov rdx, qword [r12 + 80]
+    mov rdi, qword [rdx + r14 * 8]
+    call protea_thread_join
+    inc r14
+    jmp .pool_free_join_loop
+.pool_free_unmap:
+    mov rdi, r12
+    mov rsi, qword [r12 + 72]
+    mov eax, SYS_MUNMAP
+    syscall
+    test rax, rax
+    setns al
+    movzx eax, al
+    pop r14
+    pop r13
+    pop r12
+    ret
+.pool_free_fail:
+    xor eax, eax
+    ret
+
+; Internal worker entry point, invoked by the existing 1:1 thread layer.
+; RDI=pool pointer.
+protea_task_pool_worker:
+    ; Keep a small private batch on this worker's stack. Five saved registers
+    ; leave RSP 16-byte aligned at call sites; the 8-entry buffer is 128 bytes.
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbx
+    sub rsp, TASK_POOL_WORKER_BATCH * 16
+    mov r12, rdi
+.pool_worker_loop:
+.pool_worker_lock:
+    mov eax, 1
+    xchg eax, dword [r12 + 56]
+    test eax, eax
+    jz .pool_worker_locked
+    pause
+    jmp .pool_worker_lock
+.pool_worker_locked:
+    cmp qword [r12 + 32], 0
+    jne .pool_worker_take
+    cmp dword [r12 + 48], 0
+    jne .pool_worker_exit_locked
+    mov r13d, dword [r12 + 60]
+    mov dword [r12 + 56], 0
+    lea rdi, [r12 + 60]
+    mov esi, FUTEX_WAIT
+    mov edx, r13d
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .pool_worker_loop
+
+.pool_worker_take:
+    ; Claim up to TASK_POOL_WORKER_BATCH FIFO entries under one queue lock.
+    ; Copy entries to the private stack buffer so callbacks run without the lock.
+    mov r13, qword [r12 + 32]
+    cmp r13, TASK_POOL_WORKER_BATCH
+    jbe .pool_worker_batch_count_ready
+    mov r13d, TASK_POOL_WORKER_BATCH
+.pool_worker_batch_count_ready:
+    mov r14, qword [r12 + 16]       ; current queue head
+    mov rbx, qword [r12 + 88]        ; queue base
+    xor r15d, r15d                   ; copied entries
+.pool_worker_batch_copy:
+    mov rax, r14
+    shl rax, 4
+    add rax, rbx
+    mov rdx, qword [rax]
+    mov rcx, r15
+    shl rcx, 4
+    mov qword [rsp + rcx], rdx
+    mov rdx, qword [rax + 8]
+    mov qword [rsp + rcx + 8], rdx
+    inc r14
+    cmp r14, qword [r12 + 8]
+    jb .pool_worker_batch_head_ok
+    xor r14d, r14d
+.pool_worker_batch_head_ok:
+    inc r15
+    cmp r15, r13
+    jb .pool_worker_batch_copy
+    mov qword [r12 + 16], r14
+    sub qword [r12 + 32], r13
+    mov dword [r12 + 56], 0
+
+    ; Run the claimed batch outside the queue lock. Completion remains an
+    ; independent atomic decrement, with a wake only on outstanding -> zero.
+    xor r14d, r14d
+.pool_worker_batch_execute:
+    mov rax, r14
+    shl rax, 4
+    mov rdx, qword [rsp + rax]
+    mov rdi, qword [rsp + rax + 8]
+    call rdx
+.pool_worker_done:
+    lock dec qword [r12 + 40]
+    jnz .pool_worker_batch_next
+    lock inc dword [r12 + 64]
+    lea rdi, [r12 + 64]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+.pool_worker_batch_next:
+    inc r14
+    cmp r14, r13
+    jb .pool_worker_batch_execute
+    jmp .pool_worker_loop
+
+.pool_worker_exit_locked:
+    mov dword [r12 + 56], 0
+    add rsp, TASK_POOL_WORKER_BATCH * 16
+    pop rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret

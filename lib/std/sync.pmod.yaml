@@ -1,0 +1,34 @@
+# Protea standard-library module manifest (YAML 1.2)
+assembly:
+- sync.asm
+functions:
+  waitgroup_new:
+    symbol: protea_waitgroup_new
+    params: []
+    return: '*u8'
+  waitgroup_add:
+    symbol: protea_waitgroup_add
+    params:
+    - - group
+      - '*u8'
+    - - delta
+      - i64
+    return: bool
+  waitgroup_done:
+    symbol: protea_waitgroup_done
+    params:
+    - - group
+      - '*u8'
+    return: bool
+  waitgroup_wait:
+    symbol: protea_waitgroup_wait
+    params:
+    - - group
+      - '*u8'
+    return: bool
+  waitgroup_free:
+    symbol: protea_waitgroup_free
+    params:
+    - - group
+      - '*u8'
+    return: void

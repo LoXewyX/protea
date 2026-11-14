@@ -1,0 +1,4738 @@
+from __future__ import annotations
+
+from copy import deepcopy
+from typing import Any
+
+from .ir import IRProgram
+from .typesys import (
+    FLOAT_TYPES,
+    INTEGER_TYPES,
+    ArrayType,
+    DynamicArrayType,
+    RangeType,
+    integer_bits,
+    is_unsigned_integer,
+)
+
+MASK64 = (1 << 64) - 1
+
+
+def _wrap_i64(value: int) -> int:
+    value &= MASK64
+    return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def mark_vectorizable_array_reductions(statements: list[dict[str, Any]]) -> int:
+    """Mark large fixed-array i64 sum loops for baseline-SSE2 reduction codegen.
+
+    The accepted loop body is exactly one scalar accumulator update:
+    ``acc = acc + item`` (or ``acc += item``).  No calls, branches,
+    memory writes, or other side effects can occur during the traversal.
+    Packed ``PADDQ`` has the same modulo-2**64 behavior as Protea's i64 add.
+    """
+    marked = 0
+
+    def walk(items: list[dict[str, Any]]) -> None:
+        nonlocal marked
+        for st in items:
+            kind = st.get("kind")
+            if kind == "if":
+                walk(st.get("yes", []))
+                walk(st.get("no", []))
+            elif kind in ("while", "for", "for_in"):
+                if kind == "for":
+                    walk(st.get("init", []))
+                    walk(st.get("post", []))
+                walk(st.get("body", []))
+            elif kind == "block":
+                walk(st.get("body", []))
+
+            if kind != "for_in" or st.get("_vector_i64_sum"):
+                continue
+            iterable = st.get("iterable", {})
+            array_type = iterable.get("_type")
+            if (
+                iterable.get("kind") != "var"
+                or not isinstance(array_type, ArrayType)
+                or array_type.element != "i64"
+                or array_type.count < 64
+            ):
+                continue
+            body = st.get("body", [])
+            if len(body) != 1 or body[0].get("kind") != "assign":
+                continue
+            update = body[0]
+            target = update.get("target", {})
+            if target.get("kind") != "var" or target.get("name") in (
+                st.get("name"),
+                iterable.get("name"),
+            ):
+                continue
+            accumulator = target.get("name")
+            if target.get("_type") != "i64":
+                continue
+            value = update.get("value", {})
+            if update.get("op", "=") == "+=":
+                matches = value.get("kind") == "var" and value.get("name") == st.get(
+                    "name"
+                )
+            elif update.get("op", "=") == "=":
+                matches = (
+                    value.get("kind") == "binary"
+                    and value.get("op") == "+"
+                    and (
+                        (
+                            value.get("left", {}).get("kind") == "var"
+                            and value["left"].get("name") == accumulator
+                            and value.get("right", {}).get("kind") == "var"
+                            and value["right"].get("name") == st.get("name")
+                        )
+                        or (
+                            value.get("right", {}).get("kind") == "var"
+                            and value["right"].get("name") == accumulator
+                            and value.get("left", {}).get("kind") == "var"
+                            and value["left"].get("name") == st.get("name")
+                        )
+                    )
+                )
+            else:
+                matches = False
+            if matches:
+                st["_vector_i64_sum"] = accumulator
+                marked += 1
+
+    walk(statements)
+    return marked
+
+
+def mark_vectorizable_dynamic_array_xor_reductions(
+    statements: list[dict[str, Any]],
+) -> int:
+    """Mark pure ``i64[]`` reductions of ``acc + (item ^ invariant)``.
+
+    Dynamic arrays carry their length and data pointer in a runtime descriptor,
+    so the scalar ``for-in`` lowering has to reload both on every trip.  When
+    the loop body is exactly one pure accumulator update, the descriptor is
+    stable for the complete traversal and the reduction can be lowered to an
+    SSE2 kernel.  The matcher is deliberately narrow: no calls, branches,
+    writes to the iterable, or address-taking are accepted here.
+    """
+    marked = 0
+
+    def walk(items: list[dict[str, Any]]) -> None:
+        nonlocal marked
+        for st in items:
+            kind = st.get("kind")
+            if kind == "if":
+                walk(st.get("yes", []))
+                walk(st.get("no", []))
+            elif kind in ("while", "for", "for_in"):
+                if kind == "for":
+                    walk(st.get("init", []))
+                    walk(st.get("post", []))
+                walk(st.get("body", []))
+            elif kind == "block":
+                walk(st.get("body", []))
+
+            if kind != "for_in" or st.get("_vector_dynamic_i64_xor_sum"):
+                continue
+            iterable = st.get("iterable", {})
+            array_type = iterable.get("_type")
+            if (
+                iterable.get("kind") != "var"
+                or not isinstance(array_type, DynamicArrayType)
+                or array_type.element != "i64"
+            ):
+                continue
+            body = st.get("body", [])
+            if len(body) != 1 or body[0].get("kind") != "assign":
+                continue
+            update = body[0]
+            target = update.get("target", {})
+            if target.get("kind") != "var" or target.get("_type") != "i64":
+                continue
+            accumulator = target.get("name")
+            item_name = st.get("name")
+            array_name = iterable.get("name")
+            if accumulator in (item_name, array_name, st.get("index_name")):
+                continue
+
+            value = update.get("value", {})
+            if update.get("op", "=") == "+=":
+                addend = value
+            elif update.get("op", "=") == "=":
+                if value.get("kind") != "binary" or value.get("op") != "+":
+                    continue
+                left, right = value.get("left", {}), value.get("right", {})
+                if left.get("kind") == "var" and left.get("name") == accumulator:
+                    addend = right
+                elif right.get("kind") == "var" and right.get("name") == accumulator:
+                    addend = left
+                else:
+                    continue
+            else:
+                continue
+
+            if addend.get("kind") != "binary" or addend.get("op") != "^":
+                continue
+            left, right = addend.get("left", {}), addend.get("right", {})
+            if left.get("kind") == "var" and left.get("name") == item_name:
+                invariant = right
+            elif right.get("kind") == "var" and right.get("name") == item_name:
+                invariant = left
+            else:
+                continue
+            if invariant.get("kind") != "var" or invariant.get("_type") != "i64":
+                continue
+            invariant_name = invariant.get("name")
+            if invariant_name in (accumulator, item_name, array_name, st.get("index_name")):
+                continue
+            # A one-statement body cannot mutate the array or invariant.  Keep
+            # this explicit purity check so future matcher extensions cannot
+            # accidentally admit a call or a memory read here.
+            if not _pure_scalar_expression(invariant):
+                continue
+            st["_vector_dynamic_i64_xor_sum"] = {
+                "accumulator": accumulator,
+                "invariant": invariant_name,
+            }
+            marked += 1
+
+    walk(statements)
+    return marked
+
+
+def mark_vectorizable_i64_xor_reductions(
+    statements: list[dict[str, Any]],
+    params: list[tuple[str, Any]],
+) -> int:
+    """Mark a narrow induction XOR reduction for baseline SSE2 codegen.
+
+    Accepted form is ``total += (invariant ^ i); i = i + 1`` inside
+    ``while i < bound`` where ``total`` and ``i`` are initialized i64 locals
+    before the loop, and ``invariant``/``bound`` are stable i64 values. The
+    vector lowering handles an odd scalar tail and preserves the final value
+    of the induction variable.
+    """
+    marked = 0
+
+    def walk(items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]) -> None:
+        nonlocal marked
+        for statement in items:
+            kind = statement.get("kind")
+            if kind == "while" and not statement.get("_vector_i64_xor_sum"):
+                condition = statement.get("cond", {})
+                body = statement.get("body", [])
+                if condition.get("kind") == "binary":
+                    condition_op = condition.get("op")
+                    induction = condition.get("left", {})
+                    bound = condition.get("right", {})
+                elif (
+                    condition.get("kind") == "compare_chain"
+                    and len(condition.get("operands", [])) == 2
+                    and len(condition.get("ops", [])) == 1
+                ):
+                    condition_op = condition["ops"][0]
+                    induction, bound = condition["operands"]
+                else:
+                    condition_op = None
+                    induction, bound = {}, {}
+                if condition_op == "<" and len(body) == 2:
+                    update, increment = body
+                    target = update.get("target", {})
+                    increment_target = increment.get("target", {})
+                    value = update.get("value", {})
+                    increment_value = increment.get("value", {})
+                    valid_update = (
+                        update.get("kind") == "assign"
+                        and update.get("op", "=") == "="
+                        and target.get("kind") == "var"
+                        and value.get("kind") == "binary"
+                        and value.get("op") == "+"
+                        and value.get("left", {}).get("kind") == "var"
+                        and value["left"].get("name") == target.get("name")
+                        and value.get("right", {}).get("kind") == "binary"
+                        and value["right"].get("op") == "^"
+                    )
+                    valid_increment = (
+                        increment.get("kind") == "assign"
+                        and increment.get("op", "=") == "="
+                        and increment_target.get("kind") == "var"
+                        and increment_value.get("kind") == "binary"
+                        and increment_value.get("op") == "+"
+                        and increment_value.get("left", {}).get("kind") == "var"
+                        and increment_value["left"].get("name")
+                        == increment_target.get("name")
+                        and increment_value.get("right", {}).get("kind") == "int"
+                        and increment_value["right"].get("value") == 1
+                    )
+                    if (
+                        valid_update
+                        and valid_increment
+                        and induction.get("kind") == "var"
+                        and bound.get("kind") == "var"
+                    ):
+                        counter_name = induction.get("name")
+                        accumulator_name = target.get("name")
+                        invariant_expr = value["right"]
+                        xor_left = invariant_expr.get("left", {})
+                        xor_right = invariant_expr.get("right", {})
+                        invariant = (
+                            xor_left
+                            if xor_left.get("kind") == "var"
+                            and xor_left.get("name") != counter_name
+                            else xor_right
+                        )
+                        counter_matches = (
+                            xor_left.get("kind") == "var"
+                            and xor_left.get("name") == counter_name
+                        ) or (
+                            xor_right.get("kind") == "var"
+                            and xor_right.get("name") == counter_name
+                        )
+                        invariant_name = (
+                            invariant.get("name")
+                            if invariant.get("kind") == "var"
+                            else None
+                        )
+                        bound_name = bound.get("name")
+                        declarations = [
+                            visible.get(name)
+                            for name in (
+                                counter_name,
+                                accumulator_name,
+                                invariant_name,
+                                bound_name,
+                            )
+                        ]
+                        if (
+                            counter_matches
+                            and invariant_name is not None
+                            and len(
+                                {
+                                    counter_name,
+                                    accumulator_name,
+                                    invariant_name,
+                                    bound_name,
+                                }
+                            )
+                            == 4
+                            and all(
+                                info is not None and info.get("type") == "i64"
+                                for info in declarations
+                            )
+                            and declarations[0].get("init") is not None
+                            and declarations[0]["init"].get("kind") == "int"
+                            and declarations[0]["init"].get("value") == 0
+                        ):
+                            statement["_vector_i64_xor_sum"] = {
+                                "accumulator": accumulator_name,
+                                "counter": counter_name,
+                                "invariant": invariant_name,
+                                "bound": bound_name,
+                            }
+                            marked += 1
+                walk(body, dict(visible))
+            elif kind == "if":
+                walk(statement.get("yes", []), dict(visible))
+                walk(statement.get("no", []), dict(visible))
+            elif kind == "for":
+                nested = dict(visible)
+                walk(statement.get("init", []), nested)
+                walk(statement.get("body", []), nested)
+                walk(statement.get("post", []), nested)
+            elif kind == "for_in":
+                walk(statement.get("body", []), dict(visible))
+            elif kind == "block":
+                walk(statement.get("body", []), dict(visible))
+
+            if kind == "var":
+                visible[statement.get("name")] = statement
+
+    visible: dict[str, dict[str, Any]] = {
+        name: {"type": typ, "param": True, "init": {"kind": "param"}}
+        for name, typ in params
+    }
+    walk(statements, visible)
+    return marked
+
+
+def mark_vectorizable_i64_pointer_sums(
+    statements: list[dict[str, Any]], params: list[tuple[str, Any]]
+) -> int:
+    """Mark a side-effect-free ``i64`` pointer slice sum for SSE2 lowering.
+
+    The deliberately narrow function shape is the one used by batch consumers:
+    ``while index < count { total += values[index]; index += 1 }``. Requiring the
+    complete function body to consist of the two zero-initialized locals, this
+    loop, and ``ret total`` means no loop-carried state or observable counter
+    value is skipped by the vector lowering.
+    """
+    if len(params) != 2 or params[0][1] != "*i64" or params[1][1] != "i64":
+        return 0
+    if len(statements) != 4:
+        return 0
+
+    index_decl, total_decl, loop, result = statements
+    if (
+        index_decl.get("kind") != "var"
+        or index_decl.get("type") != "i64"
+        or index_decl.get("init", {}).get("kind") != "int"
+        or index_decl["init"].get("value") != 0
+        or total_decl.get("kind") != "var"
+        or total_decl.get("type") != "i64"
+        or total_decl.get("init", {}).get("kind") != "int"
+        or total_decl["init"].get("value") != 0
+        or loop.get("kind") != "while"
+        or result.get("kind") not in ("ret", "tail")
+        or result.get("value", {}).get("kind") != "var"
+        or result["value"].get("name") != total_decl.get("name")
+    ):
+        return 0
+
+    index_name = index_decl["name"]
+    total_name = total_decl["name"]
+    pointer_name, count_name = params[0][0], params[1][0]
+    if len({index_name, total_name, pointer_name, count_name}) != 4:
+        return 0
+
+    condition = loop.get("cond", {})
+    if condition.get("kind") == "binary" and condition.get("op") == "<":
+        induction, bound = condition.get("left", {}), condition.get("right", {})
+    elif (
+        condition.get("kind") == "compare_chain"
+        and condition.get("ops") == ["<"]
+        and len(condition.get("operands", [])) == 2
+    ):
+        induction, bound = condition["operands"]
+    else:
+        return 0
+    if (
+        induction.get("kind") != "var"
+        or induction.get("name") != index_name
+        or bound.get("kind") != "var"
+        or bound.get("name") != count_name
+        or len(loop.get("body", [])) != 2
+    ):
+        return 0
+
+    update, increment = loop["body"]
+    target = update.get("target", {})
+    value = update.get("value", {})
+    if target.get("kind") != "var" or target.get("name") != total_name:
+        return 0
+    if update.get("op", "=") == "+=":
+        addend = value
+    elif update.get("op", "=") == "=":
+        if (
+            value.get("kind") != "binary"
+            or value.get("op") != "+"
+            or value.get("left", {}).get("kind") != "var"
+            or value["left"].get("name") != total_name
+        ):
+            return 0
+        addend = value.get("right", {})
+    else:
+        return 0
+    if (
+        update.get("kind") != "assign"
+        or addend.get("kind") != "index"
+        or addend.get("base", {}).get("kind") != "var"
+        or addend["base"].get("name") != pointer_name
+        or addend.get("index", {}).get("kind") != "var"
+        or addend["index"].get("name") != index_name
+        or addend.get("_type") != "i64"
+    ):
+        return 0
+
+    increment_target = increment.get("target", {})
+    increment_value = increment.get("value", {})
+    if (
+        increment.get("kind") != "assign"
+        or increment.get("op", "=") != "="
+        or increment_target.get("kind") != "var"
+        or increment_target.get("name") != index_name
+        or increment_value.get("kind") != "binary"
+        or increment_value.get("op") != "+"
+        or increment_value.get("left", {}).get("kind") != "var"
+        or increment_value["left"].get("name") != index_name
+        or increment_value.get("right", {}).get("kind") != "int"
+        or increment_value["right"].get("value") != 1
+    ):
+        return 0
+
+    loop["_vector_i64_pointer_sum"] = {
+        "accumulator": total_name,
+        "counter": index_name,
+        "pointer": pointer_name,
+        "bound": count_name,
+    }
+    return 1
+
+
+def mark_vectorizable_affine_i64_reductions(
+    statements: list[dict[str, Any]],
+) -> int:
+    """Mark affine XOR reductions over a counted i64 induction loop.
+
+    The accepted update is equivalent to::
+
+        total += ((base + i * factor) ^ (i << shift))
+
+    with a canonical ``i = i + 1`` latch.  The backend uses packed integer
+    shifts/adds/XORs, so this covers affine arithmetic without requiring AVX2
+    integer multiplication.  The matcher only emits metadata for constants
+    representable by a shift plus/minus one, which keeps the machine lowering
+    short and predictable.
+    """
+    marked = 0
+
+    def supported_factor(factor: int) -> bool:
+        if factor <= 0:
+            return False
+        if factor == 1 or factor & (factor - 1) == 0:
+            return True
+        return (
+            (factor - 1) > 0
+            and (factor - 1) & (factor - 2) == 0
+        ) or (
+            (factor + 1) > 0
+            and (factor + 1) & factor == 0
+        )
+
+    def walk(items: list[dict[str, Any]]) -> None:
+        nonlocal marked
+        for st in items:
+            kind = st.get("kind")
+            if kind == "if":
+                walk(st.get("yes", []))
+                walk(st.get("no", []))
+            elif kind in ("while", "for", "for_in"):
+                if kind == "for":
+                    walk(st.get("init", []))
+                    walk(st.get("post", []))
+                walk(st.get("body", []))
+            elif kind == "block":
+                walk(st.get("body", []))
+
+            if kind != "while" or st.get("_vector_affine_i64_reduction"):
+                continue
+            condition = st.get("cond", {})
+            if condition.get("kind") == "binary" and condition.get("op") == "<":
+                induction = condition.get("left", {})
+                bound = condition.get("right", {})
+            elif (
+                condition.get("kind") == "compare_chain"
+                and condition.get("ops") == ["<"]
+                and len(condition.get("operands", [])) == 2
+            ):
+                induction, bound = condition["operands"]
+            else:
+                continue
+            if induction.get("kind") != "var" or bound.get("kind") != "var":
+                continue
+            if induction.get("_type") != "i64" or bound.get("_type") != "i64":
+                continue
+            counter_name = induction.get("name")
+            bound_name = bound.get("name")
+            body = st.get("body", [])
+            if len(body) != 2:
+                continue
+            update, increment = body
+            target = update.get("target", {})
+            if (
+                update.get("kind") != "assign"
+                or target.get("kind") != "var"
+                or update.get("op", "=") not in ("=", "+=")
+                or increment.get("kind") != "assign"
+            ):
+                continue
+            increment_target = increment.get("target", {})
+            increment_value = increment.get("value", {})
+            if not (
+                increment.get("op", "=") == "="
+                and increment_target.get("kind") == "var"
+                and increment_target.get("name") == counter_name
+                and increment_value.get("kind") == "binary"
+                and increment_value.get("op") == "+"
+                and increment_value.get("left", {}).get("kind") == "var"
+                and increment_value["left"].get("name") == counter_name
+                and increment_value.get("right", {}).get("kind") == "int"
+                and increment_value["right"].get("value") == 1
+            ):
+                continue
+            accumulator_name = target.get("name")
+            if accumulator_name in (counter_name, bound_name):
+                continue
+
+            value = update.get("value", {})
+            if update.get("op", "=") == "+=":
+                addend = value
+            else:
+                if value.get("kind") != "binary" or value.get("op") != "+":
+                    continue
+                left, right = value.get("left", {}), value.get("right", {})
+                if left.get("kind") == "var" and left.get("name") == accumulator_name:
+                    addend = right
+                elif right.get("kind") == "var" and right.get("name") == accumulator_name:
+                    addend = left
+                else:
+                    continue
+            if addend.get("kind") != "binary" or addend.get("op") != "^":
+                continue
+            xor_left, xor_right = addend.get("left", {}), addend.get("right", {})
+            affine = None
+            shift = None
+            for candidate, other in ((xor_left, xor_right), (xor_right, xor_left)):
+                if (
+                    other.get("kind") == "binary"
+                    and other.get("op") == "<<"
+                    and other.get("left", {}).get("kind") == "var"
+                    and other["left"].get("name") == counter_name
+                    and other.get("right", {}).get("kind") == "int"
+                ):
+                    affine = candidate
+                    shift = int(other["right"]["value"]) & 63
+                    break
+            if affine is None or shift is None or affine.get("kind") != "binary":
+                continue
+            if affine.get("op") != "+":
+                continue
+            affine_left, affine_right = affine.get("left", {}), affine.get("right", {})
+            if (
+                affine_left.get("kind") == "var"
+                and affine_right.get("kind") == "binary"
+                and affine_right.get("op") == "*"
+            ):
+                base, product = affine_left, affine_right
+            elif (
+                affine_right.get("kind") == "var"
+                and affine_left.get("kind") == "binary"
+                and affine_left.get("op") == "*"
+            ):
+                base, product = affine_right, affine_left
+            else:
+                continue
+            if product.get("left", {}).get("kind") == "var" and product["left"].get("name") == counter_name:
+                factor_node = product.get("right", {})
+            elif product.get("right", {}).get("kind") == "var" and product["right"].get("name") == counter_name:
+                factor_node = product.get("left", {})
+            else:
+                continue
+            if (
+                base.get("kind") != "var"
+                or base.get("_type") != "i64"
+                or factor_node.get("kind") != "int"
+                or base.get("name") in (counter_name, accumulator_name, bound_name)
+            ):
+                continue
+            factor = int(factor_node["value"])
+            if not supported_factor(factor):
+                continue
+            st["_vector_affine_i64_reduction"] = {
+                "accumulator": accumulator_name,
+                "counter": counter_name,
+                "bound": bound_name,
+                "base": base.get("name"),
+                "factor": factor,
+                "shift": shift,
+            }
+            marked += 1
+
+    walk(statements)
+    return marked
+
+
+def _expr_uses_name(node: Any, name: str) -> bool:
+    if isinstance(node, dict):
+        if node.get("kind") == "var" and node.get("name") == name:
+            return True
+        return any(
+            _expr_uses_name(child, name)
+            for key, child in node.items()
+            if key != "_type"
+        )
+    if isinstance(node, (list, tuple)):
+        return any(_expr_uses_name(child, name) for child in node)
+    return False
+
+
+def _pure_scalar_expression(
+    node: Any, pure_calls: set[str] | frozenset[str] = frozenset()
+) -> bool:
+    """Return true for side-effect-free scalar expressions accepted by unrolling."""
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("kind")
+    if kind in ("int", "float", "bool", "char", "null", "var"):
+        return True
+    if kind == "unary":
+        return _pure_scalar_expression(node.get("value"), pure_calls)
+    if kind == "binary":
+        return _pure_scalar_expression(node.get("left"), pure_calls) and _pure_scalar_expression(
+            node.get("right"), pure_calls
+        )
+    if kind == "compare_chain":
+        return all(
+            _pure_scalar_expression(value, pure_calls)
+            for value in node.get("operands", [])
+        )
+    if kind == "call":
+        return node.get("name") in pure_calls and all(
+            _pure_scalar_expression(arg, pure_calls)
+            for arg in node.get("args", [])
+        )
+    return False
+
+
+def _periodic_scalar_statement(statement: dict[str, Any], counter_name: str, bound_name: str) -> bool:
+    """Return whether a branch-only loop body is safe to duplicate."""
+    kind = statement.get("kind")
+    if kind == "assign":
+        target = statement.get("target", {})
+        return (
+            statement.get("op", "=") == "="
+            and target.get("kind") == "var"
+            and target.get("name") not in (counter_name, bound_name)
+            and _pure_scalar_expression(statement.get("value", {}))
+        )
+    if kind == "expr":
+        return _pure_scalar_expression(statement.get("value", {}))
+    if kind == "if":
+        return (
+            _pure_scalar_expression(statement.get("cond", {}))
+            and all(
+                _periodic_scalar_statement(child, counter_name, bound_name)
+                for child in (*statement.get("yes", []), *statement.get("no", []))
+            )
+        )
+    return False
+
+
+def _rewrite_periodic_iteration(
+    node: Any, counter_name: str, offset: int, mask: int
+) -> Any:
+    """Rewrite one unrolled iteration while folding ``(counter & mask)``."""
+    if isinstance(node, dict):
+        if (
+            node.get("kind") == "binary"
+            and node.get("op") == "&"
+            and node.get("left", {}).get("kind") == "var"
+            and node["left"].get("name") == counter_name
+            and node.get("right", {}).get("kind") == "int"
+            and node["right"].get("value") == mask
+        ):
+            return {"kind": "int", "value": offset & mask, "_type": "i64"}
+        if node.get("kind") == "var" and node.get("name") == counter_name:
+            if offset == 0:
+                return deepcopy(node)
+            return _binary_expr(
+                "+", _var_expr(counter_name), _int_expr(offset)
+            )
+        return {
+            key: _rewrite_periodic_iteration(value, counter_name, offset, mask)
+            if key != "_type" else value
+            for key, value in node.items()
+        }
+    if isinstance(node, list):
+        return [
+            _rewrite_periodic_iteration(value, counter_name, offset, mask)
+            for value in node
+        ]
+    if isinstance(node, tuple):
+        return tuple(
+            _rewrite_periodic_iteration(value, counter_name, offset, mask)
+            for value in node
+        )
+    return node
+
+
+def unroll_periodic_bit_branch_by_mask(
+    statements: list[dict[str, Any]],
+    params: list[tuple[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Unroll a pure counted loop whose branch selector is ``counter & mask``.
+
+    When the mask is a small ``2^n-1`` and the counter starts at zero, one
+    group covers a complete selector period.  The group body can therefore
+    fold each branch selector to a constant and advance the counter once per
+    period.  A scalar tail preserves a non-multiple trip count.
+    """
+    marked = 0
+    param_types = {name: typ for name, typ in params}
+    address_taken = _address_taken(statements)
+
+    def recurse(items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal marked
+        output: list[dict[str, Any]] = []
+        for original in items:
+            st = original
+            kind = st.get("kind")
+            if kind == "if":
+                st["yes"] = recurse(st.get("yes", []), dict(visible))
+                st["no"] = recurse(st.get("no", []), dict(visible))
+            elif kind == "while":
+                st["body"] = recurse(st.get("body", []), dict(visible))
+
+            if kind == "while" and not st.get("_periodic_unrolled"):
+                condition = st.get("cond", {})
+                if (
+                    condition.get("kind") == "binary"
+                    and condition.get("op") == "<"
+                ):
+                    induction, bound = condition.get("left", {}), condition.get("right", {})
+                elif (
+                    condition.get("kind") == "compare_chain"
+                    and condition.get("ops") == ["<"]
+                    and len(condition.get("operands", [])) == 2
+                ):
+                    induction, bound = condition["operands"]
+                else:
+                    induction, bound = {}, {}
+                counter_name = induction.get("name") if induction.get("kind") == "var" else None
+                bound_name = bound.get("name") if bound.get("kind") == "var" else None
+                body = st.get("body", [])
+                update = body[-1] if body else {}
+                update_target = update.get("target", {})
+                update_value = update.get("value", {})
+                canonical_increment = (
+                    update.get("kind") == "assign"
+                    and update.get("op", "=") == "="
+                    and update_target.get("kind") == "var"
+                    and update_target.get("name") == counter_name
+                    and update_value.get("kind") == "binary"
+                    and update_value.get("op") == "+"
+                    and update_value.get("left", {}).get("kind") == "var"
+                    and update_value["left"].get("name") == counter_name
+                    and update_value.get("right", {}).get("kind") == "int"
+                    and update_value["right"].get("value") == 1
+                )
+                counter_info = visible.get(counter_name) if counter_name else None
+                prefix = body[:-1]
+                mask_candidates: set[int] = set()
+
+                def find_masks(node: Any) -> None:
+                    if isinstance(node, dict):
+                        if (
+                            node.get("kind") == "binary"
+                            and node.get("op") == "&"
+                            and node.get("left", {}).get("kind") == "var"
+                            and node["left"].get("name") == counter_name
+                            and node.get("right", {}).get("kind") == "int"
+                        ):
+                            mask_candidates.add(int(node["right"]["value"]))
+                        for child in node.values():
+                            find_masks(child)
+                    elif isinstance(node, (list, tuple)):
+                        for child in node:
+                            find_masks(child)
+
+                for child in prefix:
+                    find_masks(child)
+                mask = next(
+                    (
+                        value for value in sorted(mask_candidates)
+                        if value >= 1 and value <= 7 and (value + 1) & value == 0
+                    ),
+                    None,
+                )
+                period = mask + 1 if mask is not None else 0
+                safe = (
+                    counter_name is not None
+                    and bound_name is not None
+                    and counter_name != bound_name
+                    and counter_info is not None
+                    and counter_info.get("type") == "i64"
+                    and counter_info.get("init", {}).get("kind") == "int"
+                    and counter_info.get("init", {}).get("value") == 0
+                    and (bound_info := visible.get(bound_name)) is not None
+                    and (bound_info.get("type") == "i64" or param_types.get(bound_name) == "i64")
+                    and canonical_increment
+                    and mask is not None
+                    and _periodic_scalar_statement(
+                        {"kind": "if", "cond": {"kind": "bool", "value": True}, "yes": prefix, "no": []},
+                        counter_name,
+                        bound_name,
+                    )
+                    and not address_taken.intersection({counter_name, bound_name})
+                    and not st.get("_contains_break_or_continue")
+                )
+                if safe:
+                    original_condition = deepcopy(condition)
+                    grouped_condition = {
+                        "kind": "binary",
+                        "op": "<",
+                        "left": _binary_expr(
+                            "+", _var_expr(counter_name), _int_expr(period - 1)
+                        ),
+                        "right": deepcopy(bound),
+                        "_type": "bool",
+                    }
+                    grouped_body: list[dict[str, Any]] = []
+                    for offset in range(period):
+                        grouped_body.extend(
+                            _rewrite_periodic_iteration(child, counter_name, offset, mask)
+                            for child in deepcopy(prefix)
+                        )
+                    grouped_body.append({
+                        "kind": "assign",
+                        "op": "=",
+                        "target": _var_expr(counter_name),
+                        "value": _binary_expr(
+                            "+", _var_expr(counter_name), _int_expr(period)
+                        ),
+                    })
+                    st["cond"] = grouped_condition
+                    st["body"] = grouped_body
+                    st["_periodic_unrolled"] = True
+                    output.append(st)
+                    output.append({
+                        "kind": "while",
+                        "cond": original_condition,
+                        "body": deepcopy(body),
+                    })
+                    marked += 1
+                    continue
+
+            output.append(st)
+            if kind == "var":
+                visible[st.get("name")] = st
+        return output
+
+    initial_visible = {
+        name: {"type": typ, "param": True, "init": {"kind": "param"}}
+        for name, typ in params
+    }
+    return recurse(statements, initial_visible), marked
+
+
+def unroll_simple_counted_while_by2(
+    statements: list[dict[str, Any]],
+    params: list[tuple[str, Any]],
+    pure_calls: set[str] | frozenset[str] = frozenset(),
+) -> tuple[list[dict[str, Any]], int]:
+    """Unroll a narrow counted ``while i < bound`` loop by two.
+
+    The accepted loop starts at zero, ends with ``i = i + 1``, has a stable
+    scalar bound, and contains only pure scalar assignments to locals. The
+    transformed pair loop tests ``i + 1 < bound`` and a post-loop scalar tail
+    handles odd trip counts. This preserves the final induction value and
+    avoids speculative execution when the trip count is zero or one.
+    """
+    marked = 0
+    param_types = {name: typ for name, typ in params}
+    address_taken = _address_taken(statements)
+
+    def comparison_parts(
+        condition: dict[str, Any],
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        if condition.get("kind") == "binary" and condition.get("op") == "<":
+            return condition.get("left", {}), condition.get("right", {})
+        if (
+            condition.get("kind") == "compare_chain"
+            and condition.get("ops") == ["<"]
+            and len(condition.get("operands", [])) == 2
+        ):
+            return condition["operands"][0], condition["operands"][1]
+        return None
+
+    def recurse(
+        items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        nonlocal marked
+        output: list[dict[str, Any]] = []
+        for original in items:
+            st = original
+            kind = st.get("kind")
+            if kind == "if":
+                st["yes"] = recurse(st.get("yes", []), dict(visible))
+                st["no"] = recurse(st.get("no", []), dict(visible))
+            elif kind == "while":
+                st["body"] = recurse(st.get("body", []), dict(visible))
+            elif kind == "for":
+                st["init"] = recurse(st.get("init", []), dict(visible))
+                st["body"] = recurse(st.get("body", []), dict(visible))
+                st["post"] = recurse(st.get("post", []), dict(visible))
+            elif kind in ("for_in", "block"):
+                st["body"] = recurse(st.get("body", []), dict(visible))
+
+            if (
+                kind == "while"
+                and not st.get("_unrolled_by2")
+                and not st.get("_vector_i64_xor_sum")
+                and not st.get("_vector_i64_pointer_sum")
+                and not st.get("_vector_affine_i64_reduction")
+            ):
+                parts = comparison_parts(st.get("cond", {}))
+                body = st.get("body", [])
+                if parts is not None and len(body) >= 2:
+                    induction, bound = parts
+                    counter_name = (
+                        induction.get("name")
+                        if induction.get("kind") == "var"
+                        else None
+                    )
+                    bound_name = (
+                        bound.get("name") if bound.get("kind") == "var" else None
+                    )
+                    counter_info = visible.get(counter_name) if counter_name else None
+                    bound_info = visible.get(bound_name) if bound_name else None
+                    update = body[-1]
+                    target = (
+                        update.get("target", {})
+                        if update.get("kind") == "assign"
+                        else {}
+                    )
+                    value = update.get("value", {})
+                    canonical_increment = (
+                        update.get("op", "=") == "="
+                        and target.get("kind") == "var"
+                        and target.get("name") == counter_name
+                        and value.get("kind") == "binary"
+                        and value.get("op") == "+"
+                        and value.get("left", {}).get("kind") == "var"
+                        and value["left"].get("name") == counter_name
+                        and value.get("right", {}).get("kind") == "int"
+                        and value["right"].get("value") == 1
+                    )
+                    valid_body = (
+                        all(
+                            statement.get("kind") == "assign"
+                            and statement.get("target", {}).get("kind") == "var"
+                            and statement.get("target", {}).get("name")
+                            not in (counter_name, bound_name)
+                            for statement in body[:-1]
+                        )
+                        and all(
+                            statement.get("op", "=") == "="
+                            and _pure_scalar_expression(
+                                statement.get("value"), pure_calls
+                            )
+                            for statement in body[:-1]
+                        )
+                    )
+                    def contains_call(node: Any) -> bool:
+                        if isinstance(node, dict):
+                            return node.get("kind") == "call" or any(
+                                contains_call(child)
+                                for key, child in node.items()
+                                if key != "_type"
+                            )
+                        if isinstance(node, (list, tuple)):
+                            return any(contains_call(child) for child in node)
+                        return False
+
+                    pair_limit_safe = not contains_call(body[:-1])
+                    init_is_zero = (
+                        counter_info is not None
+                        and counter_info.get("type") == "i64"
+                        and counter_info.get("init", {}).get("kind") == "int"
+                        and counter_info.get("init", {}).get("value") == 0
+                    )
+                    bound_is_i64 = (
+                        bound_info is not None and bound_info.get("type") == "i64"
+                    ) or (
+                        bound_name in param_types and param_types[bound_name] == "i64"
+                    )
+                    pure_bound = bound_name is not None and _pure_scalar_expression(
+                        bound
+                    )
+                    if (
+                        counter_name
+                        and bound_name
+                        and counter_name != bound_name
+                        and not address_taken.intersection({counter_name, bound_name})
+                        and init_is_zero
+                        and bound_is_i64
+                        and pure_bound
+                        and canonical_increment
+                        and valid_body
+                        and not st.get("_contains_break_or_continue")
+                    ):
+                        original_condition = deepcopy(st["cond"])
+                        used = set(visible)
+                        pair_declarations: list[dict[str, Any]] = []
+                        if pair_limit_safe:
+                            pair_bound_name = "__protea_pair_bound"
+                            suffix = 0
+                            while pair_bound_name in used:
+                                suffix += 1
+                                pair_bound_name = f"__protea_pair_bound_{suffix}"
+                            pair_declarations.append(
+                                {
+                                    "kind": "var",
+                                    "name": pair_bound_name,
+                                    "type": "i64",
+                                    "init": {
+                                        "kind": "binary",
+                                        "op": "&",
+                                        "left": deepcopy(bound),
+                                        "right": {"kind": "int", "value": -2, "_type": "i64"},
+                                        "_type": "i64",
+                                    },
+                                    "mutable": False,
+                                    "_pair_bound": True,
+                                    "_unroll_temp": True,
+                                }
+                            )
+                            st["cond"] = {
+                                "kind": "compare_chain",
+                                "operands": [
+                                    deepcopy(induction),
+                                    {"kind": "var", "name": pair_bound_name, "_type": "i64"},
+                                ],
+                                "ops": ["<"],
+                                "_type": "bool",
+                            }
+                        else:
+                            next_index = {
+                                "kind": "binary",
+                                "op": "+",
+                                "left": deepcopy(induction),
+                                "right": {"kind": "int", "value": 1, "_type": "i64"},
+                                "_type": "i64",
+                            }
+                            st["cond"] = {
+                                "kind": "compare_chain",
+                                "operands": [next_index, deepcopy(bound)],
+                                "ops": ["<"],
+                                "_type": "bool",
+                            }
+                        single_body = deepcopy(body)
+                        first_half = deepcopy(body)
+                        second_half = deepcopy(body)
+                        # If the loop body does not observe the induction
+                        # value, the first half does not need to materialize
+                        # ``i + 1``. Keep a single ``i += 2`` at the end of
+                        # the pair, reducing the latch dependency for kernels
+                        # such as xorshift-style state updates.
+                        if not any(
+                            _expr_uses_name(statement, counter_name)
+                            for statement in body[:-1]
+                        ):
+                            first_half = deepcopy(body[:-1])
+                            second_half = deepcopy(body[:-1])
+                            paired_counter = deepcopy(body[-1])
+                            paired_counter["value"]["right"]["value"] = 2
+                            second_half.append(paired_counter)
+                        pair_finalizers: list[dict[str, Any]] = []
+
+                        # When the loop carries a scalar reduction and an affine
+                        # state recurrence, split the reduction into even/odd
+                        # accumulators.  Compute the second state directly from
+                        # the original state with one multiply + LEA, rather than
+                        # keeping both state[i] and state[i+1] live across the
+                        # pair.  The odd iteration's mixed state is substituted
+                        # as an expression, so it can be consumed without a
+                        # stack-backed state temporary.
+                        if len(body) == 3:
+                            total_update, state_update, counter_update = body
+                            total_target = total_update.get("target", {})
+                            total_value = total_update.get("value", {})
+                            state_target = state_update.get("target", {})
+                            state_value = state_update.get("value", {})
+                            total_name = total_target.get("name")
+                            state_name = state_target.get("name")
+                            recurrence = None
+                            if (
+                                state_value.get("kind") == "binary"
+                                and state_value.get("op") == "+"
+                                and state_value.get("right", {}).get("kind") == "int"
+                                and state_value["left"].get("kind") == "binary"
+                                and state_value["left"].get("op") == "+"
+                                and state_value["left"]["right"].get("kind") == "var"
+                                and state_value["left"]["left"].get("kind") == "binary"
+                                and state_value["left"]["left"].get("op") == "*"
+                                and state_value["left"]["left"]["left"].get("kind")
+                                == "var"
+                                and state_value["left"]["left"]["left"].get("name")
+                                == state_name
+                                and state_value["left"]["left"]["right"].get("kind")
+                                == "int"
+                            ):
+                                recurrence_counter = state_value["left"]["right"].get(
+                                    "name"
+                                )
+                                multiplier = int(
+                                    state_value["left"]["left"]["right"].get("value", 0)
+                                )
+                                increment = int(state_value["right"].get("value", 0))
+                                if recurrence_counter == counter_name:
+                                    squared = multiplier * multiplier
+                                    index_scale = multiplier + 1
+                                    # The generated paired update uses the
+                                    # counter's value from the first iteration
+                                    # (before incrementing it), hence the offset
+                                    # differs from the one-step-later form.
+                                    offset = increment * index_scale + 1
+                                    if (
+                                        index_scale in (1, 2, 4, 8)
+                                        and -(1 << 31) <= squared < (1 << 31)
+                                        and -(1 << 31) <= offset < (1 << 31)
+                                    ):
+                                        recurrence = (
+                                            state_name,
+                                            squared,
+                                            index_scale,
+                                            offset,
+                                            multiplier,
+                                            increment,
+                                        )
+
+                            def accumulator_has_left_additive_base(
+                                expression: Any, name: str
+                            ) -> bool:
+                                """Match a left-associated sum rooted at the accumulator."""
+                                if not isinstance(expression, dict):
+                                    return False
+                                if expression.get("kind") == "var":
+                                    return expression.get("name") == name
+                                if (
+                                    expression.get("kind") != "binary"
+                                    or expression.get("op") != "+"
+                                ):
+                                    return False
+                                return accumulator_has_left_additive_base(
+                                    expression.get("left"), name
+                                ) and not _expr_uses_name(expression.get("right"), name)
+
+                            def replace_accumulator_base(
+                                expression: dict[str, Any], old: str, replacement: str
+                            ) -> dict[str, Any]:
+                                """Replace the unique accumulator at the base of a left sum."""
+                                copied = deepcopy(expression)
+                                current = copied
+                                while (
+                                    current.get("kind") == "binary"
+                                    and current.get("op") == "+"
+                                ):
+                                    left = current.get("left", {})
+                                    if (
+                                        left.get("kind") == "var"
+                                        and left.get("name") == old
+                                    ):
+                                        current["left"] = {
+                                            "kind": "var",
+                                            "name": replacement,
+                                            "_type": "i64",
+                                        }
+                                        return copied
+                                    current = left
+                                raise AssertionError(
+                                    "validated accumulator base disappeared"
+                                )
+
+                            def advance_counter_refs(node: Any, name: str) -> Any:
+                                """Rewrite source-iteration counter uses for the second unrolled half.
+
+                                The second source iteration observes ``i + 1``.  Shift
+                                every counter reference in its reduction expression
+                                before substituting the recurrence state; the state
+                                expression itself must continue to use the original
+                                pair index ``i`` to compute state[i + 1].
+                                """
+                                if isinstance(node, dict):
+                                    if (
+                                        node.get("kind") == "binary"
+                                        and node.get("op") == "+"
+                                        and node.get("left", {}).get("kind") == "var"
+                                        and node["left"].get("name") == name
+                                        and node.get("right", {}).get("kind") == "int"
+                                    ):
+                                        shifted = deepcopy(node)
+                                        shifted["right"]["value"] = _wrap_i64(
+                                            int(shifted["right"].get("value", 0)) + 1
+                                        )
+                                        return shifted
+                                    if (
+                                        node.get("kind") == "var"
+                                        and node.get("name") == name
+                                    ):
+                                        return {
+                                            "kind": "binary",
+                                            "op": "+",
+                                            "left": {
+                                                "kind": "var",
+                                                "name": name,
+                                                "_type": "i64",
+                                            },
+                                            "right": {
+                                                "kind": "int",
+                                                "value": 1,
+                                                "_type": "i64",
+                                            },
+                                            "_type": "i64",
+                                        }
+                                    return {
+                                        key: advance_counter_refs(value, name)
+                                        if key != "_type"
+                                        else value
+                                        for key, value in node.items()
+                                    }
+                                if isinstance(node, list):
+                                    return [
+                                        advance_counter_refs(value, name)
+                                        for value in node
+                                    ]
+                                if isinstance(node, tuple):
+                                    return tuple(
+                                        advance_counter_refs(value, name)
+                                        for value in node
+                                    )
+                                return node
+
+                            def replace_state_refs(
+                                node: Any, replacement: dict[str, Any]
+                            ) -> Any:
+                                if isinstance(node, dict):
+                                    if (
+                                        node.get("kind") == "var"
+                                        and node.get("name") == state_name
+                                    ):
+                                        return deepcopy(replacement)
+                                    return {
+                                        key: replace_state_refs(value, replacement)
+                                        if key != "_type"
+                                        else value
+                                        for key, value in node.items()
+                                    }
+                                if isinstance(node, list):
+                                    return [
+                                        replace_state_refs(value, replacement)
+                                        for value in node
+                                    ]
+                                if isinstance(node, tuple):
+                                    return tuple(
+                                        replace_state_refs(value, replacement)
+                                        for value in node
+                                    )
+                                return node
+
+                            accumulator_update = (
+                                total_target.get("kind") == "var"
+                                and total_name not in (counter_name, state_name)
+                                and accumulator_has_left_additive_base(
+                                    total_value, total_name
+                                )
+                                and visible.get(total_name, {}).get("type") == "i64"
+                            )
+                            state_is_i64 = (
+                                visible.get(state_name, {}).get("type") == "i64"
+                            )
+                            if (
+                                recurrence
+                                and accumulator_update
+                                and state_is_i64
+                                and not address_taken.intersection(
+                                    {state_name, total_name}
+                                )
+                            ):
+                                odd_total_name = "__protea_odd_total"
+                                suffix = 0
+                                while odd_total_name in used:
+                                    suffix += 1
+                                    odd_total_name = f"__protea_odd_total_{suffix}"
+                                used.add(odd_total_name)
+                                i64_zero = {"kind": "int", "value": 0, "_type": "i64"}
+                                pair_declarations.append(
+                                    {
+                                        "kind": "var",
+                                        "name": odd_total_name,
+                                        "type": "i64",
+                                        "init": deepcopy(i64_zero),
+                                        "mutable": True,
+                                        "_unroll_temp": True,
+                                    }
+                                )
+
+                                # First half uses state[i] and index i.
+                                first_half = [deepcopy(total_update)]
+
+                                # Second half uses state[i+1], expressed from
+                                # state[i] and index i; its own i+1/i+2 operands
+                                # remain unchanged. This avoids materializing an
+                                # intermediate state local.
+                                (
+                                    _,
+                                    squared,
+                                    index_scale,
+                                    offset,
+                                    multiplier,
+                                    increment,
+                                ) = recurrence
+                                state_after_one = {
+                                    "kind": "binary",
+                                    "op": "+",
+                                    "left": {
+                                        "kind": "binary",
+                                        "op": "+",
+                                        "left": {
+                                            "kind": "binary",
+                                            "op": "*",
+                                            "left": {
+                                                "kind": "var",
+                                                "name": state_name,
+                                                "_type": "i64",
+                                            },
+                                            "right": {
+                                                "kind": "int",
+                                                "value": multiplier,
+                                                "_type": "i64",
+                                            },
+                                            "_type": "i64",
+                                        },
+                                        "right": {
+                                            "kind": "var",
+                                            "name": counter_name,
+                                            "_type": "i64",
+                                        },
+                                        "_type": "i64",
+                                    },
+                                    "right": {
+                                        "kind": "int",
+                                        "value": increment,
+                                        "_type": "i64",
+                                    },
+                                    "_type": "i64",
+                                    "_affine_state_step_expr": {
+                                        "state": state_name,
+                                        "index": counter_name,
+                                        "factor": multiplier,
+                                        "offset": increment,
+                                    },
+                                }
+                                second_total = deepcopy(total_update)
+                                second_total["target"] = {
+                                    "kind": "var",
+                                    "name": odd_total_name,
+                                    "_type": "i64",
+                                }
+                                second_total["value"] = replace_accumulator_base(
+                                    second_total["value"], total_name, odd_total_name
+                                )
+                                # The paired reduction represents source iteration
+                                # i + 1, so its explicit induction-variable uses
+                                # must advance too (e.g. i+1 -> i+2 and i+2 -> i+3).
+                                # Do this before inserting state_after_one, whose
+                                # recurrence intentionally depends on the original i.
+                                second_total["value"] = advance_counter_refs(
+                                    second_total["value"], counter_name
+                                )
+                                second_total["value"] = replace_state_refs(
+                                    second_total["value"], state_after_one
+                                )
+
+                                second_state = deepcopy(state_update)
+                                mul_expr = {
+                                    "kind": "binary",
+                                    "op": "*",
+                                    "left": {
+                                        "kind": "var",
+                                        "name": state_name,
+                                        "_type": "i64",
+                                    },
+                                    "right": {
+                                        "kind": "int",
+                                        "value": squared,
+                                        "_type": "i64",
+                                    },
+                                    "_type": "i64",
+                                }
+                                index_expr_scaled = {
+                                    "kind": "binary",
+                                    "op": "*",
+                                    "left": {
+                                        "kind": "var",
+                                        "name": counter_name,
+                                        "_type": "i64",
+                                    },
+                                    "right": {
+                                        "kind": "int",
+                                        "value": index_scale,
+                                        "_type": "i64",
+                                    },
+                                    "_type": "i64",
+                                }
+                                second_state["value"] = {
+                                    "kind": "binary",
+                                    "op": "+",
+                                    "left": {
+                                        "kind": "binary",
+                                        "op": "+",
+                                        "left": mul_expr,
+                                        "right": index_expr_scaled,
+                                        "_type": "i64",
+                                    },
+                                    "right": {
+                                        "kind": "int",
+                                        "value": offset,
+                                        "_type": "i64",
+                                    },
+                                    "_type": "i64",
+                                }
+                                second_state["_pair_affine_state"] = {
+                                    "source": state_name,
+                                    "index": counter_name,
+                                    "factor": squared,
+                                    "scale": index_scale,
+                                    "offset": offset,
+                                }
+
+                                second_counter = deepcopy(counter_update)
+                                second_counter["value"]["right"]["value"] = 2
+                                second_half = [
+                                    second_total,
+                                    second_state,
+                                    second_counter,
+                                ]
+                                pair_finalizers.append(
+                                    {
+                                        "kind": "assign",
+                                        "op": "=",
+                                        "target": {
+                                            "kind": "var",
+                                            "name": total_name,
+                                            "_type": "i64",
+                                        },
+                                        "value": {
+                                            "kind": "binary",
+                                            "op": "+",
+                                            "left": {
+                                                "kind": "var",
+                                                "name": total_name,
+                                                "_type": "i64",
+                                            },
+                                            "right": {
+                                                "kind": "var",
+                                                "name": odd_total_name,
+                                                "_type": "i64",
+                                            },
+                                            "_type": "i64",
+                                        },
+                                    }
+                                )
+                        st["body"] = first_half + second_half
+                        st["_unrolled_by2"] = True
+                        output.extend(pair_declarations)
+                        output.append(st)
+                        output.append(
+                            {
+                                "kind": "if",
+                                "cond": original_condition,
+                                "yes": single_body,
+                                "no": [],
+                            }
+                        )
+                        output.extend(pair_finalizers)
+                        marked += 1
+                        continue
+
+            output.append(st)
+            if kind == "var":
+                visible[st.get("name")] = st
+        return output
+
+    visible = {
+        name: {"type": typ, "param": True, "init": {"kind": "param"}}
+        for name, typ in params
+    }
+    return recurse(statements, visible), marked
+
+
+def _match_induction_affine_expression(
+    node: Any, counter_name: str
+) -> tuple[int, int] | None:
+    """Match the exact i64 expression ``counter * coefficient + offset``."""
+    if (
+        not isinstance(node, dict)
+        or node.get("kind") != "binary"
+        or node.get("op") != "+"
+    ):
+        return None
+    left, right = node.get("left", {}), node.get("right", {})
+    if right.get("kind") == "int":
+        offset = int(right.get("value", 0))
+        product = left
+    elif left.get("kind") == "int":
+        offset = int(left.get("value", 0))
+        product = right
+    else:
+        return None
+    if (
+        not isinstance(product, dict)
+        or product.get("kind") != "binary"
+        or product.get("op") != "*"
+    ):
+        return None
+    p_left, p_right = product.get("left", {}), product.get("right", {})
+    if (
+        p_left.get("kind") == "var"
+        and p_left.get("name") == counter_name
+        and p_right.get("kind") == "int"
+    ):
+        coefficient = int(p_right.get("value", 0))
+    elif (
+        p_right.get("kind") == "var"
+        and p_right.get("name") == counter_name
+        and p_left.get("kind") == "int"
+    ):
+        coefficient = int(p_left.get("value", 0))
+    else:
+        return None
+    if coefficient == 0 or node.get("_type", "i64") != "i64":
+        return None
+    return _wrap_i64(coefficient), _wrap_i64(offset)
+
+
+def strength_reduce_induction_affine_expressions(
+    statements: list[dict[str, Any]],
+    params: list[tuple[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Replace repeated ``i * c + k`` loop expressions with a running scalar.
+
+    For a canonical counted loop starting at zero, an affine expression of the
+    induction variable can be initialized to ``k`` and incremented by ``c``
+    once per iteration. This is especially useful for call arguments where the
+    backend cannot otherwise keep the multiply out of the hot path.
+    """
+    changed = 0
+    param_types = {name: typ for name, typ in params}
+    reserved = set(param_types)
+    address_taken = _address_taken(statements)
+
+    def replace_affine(
+        node: Any, replacements: dict[tuple[int, int], str], found: set[tuple[int, int]]
+    ) -> Any:
+        if isinstance(node, dict):
+            # Only replace the complete affine expression, never a subexpression
+            # of a larger expression with subtly different evaluation order.
+            if node.get("kind") == "binary" and node.get("op") == "+":
+                for key, name in replacements.items():
+                    if (
+                        _match_induction_affine_expression(node, current_counter[0])
+                        == key
+                    ):
+                        found.add(key)
+                        return {"kind": "var", "name": name, "_type": "i64"}
+            return {
+                key: replace_affine(value, replacements, found)
+                if key != "_type"
+                else value
+                for key, value in node.items()
+            }
+        if isinstance(node, list):
+            return [replace_affine(item, replacements, found) for item in node]
+        if isinstance(node, tuple):
+            return tuple(replace_affine(item, replacements, found) for item in node)
+        return node
+
+    current_counter = [""]
+
+    def recurse(
+        items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        nonlocal changed
+        output: list[dict[str, Any]] = []
+        for original in items:
+            st = original
+            kind = st.get("kind")
+            if kind == "if":
+                st["yes"] = recurse(st.get("yes", []), dict(visible))
+                st["no"] = recurse(st.get("no", []), dict(visible))
+            elif kind == "while":
+                st["body"] = recurse(st.get("body", []), dict(visible))
+            elif kind == "for":
+                st["init"] = recurse(st.get("init", []), dict(visible))
+                st["body"] = recurse(st.get("body", []), dict(visible))
+                st["post"] = recurse(st.get("post", []), dict(visible))
+            elif kind in ("for_in", "block"):
+                st["body"] = recurse(st.get("body", []), dict(visible))
+
+            if kind == "while":
+                cond = st.get("cond", {})
+                if cond.get("kind") == "binary" and cond.get("op") == "<":
+                    induction = cond.get("left", {})
+                    bound = cond.get("right", {})
+                elif (
+                    cond.get("kind") == "compare_chain"
+                    and cond.get("ops") == ["<"]
+                    and len(cond.get("operands", [])) == 2
+                ):
+                    induction, bound = cond["operands"]
+                else:
+                    induction, bound = {}, {}
+                counter_name = (
+                    induction.get("name") if induction.get("kind") == "var" else None
+                )
+                bound_name = bound.get("name") if bound.get("kind") == "var" else None
+                counter_info = visible.get(counter_name) if counter_name else None
+                body = st.get("body", [])
+                update = body[-1] if body else {}
+                target = (
+                    update.get("target", {}) if update.get("kind") == "assign" else {}
+                )
+                value = update.get("value", {})
+                canonical_increment = (
+                    update.get("op", "=") == "="
+                    and target.get("kind") == "var"
+                    and target.get("name") == counter_name
+                    and value.get("kind") == "binary"
+                    and value.get("op") == "+"
+                    and value.get("left", {}).get("kind") == "var"
+                    and value["left"].get("name") == counter_name
+                    and value.get("right", {}).get("kind") == "int"
+                    and value["right"].get("value") == 1
+                )
+                bound_is_i64 = (
+                    bound_info := visible.get(bound_name) if bound_name else None
+                ) is not None and bound_info.get("type") == "i64"
+                if bound_name in param_types and param_types[bound_name] == "i64":
+                    bound_is_i64 = True
+                init_is_zero = (
+                    counter_info is not None
+                    and counter_info.get("type") == "i64"
+                    and counter_info.get("init", {}).get("kind") == "int"
+                    and counter_info.get("init", {}).get("value") == 0
+                )
+                straight_line = all(
+                    child.get("kind") in ("assign", "expr") for child in body[:-1]
+                )
+                safe_writes = all(
+                    not (
+                        child.get("kind") == "assign"
+                        and child.get("target", {}).get("kind") == "var"
+                        and child.get("target", {}).get("name")
+                        in (counter_name, bound_name)
+                    )
+                    for child in body[:-1]
+                )
+                if (
+                    counter_name
+                    and bound_name
+                    and counter_name != bound_name
+                    and init_is_zero
+                    and bound_is_i64
+                    and canonical_increment
+                    and straight_line
+                    and safe_writes
+                    and counter_name not in address_taken
+                    and bound_name not in address_taken
+                    and not st.get("_contains_break_or_continue")
+                ):
+                    current_counter[0] = counter_name
+                    found: set[tuple[int, int]] = set()
+                    candidates: list[tuple[int, int]] = []
+
+                    def find(node: Any) -> None:
+                        if isinstance(node, dict):
+                            matched = _match_induction_affine_expression(
+                                node, counter_name
+                            )
+                            if matched is not None:
+                                if matched not in candidates:
+                                    candidates.append(matched)
+                                return
+                            for key, child in node.items():
+                                if key != "_type":
+                                    find(child)
+                        elif isinstance(node, (list, tuple)):
+                            for child in node:
+                                find(child)
+
+                    for child in body[:-1]:
+                        find(child)
+                    if candidates:
+                        replacements: dict[tuple[int, int], str] = {}
+                        declarations: list[dict[str, Any]] = []
+                        updates: list[dict[str, Any]] = []
+                        for suffix, (coefficient, offset) in enumerate(candidates):
+                            name = f"__protea_induction_affine_{suffix}"
+                            while name in reserved or name in visible:
+                                name += "_"
+                            reserved.add(name)
+                            replacements[(coefficient, offset)] = name
+                            declarations.append(
+                                {
+                                    "kind": "var",
+                                    "name": name,
+                                    "type": "i64",
+                                    "init": {
+                                        "kind": "int",
+                                        "value": offset,
+                                        "_type": "i64",
+                                    },
+                                    "mutable": True,
+                                    "_unroll_temp": True,
+                                }
+                            )
+                            updates.append(
+                                {
+                                    "kind": "assign",
+                                    "op": "=",
+                                    "target": {
+                                        "kind": "var",
+                                        "name": name,
+                                        "_type": "i64",
+                                    },
+                                    "value": {
+                                        "kind": "binary",
+                                        "op": "+",
+                                        "left": {
+                                            "kind": "var",
+                                            "name": name,
+                                            "_type": "i64",
+                                        },
+                                        "right": {
+                                            "kind": "int",
+                                            "value": coefficient,
+                                            "_type": "i64",
+                                        },
+                                        "_type": "i64",
+                                    },
+                                }
+                            )
+                        for child in body[:-1]:
+                            child = replace_affine(child, replacements, found)
+                            # Mutate the current body below; this local reference
+                            # is assigned back after the loop.
+                            st.setdefault("_strength_reduced_body", []).append(child)
+                        reduced_body = st.pop("_strength_reduced_body", [])
+                        st["body"] = reduced_body + updates + [body[-1]]
+                        output.extend(declarations)
+                        for declaration in declarations:
+                            visible[declaration["name"]] = declaration
+                        output.append(st)
+                        changed += len(found)
+                        continue
+
+            output.append(st)
+            if kind == "var":
+                visible[st.get("name")] = st
+        return output
+
+    initial_visible = {
+        name: {"type": typ, "param": True, "init": {"kind": "param"}}
+        for name, typ in params
+    }
+    return recurse(statements, initial_visible), changed
+
+
+def strength_reduce_negated_induction_values(
+    statements: list[dict[str, Any]],
+    params: list[tuple[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Replace repeated ``-i`` in a counted loop with a running ``-i`` value.
+
+    For a stable ``while i <[=] bound`` loop whose final statement is
+    ``i = i + 1``, a hidden value initialized to ``-i_initial`` and decremented
+    once per trip is bit-for-bit equivalent to negating the induction value at
+    each use. This is useful for paired calls such as ``f(i); f(-i)`` because
+    the negative argument can be passed directly from a register.
+    """
+    changed = 0
+    reserved = {name for name, _typ in params}
+    address_taken = _address_taken(statements)
+
+    def has_negated_counter(node: Any, counter: str) -> bool:
+        if isinstance(node, dict):
+            if (
+                node.get("kind") == "unary"
+                and node.get("op") == "-"
+                and node.get("value", {}).get("kind") == "var"
+                and node["value"].get("name") == counter
+            ):
+                return True
+            return any(
+                has_negated_counter(value, counter)
+                for key, value in node.items()
+                if key != "_type"
+            )
+        if isinstance(node, (list, tuple)):
+            return any(has_negated_counter(value, counter) for value in node)
+        return False
+
+    def replace_negated_counter(node: Any, counter: str, replacement: str) -> Any:
+        if isinstance(node, dict):
+            if (
+                node.get("kind") == "unary"
+                and node.get("op") == "-"
+                and node.get("value", {}).get("kind") == "var"
+                and node["value"].get("name") == counter
+            ):
+                return {"kind": "var", "name": replacement, "_type": "i64"}
+            return {
+                key: replace_negated_counter(value, counter, replacement)
+                if key != "_type"
+                else value
+                for key, value in node.items()
+            }
+        if isinstance(node, list):
+            return [
+                replace_negated_counter(value, counter, replacement) for value in node
+            ]
+        if isinstance(node, tuple):
+            return tuple(
+                replace_negated_counter(value, counter, replacement) for value in node
+            )
+        return node
+
+    def recurse(
+        items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        nonlocal changed
+        output: list[dict[str, Any]] = []
+        for st in items:
+            kind = st.get("kind")
+            if kind == "if":
+                st["yes"] = recurse(st.get("yes", []), dict(visible))
+                st["no"] = recurse(st.get("no", []), dict(visible))
+            elif kind == "while":
+                st["body"] = recurse(st.get("body", []), dict(visible))
+                condition = st.get("cond", {})
+                if condition.get("kind") == "binary":
+                    condition_op = condition.get("op")
+                    induction, bound = (
+                        condition.get("left", {}),
+                        condition.get("right", {}),
+                    )
+                elif (
+                    condition.get("kind") == "compare_chain"
+                    and len(condition.get("operands", [])) == 2
+                    and len(condition.get("ops", [])) == 1
+                ):
+                    condition_op = condition["ops"][0]
+                    induction, bound = condition["operands"]
+                else:
+                    condition_op, induction, bound = None, {}, {}
+                counter = (
+                    induction.get("name") if induction.get("kind") == "var" else None
+                )
+                bound_name = bound.get("name") if bound.get("kind") == "var" else None
+                counter_info = visible.get(counter) if counter else None
+                body = st.get("body", [])
+                increment = body[-1] if body else {}
+                target = (
+                    increment.get("target", {})
+                    if increment.get("kind") == "assign"
+                    else {}
+                )
+                value = increment.get("value", {})
+                canonical_increment = (
+                    increment.get("op", "=") == "="
+                    and target.get("kind") == "var"
+                    and target.get("name") == counter
+                    and value.get("kind") == "binary"
+                    and value.get("op") == "+"
+                    and value.get("left", {}).get("kind") == "var"
+                    and value["left"].get("name") == counter
+                    and value.get("right", {}).get("kind") == "int"
+                    and value["right"].get("value") == 1
+                )
+                bound_type = (
+                    visible.get(bound_name, {}).get("type")
+                    if bound_name
+                    else bound.get("_type")
+                )
+                valid_bound = bound_type == "i64" or (
+                    bound_name in reserved and dict(params).get(bound_name) == "i64"
+                )
+                init = counter_info.get("init") if counter_info else None
+                init_is_i64_literal = (
+                    counter_info is not None
+                    and counter_info.get("type") == "i64"
+                    and init is not None
+                    and init.get("kind") == "int"
+                    and isinstance(init.get("value"), int)
+                )
+                prefix = body[:-1]
+                straight_line = all(
+                    child.get("kind") in ("assign", "expr") for child in prefix
+                )
+                writes = _licm_loop_writes(prefix)
+                safe = (
+                    condition_op in ("<", "<=")
+                    and counter
+                    and bound_name
+                    and counter != bound_name
+                    and valid_bound
+                    and init_is_i64_literal
+                    and canonical_increment
+                    and straight_line
+                    and counter not in writes
+                    and bound_name not in writes
+                    and counter not in address_taken
+                    and bound_name not in address_taken
+                    and not st.get("_contains_break_or_continue")
+                    and not any(
+                        child.get("kind") in ("break", "continue", "ret")
+                        for child in prefix
+                    )
+                )
+                if safe and has_negated_counter(prefix, counter):
+                    replacement = f"__protea_neg_induction_{counter}"
+                    while replacement in reserved or replacement in visible:
+                        replacement += "_"
+                    reserved.add(replacement)
+                    initial_negative = _wrap_i64(-int(init["value"]))
+                    declaration = {
+                        "kind": "var",
+                        "name": replacement,
+                        "type": "i64",
+                        "init": {
+                            "kind": "int",
+                            "value": initial_negative,
+                            "_type": "i64",
+                        },
+                        "mutable": True,
+                        "_induction_strength_reduced": True,
+                    }
+                    reduced_prefix = [
+                        replace_negated_counter(child, counter, replacement)
+                        for child in prefix
+                    ]
+                    update_negative = {
+                        "kind": "assign",
+                        "op": "=",
+                        "target": {"kind": "var", "name": replacement, "_type": "i64"},
+                        "value": {
+                            "kind": "binary",
+                            "op": "-",
+                            "left": {
+                                "kind": "var",
+                                "name": replacement,
+                                "_type": "i64",
+                            },
+                            "right": {"kind": "int", "value": 1, "_type": "i64"},
+                            "_type": "i64",
+                        },
+                        "_induction_strength_reduced_update": True,
+                    }
+                    st["body"] = reduced_prefix + [update_negative, increment]
+                    output.append(declaration)
+                    visible[replacement] = declaration
+                    changed += 1
+                    output.append(st)
+                    continue
+            elif kind in ("for", "for_in", "block"):
+                st["body"] = recurse(st.get("body", []), dict(visible))
+                if kind == "for":
+                    st["init"] = recurse(st.get("init", []), dict(visible))
+                    st["post"] = recurse(st.get("post", []), dict(visible))
+            output.append(st)
+            if kind == "var":
+                visible[st.get("name")] = st
+        return output
+
+    initial_visible = {
+        name: {"type": typ, "param": True, "init": {"kind": "param"}}
+        for name, typ in params
+    }
+    return recurse(statements, initial_visible), changed
+
+
+def _expression_stats(node: Any) -> tuple[int, dict[str, int]]:
+    """Collect expression size and variable-use counts in one AST traversal.
+
+    Type/coercion metadata is ignored for both metrics. Field-value metadata
+    contributes variable references but not to the inlining size budget.
+    """
+    node_count = 0
+    name_counts: dict[str, int] = {}
+
+    def walk(value: Any, *, count_size: bool = True) -> None:
+        nonlocal node_count
+        if isinstance(value, dict):
+            if count_size:
+                node_count += 1
+            if value.get("kind") == "var":
+                name = value.get("name")
+                if isinstance(name, str):
+                    name_counts[name] = name_counts.get(name, 0) + 1
+            for key, child in value.items():
+                if key not in ("_type", "_coerce_to"):
+                    walk(
+                        child,
+                        count_size=count_size and key != "_field_values",
+                    )
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                walk(child, count_size=count_size)
+
+    walk(node)
+    return node_count, name_counts
+
+
+def inline_small_functions(program: IRProgram) -> int:
+    """Inline tiny pure scalar leaf functions at call sites.
+
+    Only one-expression functions are considered. Their bodies may reference
+    parameters only, contain no calls or memory effects, and must be small.
+    The same conservative size limit applies to local and imported Protea
+    functions because module bodies are available after module expansion.
+    Explicit `inline fn` declarations may use a larger bounded body. Actual
+    arguments must also be pure. A duplicated parameter may only duplicate
+    a trivial argument (a local, literal, or one unary operation).
+    `noinline fn` declarations are excluded for predictable ABI/benchmark tests.
+
+    Iterate to a fixed point so that a tiny wrapper becomes eligible after its
+    own tiny callee has been inlined. Recursive or effectful functions never
+    enter the candidate set because calls are not pure expressions.
+    """
+    total_inlined = 0
+
+    while True:
+        candidates: dict[str, tuple[list[str], dict[str, Any], dict[str, int]]] = {}
+        for function in program.functions:
+            if function.noinline or function.name == "main" or len(function.body) != 1:
+                continue
+            statement = function.body[0]
+            if (
+                statement.get("kind") not in ("tail", "ret")
+                or statement.get("values") is not None
+            ):
+                continue
+            expression = statement.get("value")
+            if not isinstance(expression, dict) or not _pure_expr(expression):
+                continue
+            parameter_names = [name for name, _typ in function.params]
+            parameter_types = [typ for _name, typ in function.params]
+            if any(
+                typ not in (INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"})
+                for typ in parameter_types
+            ):
+                continue
+            if function.return_type not in (
+                INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}
+            ):
+                continue
+            node_count, use_counts = _expression_stats(expression)
+            if not set(use_counts).issubset(parameter_names):
+                continue
+            # Module boundaries are compile-time organization, not runtime ABI
+            # boundaries: tiny pure functions are eligible after expansion.
+            automatic_limit = 8
+            if node_count > (26 if function.inline else automatic_limit):
+                continue
+            candidates[function.name] = (
+                parameter_names,
+                deepcopy(expression),
+                use_counts,
+            )
+
+        if not candidates:
+            break
+
+        inlined_this_round = 0
+
+        def rewrite(value: Any) -> Any:
+            nonlocal inlined_this_round
+            if isinstance(value, list):
+                return [rewrite(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple(rewrite(item) for item in value)
+            if not isinstance(value, dict):
+                return value
+            if value.get("kind") == "call":
+                name = value.get("name")
+                candidate = candidates.get(name)
+                if candidate is not None:
+                    params, body_expression, use_counts = candidate
+                    args = value.get("args", [])
+                    if (
+                        len(params) == len(args)
+                        and all(_pure_expr(arg) for arg in args)
+                        and all(
+                            _expression_stats(arg)[0] <= 2
+                            or use_counts.get(param, 0) <= 1
+                            for param, arg in zip(params, args)
+                        )
+                    ):
+                        replacements = dict(zip(params, args))
+
+                        def substitute(node: Any) -> Any:
+                            if isinstance(node, list):
+                                return [substitute(item) for item in node]
+                            if not isinstance(node, dict):
+                                return node
+                            if (
+                                node.get("kind") == "var"
+                                and node.get("name") in replacements
+                            ):
+                                return deepcopy(replacements[node["name"]])
+                            return {
+                                key: substitute(child)
+                                if isinstance(child, (dict, list, tuple))
+                                else child
+                                for key, child in node.items()
+                            }
+
+                        expanded = substitute(body_expression)
+                        if "_coerce_to" in value:
+                            expanded["_coerce_to"] = value["_coerce_to"]
+                        inlined_this_round += 1
+                        return rewrite(expanded)
+            return {
+                key: rewrite(child) if isinstance(child, (dict, list, tuple)) else child
+                for key, child in value.items()
+            }
+
+        for function in program.functions:
+            function.body = rewrite(function.body)
+
+        total_inlined += inlined_this_round
+        if inlined_this_round == 0:
+            break
+
+    return total_inlined
+
+
+def _uses_external_global(value: Any) -> bool:
+    """Return whether an AST/IR subtree directly accesses an imported global."""
+    if isinstance(value, dict):
+        return bool(value.get("_external_global")) or any(
+            _uses_external_global(child)
+            for key, child in value.items()
+            if key != "_type"
+        )
+    if isinstance(value, (list, tuple)):
+        return any(_uses_external_global(child) for child in value)
+    return False
+
+
+def optimize_tail_recursive_triangular_sums(program: IRProgram) -> int:
+    """Replace a proven tail-recursive ``sum += n; n -= 1`` with a formula.
+
+    The accepted function has two i64 parameters, returns the accumulator at
+    ``n <= 0``, and otherwise tail-calls itself with ``(n - 1, total + n)``.
+    This exact shape is equivalent to adding n*(n+1)/2 for positive n. Divide
+    the even factor before multiplying so the result remains exact modulo 2^64.
+    """
+    changed = 0
+
+    def is_var(node: Any, name: str) -> bool:
+        return isinstance(node, dict) and node.get("kind") == "var" and node.get("name") == name
+
+    def is_int(node: Any, value: int) -> bool:
+        return isinstance(node, dict) and node.get("kind") == "int" and node.get("value") == value
+
+    for fn in program.functions:
+        if _uses_external_global(fn.body):
+            continue
+        if fn.return_type != "i64" or len(fn.params) != 2 or len(fn.body) != 2:
+            continue
+        (n_name, n_type), (total_name, total_type) = fn.params
+        if n_type != "i64" or total_type != "i64" or n_name == total_name:
+            continue
+
+        base_if, recursive_return = fn.body
+        if (base_if.get("kind") != "if" or base_if.get("no")
+                or recursive_return.get("kind") not in ("ret", "tail")):
+            continue
+        condition = base_if.get("cond", {})
+        operands = condition.get("operands", [])
+        if (condition.get("kind") != "compare_chain"
+                or condition.get("ops") != ["<="]
+                or len(operands) != 2
+                or not is_var(operands[0], n_name)
+                or not is_int(operands[1], 0)):
+            continue
+        base_body = base_if.get("yes", [])
+        if (len(base_body) != 1 or base_body[0].get("kind") != "ret"
+                or not is_var(base_body[0].get("value"), total_name)):
+            continue
+
+        call = recursive_return.get("value")
+        if (not isinstance(call, dict) or call.get("kind") != "call"
+                or call.get("name") != fn.name or call.get("_indirect")
+                or len(call.get("args", [])) != 2):
+            continue
+        next_n, next_total = call["args"]
+        if (next_n.get("kind") != "binary" or next_n.get("op") != "-"
+                or not is_var(next_n.get("left"), n_name)
+                or not is_int(next_n.get("right"), 1)):
+            continue
+        if (next_total.get("kind") != "binary" or next_total.get("op") != "+"
+                or not is_var(next_total.get("left"), total_name)
+                or not is_var(next_total.get("right"), n_name)):
+            continue
+
+        # For even n: (n/2)*(n+1). For odd n: n*(n/2+1).
+        # Divide an even factor before multiplying so the result stays exact
+        # modulo 2^64, including at MAX_I64.
+        parity = _binary_expr("&", _var_expr(n_name), _int_expr(1))
+        even_condition = {
+            "kind": "binary",
+            "op": "==",
+            "left": parity,
+            "right": _int_expr(0),
+            "_type": "bool",
+        }
+        even_triangle = _binary_expr(
+            "*",
+            _binary_expr("/", _var_expr(n_name), _int_expr(2)),
+            _binary_expr("+", _var_expr(n_name), _int_expr(1)),
+        )
+        odd_triangle = _binary_expr(
+            "*",
+            _var_expr(n_name),
+            _binary_expr(
+                "+", _binary_expr("/", _var_expr(n_name), _int_expr(2)),
+                _int_expr(1),
+            ),
+        )
+        fn.body = [
+            {
+                "kind": "if",
+                "cond": deepcopy(condition),
+                "yes": [{"kind": "ret", "value": _var_expr(total_name)}],
+                "no": [],
+            },
+            {
+                "kind": "if",
+                "cond": even_condition,
+                "yes": [{
+                    "kind": "ret",
+                    "value": _binary_expr(
+                        "+", _var_expr(total_name), even_triangle
+                    ),
+                }],
+                "no": [],
+            },
+            {
+                "kind": "ret",
+                "value": _binary_expr("+", _var_expr(total_name), odd_triangle),
+            },
+        ]
+        changed += 1
+
+    return changed
+
+
+def optimize(program: IRProgram, level: int = 1) -> IRProgram:
+    """Run progressively stronger, semantics-preserving optimization passes."""
+    if level <= 0:
+        program.passes.append("optimizations-disabled")
+        return program
+    triangular_sums_optimized = (
+        optimize_tail_recursive_triangular_sums(program) if level >= 3 else 0
+    )
+    inlined_calls = inline_small_functions(program) if level >= 2 else 0
+    affine_exponentiations_applied = 0
+    invariant_expressions_hoisted = 0
+    common_subexpressions_eliminated = 0
+    vectorized_array_reductions = 0
+    vectorized_dynamic_array_reductions = 0
+    vectorized_affine_reductions = 0
+    vectorized_xor_reductions = 0
+    vectorized_pointer_sum_reductions = 0
+    loop_unrolls = 0
+    periodic_loop_unrolls = 0
+    negated_induction_strength_reductions = 0
+    affine_induction_strength_reductions = 0
+    pure_scalar_leaf_names = _pure_scalar_leaf_names(program)
+    protected_functions = 0
+    for fn in program.functions:
+        if _uses_external_global(fn.body):
+            protected_functions += 1
+            continue
+        fn.body = optimize_block(fn.body)
+        # Range-to-fixed-array conversions from named compile-time ranges are
+        # folded before removing only the now-redundant Range/array bindings.
+        # General dead-store elimination stays at O2 to preserve O1's existing
+        # output and optimization contract for unrelated local values.
+        fn.body = propagate_constant_ranges(fn.body)
+        fn.body = eliminate_unused_range_cast_bindings(fn.body)
+        if level >= 2:
+            fn.body = propagate_constants(fn.body)
+            fn.body = optimize_block(fn.body)
+            fn.body = eliminate_dead_loop_accumulators(fn.body)
+            fn.body = eliminate_dead_stores(fn.body)
+            fn.body = optimize_block(fn.body)
+        if level >= 3:
+            # Iterate to a small fixed point: propagating a constant can expose
+            # a constant branch, which in turn exposes more dead stores.
+            for _ in range(4):
+                before = repr(fn.body)
+                fn.body = propagate_constants(fn.body)
+                fn.body = optimize_block(fn.body)
+                fn.body = eliminate_dead_loop_accumulators(fn.body)
+                fn.body = eliminate_dead_stores(fn.body)
+                fn.body = optimize_block(fn.body)
+                if repr(fn.body) == before:
+                    break
+            fn.body, affine_exponentiations = exponentiate_affine_recurrences(fn.body)
+            affine_exponentiations_applied += affine_exponentiations
+            # Run LICM after affine exponentiation. The matcher relies on the
+            # original state/counter declarations remaining adjacent to the
+            # source loop; generated logarithmic loops are then ordinary IR.
+            fn.body, hoisted = loop_invariant_code_motion(fn.body)
+            invariant_expressions_hoisted += hoisted
+        # At O2, CSE runs directly on the source loop body. At O3, defer it
+        # until after counted-loop unrolling: materializing a repeated expression
+        # as a per-iteration temporary declaration changes the loop-body shape
+        # and can prevent the unroller from recognizing an otherwise canonical
+        # counted loop. Running CSE after unrolling keeps both optimizations.
+        if level == 2:
+            fn.body, cse_count = common_subexpression_elimination(
+                fn.body, reserved_names={name for name, _typ in fn.params}
+            )
+            common_subexpressions_eliminated += cse_count
+        if level >= 3:
+            vectorized_pointer_sum_reductions += mark_vectorizable_i64_pointer_sums(
+                fn.body, fn.params
+            )
+            # Replace repeated unary negations of a canonical induction variable
+            # with a mirrored running value before specializing affine call args.
+            fn.body, negated_induction_reductions = (
+                strength_reduce_negated_induction_values(fn.body, fn.params)
+            )
+            negated_induction_strength_reductions += negated_induction_reductions
+            # Identify the induction-XOR reduction before generic unrolling so
+            # its vector form retains the simple scalar induction condition.
+            vectorized_affine_reductions += mark_vectorizable_affine_i64_reductions(
+                fn.body
+            )
+            vectorized_xor_reductions += mark_vectorizable_i64_xor_reductions(
+                fn.body, fn.params
+            )
+            fn.body, strength_reduced = strength_reduce_induction_affine_expressions(
+                fn.body, fn.params
+            )
+            affine_induction_strength_reductions += strength_reduced
+            fn.body, periodic_unrolled = unroll_periodic_bit_branch_by_mask(
+                fn.body, fn.params
+            )
+            periodic_loop_unrolls += periodic_unrolled
+            if periodic_unrolled:
+                # The periodic rewrite turns branch selectors into literals;
+                # fold those selectors before CSE and backend lowering.
+                fn.body = optimize_block(fn.body)
+            fn.body, unrolled = unroll_simple_counted_while_by2(
+                fn.body, fn.params, pure_scalar_leaf_names
+            )
+            loop_unrolls += unrolled
+            vectorized_array_reductions += mark_vectorizable_array_reductions(fn.body)
+            vectorized_dynamic_array_reductions += mark_vectorizable_dynamic_array_xor_reductions(
+                fn.body
+            )
+            fn.body, cse_count = common_subexpression_elimination(
+                fn.body, reserved_names={name for name, _typ in fn.params}
+            )
+            common_subexpressions_eliminated += cse_count
+    program.passes.extend(
+        ["constant-folding", "control-flow-simplification", "dead-code-elimination"]
+    )
+    if protected_functions:
+        program.passes.append("external-global-functions-preserved")
+    if level >= 2:
+        program.passes.extend([
+            "local-constant-propagation",
+            "loop-dead-accumulator-elimination",
+            "dead-store-elimination",
+        ])
+        if inlined_calls:
+            program.passes.append("small-pure-function-inlining")
+        if common_subexpressions_eliminated:
+            program.passes.append("basic-block-common-subexpression-elimination")
+    if level >= 3:
+        program.passes.append("iterative-optimization-fixed-point")
+        if triangular_sums_optimized:
+            program.passes.append("tail-recursive-triangular-sum-closed-form")
+        if affine_exponentiations_applied:
+            program.passes.append("affine-recurrence-exponentiation-log-n")
+        if invariant_expressions_hoisted:
+            program.passes.append("loop-invariant-code-motion")
+        if negated_induction_strength_reductions:
+            program.passes.append("negated-induction-strength-reduction")
+        if affine_induction_strength_reductions:
+            program.passes.append("affine-induction-strength-reduction")
+        if loop_unrolls:
+            program.passes.append("counted-loop-unrolling-by-two")
+        if periodic_loop_unrolls:
+            program.passes.append("periodic-bit-branch-unrolling")
+        if vectorized_array_reductions:
+            program.passes.append("sse2-fixed-array-i64-reduction-vectorization")
+        if vectorized_dynamic_array_reductions:
+            program.passes.append("sse2-dynamic-array-i64-xor-reduction-vectorization")
+        if vectorized_affine_reductions:
+            program.passes.append("sse2-affine-i64-reduction-vectorization")
+        if vectorized_xor_reductions:
+            program.passes.append("sse2-i64-induction-xor-reduction-vectorization")
+        if vectorized_pointer_sum_reductions:
+            program.passes.append("sse2-i64-pointer-sum-reduction-vectorization")
+    return program
+
+
+def _var_expr(name: str) -> dict[str, Any]:
+    return {"kind": "var", "name": name, "_type": "i64"}
+
+
+def _int_expr(value: int) -> dict[str, Any]:
+    return {"kind": "int", "value": _wrap_i64(value), "_type": "i64"}
+
+
+def _binary_expr(
+    op: str, left: dict[str, Any], right: dict[str, Any]
+) -> dict[str, Any]:
+    return {"kind": "binary", "op": op, "left": left, "right": right, "_type": "i64"}
+
+
+def _comparison(left: dict[str, Any], op: str, right: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "kind": "compare_chain",
+        "operands": [left, right],
+        "ops": [op],
+        "_type": "bool",
+    }
+
+
+def _affine_recurrence(
+    value: dict[str, Any], state_name: str
+) -> tuple[int, int] | None:
+    """Match ``state = state * multiplier + increment`` with literal constants."""
+    if value.get("kind") != "binary" or value.get("op") != "+":
+        return None
+    product = value.get("left")
+    increment = value.get("right")
+    if product.get("kind") != "binary" or product.get("op") != "*":
+        return None
+    lhs, rhs = product.get("left"), product.get("right")
+    if lhs.get("kind") == "var" and lhs.get("name") == state_name:
+        multiplier = rhs
+    elif rhs.get("kind") == "var" and rhs.get("name") == state_name:
+        multiplier = lhs
+    else:
+        return None
+    if multiplier.get("kind") != "int" or increment.get("kind") != "int":
+        return None
+    a, c = int(multiplier["value"]), int(increment["value"])
+    if not (-(1 << 63) <= a < (1 << 63) and -(1 << 63) <= c < (1 << 63)):
+        return None
+    return a, c
+
+
+def _match_affine_counted_loop(
+    statements: list[dict[str, Any]], index: int
+) -> tuple[str, str, str, int, int] | None:
+    """Recognize the deliberately narrow, side-effect-free scalar recurrence form.
+
+    Accepted shape (with the two declarations immediately before the loop):
+
+        var state: i64 = initial
+        var index: i64 = 0
+        while index < limit {
+            state = state * A + C
+            index = index + 1
+        }
+
+    The counter must not be observed after the loop, and the state, counter,
+    and bound must not escape through raw pointers. Restricting the transform to
+    this exact shape makes the exponentiation semantics straightforward to prove.
+    """
+    if index < 2 or index >= len(statements):
+        return None
+    loop = statements[index]
+    if loop.get("kind") != "while" or len(loop.get("body", [])) != 2:
+        return None
+    state_decl, counter_decl = statements[index - 2 : index]
+    if state_decl.get("kind") != "var" or counter_decl.get("kind") != "var":
+        return None
+    if state_decl.get("type") != "i64" or counter_decl.get("type") != "i64":
+        return None
+    state_init = state_decl.get("init")
+    counter_init = counter_decl.get("init")
+    if state_init is None or state_init.get("kind") != "int":
+        return None
+    if (
+        counter_init is None
+        or counter_init.get("kind") != "int"
+        or counter_init.get("value") != 0
+    ):
+        return None
+
+    state_name, counter_name = state_decl["name"], counter_decl["name"]
+    if state_name == counter_name:
+        return None
+
+    cond = loop.get("cond", {})
+    if cond.get("kind") != "compare_chain" or cond.get("ops") != ["<"]:
+        return None
+    operands = cond.get("operands", [])
+    if (
+        len(operands) != 2
+        or operands[0].get("kind") != "var"
+        or operands[0].get("name") != counter_name
+    ):
+        return None
+    limit = operands[1]
+    if limit.get("kind") != "var" or limit.get("_type") != "i64":
+        return None
+    limit_name = limit.get("name")
+    if limit_name in (state_name, counter_name):
+        return None
+
+    recurrence, increment = loop["body"]
+    if recurrence.get("kind") != "assign" or recurrence.get("op", "=") != "=":
+        return None
+    target = recurrence.get("target", {})
+    if target.get("kind") != "var" or target.get("name") != state_name:
+        return None
+    constants = _affine_recurrence(recurrence.get("value", {}), state_name)
+    if constants is None:
+        return None
+
+    if increment.get("kind") != "assign" or increment.get("op", "=") != "=":
+        return None
+    counter_target = increment.get("target", {})
+    counter_value = increment.get("value", {})
+    if (
+        counter_target.get("kind") != "var"
+        or counter_target.get("name") != counter_name
+    ):
+        return None
+    if counter_value.get("kind") != "binary" or counter_value.get("op") != "+":
+        return None
+    if (
+        counter_value.get("left", {}).get("kind") != "var"
+        or counter_value["left"].get("name") != counter_name
+    ):
+        return None
+    if (
+        counter_value.get("right", {}).get("kind") != "int"
+        or counter_value["right"].get("value") != 1
+    ):
+        return None
+
+    # A counter used after the loop would observe a different final value after
+    # it is repurposed as the scalar-tail count.
+    if counter_name in _all_reads(statements[index + 1 :]):
+        return None
+    # Raw aliases can observe or mutate the counter/state on each source
+    # iteration, or mutate the bound while the loop is running. Exponentiation
+    # collapses the intermediate state transitions and snapshots the bound,
+    # so none of these three locals may have an address that escapes.
+    address_taken = _address_taken(statements)
+    if address_taken.intersection({state_name, counter_name, limit_name}):
+        return None
+
+    return state_name, counter_name, limit_name, constants[0], constants[1]
+
+
+def exponentiate_affine_recurrences(
+    statements: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Replace eligible affine counted loops with logarithmic exponentiation.
+
+    The source loop applies ``x = x * A + C`` exactly ``n`` times. The
+    replacement uses binary decomposition of ``n`` and repeatedly squares
+    the affine transform, taking O(log n) iterations instead of O(n).
+    All operations are i64 wrapping operations, so composition is exact
+    modulo 2**64.  For n <= 0 the generated loop is skipped, matching the
+    original ``index = 0; while index < n`` behavior.
+
+    Eligibility is intentionally the same narrow proof as the previous
+    batching pass: adjacent i64 state/counter declarations, a zero-based
+    counter, a literal affine recurrence, and no later observation of the
+    counter.  The original counter local is reused as the remaining count.
+    """
+    used_names = _all_declared_names(statements)
+    serial = 0
+
+    def fresh_name(stem: str) -> str:
+        nonlocal serial
+        while True:
+            candidate = f"__protea_{stem}_{serial}"
+            serial += 1
+            if candidate not in used_names:
+                used_names.add(candidate)
+                return candidate
+
+    changed = 0
+
+    def recurse(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal changed
+        output: list[dict[str, Any]] = []
+        index = 0
+        while index < len(items):
+            statement = items[index]
+            kind = statement.get("kind")
+            if kind == "if":
+                statement["yes"] = recurse(statement.get("yes", []))
+                statement["no"] = recurse(statement.get("no", []))
+            elif kind in ("while", "for", "for_in"):
+                statement["body"] = recurse(statement.get("body", []))
+                if kind == "for":
+                    statement["init"] = recurse(statement.get("init", []))
+                    statement["post"] = recurse(statement.get("post", []))
+            elif kind == "block":
+                statement["body"] = recurse(statement.get("body", []))
+
+            match = _match_affine_counted_loop(items, index)
+            if match is None:
+                output.append(statement)
+                index += 1
+                continue
+
+            state_name, counter_name, limit_name, multiplier, increment = match
+            power_multiplier_name = fresh_name("affine_power_multiplier")
+            power_increment_name = fresh_name("affine_power_increment")
+
+            power_multiplier = _var_expr(power_multiplier_name)
+            power_increment = _var_expr(power_increment_name)
+            state = _var_expr(state_name)
+            remaining = _var_expr(counter_name)
+
+            # The counter was proven dead after the original loop, so reuse
+            # its storage as the remaining count rather than emitting a copy.
+            counter_decl = items[index - 1]
+            counter_decl["init"] = _var_expr(limit_name)
+            multiplier_decl = {
+                "kind": "var",
+                "name": power_multiplier_name,
+                "type": "i64",
+                "init": _int_expr(multiplier),
+                "mutable": True,
+                "_affine_exponentiation_temp": True,
+            }
+            increment_decl = {
+                "kind": "var",
+                "name": power_increment_name,
+                "type": "i64",
+                "init": _int_expr(increment),
+                "mutable": True,
+                "_affine_exponentiation_temp": True,
+            }
+
+            apply_selected_power = {
+                "kind": "assign",
+                "op": "=",
+                "target": deepcopy(state),
+                "value": _binary_expr(
+                    "+",
+                    _binary_expr("*", deepcopy(power_multiplier), deepcopy(state)),
+                    deepcopy(power_increment),
+                ),
+            }
+            select_low_bit = {
+                "kind": "if",
+                "cond": {
+                    "kind": "binary",
+                    "op": "!=",
+                    "left": _binary_expr("&", deepcopy(remaining), _int_expr(1)),
+                    "right": _int_expr(0),
+                    "_type": "bool",
+                },
+                "yes": [apply_selected_power],
+                "no": [],
+                "_affine_exponent_bit_test": counter_name,
+            }
+
+            # F(x) = a*x+c; F(F(x)) = a²*x + (a*c+c).
+            square_increment = {
+                "kind": "assign",
+                "op": "=",
+                "target": deepcopy(power_increment),
+                "value": _binary_expr(
+                    "+",
+                    _binary_expr(
+                        "*", deepcopy(power_multiplier), deepcopy(power_increment)
+                    ),
+                    deepcopy(power_increment),
+                ),
+                "_affine_square_increment": {
+                    "multiplier": power_multiplier_name,
+                    "increment": power_increment_name,
+                },
+            }
+            square_multiplier = {
+                "kind": "assign",
+                "op": "=",
+                "target": deepcopy(power_multiplier),
+                "value": _binary_expr(
+                    "*", deepcopy(power_multiplier), deepcopy(power_multiplier)
+                ),
+            }
+            shift_remaining = {
+                "kind": "assign",
+                "op": "=",
+                "target": deepcopy(remaining),
+                "value": _binary_expr(">>", deepcopy(remaining), _int_expr(1)),
+            }
+            exponentiation_loop = {
+                "kind": "while",
+                "cond": _comparison(deepcopy(remaining), ">", _int_expr(0)),
+                "body": [
+                    select_low_bit,
+                    square_increment,
+                    square_multiplier,
+                    shift_remaining,
+                ],
+                "_affine_exponentiation": True,
+            }
+
+            output.extend(
+                [
+                    multiplier_decl,
+                    increment_decl,
+                    exponentiation_loop,
+                ]
+            )
+            changed += 1
+            index += 1
+
+        return output
+
+    return recurse(statements), changed
+
+
+def _licm_declared_names(value: Any) -> set[str]:
+    """Collect source and compiler-generated bindings nested inside a loop."""
+    names: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            kind = node.get("kind")
+            # Both declarations and variable expressions use kind="var";
+            # only declarations carry a source-level "type" field.
+            if kind == "var" and "type" in node and isinstance(node.get("name"), str):
+                names.add(node["name"])
+            elif kind == "for_in":
+                for key in ("name", "index_name"):
+                    if isinstance(node.get(key), str):
+                        names.add(node[key])
+            elif kind == "match":
+                for arm in node.get("arms", []):
+                    if isinstance(arm.get("_binding"), str):
+                        names.add(arm["_binding"])
+            for child in node.values():
+                walk(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                walk(child)
+
+    walk(value)
+    return names
+
+
+def _licm_loop_writes(value: Any) -> set[str]:
+    """Find locals assigned or incremented anywhere in a loop region."""
+    written: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            kind = node.get("kind")
+            if kind == "assign":
+                target = node.get("target", {})
+                if target.get("kind") == "var":
+                    written.add(target.get("name"))
+            elif kind == "assign_multi":
+                for target in node.get("targets", []):
+                    if target.get("kind") == "var":
+                        written.add(target.get("name"))
+            elif kind == "postfix":
+                target = node.get("target", {})
+                if target.get("kind") == "var":
+                    written.add(target.get("name"))
+            elif kind == "call" and node.get("_method"):
+                if node.get("_method_name") in {
+                    "push",
+                    "set",
+                    "pop",
+                    "insert",
+                    "remove",
+                    "clear",
+                    "free",
+                }:
+                    args = node.get("args", [])
+                    if args and args[0].get("kind") == "var":
+                        written.add(args[0].get("name"))
+            for child in node.values():
+                walk(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                walk(child)
+
+    walk(value)
+    written.discard(None)
+    return written
+
+
+def _licm_expression_cost(node: dict[str, Any]) -> int:
+    """Count scalar operations in a candidate expression (a cheap cost model)."""
+    kind = node.get("kind")
+    if (
+        kind == "call"
+        and node.get("_method")
+        and node.get("_method_name") in ("len", "capacity")
+    ):
+        return 1
+    if kind in ("binary", "unary"):
+        return 1 + sum(
+            _licm_expression_cost(child)
+            for key, child in node.items()
+            if key in (("left", "right") if kind == "binary" else ("value",))
+            and isinstance(child, dict)
+        )
+    if kind == "compare_chain":
+        return len(node.get("ops", [])) + sum(
+            _licm_expression_cost(child) for child in node.get("operands", [])
+        )
+    return 0
+
+
+def _licm_candidate(
+    node: Any, written: set[str], declared: set[str], address_taken: set[str]
+) -> bool:
+    """Whether an expression can be evaluated before a loop without effects.
+
+    Only non-trapping scalar integer/boolean operations are accepted. In
+    particular division, remainder, exponentiation, calls, indexing, pointer
+    dereferences, and short-circuit operators are excluded.
+    """
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("kind")
+    if kind in ("int", "bool", "char", "null"):
+        return True
+    if kind == "var":
+        name = node.get("name")
+        typ = node.get("_type")
+        return (
+            isinstance(name, str)
+            and name not in written
+            and name not in declared
+            and name not in address_taken
+            and typ in ("i64", "u8", "char", "bool")
+        )
+    if kind == "unary":
+        return node.get("op") in ("+", "-", "!", "~") and _licm_candidate(
+            node.get("value"), written, declared, address_taken
+        )
+    if kind == "binary":
+        if node.get("op") not in {
+            "+",
+            "-",
+            "*",
+            "&",
+            "|",
+            "^",
+            "<<",
+            ">>",
+            ">>>",
+            "==",
+            "!=",
+            "<",
+            "<=",
+            ">",
+            ">=",
+        }:
+            return False
+        return _licm_candidate(
+            node.get("left"), written, declared, address_taken
+        ) and _licm_candidate(node.get("right"), written, declared, address_taken)
+    if kind == "compare_chain":
+        if any(
+            op not in ("==", "!=", "<", "<=", ">", ">=") for op in node.get("ops", [])
+        ):
+            return False
+        return all(
+            _licm_candidate(item, written, declared, address_taken)
+            for item in node.get("operands", [])
+        )
+    if (
+        kind == "call"
+        and node.get("_method")
+        and node.get("_method_name") in ("len", "capacity")
+    ):
+        args = node.get("args", [])
+        if len(args) != 1 or args[0].get("kind") != "var":
+            return False
+        receiver = args[0]
+        name = receiver.get("name")
+        return (
+            isinstance(name, str)
+            and isinstance(receiver.get("_type"), DynamicArrayType)
+            and name not in written
+            and name not in declared
+            and name not in address_taken
+            and node.get("_type") == "i64"
+        )
+    return False
+
+
+def loop_invariant_code_motion(
+    statements: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Hoist safe scalar expressions out of loops.
+
+    The pass only moves expressions built from local scalar reads and
+    non-trapping integer/boolean operations. It rejects every variable that is
+    assigned, declared, address-taken, or bound inside the loop. Thus a moved
+    expression cannot observe a different value, escape a binding's scope, or
+    introduce a trap on a zero-trip loop.
+    """
+    # Include referenced parameter names as well as local declarations so an
+    # internal temporary cannot collide with an otherwise unused parameter.
+    used_names = _all_declared_names(statements)
+    serial = 0
+    changed = 0
+    address_taken = _address_taken(statements)
+
+    def fresh_name() -> str:
+        nonlocal serial
+        while True:
+            candidate = f"__protea_licm_{serial}"
+            serial += 1
+            if candidate not in used_names:
+                used_names.add(candidate)
+                return candidate
+
+    def collect_candidates(
+        value: Any,
+        written: set[str],
+        declared: set[str],
+        found: dict[str, dict[str, Any]],
+    ) -> None:
+        if isinstance(value, dict):
+            if _licm_candidate(value, written, declared, address_taken):
+                # A maximal invariant subtree is preferable to hoisting all of
+                # its children separately.
+                if _expr_names(value) and _licm_expression_cost(value) > 0:
+                    found.setdefault(repr(value), deepcopy(value))
+                return
+            for child in value.values():
+                collect_candidates(child, written, declared, found)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                collect_candidates(child, written, declared, found)
+
+    def replace_candidates(value: Any, replacements: dict[str, str]) -> Any:
+        if isinstance(value, list):
+            return [replace_candidates(item, replacements) for item in value]
+        if isinstance(value, tuple):
+            return tuple(replace_candidates(item, replacements) for item in value)
+        if not isinstance(value, dict):
+            return value
+        replacement = replacements.get(repr(value))
+        if replacement is not None:
+            return {
+                "kind": "var",
+                "name": replacement,
+                "_type": value.get("_type", "i64"),
+            }
+        return {
+            key: replace_candidates(child, replacements)
+            if key
+            not in ("_type", "name", "type", "mutable", "_binding", "_binding_type")
+            else child
+            for key, child in value.items()
+        }
+
+    def rewrite(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal changed
+        output: list[dict[str, Any]] = []
+        for st in items:
+            kind = st.get("kind")
+            if kind == "if":
+                st["yes"] = rewrite(st.get("yes", []))
+                st["no"] = rewrite(st.get("no", []))
+            elif kind == "while":
+                st["body"] = rewrite(st.get("body", []))
+            elif kind == "for":
+                st["init"] = rewrite(st.get("init", []))
+                st["body"] = rewrite(st.get("body", []))
+                st["post"] = rewrite(st.get("post", []))
+            elif kind == "for_in":
+                st["body"] = rewrite(st.get("body", []))
+            elif kind == "block":
+                st["body"] = rewrite(st.get("body", []))
+
+            if kind not in ("while", "for", "for_in"):
+                output.append(st)
+                continue
+
+            if kind == "while":
+                hot_region = [st.get("cond"), st.get("body", [])]
+                safety_region = hot_region
+            elif kind == "for":
+                hot_region = [st.get("cond"), st.get("body", []), st.get("post", [])]
+                # A for-header declaration is not in scope before the loop;
+                # assignments in the initializer also invalidate preheader
+                # values if they write a candidate's source variable.
+                safety_region = [st.get("init", []), *hot_region]
+            else:
+                # The iterable is evaluated once before entering a range loop.
+                hot_region = [st.get("body", [])]
+                safety_region = [st.get("iterable"), *hot_region]
+
+            written = _licm_loop_writes(safety_region)
+            declared = _licm_declared_names(safety_region)
+            if kind == "for_in":
+                # The range binding is assigned from the iterable on every
+                # iteration, but it lives on the loop node rather than in the
+                # body list passed to `_licm_declared_names`.  Treat both the
+                # yielded item and hidden index as loop-local so an expression
+                # such as `total += item + 1` cannot be hoisted before the
+                # first element has been loaded.
+                for binding_key in ("name", "index_name"):
+                    binding_name = st.get(binding_key)
+                    if isinstance(binding_name, str):
+                        declared.add(binding_name)
+            candidates: dict[str, dict[str, Any]] = {}
+            collect_candidates(hot_region, written, declared, candidates)
+            if not candidates:
+                output.append(st)
+                continue
+
+            replacements: dict[str, str] = {}
+            preheader: list[dict[str, Any]] = []
+            for key, expression in candidates.items():
+                temp_name = fresh_name()
+                replacements[key] = temp_name
+                preheader.append(
+                    {
+                        "kind": "var",
+                        "name": temp_name,
+                        "type": expression.get("_type", "i64"),
+                        "init": deepcopy(expression),
+                        "mutable": False,
+                        "_licm_temp": True,
+                    }
+                )
+
+            if kind == "while":
+                st["cond"] = replace_candidates(st["cond"], replacements)
+                st["body"] = replace_candidates(st["body"], replacements)
+            elif kind == "for":
+                st["cond"] = replace_candidates(st["cond"], replacements)
+                st["body"] = replace_candidates(st["body"], replacements)
+                st["post"] = replace_candidates(st["post"], replacements)
+            else:
+                st["body"] = replace_candidates(st["body"], replacements)
+
+            output.extend(preheader)
+            output.append(st)
+            changed += len(preheader)
+
+        return output
+
+    return rewrite(statements), changed
+
+
+def _all_declared_names(statements: list[dict[str, Any]]) -> set[str]:
+    names: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            if value.get("kind") == "var" and isinstance(value.get("name"), str):
+                names.add(value["name"])
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(statements)
+    return names
+
+
+def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    terminated = False
+    for original in statements:
+        if terminated:
+            break
+        st = original
+        kind = st["kind"]
+        if kind == "var":
+            if st["init"] is not None:
+                st["init"] = fold_expr(st["init"])
+                if isinstance(st["type"], ArrayType):
+                    if st["init"]["kind"] == "arraylit":
+                        st["init"]["items"] = [
+                            fold_expr(x) for x in st["init"]["items"]
+                        ]
+        elif kind == "assign":
+            st["target"] = fold_expr(st["target"])
+            st["value"] = fold_expr(st["value"])
+        elif kind == "assign_multi":
+            st["value"] = fold_expr(st["value"])
+        elif kind in ("expr", "tail"):
+            st["value"] = fold_expr(st["value"])
+        elif kind == "ret":
+            if st.get("values") is not None:
+                st["values"] = [fold_expr(value) for value in st["values"]]
+            elif st["value"] is not None:
+                st["value"] = fold_expr(st["value"])
+        elif kind == "if":
+            st["cond"] = fold_expr(st["cond"])
+            if st["cond"]["kind"] == "bool":
+                chosen = st["yes"] if st["cond"]["value"] else st["no"]
+                result.extend(optimize_block(chosen))
+                if _block_terminates(chosen):
+                    terminated = True
+                continue
+            st["yes"] = optimize_block(st["yes"])
+            st["no"] = optimize_block(st["no"])
+        elif kind == "while":
+            st["cond"] = fold_expr(st["cond"])
+            if st["cond"]["kind"] == "bool" and not st["cond"]["value"]:
+                continue
+            st["body"] = optimize_block(st["body"])
+        elif kind == "for":
+            st["init"] = optimize_block(st.get("init", []))
+            st["cond"] = fold_expr(st["cond"])
+            if st["cond"].get("kind") == "bool" and not st["cond"].get("value"):
+                # A false condition still runs the initializer exactly once.
+                result.extend(st["init"])
+                continue
+            st["post"] = optimize_block(st.get("post", []))
+            st["body"] = optimize_block(st["body"])
+        elif kind == "for_in":
+            st["iterable"] = fold_expr(st["iterable"])
+            st["body"] = optimize_block(st["body"])
+        elif kind == "block":
+            st["body"] = optimize_block(st["body"])
+        result.append(st)
+        if kind in ("tail", "ret", "break", "continue"):
+            terminated = True
+        elif (
+            kind == "if"
+            and st["no"]
+            and _block_terminates(st["yes"])
+            and _block_terminates(st["no"])
+        ):
+            terminated = True
+        elif (
+            kind == "while"
+            and st["cond"].get("kind") == "bool"
+            and st["cond"].get("value")
+            and not _loop_has_break(st["body"])
+        ):
+            terminated = True
+        elif (
+            kind == "for"
+            and st["cond"].get("kind") == "bool"
+            and st["cond"].get("value")
+            and not _loop_has_break(st["body"])
+        ):
+            terminated = True
+    return result
+
+
+def _block_terminates(statements: list[dict[str, Any]]) -> bool:
+    if not statements:
+        return False
+    last = statements[-1]
+    if last["kind"] in ("tail", "ret", "break", "continue"):
+        return True
+    if last["kind"] == "block":
+        return _block_terminates(last["body"])
+    if last["kind"] == "if" and last["no"]:
+        return _block_terminates(last["yes"]) and _block_terminates(last["no"])
+    if (
+        last["kind"] == "while"
+        and last["cond"].get("kind") == "bool"
+        and last["cond"].get("value")
+    ):
+        return not _loop_has_break(last["body"])
+    if (
+        last["kind"] == "for"
+        and last["cond"].get("kind") == "bool"
+        and last["cond"].get("value")
+    ):
+        return not _loop_has_break(last["body"])
+    return False
+
+
+def _loop_has_break(statements: list[dict[str, Any]]) -> bool:
+    """Find a break that exits this loop, ignoring breaks in nested loops."""
+    for st in statements:
+        kind = st.get("kind")
+        if kind == "break":
+            return True
+        if kind in ("while", "for", "for_in"):
+            continue
+        if kind == "if" and (_loop_has_break(st["yes"]) or _loop_has_break(st["no"])):
+            return True
+        if kind == "block" and _loop_has_break(st["body"]):
+            return True
+    return False
+
+
+def _expr_names(node: Any) -> set[str]:
+    names: set[str] = set()
+    if isinstance(node, dict):
+        if node.get("kind") == "var":
+            names.add(node["name"])
+        for key, value in node.items():
+            if key not in ("name", "_type", "type", "mutable"):
+                names |= _expr_names(value)
+    elif isinstance(node, list):
+        for item in node:
+            names |= _expr_names(item)
+    return names
+
+
+def _statement_reads(st: dict[str, Any]) -> set[str]:
+    kind = st.get("kind")
+    if kind == "assign":
+        reads = _expr_names(st["value"])
+        target = st["target"]
+        if st.get("op", "=") != "=" or target.get("kind") != "var":
+            reads |= _expr_names(target)
+        return reads
+    if kind == "assign_multi":
+        return _expr_names(st["value"])
+    if kind == "var":
+        return _expr_names(st.get("init"))
+    return _expr_names(st)
+
+
+def _all_reads(statements: list[dict[str, Any]]) -> set[str]:
+    return (
+        set().union(*(_statement_reads(st) for st in statements))
+        if statements
+        else set()
+    )
+
+
+def _constant_int_value(node: Any) -> int | None:
+    if not isinstance(node, dict):
+        return None
+    if node.get("kind") in ("int", "char"):
+        return int(node["value"])
+    if node.get("kind") == "unary" and node.get("op") in ("+", "-"):
+        value = _constant_int_value(node.get("value"))
+        if value is not None:
+            return value if node["op"] == "+" else -value
+    return None
+
+
+def _pure_expr(node: Any) -> bool:
+    if not isinstance(node, dict):
+        return True
+    kind = node.get("kind")
+    if node.get("_external_global"):
+        return False
+    if kind in ("int", "float", "bool", "char", "null", "string", "var", "fn_ref"):
+        return True
+    if kind == "unary":
+        return node.get("op") != "*" and _pure_expr(node["value"])
+    if kind == "binary":
+        op = node.get("op")
+        if op in ("/", "%"):
+            lhs, rhs = node["left"], node["right"]
+            denominator = _constant_int_value(rhs)
+            if node.get("_type") in FLOAT_TYPES:
+                # IEEE floating division/remainder does not raise a language trap.
+                pass
+            elif denominator is None or denominator == 0:
+                return False
+            # Signed IDIV traps for INT64_MIN / -1. Only prove it safe when
+            # the dividend itself is a known non-overflowing constant.
+            elif denominator == -1:
+                numerator = _constant_int_value(lhs)
+                if numerator is None or numerator == -(1 << 63):
+                    return False
+        if op == "**":
+            exponent = _constant_int_value(node["right"])
+            if exponent is None or exponent < 0:
+                return False
+        if op in ("&&", "||", "and", "or"):
+            # A candidate cannot move work across a short-circuit boundary.
+            return _pure_expr(node["left"]) and _pure_expr(node["right"])
+        return _pure_expr(node["left"]) and _pure_expr(node["right"])
+    if kind == "compare_chain":
+        return all(_pure_expr(item) for item in node["operands"])
+    if kind == "arraylit":
+        return all(_pure_expr(item) for item in node["items"])
+    if kind == "range":
+        return _pure_expr(node.get("start")) and _pure_expr(node.get("end"))
+    # Calls, dereferences, indexing (which may bounds-trap), and postfix updates
+    # are observable and are deliberately retained.
+    return False
+
+
+def _pure_scalar_leaf_names(program: IRProgram) -> set[str]:
+    """Return scalar leaf functions safe to duplicate during loop unrolling.
+
+    ``noinline`` controls code size and ABI shape, not purity.  A separate
+    proof is therefore required before a call can be duplicated: the callee
+    must be a one-expression scalar function whose expression has no calls,
+    memory access, or potentially trapping operation.
+    """
+    pure_names: set[str] = set()
+    scalar_types = INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}
+    for function in program.functions:
+        if len(function.body) != 1:
+            continue
+        statement = function.body[0]
+        if (
+            statement.get("kind") not in ("tail", "ret")
+            or statement.get("values") is not None
+        ):
+            continue
+        if function.return_type not in scalar_types:
+            continue
+        if any(typ not in scalar_types for _name, typ in function.params):
+            continue
+        expression = statement.get("value")
+        if not _pure_expr(expression):
+            continue
+        if not _expr_names(expression).issubset(
+            {name for name, _typ in function.params}
+        ):
+            continue
+        pure_names.add(function.name)
+    return pure_names
+
+
+def eliminate_dead_loop_accumulators(
+    statements: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remove pure loop-carried scalar accumulators whose values are never read.
+
+    Basic-block DSE deliberately treats loops as barriers because loop-carried
+    values can be read on a later iteration.  This pass handles the common
+    dead-accumulator case with a narrower proof: a scalar local must be declared
+    in the surrounding block, have no reads outside the loop, and be used in
+    the loop only as the target of pure compound/simple assignments.  Calls,
+    address-taking, division/remainder, and nested-loop references are not
+    considered removable.
+    """
+    scalar_types = INTEGER_TYPES | set(FLOAT_TYPES) | {"bool", "char"}
+
+    def read_names(value: Any, *, include_compound_targets: bool = True) -> set[str]:
+        """Collect actual reads, optionally excluding implicit compound-target reads."""
+        names: set[str] = set()
+        if isinstance(value, list):
+            for item in value:
+                names |= read_names(item, include_compound_targets=include_compound_targets)
+            return names
+        if not isinstance(value, dict):
+            return names
+        kind = value.get("kind")
+        if kind == "var" and "init" in value:
+            # A variable declaration is a statement, not a read of the newly
+            # declared binding. Only its initializer can read existing names.
+            return read_names(
+                value.get("init"),
+                include_compound_targets=include_compound_targets,
+            )
+        if kind == "var":
+            return {str(value.get("name", ""))}
+        if kind == "assign":
+            target = value.get("target", {})
+            if target.get("kind") == "var":
+                if include_compound_targets and value.get("op", "=") != "=":
+                    names.add(str(target.get("name", "")))
+            else:
+                names |= read_names(target, include_compound_targets=include_compound_targets)
+            names |= read_names(
+                value.get("value"),
+                include_compound_targets=include_compound_targets,
+            )
+            return names
+        if kind == "assign_multi":
+            names |= read_names(
+                value.get("value"),
+                include_compound_targets=include_compound_targets,
+            )
+            return names
+        if kind in ("while", "for", "for_in"):
+            # A nested loop is a separate data-flow region. Conservatively treat
+            # all its references as reads in the containing loop.
+            return _expr_names(value)
+        for key, child in value.items():
+            if key not in ("name", "_type", "type", "mutable"):
+                names |= read_names(child, include_compound_targets=include_compound_targets)
+        return names
+
+    def assignments(value: Any) -> dict[str, list[dict[str, Any]]]:
+        found: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(value, list):
+            for item in value:
+                for name, nodes in assignments(item).items():
+                    found.setdefault(name, []).extend(nodes)
+            return found
+        if not isinstance(value, dict):
+            return found
+        kind = value.get("kind")
+        if kind == "assign":
+            target = value.get("target", {})
+            if target.get("kind") == "var":
+                found.setdefault(str(target.get("name", "")), []).append(value)
+        elif kind in ("while", "for", "for_in"):
+            return found
+        for key, child in value.items():
+            if key not in ("target", "_type", "type", "name"):
+                for name, nodes in assignments(child).items():
+                    found.setdefault(name, []).extend(nodes)
+        return found
+
+    def remove_targets(value: Any, dead_names: set[str]) -> Any:
+        if isinstance(value, list):
+            return [item for item in (remove_targets(child, dead_names) for child in value) if item is not None]
+        if not isinstance(value, dict):
+            return value
+        kind = value.get("kind")
+        if kind == "assign":
+            target = value.get("target", {})
+            if (
+                target.get("kind") == "var"
+                and target.get("name") in dead_names
+                and value.get("op", "=") in {
+                    "=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>="
+                }
+                and _pure_expr(value.get("value"))
+                and target.get("name") not in _expr_names(value.get("value"))
+            ):
+                return None
+        if kind in ("while", "for", "for_in"):
+            return value
+        for key, child in list(value.items()):
+            if isinstance(child, (dict, list)):
+                value[key] = remove_targets(child, dead_names)
+        return value
+
+    processed: list[dict[str, Any]] = []
+    for st in statements:
+        kind = st.get("kind")
+        if kind == "if":
+            st["yes"] = eliminate_dead_loop_accumulators(st.get("yes", []))
+            st["no"] = eliminate_dead_loop_accumulators(st.get("no", []))
+        elif kind == "block":
+            st["body"] = eliminate_dead_loop_accumulators(st.get("body", []))
+        elif kind == "while":
+            st["body"] = eliminate_dead_loop_accumulators(st.get("body", []))
+        elif kind == "for":
+            st["init"] = eliminate_dead_loop_accumulators(st.get("init", []))
+            st["body"] = eliminate_dead_loop_accumulators(st.get("body", []))
+            st["post"] = eliminate_dead_loop_accumulators(st.get("post", []))
+        elif kind == "for_in":
+            st["body"] = eliminate_dead_loop_accumulators(st.get("body", []))
+        processed.append(st)
+
+    declarations = {
+        str(st.get("name", "")): st
+        for st in processed
+        if st.get("kind") == "var"
+        and st.get("type") in scalar_types
+        and not st.get("_needs_drop")
+    }
+    blocked = _address_taken(processed)
+    changed = True
+    while changed:
+        changed = False
+        for index, loop in enumerate(processed):
+            if loop.get("kind") not in ("while", "for", "for_in"):
+                continue
+            body = loop.get("body", [])
+            if not body:
+                continue
+            body_assignments = assignments(body)
+            if not body_assignments:
+                continue
+            outside_reads = read_names(processed[:index] + processed[index + 1 :])
+            # Loop controls execute independently of the body. A value read by
+            # a while/for condition or used to form the iterable is live even
+            # when the only body operation is a compound assignment.
+            if loop.get("kind") == "while":
+                outside_reads |= read_names(loop.get("cond"))
+            elif loop.get("kind") == "for_in":
+                outside_reads |= read_names(loop.get("iterable"))
+            else:
+                outside_reads |= read_names(loop.get("cond"))
+                outside_reads |= read_names(loop.get("init", []))
+                outside_reads |= read_names(loop.get("post", []))
+            body_reads = read_names(body, include_compound_targets=False)
+            dead_names: set[str] = set()
+            for name, writes in body_assignments.items():
+                if (
+                    name not in declarations
+                    or name in blocked
+                    or name in outside_reads
+                    or name in body_reads
+                    or any(
+                        write.get("op", "=") not in {
+                            "=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>="
+                        }
+                        or not _pure_expr(write.get("value"))
+                        or name in _expr_names(write.get("value"))
+                        for write in writes
+                    )
+                ):
+                    continue
+                dead_names.add(name)
+            if dead_names:
+                updated = remove_targets(body, dead_names)
+                if updated != body:
+                    loop["body"] = updated
+                    changed = True
+
+    return processed
+
+
+def eliminate_dead_stores(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Backward dead-store elimination within basic blocks.
+
+    A local write is removable when no later read observes it. Side-effecting
+    initializers and expressions that may trap are retained as expression statements.
+    Control-flow nodes form conservative barriers; their nested blocks are optimized
+    recursively, while all names touched by the node remain live at its boundary.
+    """
+    current = statements
+    for _ in range(8):
+        processed: list[dict[str, Any]] = []
+        for original in current:
+            st = original
+            kind = st.get("kind")
+            if kind == "if":
+                st["yes"] = eliminate_dead_stores(st["yes"])
+                st["no"] = eliminate_dead_stores(st["no"])
+            elif kind == "block":
+                st["body"] = eliminate_dead_stores(st["body"])
+            # Do not run block-local DSE inside loops. Writes in one iteration
+            # can be read by a later iteration (including the loop condition or
+            # post clause), so a single backwards pass over the body cannot
+            # prove them dead. Keep loop-carried stores conservatively.
+            processed.append(st)
+
+        live: set[str] = set()
+        storage_needed: set[str] = set()
+        reversed_result: list[dict[str, Any]] = []
+        for st in reversed(processed):
+            kind = st.get("kind")
+            if kind == "var":
+                name = st["name"]
+                init = st.get("init")
+                if st.get("_needs_drop"):
+                    # A lexical Drop value is observable even when its binding is
+                    # never read. Keep construction so backend scope cleanup can
+                    # run the user-defined destructor.
+                    if init is not None:
+                        live |= _expr_names(init)
+                    reversed_result.append(st)
+                    continue
+                if name not in live:
+                    # Range-to-fixed-array lowering writes directly into the
+                    # declaration's inline storage and can raise the checked
+                    # range-validation failure. It cannot be represented as a
+                    # standalone expression, so retain a dead scratch binding
+                    # for dynamic casts. Constant valid casts are folded to an
+                    # array literal before reaching this pass and are removed.
+                    if isinstance(init, dict) and init.get("_range_to_array"):
+                        live |= _expr_names(init)
+                        reversed_result.append(st)
+                        continue
+                    if name in storage_needed:
+                        # A later live assignment needs a stack slot even when the
+                        # variable's original initializer is dead. Preserve the
+                        # declaration for layout and retain initializer side effects.
+                        storage_needed.discard(name)
+                        if init is not None and not _pure_expr(init):
+                            reversed_result.append({"kind": "expr", "value": init})
+                            live |= _expr_names(init)
+                        st["init"] = None
+                        reversed_result.append(st)
+                    elif init is not None and not _pure_expr(init):
+                        expr_stmt = {"kind": "expr", "value": init}
+                        reversed_result.append(expr_stmt)
+                        live |= _expr_names(init)
+                    continue
+                live.discard(name)
+                storage_needed.discard(name)
+                if init is not None:
+                    live |= _expr_names(init)
+                reversed_result.append(st)
+                continue
+            if kind == "assign_multi":
+                # Keep the call and its side effects, but turn unused output slots
+                # into blank destinations so dead local declarations can disappear.
+                for target in st["targets"]:
+                    name = target.get("name", "_")
+                    if name == "_":
+                        continue
+                    if name in live:
+                        live.discard(name)
+                        storage_needed.add(name)
+                    else:
+                        target["name"] = "_"
+                live |= _expr_names(st["value"])
+                reversed_result.append(st)
+                continue
+            if kind == "assign" and st["target"].get("kind") == "var":
+                name = st["target"]["name"]
+                op = st.get("op", "=")
+                rhs = st["value"]
+                if name not in live:
+                    if op == "=":
+                        if not _pure_expr(rhs):
+                            reversed_result.append({"kind": "expr", "value": rhs})
+                            live |= _expr_names(rhs)
+                    else:
+                        discarded = {
+                            "kind": "binary",
+                            "op": op[:-1],
+                            "left": st["target"],
+                            "right": rhs,
+                            "_type": st["target"].get("_type", "i64"),
+                        }
+                        if not _pure_expr(discarded):
+                            reversed_result.append({"kind": "expr", "value": discarded})
+                            live |= _expr_names(discarded)
+                    continue
+                live.discard(name)
+                storage_needed.add(name)
+                live |= _expr_names(rhs)
+                if op != "=":
+                    live.add(name)
+                reversed_result.append(st)
+                continue
+            if kind == "expr" and _pure_expr(st["value"]):
+                continue
+            reversed_result.append(st)
+            live |= _statement_reads(st)
+        result = list(reversed(reversed_result))
+        if repr(result) == repr(current):
+            return result
+        current = result
+    return current
+
+
+def _cse_expression_cost(node: dict[str, Any]) -> int:
+    """Estimate scalar work in a candidate common subexpression."""
+    kind = node.get("kind")
+    if kind == "binary":
+        return (
+            1 + _cse_expression_cost(node["left"]) + _cse_expression_cost(node["right"])
+        )
+    if kind == "unary":
+        return 1 + _cse_expression_cost(node["value"])
+    if kind == "compare_chain":
+        return len(node.get("ops", [])) + sum(
+            _cse_expression_cost(item) for item in node.get("operands", [])
+        )
+    return 0
+
+
+def _cse_candidate(node: Any) -> bool:
+    """Accept only eager, side-effect-free scalar expressions that cannot trap."""
+    if not isinstance(node, dict):
+        return False
+    typ = node.get("_type")
+    if typ not in (INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}):
+        return False
+    kind = node.get("kind")
+    if kind == "binary" and node.get("op") in ("&&", "||", "and", "or"):
+        # Hoisting a short-circuit operand could evaluate it on a path where
+        # source semantics would not evaluate it.
+        return False
+    if kind not in ("binary", "unary", "compare_chain"):
+        return False
+    return _pure_expr(node) and _cse_expression_cost(node) >= 2
+
+
+def _cse_key(node: dict[str, Any]) -> str:
+    """Canonical structural key, including types and commutative operands."""
+    kind = node.get("kind")
+    if kind == "binary":
+        op = node.get("op")
+        left = _cse_key(node["left"])
+        right = _cse_key(node["right"])
+        if op in ("+", "*", "&", "|", "^", "==", "!=") and right < left:
+            left, right = right, left
+        return repr((kind, op, node.get("_type"), left, right))
+    if kind == "unary":
+        return repr((kind, node.get("op"), node.get("_type"), _cse_key(node["value"])))
+    if kind == "compare_chain":
+        return repr(
+            (
+                kind,
+                node.get("_type"),
+                tuple(node.get("ops", [])),
+                tuple(_cse_key(item) for item in node.get("operands", [])),
+            )
+        )
+    return repr(node)
+
+
+def common_subexpression_elimination(
+    statements: list[dict[str, Any]],
+    reserved_names: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Eliminate repeated pure scalar expressions across straight-line regions.
+
+    Expressions are value-numbered using the versions of the locals they read.
+    A write advances that local's version, so an expression is reused only
+    while all of its inputs retain the same values. Control-flow constructs
+    form region boundaries; their nested blocks are optimized independently.
+    Calls may be crossed only for non-address-taken scalar locals, because such
+    locals cannot be mutated through an alias. Candidate expressions remain
+    eager, side-effect-free, and non-trapping.
+    """
+    used_names = _all_declared_names(statements) | set(reserved_names or ())
+    address_taken = _address_taken(statements)
+    serial = 0
+    eliminated = 0
+
+    def fresh_name() -> str:
+        nonlocal serial
+        while True:
+            name = f"__protea_cse_{serial}"
+            serial += 1
+            if name not in used_names:
+                used_names.add(name)
+                return name
+
+    def expression_children(node: dict[str, Any]):
+        kind = node.get("kind")
+        # Never descend through a subtree with side effects or a possible trap:
+        # doing so could move a pure child ahead of a postfix update, call,
+        # bounds check, pointer read, or short-circuit boundary.
+        if not _pure_expr(node):
+            return ()
+        if kind == "binary":
+            if node.get("op") in ("&&", "||", "and", "or"):
+                return ()
+            return ("left", "right")
+        if kind == "unary":
+            if node.get("op") in ("&", "&mut", "&raw", "*"):
+                return ()
+            return ("value",)
+        if kind == "compare_chain":
+            return ("operands",)
+        if kind == "arraylit":
+            return ("items",)
+        return ()
+
+    def versioned_key(
+        node: dict[str, Any], versions: dict[str, int]
+    ) -> tuple[str, tuple[tuple[str, int], ...]]:
+        names = sorted(_expr_names(node))
+        return _cse_key(node), tuple((name, versions.get(name, 0)) for name in names)
+
+    def statement_root(st: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+        kind = st.get("kind")
+        if kind == "var" and st.get("init") is not None:
+            return "init", st["init"]
+        if kind == "assign" and st.get("target", {}).get("kind") == "var":
+            return "value", st["value"]
+        if kind in ("expr", "tail") and st.get("value") is not None:
+            return "value", st["value"]
+        if (
+            kind == "ret"
+            and st.get("values") is None
+            and st.get("value") is not None
+        ):
+            return "value", st["value"]
+        return None
+
+    def statement_writes(st: dict[str, Any]) -> set[str]:
+        writes: set[str] = set()
+        kind = st.get("kind")
+        if kind == "var":
+            writes.add(st["name"])
+        elif kind == "assign":
+            target = st.get("target", {})
+            if target.get("kind") == "var":
+                writes.add(target.get("name"))
+
+        # Side effects can be nested inside expression blocks or postfix
+        # operators. Account for all local definitions/updates before reusing a
+        # value computed earlier in this straight-line region.
+        def find_writes(node: Any) -> None:
+            if isinstance(node, dict):
+                node_kind = node.get("kind")
+                if node_kind == "var" and "type" in node:
+                    writes.add(node.get("name"))
+                elif node_kind == "assign":
+                    target = node.get("target", {})
+                    if target.get("kind") == "var":
+                        writes.add(target.get("name"))
+                elif node_kind == "assign_multi":
+                    for target in node.get("targets", []):
+                        if target.get("kind") == "var":
+                            writes.add(target.get("name"))
+                elif node_kind == "postfix":
+                    target = node.get("target", {})
+                    if target.get("kind") == "var":
+                        writes.add(target.get("name"))
+                for child in node.values():
+                    find_writes(child)
+            elif isinstance(node, (list, tuple)):
+                for child in node:
+                    find_writes(child)
+
+        for field in ("init", "value", "values", "cond", "iterable"):
+            find_writes(st.get(field))
+        return writes
+
+    def process_segment(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        nonlocal eliminated
+        if not items:
+            return []
+
+        # Count occurrences using local value versions. This lets us see that
+        # `a*b` is reusable across unrelated writes, but not across `a = ...`.
+        counts: dict[tuple[str, tuple[tuple[str, int], ...]], int] = {}
+        versions: dict[str, int] = {}
+
+        def count_candidates(value: Any) -> None:
+            if isinstance(value, list):
+                for item in value:
+                    count_candidates(item)
+                return
+            if not isinstance(value, dict):
+                return
+            if _cse_candidate(value):
+                dependencies = _expr_names(value)
+                if not (dependencies & address_taken):
+                    key = versioned_key(value, versions)
+                    counts[key] = counts.get(key, 0) + 1
+            for field in expression_children(value):
+                count_candidates(value.get(field))
+
+        for st in items:
+            root = statement_root(st)
+            if root is not None:
+                count_candidates(root[1])
+            for name in statement_writes(st):
+                versions[name] = versions.get(name, 0) + 1
+
+        repeated = {key for key, count in counts.items() if count > 1}
+        if not repeated:
+            return items
+
+        versions = {}
+        available: dict[tuple[str, tuple[tuple[str, int], ...]], str] = {}
+        output: list[dict[str, Any]] = []
+
+        for original in items:
+            st = original
+            root = statement_root(st)
+            prelude: list[dict[str, Any]] = []
+
+            def rewrite_node(node: Any) -> Any:
+                nonlocal eliminated
+                if isinstance(node, list):
+                    return [rewrite_node(item) for item in node]
+                if not isinstance(node, dict):
+                    return node
+
+                key = None
+                if _cse_candidate(node) and not (_expr_names(node) & address_taken):
+                    key = versioned_key(node, versions)
+                if key in repeated:
+                    name = available.get(key)
+                    if name is not None:
+                        eliminated += 1
+                        return {
+                            "kind": "var",
+                            "name": name,
+                            "_type": node.get("_type", "i64"),
+                        }
+                    # Materialize the full expression once. Descending into it
+                    # first can create temps whose only consumer is this temp.
+                    name = fresh_name()
+                    initializer = deepcopy(node)
+                    available[key] = name
+                    prelude.append(
+                        {
+                            "kind": "var",
+                            "name": name,
+                            "type": node.get("_type", "i64"),
+                            "init": initializer,
+                            "mutable": False,
+                            "_cse_temp": True,
+                        }
+                    )
+                    return {
+                        "kind": "var",
+                        "name": name,
+                        "_type": node.get("_type", "i64"),
+                    }
+
+                copied = dict(node)
+                for field in expression_children(node):
+                    copied[field] = rewrite_node(node[field])
+                return copied
+
+            if root is not None:
+                field, value = root
+                st[field] = rewrite_node(value)
+
+            output.extend(prelude)
+            output.append(st)
+            for name in statement_writes(st):
+                versions[name] = versions.get(name, 0) + 1
+
+        return output
+
+    def process_block(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        segment: list[dict[str, Any]] = []
+
+        def flush_segment() -> None:
+            nonlocal segment
+            if segment:
+                result.extend(process_segment(segment))
+                segment = []
+
+        for st in items:
+            kind = st.get("kind")
+            if statement_root(st) is not None:
+                # Non-variable assignment targets can perform arbitrary memory
+                # writes and are deliberately isolated from value numbering.
+                if kind == "assign" and st.get("target", {}).get("kind") != "var":
+                    flush_segment()
+                    result.append(st)
+                else:
+                    segment.append(st)
+                if kind in ("tail", "ret"):
+                    flush_segment()
+                continue
+
+            flush_segment()
+            if kind == "if":
+                # The condition is one evaluation region; nested branches have
+                # independent available-expression maps.
+                cond = st.get("cond")
+                if cond is not None:
+                    isolated = process_segment([{"kind": "expr", "value": cond}])
+                    if len(isolated) > 1:
+                        result.extend(isolated[:-1])
+                        st["cond"] = isolated[-1]["value"]
+                    elif isolated:
+                        st["cond"] = isolated[0]["value"]
+                st["yes"] = process_block(st.get("yes", []))
+                st["no"] = process_block(st.get("no", []))
+            elif kind == "while":
+                st["body"] = process_block(st.get("body", []))
+            elif kind == "for":
+                st["init"] = process_block(st.get("init", []))
+                st["body"] = process_block(st.get("body", []))
+                st["post"] = process_block(st.get("post", []))
+            elif kind == "for_in":
+                st["body"] = process_block(st.get("body", []))
+            elif kind == "block":
+                st["body"] = process_block(st.get("body", []))
+            result.append(st)
+
+        flush_segment()
+        return result
+
+    return process_block(statements), eliminated
+
+
+def _literal(node: dict[str, Any] | None) -> bool:
+    if not isinstance(node, dict):
+        return False
+    if node.get("kind") in ("int", "bool", "char", "null", "string"):
+        return True
+    # A range is a constant value when both endpoints are constant scalar
+    # integers. This lets a later range-to-fixed-array cast be folded without
+    # generating a runtime descriptor, bounds check, or element stores.
+    if node.get("kind") == "range":
+        return (
+            _constant_int_value(node.get("start")) is not None
+            and _constant_int_value(node.get("end")) is not None
+        )
+    return False
+
+
+def _replace_constants(node: Any, constants: dict[str, dict[str, Any]]) -> Any:
+    if isinstance(node, list):
+        return [_replace_constants(item, constants) for item in node]
+    if not isinstance(node, dict):
+        return node
+    kind = node.get("kind")
+    if kind == "var" and node.get("name") in constants:
+        replacement = deepcopy(constants[node["name"]])
+        replacement["_type"] = node.get("_type", replacement.get("_type", "i64"))
+        return replacement
+    # These nodes contain control-flow statements or l-values. Do not rewrite
+    # their internals as ordinary r-value trees.
+    if kind in ("if_expr", "match", "postfix"):
+        return dict(node)
+    if kind == "unary" and node.get("op") in ("&", "&mut", "&raw"):
+        copied = dict(node)
+        copied["value"] = node["value"]
+        return copied
+    copied = dict(node)
+    for key, value in node.items():
+        if key not in ("_type", "name", "type", "mutable"):
+            copied[key] = _replace_constants(value, constants)
+    return copied
+
+
+def _address_taken(statements: list[dict[str, Any]]) -> set[str]:
+    result: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            if value.get("kind") == "unary" and value.get("op") in (
+                "&",
+                "&mut",
+                "&raw",
+            ):
+                target = value.get("value", {})
+                while target.get("kind") == "index":
+                    target = target.get("base", {})
+                if target.get("kind") == "var":
+                    result.add(target["name"])
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                walk(child)
+
+    walk(statements)
+    return result
+
+
+def propagate_constant_ranges(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Propagate constant Range values only into range copies and array casts.
+
+    This deliberately narrow pass is enabled at the normal optimization level:
+    a named constant range converted to a fixed array should have the same
+    compile-time representation as a range literal cast directly to that array.
+    It does not substitute Range values into arbitrary expressions or field
+    accesses. Assignments, address-taking, and control-flow joins invalidate
+    the local range environment conservatively.
+    """
+    blocked = _address_taken(statements)
+
+    def range_value(expression: Any, env: dict[str, dict[str, Any]]) -> Any:
+        if isinstance(expression, dict) and expression.get("kind") == "var":
+            known = env.get(expression.get("name"))
+            if known is not None:
+                replacement = deepcopy(known)
+                replacement["_type"] = expression.get("_type", replacement.get("_type"))
+                return replacement
+        return expression
+
+    def fold_range_array_cast(expression: Any, env: dict[str, dict[str, Any]]) -> Any:
+        if not isinstance(expression, dict) or expression.get("kind") != "cast":
+            return expression
+        if not expression.get("_range_to_array"):
+            return expression
+        expression["value"] = range_value(expression.get("value"), env)
+        return fold_expr(expression)
+
+    def run_block(
+        items: list[dict[str, Any]], env: dict[str, dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for st in items:
+            kind = st.get("kind")
+            if kind == "var":
+                init = st.get("init")
+                typ = st.get("type")
+                name = st["name"]
+                env.pop(name, None)
+                if isinstance(typ, RangeType):
+                    init = range_value(init, env)
+                    if isinstance(init, dict) and init.get("kind") == "range":
+                        init = fold_expr(init)
+                    st["init"] = init
+                    if name not in blocked and _literal(init):
+                        env[name] = deepcopy(init)
+                elif isinstance(init, dict) and init.get("kind") == "cast":
+                    st["init"] = fold_range_array_cast(init, env)
+                out.append(st)
+            elif kind == "assign":
+                target = st.get("target", {})
+                name = target.get("name") if target.get("kind") == "var" else None
+                if name is not None and isinstance(target.get("_type"), RangeType):
+                    value = range_value(st.get("value"), env)
+                    if isinstance(value, dict) and value.get("kind") == "range":
+                        value = fold_expr(value)
+                    st["value"] = value
+                    env.pop(name, None)
+                    if name not in blocked and _literal(value):
+                        env[name] = deepcopy(value)
+                else:
+                    st["value"] = fold_range_array_cast(st.get("value"), env)
+                    if name is not None:
+                        env.pop(name, None)
+                    else:
+                        env.clear()
+                out.append(st)
+            elif kind in ("expr", "tail", "ret"):
+                if st.get("value") is not None:
+                    st["value"] = fold_range_array_cast(st["value"], env)
+                out.append(st)
+                if kind in ("tail", "ret"):
+                    env.clear()
+            elif kind == "assign_multi":
+                st["value"] = fold_range_array_cast(st.get("value"), env)
+                for target in st.get("targets", []):
+                    if target.get("kind") == "var":
+                        env.pop(target.get("name"), None)
+                out.append(st)
+            elif kind == "if":
+                st["yes"] = run_block(st.get("yes", []), dict(env))
+                st["no"] = run_block(st.get("no", []), dict(env))
+                out.append(st)
+                env.clear()
+            elif kind == "while":
+                st["body"] = run_block(st.get("body", []), {})
+                out.append(st)
+                env.clear()
+            elif kind == "for":
+                st["init"] = run_block(st.get("init", []), {})
+                st["body"] = run_block(st.get("body", []), {})
+                st["post"] = run_block(st.get("post", []), {})
+                out.append(st)
+                env.clear()
+            elif kind == "for_in":
+                st["body"] = run_block(st.get("body", []), {})
+                out.append(st)
+                env.clear()
+            elif kind == "block":
+                st["body"] = run_block(st.get("body", []), env)
+                out.append(st)
+            else:
+                out.append(st)
+        return out
+
+    return run_block(statements, {})
+
+
+def eliminate_unused_range_cast_bindings(
+    statements: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Remove only unused constant Range locals and their folded array casts.
+
+    General dead-store elimination remains an O2 pass. At O1 this narrow cleanup
+    removes the temporary Range and fixed-array bindings made redundant by
+    compile-time range materialization without changing the established O1
+    behavior for unrelated scalar, string, function, or dynamic-array locals.
+    """
+    processed: list[dict[str, Any]] = []
+    for original in statements:
+        st = original
+        kind = st.get("kind")
+        if kind == "if":
+            st["yes"] = eliminate_unused_range_cast_bindings(st.get("yes", []))
+            st["no"] = eliminate_unused_range_cast_bindings(st.get("no", []))
+        elif kind in ("while", "for", "for_in"):
+            if kind == "for":
+                st["init"] = eliminate_unused_range_cast_bindings(st.get("init", []))
+                st["post"] = eliminate_unused_range_cast_bindings(st.get("post", []))
+            st["body"] = eliminate_unused_range_cast_bindings(st.get("body", []))
+        elif kind == "block":
+            st["body"] = eliminate_unused_range_cast_bindings(st.get("body", []))
+        processed.append(st)
+
+    live: set[str] = set()
+    kept: list[dict[str, Any]] = []
+    for st in reversed(processed):
+        if st.get("kind") == "var":
+            name = st.get("name")
+            init = st.get("init")
+            typ = st.get("type")
+            removable_range = (
+                isinstance(typ, RangeType)
+                and isinstance(init, dict)
+                and init.get("kind") == "range"
+                and _literal(init)
+            )
+            removable_cast_array = (
+                isinstance(init, dict)
+                and init.get("kind") == "arraylit"
+                and init.get("_range_cast_folded")
+            )
+            if (
+                name not in live
+                and not st.get("_needs_drop")
+                and (removable_range or removable_cast_array)
+                and (init is None or _pure_expr(init))
+            ):
+                continue
+            live.discard(name)
+            if init is not None:
+                live |= _expr_names(init)
+        else:
+            live |= _statement_reads(st)
+        kept.append(st)
+    kept.reverse()
+    return kept
+
+
+def propagate_constants(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Conservative forward propagation inside straight-line regions only."""
+    blocked = _address_taken(statements)
+
+    def run_block(
+        items: list[dict[str, Any]], env: dict[str, dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for st in items:
+            kind = st.get("kind")
+            if kind == "var":
+                if st.get("init") is not None:
+                    st["init"] = fold_expr(_replace_constants(st["init"], env))
+                out.append(st)
+                env.pop(st["name"], None)
+                if st.get("name") not in blocked and _literal(st.get("init")):
+                    env[st["name"]] = deepcopy(st["init"])
+            elif kind == "assign":
+                st["value"] = fold_expr(_replace_constants(st["value"], env))
+                target = st["target"]
+                if target.get("kind") == "var":
+                    name = target["name"]
+                    previous = env.get(name)
+                    if st.get("op", "=") != "=" and previous is not None:
+                        combined = {
+                            "kind": "binary",
+                            "op": st["op"][:-1],
+                            "left": deepcopy(previous),
+                            "right": st["value"],
+                            "_type": st["value"].get("_type", "i64"),
+                        }
+                        st["value"] = fold_expr(combined)
+                        st["op"] = "="
+                    env.pop(name, None)
+                    if name not in blocked and _literal(st["value"]):
+                        env[name] = deepcopy(st["value"])
+                else:
+                    st["target"] = _replace_constants(target, env)
+                    env.clear()  # unknown memory writes may alias local values
+                out.append(st)
+            elif kind in ("expr", "tail", "ret"):
+                if kind == "ret" and st.get("values") is not None:
+                    st["values"] = [
+                        fold_expr(_replace_constants(value, env))
+                        for value in st["values"]
+                    ]
+                else:
+                    st["value"] = (
+                        fold_expr(_replace_constants(st["value"], env))
+                        if st.get("value") is not None
+                        else None
+                    )
+                out.append(st)
+                if kind in ("tail", "ret"):
+                    env.clear()
+                elif (
+                    st.get("value") is not None and st["value"].get("kind") == "postfix"
+                ):
+                    target = st["value"].get("target", {})
+                    if target.get("kind") == "var":
+                        env.pop(target["name"], None)
+            elif kind == "assign_multi":
+                st["value"] = fold_expr(_replace_constants(st["value"], env))
+                for target in st["targets"]:
+                    if target.get("kind") == "var":
+                        env.pop(target["name"], None)
+                out.append(st)
+            elif kind == "if":
+                st["cond"] = fold_expr(_replace_constants(st["cond"], env))
+                st["yes"] = run_block(st["yes"], dict(env))
+                st["no"] = run_block(st["no"], dict(env))
+                out.append(st)
+                env.clear()
+            elif kind == "while":
+                st["cond"] = fold_expr(st["cond"])
+                st["body"] = run_block(st["body"], {})
+                out.append(st)
+                env.clear()
+            elif kind == "for":
+                st["init"] = run_block(st.get("init", []), {})
+                st["cond"] = fold_expr(st["cond"])
+                st["body"] = run_block(st["body"], {})
+                st["post"] = run_block(st.get("post", []), {})
+                out.append(st)
+                env.clear()
+            elif kind == "for_in":
+                st["iterable"] = _replace_constants(st["iterable"], env)
+                st["body"] = run_block(st["body"], {})
+                out.append(st)
+                env.clear()
+            elif kind == "block":
+                st["body"] = run_block(st["body"], env)
+                out.append(st)
+            else:
+                out.append(st)
+        return out
+
+    return run_block(statements, {})
+
+
+def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
+    kind = node["kind"]
+    if kind == "range":
+        node["start"] = fold_expr(node["start"])
+        node["end"] = fold_expr(node["end"])
+        return node
+    if kind == "cast":
+        if not node.get("_range_to_array"):
+            return node
+        node["value"] = fold_expr(node["value"])
+        value = node["value"]
+        target = node.get("target")
+        source_type = node.get("_source_type")
+        if (
+            node.get("_range_to_array")
+            and value.get("kind") == "range"
+            and isinstance(target, ArrayType)
+            and isinstance(source_type, RangeType)
+            and source_type.element == target.element
+        ):
+            start = _constant_int_value(value.get("start"))
+            end = _constant_int_value(value.get("end"))
+            if start is not None and end is not None and start <= end:
+                inclusive = bool(value.get("inclusive"))
+                count = end - start + (1 if inclusive else 0)
+                bits = integer_bits(source_type.element)
+                minimum = 0 if is_unsigned_integer(source_type.element) else -(1 << (bits - 1))
+                maximum = (1 << bits) - 1 if is_unsigned_integer(source_type.element) else (1 << (bits - 1)) - 1
+                # Keep large expansions bounded. Invalid/mismatched ranges stay
+                # as runtime casts so their checked-failure semantics are kept.
+                if (
+                    minimum <= start <= maximum
+                    and minimum <= end <= maximum
+                    and count == target.count
+                    and 0 <= count <= 4096
+                ):
+                    return {
+                        "kind": "arraylit",
+                        "items": [
+                            {"kind": "int", "value": start + index, "_type": target.element}
+                            for index in range(count)
+                        ],
+                        "_type": target,
+                        "_range_cast_folded": True,
+                    }
+        return node
+    if kind == "unary":
+        node["value"] = fold_expr(node["value"])
+        inner = node["value"]
+        if inner["kind"] in ("int", "bool"):
+            if node["op"] == "-" and inner["kind"] == "int":
+                return {
+                    "kind": "int",
+                    "value": _wrap_i64(-inner["value"]),
+                    "_type": node.get("_type", "i64"),
+                }
+            if node["op"] == "!" and inner["kind"] == "bool":
+                return {"kind": "bool", "value": not inner["value"], "_type": "bool"}
+            if node["op"] == "~" and inner["kind"] == "int":
+                return {
+                    "kind": "int",
+                    "value": _wrap_i64(~inner["value"]),
+                    "_type": node.get("_type", "i64"),
+                }
+            if node["op"] == "+" and inner["kind"] == "int":
+                return {
+                    "kind": "int",
+                    "value": _wrap_i64(inner["value"]),
+                    "_type": node.get("_type", "i64"),
+                }
+        return node
+    if kind == "postfix":
+        return node
+    if kind == "if_expr":
+        node["cond"] = fold_expr(node["cond"])
+        node["yes"] = optimize_block(node["yes"])
+        node["no"] = optimize_block(node["no"])
+        if node["cond"]["kind"] == "bool":
+            chosen = node["yes"] if node["cond"]["value"] else node["no"]
+            if chosen and chosen[-1]["kind"] == "tail":
+                value = fold_expr(chosen[-1]["value"])
+                return value
+        return node
+    if kind == "match":
+        node["value"] = fold_expr(node["value"])
+        for arm in node["arms"]:
+            if arm.get("guard") is not None:
+                arm["guard"] = fold_expr(arm["guard"])
+            arm["value"] = fold_expr(arm["value"])
+        scrutinee = node["value"]
+        if scrutinee["kind"] in ("int", "char", "bool"):
+            value = scrutinee["value"]
+            for arm in node["arms"]:
+                # A binding's value is needed by its arm expression, so leave it
+                # for code generation even when the scrutinee is constant.
+                if arm.get("_binding") is not None:
+                    return node
+                matched = False
+                for pattern in arm["patterns"]:
+                    pk = pattern["pattern_kind"]
+                    if pk == "wildcard":
+                        matched = True
+                    elif pk in ("int", "char", "bool"):
+                        matched = value == pattern["value"]
+                    elif pk == "range":
+                        matched = (
+                            pattern["start"] <= value <= pattern["end"]
+                            if pattern["inclusive"]
+                            else pattern["start"] <= value < pattern["end"]
+                        )
+                    if matched:
+                        break
+                if matched:
+                    guard = arm.get("guard")
+                    if guard is not None:
+                        if guard.get("kind") == "bool":
+                            if not guard["value"]:
+                                continue
+                        else:
+                            return node
+                    return arm["value"]
+        return node
+    if kind == "compare_chain":
+        node["operands"] = [fold_expr(item) for item in node["operands"]]
+        values = []
+        for operand in node["operands"]:
+            if operand.get("kind") == "int":
+                values.append(_wrap_i64(operand["value"]))
+            elif operand.get("kind") == "char":
+                values.append(int(operand["value"]))
+            else:
+                values = []
+                break
+        if values:
+            tests = []
+            for op, left, right in zip(node["ops"], values, values[1:]):
+                tests.append(
+                    {
+                        "<": left < right,
+                        "<=": left <= right,
+                        ">": left > right,
+                        ">=": left >= right,
+                    }[op]
+                )
+            return {"kind": "bool", "value": all(tests), "_type": "bool"}
+        return node
+    if kind == "binary":
+        node["left"] = fold_expr(node["left"])
+        # Logical operators short-circuit, so the right side can be discarded.
+        left = node["left"]
+        if node["op"] in ("&&", "and") and left["kind"] == "bool" and not left["value"]:
+            return {"kind": "bool", "value": False, "_type": "bool"}
+        if node["op"] in ("||", "or") and left["kind"] == "bool" and left["value"]:
+            return {"kind": "bool", "value": True, "_type": "bool"}
+        node["right"] = fold_expr(node["right"])
+        right, op = node["right"], node["op"]
+        # (x ^ y) + (x & y) is exactly (x | y): XOR and AND have
+        # disjoint set bits, so adding them is equivalent to OR. Recognize
+        # adjacent terms in an i64 addition chain; this is a common lowering
+        # opportunity for integer kernels and avoids computing both bitwise
+        # operations. Keep source evaluation order and only merge pure terms.
+        if op == "+" and node.get("_type", "i64") == "i64":
+            add_terms: list[dict[str, Any]] = []
+
+            def flatten_i64_add(term: dict[str, Any]) -> None:
+                if (
+                    term.get("kind") == "binary"
+                    and term.get("op") == "+"
+                    and term.get("_type", "i64") == "i64"
+                ):
+                    flatten_i64_add(term["left"])
+                    flatten_i64_add(term["right"])
+                else:
+                    add_terms.append(term)
+
+            flatten_i64_add(node)
+            for index in range(len(add_terms) - 1):
+                first, second = add_terms[index : index + 2]
+                xor_term = (
+                    first
+                    if first.get("kind") == "binary" and first.get("op") == "^"
+                    else second
+                )
+                and_term = second if xor_term is first else first
+                if (
+                    xor_term.get("kind") != "binary"
+                    or xor_term.get("op") != "^"
+                    or and_term.get("kind") != "binary"
+                    or and_term.get("op") != "&"
+                    or xor_term.get("_type", "i64") != "i64"
+                    or and_term.get("_type", "i64") != "i64"
+                    or not _pure_expr(xor_term)
+                    or not _pure_expr(and_term)
+                ):
+                    continue
+                x1, y1 = xor_term["left"], xor_term["right"]
+                x2, y2 = and_term["left"], and_term["right"]
+                same_order = repr(x1) == repr(x2) and repr(y1) == repr(y2)
+                reverse_order = repr(x1) == repr(y2) and repr(y1) == repr(x2)
+                if not (same_order or reverse_order):
+                    continue
+                add_terms[index] = {
+                    "kind": "binary",
+                    "op": "|",
+                    "left": x1,
+                    "right": y1,
+                    "_type": "i64",
+                }
+                del add_terms[index + 1]
+                combined = add_terms[0]
+                for term in add_terms[1:]:
+                    combined = {
+                        "kind": "binary",
+                        "op": "+",
+                        "left": combined,
+                        "right": term,
+                        "_type": "i64",
+                    }
+                return combined
+        # Algebraic identities are applied only when a removed expression is
+        # provably pure. This preserves calls, memory reads, and possible traps.
+        left_zero = left.get("kind") == "int" and left.get("value") == 0
+        right_zero = right.get("kind") == "int" and right.get("value") == 0
+        left_one = left.get("kind") == "int" and left.get("value") == 1
+        right_one = right.get("kind") == "int" and right.get("value") == 1
+        left_minus_one = left.get("kind") == "int" and left.get("value") == -1
+        right_minus_one = right.get("kind") == "int" and right.get("value") == -1
+        if right_zero and op in ("+", "-", "|", "^", "<<", ">>", ">>>"):
+            return left
+        if left_zero and op == "+":
+            return right
+        if right_one and op in ("*", "/", "**"):
+            return left
+        if left_one and op == "*":
+            return right
+        if right_minus_one and op == "&":
+            return left
+        if op == "*" and right_zero and _pure_expr(left):
+            return {"kind": "int", "value": 0, "_type": node.get("_type", "i64")}
+        if op == "*" and left_zero and _pure_expr(right):
+            return {"kind": "int", "value": 0, "_type": node.get("_type", "i64")}
+        if op == "&" and (left_zero or right_zero):
+            discarded = right if left_zero else left
+            if _pure_expr(discarded):
+                return {"kind": "int", "value": 0, "_type": node.get("_type", "i64")}
+        if op == "|" and (left_minus_one or right_minus_one):
+            discarded = right if left_minus_one else left
+            if _pure_expr(discarded):
+                return {"kind": "int", "value": -1, "_type": node.get("_type", "i64")}
+        if op == "%" and right_one and _pure_expr(left):
+            return {"kind": "int", "value": 0, "_type": node.get("_type", "i64")}
+        if op == "**" and right_zero and _pure_expr(left):
+            return {"kind": "int", "value": 1, "_type": node.get("_type", "i64")}
+        if op in ("&&", "and"):
+            if left.get("kind") == "bool" and left.get("value") is True:
+                return right
+            if right.get("kind") == "bool" and right.get("value") is True:
+                return left
+            if (
+                right.get("kind") == "bool"
+                and right.get("value") is False
+                and _pure_expr(left)
+            ):
+                return {"kind": "bool", "value": False, "_type": "bool"}
+        if op in ("||", "or"):
+            if left.get("kind") == "bool" and left.get("value") is False:
+                return right
+            if right.get("kind") == "bool" and right.get("value") is False:
+                return left
+            if (
+                right.get("kind") == "bool"
+                and right.get("value") is True
+                and _pure_expr(left)
+            ):
+                return {"kind": "bool", "value": True, "_type": "bool"}
+        if (
+            op in ("-", "^", "==", "!=", "<", "<=", ">", ">=")
+            and repr(left) == repr(right)
+            and _pure_expr(left)
+        ):
+            if op in ("-", "^"):
+                return {"kind": "int", "value": 0, "_type": node.get("_type", "i64")}
+            return {"kind": "bool", "value": op in ("==", "<=", ">="), "_type": "bool"}
+        if op in ("&", "|") and repr(left) == repr(right) and _pure_expr(left):
+            return left
+        if left["kind"] == right["kind"] == "int":
+            a, b = left["value"], right["value"]
+            if op == "+":
+                value = _wrap_i64(a + b)
+            elif op == "-":
+                value = _wrap_i64(a - b)
+            elif op == "*":
+                value = _wrap_i64(a * b)
+            elif op == "**" and b >= 0:
+                value = _wrap_i64(pow(a, b, 1 << 64))
+            elif op == "/" and b != 0 and not (a == -(1 << 63) and b == -1):
+                q = abs(a) // abs(b)
+                value = _wrap_i64(-q if (a < 0) != (b < 0) else q)
+            elif op == "%" and b != 0 and not (a == -(1 << 63) and b == -1):
+                q = abs(a) // abs(b)
+                q = -q if (a < 0) != (b < 0) else q
+                value = _wrap_i64(a - q * b)
+            elif op == "&":
+                value = _wrap_i64(a & b)
+            elif op == "|":
+                value = _wrap_i64(a | b)
+            elif op == "^":
+                value = _wrap_i64(a ^ b)
+            elif op == "<<":
+                value = _wrap_i64(a << (b & 63))
+            elif op == ">>":
+                value = _wrap_i64(a >> (b & 63))
+            elif op == ">>>":
+                value = _wrap_i64((a & MASK64) >> (b & 63))
+            elif op == "==":
+                value = a == b
+            elif op == "!=":
+                value = a != b
+            elif op == "<":
+                value = a < b
+            elif op == "<=":
+                value = a <= b
+            elif op == ">":
+                value = a > b
+            elif op == ">=":
+                value = a >= b
+            else:
+                return node
+            result_kind = (
+                "bool"
+                if op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "and", "or")
+                else "int"
+            )
+            return {
+                "kind": result_kind,
+                "value": value,
+                "_type": node.get("_type", "bool" if result_kind == "bool" else "i64"),
+            }
+        if left["kind"] == right["kind"] == "null" and op in ("==", "!="):
+            return {"kind": "bool", "value": op == "==", "_type": "bool"}
+        if left["kind"] == right["kind"] == "bool":
+            a, b = left["value"], right["value"]
+            if op in ("&&", "and"):
+                value = a and b
+            elif op in ("||", "or"):
+                value = a or b
+            elif op == "==":
+                value = a == b
+            elif op == "!=":
+                value = a != b
+            else:
+                return node
+            return {"kind": "bool", "value": value, "_type": "bool"}
+        return node
+    if kind == "call":
+        node["args"] = [fold_expr(x) for x in node["args"]]
+        if len(node["args"]) == 1 and node["args"][0].get("kind") == "int":
+            value = _wrap_i64(node["args"][0]["value"])
+            bits = value & MASK64
+            if node["name"] == "popcount":
+                result = bits.bit_count()
+            elif node["name"] == "leading_zeros":
+                result = 64 - bits.bit_length()
+            elif node["name"] == "trailing_zeros":
+                result = 64 if bits == 0 else (bits & -bits).bit_length() - 1
+            else:
+                return node
+            return {"kind": "int", "value": result, "_type": "i64"}
+    elif kind == "index":
+        node["base"] = fold_expr(node["base"])
+        node["index"] = fold_expr(node["index"])
+    elif kind == "arraylit":
+        node["items"] = [fold_expr(x) for x in node["items"]]
+    return node

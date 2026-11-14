@@ -1,0 +1,952 @@
+; Protea typed dynamic arrays for Linux x86-64 (NASM syntax).
+;
+; Header (stable handle, 32 bytes):
+;   +0 length, +8 capacity, +16 data pointer, +24 element size
+; The data mapping uses the element's native storage width (1, 2, 4, or 8).
+; All scalar values are transported through GPR bit patterns in Protea's ABI.
+;
+; Constructors are typed (array_new_i8, array_new_f64, ...). The rest of
+; the runtime is width-generic. Signed get/pop/remove wrappers sign-extend.
+;
+; Public common functions:
+;   array_len, array_capacity, array_push, array_set, array_insert,
+;   array_clear, array_clone, array_free
+; Typed result/compare wrappers:
+;   array_get_<type>, array_pop_<type>, array_remove_<type>,
+;   array_contains_<type>
+;
+; Errors are NUL-terminated static strings returned in RDX for two-result
+; operations and in RAX for set.
+
+bits 64
+default rel
+
+section .rodata
+array_null_error:   db "array: null handle", 0
+array_bounds_error: db "array: index out of bounds", 0
+array_empty_error:  db "array: pop from empty array", 0
+
+section .text
+
+global array_new_sized
+global array_len
+global array_capacity
+global array_push
+global array_append_bytes
+global array_get
+global array_set
+global array_pop
+global array_insert
+global array_remove
+global array_clear
+global array_contains
+global array_clone
+global array_free
+
+; RDI=capacity, RSI=element_size. Return stable header or null.
+array_new_sized:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    test rdi, rdi
+    js .new_fail
+    cmp rsi, 1
+    je .new_size_ok
+    cmp rsi, 2
+    je .new_size_ok
+    cmp rsi, 4
+    je .new_size_ok
+    cmp rsi, 8
+    jne .new_fail
+.new_size_ok:
+    mov r12, rdi
+    mov r13, rsi
+    mov rax, r12
+    mul r13
+    test rdx, rdx
+    jnz .new_fail
+    test rax, rax
+    js .new_fail
+    mov r15, rax                    ; allocation bytes
+
+    mov eax, 9                      ; SYS_mmap
+    xor edi, edi
+    mov esi, 32
+    mov edx, 3                      ; PROT_READ | PROT_WRITE
+    mov r10d, 0x22                  ; MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .new_fail
+    mov r14, rax                    ; header
+    mov qword [r14], 0
+    mov qword [r14 + 8], r12
+    mov qword [r14 + 16], 0
+    mov qword [r14 + 24], r13
+
+    test r15, r15
+    jz .new_ok
+    mov eax, 9
+    xor edi, edi
+    mov rsi, r15
+    mov edx, 3
+    mov r10d, 0x22
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .new_free_header
+    mov qword [r14 + 16], rax
+.new_ok:
+    mov rax, r14
+    jmp .new_done
+.new_free_header:
+    mov rdi, r14
+    mov esi, 32
+    mov eax, 11                     ; SYS_munmap
+    syscall
+.new_fail:
+    xor eax, eax
+.new_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+array_len:
+    test rdi, rdi
+    jz .len_null
+    mov rax, qword [rdi]
+    ret
+.len_null:
+    xor eax, eax
+    ret
+
+array_capacity:
+    test rdi, rdi
+    jz .capacity_null
+    mov rax, qword [rdi + 8]
+    ret
+.capacity_null:
+    xor eax, eax
+    ret
+
+; RDI=handle, RSI=value. EAX=bool.
+array_push:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    test rdi, rdi
+    jz .push_fail
+    mov r12, rdi                    ; handle
+    mov r13, rsi                    ; value bits
+    mov r14, qword [r12]            ; old length
+    mov r15, qword [r12 + 8]        ; old capacity
+    cmp r14, r15
+    jb .push_store
+
+    ; Grow geometrically, checking both element and byte-count overflow.
+    test r15, r15
+    jnz .push_double
+    mov r15, 4
+    jmp .push_allocate
+.push_double:
+    mov rax, 0x7fffffffffffffff
+    cmp r15, rax
+    ja .push_fail
+    shl r15, 1
+.push_allocate:
+    mov rax, r15
+    mul qword [r12 + 24]
+    test rdx, rdx
+    jnz .push_fail
+    test rax, rax
+    js .push_fail
+    mov rbx, rax                    ; new allocation bytes
+
+    ; Prefer mremap (usually in-place); fall back to allocate/copy/unmap.
+    mov rdi, qword [r12 + 16]
+    test rdi, rdi
+    jz .push_allocate_fresh
+    mov rsi, qword [r12 + 8]
+    imul rsi, qword [r12 + 24]
+    mov rdx, rbx
+    mov eax, 25                     ; SYS_mremap
+    mov r10d, 1                     ; MREMAP_MAYMOVE
+    syscall
+    test rax, rax
+    js .push_allocate_fresh
+    mov qword [r12 + 16], rax
+    mov qword [r12 + 8], r15
+    jmp .push_store
+
+.push_allocate_fresh:
+    mov eax, 9
+    xor edi, edi
+    mov rsi, rbx
+    mov edx, 3
+    mov r10d, 0x22
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .push_fail
+    mov rbx, rax                    ; new mapping
+    mov rdi, rbx
+    mov rsi, qword [r12 + 16]
+    mov rcx, r14
+    imul rcx, qword [r12 + 24]
+    cld
+    rep movsb
+
+    ; Release old data map if present.
+    mov rdi, qword [r12 + 16]
+    test rdi, rdi
+    jz .push_install
+    mov rsi, qword [r12 + 8]
+    imul rsi, qword [r12 + 24]
+    mov eax, 11
+    syscall
+.push_install:
+    mov qword [r12 + 16], rbx
+    mov qword [r12 + 8], r15
+
+.push_store:
+    mov rdx, qword [r12 + 16]
+    mov rax, r14
+    imul rax, qword [r12 + 24]
+    add rdx, rax
+    mov rcx, qword [r12 + 24]
+    cmp rcx, 1
+    je .push_byte
+    cmp rcx, 2
+    je .push_word
+    cmp rcx, 4
+    je .push_dword
+    mov qword [rdx], r13
+    jmp .push_commit
+.push_byte:
+    mov byte [rdx], r13b
+    jmp .push_commit
+.push_word:
+    mov word [rdx], r13w
+    jmp .push_commit
+.push_dword:
+    mov dword [rdx], r13d
+.push_commit:
+    inc r14
+    mov qword [r12], r14
+    mov eax, 1
+    jmp .push_done
+.push_fail:
+    xor eax, eax
+.push_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; RDI=byte-array handle, RSI=source, RDX=byte count. Appends in one copy.
+; The byte-array capacity grows geometrically, so repeated string appends have
+; amortized linear copying rather than reallocating/copying on every fragment.
+; EAX=bool. Source bytes must not alias the destination allocation.
+array_append_bytes:
+    test rdi, rdi
+    jz .append_bytes_fast_fail
+    test rdx, rdx
+    js .append_bytes_fast_fail
+    test rdx, rdx
+    jz .append_bytes_fast_ok
+    cmp qword [rdi + 24], 1
+    jne .append_bytes_fast_fail
+    mov r8, qword [rdi]
+    mov r9, r8
+    add r9, rdx
+    jc .append_bytes_fast_fail
+    test r9, r9
+    js .append_bytes_fast_fail
+    cmp r9, qword [rdi + 8]
+    ja .append_bytes_slow
+    mov r10, rdi
+    mov rdi, qword [r10 + 16]
+    add rdi, r8
+    mov rcx, rdx
+    cld
+    rep movsb
+    mov qword [r10], r9
+.append_bytes_fast_ok:
+    mov eax, 1
+    ret
+.append_bytes_fast_fail:
+    xor eax, eax
+    ret
+.append_bytes_slow:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    test rdi, rdi
+    jz .append_bytes_fail
+    test rdx, rdx
+    js .append_bytes_fail
+    test rdx, rdx
+    jz .append_bytes_ok
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    cmp qword [r12 + 24], 1
+    jne .append_bytes_fail
+    mov r15, qword [r12]
+    mov rax, r15
+    add rax, r14
+    jc .append_bytes_fail
+    test rax, rax
+    js .append_bytes_fail
+    mov rbx, rax                    ; required length
+    cmp rbx, qword [r12 + 8]
+    jbe .append_bytes_copy
+
+    mov r15, qword [r12 + 8]
+    test r15, r15
+    jnz .append_bytes_grow
+    mov r15, 4
+.append_bytes_grow:
+    cmp r15, rbx
+    jae .append_bytes_allocate
+    mov rax, 0x3fffffffffffffff
+    cmp r15, rax
+    ja .append_bytes_use_required
+    shl r15, 1
+    jmp .append_bytes_grow
+.append_bytes_use_required:
+    mov r15, rbx
+.append_bytes_allocate:
+    mov rdi, qword [r12 + 16]
+    test rdi, rdi
+    jz .append_bytes_fresh
+    mov rsi, qword [r12 + 8]
+    mov rdx, r15
+    mov eax, 25                     ; SYS_mremap
+    mov r10d, 1                     ; MREMAP_MAYMOVE
+    syscall
+    test rax, rax
+    js .append_bytes_fresh
+    mov qword [r12 + 16], rax
+    mov qword [r12 + 8], r15
+    jmp .append_bytes_copy
+.append_bytes_fresh:
+    mov eax, 9                      ; SYS_mmap
+    xor edi, edi
+    mov rsi, r15
+    mov edx, 3
+    mov r10d, 0x22
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .append_bytes_fail
+    mov rbx, rax                    ; new allocation
+    mov rdi, rbx
+    mov rsi, qword [r12 + 16]
+    mov rcx, qword [r12]
+    cld
+    rep movsb
+    mov rdi, qword [r12 + 16]
+    test rdi, rdi
+    jz .append_bytes_install
+    mov rsi, qword [r12 + 8]
+    mov eax, 11                     ; SYS_munmap
+    syscall
+.append_bytes_install:
+    mov qword [r12 + 16], rbx
+    mov qword [r12 + 8], r15
+.append_bytes_copy:
+    mov rdi, qword [r12 + 16]
+    add rdi, qword [r12]
+    mov rsi, r13
+    mov rcx, r14
+    cld
+    rep movsb
+    ; Commit only after the entire byte span is copied.
+    mov rax, qword [r12]
+    add rax, r14
+    mov qword [r12], rax
+.append_bytes_ok:
+    mov eax, 1
+    jmp .append_bytes_done
+.append_bytes_fail:
+    xor eax, eax
+.append_bytes_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; RDI=handle, RSI=index. RAX=value (zero extended), RDX=error.
+array_get:
+    test rdi, rdi
+    jz .get_null
+    test rsi, rsi
+    js .get_bounds
+    cmp rsi, qword [rdi]
+    jae .get_bounds
+    mov r8, qword [rdi + 24]
+    imul rsi, r8
+    mov r9, qword [rdi + 16]
+    add r9, rsi
+    cmp r8, 1
+    je .get_byte
+    cmp r8, 2
+    je .get_word
+    cmp r8, 4
+    je .get_dword
+    mov rax, qword [r9]
+    xor edx, edx
+    ret
+.get_byte:
+    movzx eax, byte [r9]
+    xor edx, edx
+    ret
+.get_word:
+    movzx eax, word [r9]
+    xor edx, edx
+    ret
+.get_dword:
+    mov eax, dword [r9]
+    xor edx, edx
+    ret
+.get_null:
+    xor eax, eax
+    lea rdx, [rel array_null_error]
+    ret
+.get_bounds:
+    xor eax, eax
+    lea rdx, [rel array_bounds_error]
+    ret
+
+; RDI=handle, RSI=index, RDX=value bits. RAX=error (null on success).
+array_set:
+    test rdi, rdi
+    jz .set_null
+    test rsi, rsi
+    js .set_bounds
+    cmp rsi, qword [rdi]
+    jae .set_bounds
+    mov r8, qword [rdi + 24]
+    imul rsi, r8
+    mov r9, qword [rdi + 16]
+    add r9, rsi
+    cmp r8, 1
+    je .set_byte
+    cmp r8, 2
+    je .set_word
+    cmp r8, 4
+    je .set_dword
+    mov qword [r9], rdx
+    xor eax, eax
+    ret
+.set_byte:
+    mov byte [r9], dl
+    xor eax, eax
+    ret
+.set_word:
+    mov word [r9], dx
+    xor eax, eax
+    ret
+.set_dword:
+    mov dword [r9], edx
+    xor eax, eax
+    ret
+.set_null:
+    lea rax, [rel array_null_error]
+    ret
+.set_bounds:
+    lea rax, [rel array_bounds_error]
+    ret
+
+; RDI=handle. RAX=value (zero extended), RDX=error.
+array_pop:
+    test rdi, rdi
+    jz .pop_null
+    mov rcx, qword [rdi]
+    test rcx, rcx
+    jz .pop_empty
+    dec rcx
+    mov qword [rdi], rcx
+    mov r8, qword [rdi + 24]
+    imul rcx, r8
+    mov r9, qword [rdi + 16]
+    add r9, rcx
+    cmp r8, 1
+    je .pop_byte
+    cmp r8, 2
+    je .pop_word
+    cmp r8, 4
+    je .pop_dword
+    mov rax, qword [r9]
+    xor edx, edx
+    ret
+.pop_byte:
+    movzx eax, byte [r9]
+    xor edx, edx
+    ret
+.pop_word:
+    movzx eax, word [r9]
+    xor edx, edx
+    ret
+.pop_dword:
+    mov eax, dword [r9]
+    xor edx, edx
+    ret
+.pop_null:
+    xor eax, eax
+    lea rdx, [rel array_null_error]
+    ret
+.pop_empty:
+    xor eax, eax
+    lea rdx, [rel array_empty_error]
+    ret
+
+; RDI=handle, RSI=index, RDX=value. EAX=bool.
+array_insert:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    test rdi, rdi
+    jz .insert_fail
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, qword [r12]
+    test r13, r13
+    js .insert_fail
+    cmp r13, r15
+    ja .insert_fail
+    mov rdi, r12
+    mov rsi, r14
+    call array_push
+    test eax, eax
+    jz .insert_fail
+
+    mov r8, qword [r12 + 24]
+    mov rax, r15
+    sub rax, r13
+    imul rax, r8
+    test rax, rax
+    jz .insert_store
+    mov r9, qword [r12 + 16]
+    mov r10, r13
+    imul r10, r8
+    lea rsi, [r9 + r10]            ; source first byte
+    lea rdi, [rsi + r8]            ; destination first byte
+    lea rsi, [rsi + rax - 1]       ; source last byte
+    lea rdi, [rdi + rax - 1]       ; destination last byte
+    mov rcx, rax
+    std
+    rep movsb
+    cld
+
+.insert_store:
+    mov rdx, qword [r12 + 16]
+    mov rax, r13
+    imul rax, qword [r12 + 24]
+    add rdx, rax
+    mov rcx, qword [r12 + 24]
+    cmp rcx, 1
+    je .insert_byte
+    cmp rcx, 2
+    je .insert_word
+    cmp rcx, 4
+    je .insert_dword
+    mov qword [rdx], r14
+    mov eax, 1
+    jmp .insert_done
+.insert_byte:
+    mov byte [rdx], r14b
+    mov eax, 1
+    jmp .insert_done
+.insert_word:
+    mov word [rdx], r14w
+    mov eax, 1
+    jmp .insert_done
+.insert_dword:
+    mov dword [rdx], r14d
+    mov eax, 1
+    jmp .insert_done
+.insert_fail:
+    xor eax, eax
+.insert_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; RDI=handle RSI=index. RAX=value (zero extended), RDX=error.
+array_remove:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    test rdi, rdi
+    jz .remove_null
+    mov r12, rdi
+    mov r13, rsi
+    test r13, r13
+    js .remove_bounds
+    mov r14, qword [r12]
+    cmp r13, r14
+    jae .remove_bounds
+    mov r15, qword [r12 + 24]
+    mov r8, r13
+    imul r8, r15
+    mov r9, qword [r12 + 16]
+    add r9, r8
+    cmp r15, 1
+    je .remove_byte
+    cmp r15, 2
+    je .remove_word
+    cmp r15, 4
+    je .remove_dword
+    mov rbx, qword [r9]
+    jmp .remove_shift
+.remove_byte:
+    movzx ebx, byte [r9]
+    jmp .remove_shift
+.remove_word:
+    movzx ebx, word [r9]
+    jmp .remove_shift
+.remove_dword:
+    mov ebx, dword [r9]
+.remove_shift:
+    lea r10, [r13 + 1]
+    cmp r10, r14
+    jae .remove_commit
+    mov rax, r14
+    sub rax, r10
+    imul rax, r15
+    lea rsi, [r9 + r15]            ; source
+    mov rdi, r9                    ; destination
+    mov rcx, rax
+    cld
+    rep movsb
+.remove_commit:
+    dec r14
+    mov qword [r12], r14
+    mov rax, rbx
+    xor edx, edx
+    jmp .remove_done
+.remove_null:
+    xor eax, eax
+    lea rdx, [rel array_null_error]
+    jmp .remove_done
+.remove_bounds:
+    xor eax, eax
+    lea rdx, [rel array_bounds_error]
+.remove_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+array_clear:
+    test rdi, rdi
+    jz .clear_done
+    mov qword [rdi], 0
+.clear_done:
+    ret
+
+; RDI=handle, RSI=needle bits, RDX=mode:
+;   0 unsigned/bitwise, 1 signed integer, 2 f32 numeric, 3 f64 numeric.
+; EAX=bool.
+array_contains:
+    push r12
+    push r13
+    push r14
+    test rdi, rdi
+    jz .contains_no
+    mov r8, qword [rdi]
+    mov r9, qword [rdi + 24]
+    mov r10, qword [rdi + 16]
+    mov r13, rsi
+    mov r14, rdx
+    xor r12d, r12d
+.contains_loop:
+    cmp r12, r8
+    jae .contains_no
+    mov r11, r12
+    imul r11, r9
+    add r11, r10
+    cmp r9, 1
+    je .contains_byte
+    cmp r9, 2
+    je .contains_word
+    cmp r9, 4
+    je .contains_dword
+    mov rax, qword [r11]
+    jmp .contains_compare
+.contains_byte:
+    movzx eax, byte [r11]
+    jmp .contains_compare
+.contains_word:
+    movzx eax, word [r11]
+    jmp .contains_compare
+.contains_dword:
+    mov eax, dword [r11]
+.contains_compare:
+    cmp r14, 1
+    jne .contains_float_check
+    cmp r9, 1
+    jne .contains_sign_word
+    movsx rax, al
+    jmp .contains_integer
+.contains_sign_word:
+    cmp r9, 2
+    jne .contains_sign_dword
+    movsx rax, ax
+    jmp .contains_integer
+.contains_sign_dword:
+    cmp r9, 4
+    jne .contains_integer
+    movsxd rax, eax
+.contains_integer:
+    cmp rax, r13
+    je .contains_yes
+    jmp .contains_next
+.contains_float_check:
+    cmp r14, 2
+    je .contains_f32
+    cmp r14, 3
+    je .contains_f64
+    cmp rax, r13
+    je .contains_yes
+    jmp .contains_next
+.contains_f32:
+    movd xmm0, eax
+    movd xmm1, r13d
+    ucomiss xmm0, xmm1
+    jp .contains_next
+    je .contains_yes
+    jmp .contains_next
+.contains_f64:
+    movq xmm0, rax
+    movq xmm1, r13
+    ucomisd xmm0, xmm1
+    jp .contains_next
+    je .contains_yes
+.contains_next:
+    inc r12
+    jmp .contains_loop
+.contains_yes:
+    mov eax, 1
+    pop r14
+    pop r13
+    pop r12
+    ret
+.contains_no:
+    xor eax, eax
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+; RDI=source handle. Return an independent copy with capacity==length.
+array_clone:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+    test rdi, rdi
+    jz .clone_fail
+    mov r12, rdi
+    mov rdi, qword [r12]
+    mov rsi, qword [r12 + 24]
+    call array_new_sized
+    add rsp, 8
+    test rax, rax
+    jz .clone_fail_after_call
+    mov r13, rax
+    mov r14, qword [r12]
+    mov qword [r13], r14
+    test r14, r14
+    jz .clone_ok
+    mov rcx, r14
+    imul rcx, qword [r12 + 24]
+    mov rsi, qword [r12 + 16]
+    mov rdi, qword [r13 + 16]
+    cld
+    rep movsb
+.clone_ok:
+    mov rax, r13
+    jmp .clone_done
+.clone_fail_after_call:
+    xor eax, eax
+    jmp .clone_done
+.clone_fail:
+    xor eax, eax
+    add rsp, 8
+.clone_done:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; RDI=handle. Releases data + header; null is harmless.
+array_free:
+    test rdi, rdi
+    jz .free_done
+    push rdi
+    mov rsi, qword [rdi + 8]
+    test rsi, rsi
+    jz .free_header
+    imul rsi, qword [rdi + 24]
+    mov rdi, qword [rdi + 16]
+    test rdi, rdi
+    jz .free_header
+    mov eax, 11
+    syscall
+.free_header:
+    pop rdi
+    mov esi, 32
+    mov eax, 11
+    syscall
+.free_done:
+    ret
+
+; Constructors: capacity in RDI, return a typed handle.
+%macro ARRAY_NEW 2
+global array_new_%1
+array_new_%1:
+    mov esi, %2
+    jmp array_new_sized
+%endmacro
+
+ARRAY_NEW i8, 1
+ARRAY_NEW u8, 1
+ARRAY_NEW bool, 1
+ARRAY_NEW i16, 2
+ARRAY_NEW u16, 2
+ARRAY_NEW i32, 4
+ARRAY_NEW u32, 4
+ARRAY_NEW f32, 4
+ARRAY_NEW char, 4
+ARRAY_NEW i64, 8
+ARRAY_NEW u64, 8
+ARRAY_NEW f64, 8
+ARRAY_NEW error, 8
+
+; Typed get/pop/remove wrappers normalize signed narrow integer values.
+%macro ARRAY_SIGNED_RESULT 3
+global array_get_%1
+global array_pop_%1
+global array_remove_%1
+array_get_%1:
+    sub rsp, 8
+    call array_get
+    add rsp, 8
+    %2 rax, %3
+    ret
+array_pop_%1:
+    sub rsp, 8
+    call array_pop
+    add rsp, 8
+    %2 rax, %3
+    ret
+array_remove_%1:
+    sub rsp, 8
+    call array_remove
+    add rsp, 8
+    %2 rax, %3
+    ret
+%endmacro
+
+%macro ARRAY_UNSIGNED_RESULT 1
+global array_get_%1
+global array_pop_%1
+global array_remove_%1
+array_get_%1:
+    sub rsp, 8
+    call array_get
+    add rsp, 8
+    ret
+array_pop_%1:
+    sub rsp, 8
+    call array_pop
+    add rsp, 8
+    ret
+array_remove_%1:
+    sub rsp, 8
+    call array_remove
+    add rsp, 8
+    ret
+%endmacro
+
+ARRAY_SIGNED_RESULT i8, movsx, al
+ARRAY_SIGNED_RESULT i16, movsx, ax
+ARRAY_SIGNED_RESULT i32, movsxd, eax
+ARRAY_UNSIGNED_RESULT u8
+ARRAY_UNSIGNED_RESULT bool
+ARRAY_UNSIGNED_RESULT u16
+ARRAY_UNSIGNED_RESULT u32
+ARRAY_UNSIGNED_RESULT f32
+ARRAY_UNSIGNED_RESULT char
+ARRAY_UNSIGNED_RESULT i64
+ARRAY_UNSIGNED_RESULT u64
+ARRAY_UNSIGNED_RESULT f64
+ARRAY_UNSIGNED_RESULT error
+
+; Contains wrappers choose correct signedness/floating equality.
+%macro ARRAY_CONTAINS 2
+global array_contains_%1
+array_contains_%1:
+    mov edx, %2
+    jmp array_contains
+%endmacro
+ARRAY_CONTAINS i8, 1
+ARRAY_CONTAINS i16, 1
+ARRAY_CONTAINS i32, 1
+ARRAY_CONTAINS i64, 1
+ARRAY_CONTAINS u8, 0
+ARRAY_CONTAINS u16, 0
+ARRAY_CONTAINS u32, 0
+ARRAY_CONTAINS u64, 0
+ARRAY_CONTAINS bool, 0
+ARRAY_CONTAINS char, 0
+ARRAY_CONTAINS f32, 2
+ARRAY_CONTAINS f64, 3
+ARRAY_CONTAINS error, 0
+
+section .note.GNU-stack noalloc noexec nowrite progbits
+
+
+; Return the data pointer from any dynamic-array handle.
+; All typed array handles share the same 32-byte header layout.
+global array_as_ptr
+array_as_ptr:
+    test rdi, rdi
+    jz .array_as_ptr_empty
+    mov rax, qword [rdi + 16]
+    ret
+.array_as_ptr_empty:
+    xor eax, eax
+    ret

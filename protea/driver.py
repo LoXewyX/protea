@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .codegen import Compiler as AssemblyCompiler
+from .errors import ProteaError
+from .ir import format_ir, lower_to_ir
+from .lexer import tokenize
+from .modules import expand_protea_modules, resolve_assembly_path
+from .optimizer import optimize
+from .parser import Parser
+from .sema import SemanticAnalyzer
+
+
+def resolve_imports(imports: list[str], source_path: Path) -> list[Path]:
+    """Resolve and de-duplicate Assembly inputs in their original order."""
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    project_root = Path(__file__).resolve().parent.parent
+    for entry in imports:
+        path = resolve_assembly_path(
+            entry, source_path.parent, project_root=project_root
+        )
+        if path not in seen:
+            resolved.append(path)
+            seen.add(path)
+    return resolved
+
+
+def _nasm_symbols_from_declaration(line: str, directive: str) -> set[str]:
+    """Parse a NASM global/extern declaration, excluding trailing comments."""
+    code = line.split(";", 1)[0].strip()
+    match = re.match(rf"^{directive}\s+(.+)$", code)
+    if not match:
+        return set()
+    symbols: set[str] = set()
+    for item in match.group(1).split(","):
+        token = item.strip().split()[0] if item.strip() else ""
+        symbol = token.split(":", 1)[0]
+        if symbol:
+            symbols.add(symbol)
+    return symbols
+
+
+def _nasm_declared_symbols(path: Path, directive: str) -> set[str]:
+    """Read simple NASM ``global``/``extern`` declarations from a module."""
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return set()
+    symbols: set[str] = set()
+    for line in source.splitlines():
+        symbols.update(_nasm_symbols_from_declaration(line, directive))
+    return symbols
+
+def prune_unused_std_assembly(
+    imports: list[Path], assembly: str, std_assembly_imports: set[Path]
+) -> list[Path]:
+    """Keep only std runtime modules needed by generated and transitive symbols.
+
+    User-supplied assembly imports are deliberately never removed. Runtime
+    modules are linked as whole objects, so every explicit extern dependency
+    of a selected module must also be retained, even when it belongs to a
+    different function in that same object.
+    """
+    # Only prune files pulled in by a standard-module manifest. A user may
+    # explicitly import an assembly file located under lib/std/ and must retain
+    # that import even if its symbols do not match the manifest's conventions.
+    candidates = [
+        path for path in imports
+        if path.suffix == ".asm" and path in std_assembly_imports
+    ]
+    if not candidates:
+        return imports
+
+    providers: dict[str, set[Path]] = {}
+    macro_providers: list[tuple[re.Pattern[str], Path]] = []
+    module_externs: dict[Path, set[str]] = {}
+    modules_without_exports: set[Path] = set()
+    for path in candidates:
+        exports = _nasm_declared_symbols(path, "global")
+        module_externs[path] = _nasm_declared_symbols(path, "extern")
+        if not exports:
+            # A standard assembly import with no exported entry points may
+            # contain initialization/data side effects; keep it conservatively.
+            modules_without_exports.add(path)
+        for symbol in exports:
+            if re.search(r"%\d+", symbol):
+                # NASM macros can generate exported wrappers such as
+                # ``array_new_i64`` from a declaration ``array_new_%1``.
+                pattern = re.escape(symbol)
+                pattern = re.sub(r"%\d+", r"[A-Za-z0-9_]+", pattern)
+                macro_providers.append((re.compile(rf"^{pattern}$"), path))
+            else:
+                providers.setdefault(symbol, set()).add(path)
+
+    required = {
+        symbol
+        for line in assembly.splitlines()
+        if line.lstrip().startswith("extern ")
+        for symbol in _nasm_symbols_from_declaration(line, "extern")
+    }
+    selected = set(modules_without_exports)
+    pending = list(required)
+    while pending:
+        symbol = pending.pop()
+        matching_providers = set(providers.get(symbol, ()))
+        matching_providers.update(
+            path for pattern, path in macro_providers
+            if pattern.fullmatch(symbol)
+        )
+        for provider in matching_providers:
+            if provider in selected:
+                continue
+            selected.add(provider)
+            pending.extend(module_externs.get(provider, ()))
+
+    return [
+        path for path in imports
+        if path not in candidates or path in selected
+    ]
+
+
+def compile_source(
+    source_path: Path,
+    *,
+    optimize_level: int = 1,
+    optimize_ir: bool | None = None,
+    dump_ir: bool = False,
+    cpu_mode: str = "auto",
+    std_path: Path | None = None,
+) -> tuple[str, list[Path], str | None]:
+    if source_path.suffix != ".p":
+        raise ProteaError("Protea source files must use the .p extension")
+    source = source_path.read_text(encoding="utf-8")
+    parsed = Parser(tokenize(source)).parse()
+    parsed = expand_protea_modules(parsed, source_path, std_path=std_path)
+    checked = SemanticAnalyzer(parsed).run()
+    ir = lower_to_ir(checked, take_ownership=True)
+    if optimize_ir is not None:
+        optimize_level = 1 if optimize_ir else 0
+    if optimize_level not in (0, 1, 2, 3):
+        raise ProteaError("optimization level must be between 0 and 3")
+    optimize(ir, optimize_level)
+    ir_text = format_ir(ir) if dump_ir else None
+    compiler_program = ir.to_dict()
+    compiler_program["_asm_globals"] = checked.get("_asm_globals", {})
+    compiler_program["_opt_level"] = optimize_level
+    compiler = AssemblyCompiler(compiler_program, cpu_mode=cpu_mode)
+    assembly = compiler.compile()
+    imports = resolve_imports(ir.imports, source_path)
+    std_assembly_imports = {
+        Path(path).resolve()
+        for path in checked.get("_std_assembly_imports", [])
+    }
+    explicit_assembly_imports = {
+        Path(path).resolve()
+        for path in checked.get("_explicit_assembly_imports", [])
+    }
+    imports = prune_unused_std_assembly(
+        imports,
+        assembly,
+        std_assembly_imports - explicit_assembly_imports,
+    )
+    return assembly, imports, ir_text
+
+
+
+def split_asm_sections(text: str) -> str:
+    """Place each global function in its own ELF section so the linker can
+    garbage-collect unused ones with ``--gc-sections``."""
+    globals_ = set()
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("global "):
+            for part in stripped[len("global "):].split():
+                globals_.add(part)
+    if not globals_:
+        return text
+    out = []
+    for line in text.splitlines():
+        name = line.rstrip()
+        if name in globals_ and False:
+            pass
+        # Match a top-level function label such as "foo:".
+        if line in {f"{g}:" for g in globals_}:
+            out.append(f"section .text.{line[:-1]} progbits alloc exec")
+        out.append(line)
+    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Compile Protea source to Linux x86-64 NASM assembly"
+    )
+    ap.add_argument("source", help="source .p file")
+    ap.add_argument(
+        "-o", "--output", default="a.out", help="output executable (default: a.out)"
+    )
+    ap.add_argument("--emit-asm", help="write generated NASM source to this path")
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="check source and imports without assembling or linking",
+    )
+    ap.add_argument(
+        "--dump-ir",
+        action="store_true",
+        help="print the typed Protea IR before assembly generation",
+    )
+    opt_group = ap.add_mutually_exclusive_group()
+    for level in range(4):
+        opt_group.add_argument(
+            f"-O{level}",
+            dest="optimize_level",
+            action="store_const",
+            const=level,
+            help={
+                0: "disable IR optimization passes (backend cleanup still applies)",
+                1: "folding, algebraic simplification, strength reduction, dead code",
+                2: "add constant propagation, dead-store and dead-loop-accumulator elimination, scalar CSE, small-function inlining, and static aggregate display folding",
+                3: "fixed point, affine recurrence exponentiation, strength reduction, safe LICM, and fixed-array/pointer-slice SSE2 reductions",
+            }[level],
+        )
+    ap.set_defaults(optimize_level=1)
+    ap.add_argument(
+        "--cpu",
+        choices=("auto", "baseline"),
+        default="auto",
+        help="auto probes CPU features at runtime; baseline emits only baseline x86-64 instructions",
+    )
+    ap.add_argument(
+        "--std-path",
+        type=Path,
+        help="library root containing std/ (defaults to bundled lib/ or PROTEA_STD_PATH)",
+    )
+    args = ap.parse_args(argv)
+
+    source_path = Path(args.source).resolve()
+    try:
+        asm_text, imports, ir_text = compile_source(
+            source_path,
+            optimize_level=args.optimize_level,
+            dump_ir=args.dump_ir,
+            cpu_mode=args.cpu,
+            std_path=args.std_path,
+        )
+        if ir_text is not None:
+            print(ir_text)
+        if args.check:
+            print(f"OK: {source_path}")
+            return 0
+
+        output_path = Path(args.output).resolve()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        asm_path = (
+            Path(args.emit_asm).resolve()
+            if args.emit_asm
+            else output_path.with_suffix(".asm")
+        )
+        asm_path.parent.mkdir(parents=True, exist_ok=True)
+        asm_path.write_text(asm_text, encoding="utf-8")
+
+        nasm = shutil.which("nasm")
+        linker = shutil.which("ld")
+        if not nasm:
+            raise ProteaError(
+                f"nasm was not found. Install it on Arch with: sudo pacman -S --needed nasm (assembly saved to {asm_path})"
+            )
+        if not linker:
+            raise ProteaError(
+                "ld was not found. Install binutils (usually already present on Linux)."
+            )
+
+        with tempfile.TemporaryDirectory(prefix="protea-") as temp:
+            tempdir = Path(temp)
+            objects: list[str] = []
+            generated_obj = tempdir / "program.o"
+            generated_asm = tempdir / "program.asm"
+            generated_asm.write_text(split_asm_sections(asm_text), encoding="utf-8")
+            subprocess.run(
+                [nasm, "-f", "elf64", str(generated_asm), "-o", str(generated_obj)],
+                check=True,
+            )
+            objects.append(str(generated_obj))
+            cc = shutil.which("cc") or shutil.which("gcc")
+            for index, imported in enumerate(imports):
+                obj = tempdir / f"import_{index}.o"
+                if imported.suffix == ".asm":
+                    split_path = tempdir / f"import_{index}.asm"
+                    split_path.write_text(
+                        split_asm_sections(imported.read_text(encoding="utf-8")),
+                        encoding="utf-8",
+                    )
+                    subprocess.run(
+                        [nasm, "-f", "elf64", str(split_path), "-o", str(obj)],
+                        check=True,
+                    )
+                else:
+                    if not cc:
+                        raise ProteaError(
+                            f"GNU Assembly source {imported} requires a C compiler driver (cc or gcc)"
+                        )
+                    # The compiler driver assembles .s directly and preprocesses
+                    # .S before assembly, matching the conventional GNU toolchain.
+                    subprocess.run([cc, "-c", str(imported), "-o", str(obj)], check=True)
+                objects.append(str(obj))
+            subprocess.run([linker, "--gc-sections", "-o", str(output_path), *objects], check=True)
+
+        print(f"Built {output_path}")
+        print(f"Assembly: {asm_path}")
+        return 0
+    except (
+        ProteaError,
+        OSError,
+        subprocess.CalledProcessError,
+        SyntaxError,
+        ValueError,
+    ) as exc:
+        print(f"protea: error: {exc}", file=sys.stderr)
+        return 1

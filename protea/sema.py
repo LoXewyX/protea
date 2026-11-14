@@ -1,0 +1,4250 @@
+from __future__ import annotations
+
+from typing import Any
+
+from .errors import ProteaError
+from .intrinsics import INTRINSICS, SIMD_INTRINSICS
+from .typesys import (
+    ArrayType,
+    DynamicArrayType,
+    EnumType,
+    FunctionType,
+    MultiReturnType,
+    RangeType,
+    StructType,
+    can_coerce,
+    integer_bits,
+    is_address_type,
+    is_error_type,
+    is_float_type,
+    is_integer_type,
+    is_mut_ref_type,
+    is_numeric,
+    is_numeric_literal_expression,
+    is_raw_pointer_type,
+    is_ref_type,
+    is_signed_integer,
+    is_str_type,
+    pointee_type,
+    scalar_size,
+    type_name,
+    type_size,
+)
+
+
+def _has_unsupported_range_return(typ: Any) -> bool:
+    """Whether a function ret shape contains a Range<T> value.
+
+    Range parameters are supported by the internal descriptor-pointer ABI,
+    but returns (including nested function-value and multi-ret signatures)
+    do not yet have an aggregate ret convention.
+    """
+    if isinstance(typ, RangeType):
+        return True
+    if isinstance(typ, MultiReturnType):
+        return any(_has_unsupported_range_return(item) for item in typ.items)
+    if isinstance(typ, FunctionType):
+        return _has_unsupported_range_return(typ.ret)
+    return False
+
+
+def _explicit_lifetimes(typ: Any) -> set[str]:
+    """Collect source-level lifetime annotations without changing runtime types."""
+    lifetime = getattr(typ, "lifetime", None)
+    result = {lifetime} if lifetime is not None else set()
+    if isinstance(typ, FunctionType):
+        for item in typ.params:
+            result.update(_explicit_lifetimes(item))
+        result.update(_explicit_lifetimes(typ.ret))
+    elif isinstance(typ, (ArrayType, DynamicArrayType, RangeType)):
+        result.update(_explicit_lifetimes(typ.element))
+    elif isinstance(typ, MultiReturnType):
+        for item in typ.items:
+            result.update(_explicit_lifetimes(item))
+    return result
+
+
+class SemanticAnalyzer:
+    """Name resolution, type checking, definite initialization, and conservative borrow checking."""
+
+    def __init__(self, program: dict[str, Any]):
+        self.program = program
+        self.native_call_specs: dict[str, dict[str, Any]] = program.get(
+            "_native_call_specs", {}
+        )
+        self.asm_globals: dict[str, dict[str, Any]] = program.get("_asm_globals", {})
+        self.struct_types: dict[str, StructType] = {}
+        self.enum_types: dict[str, EnumType] = {}
+        self.traits: dict[str, dict[str, Any]] = {
+            item["name"]: item for item in program.get("traits", [])
+        }
+        if "Drop" in self.traits:
+            raise ProteaError("Drop is a reserved built-in iface")
+        # Drop is a language-provided trait. Its implementation is invoked by
+        # generated cleanup code at lexical scope exits; the runtime itself
+        # does not need a collector or a reference counter.
+        self.traits["Drop"] = {
+            "name": "Drop",
+            "methods": [
+                {"name": "drop", "params": [("self", "&mut Self")], "ret": "void"}
+            ],
+        }
+        self.method_signatures: dict[tuple[str, str], dict[str, Any]] = {}
+        self._build_user_types()
+        self._validate_lifetimes()
+        self._resolve_program_types()
+        self.functions: dict[str, dict[str, Any]] = {}
+        self.externs: dict[str, dict[str, Any]] = {}
+        for fn in program["funcs"]:
+            if (
+                fn["name"] in INTRINSICS
+                or fn["name"] in SIMD_INTRINSICS
+                or fn["name"] in ("assert", "error", "type", "len")
+            ):
+                raise ProteaError(f"{fn['name']} is a reserved compiler intrinsic")
+            if fn["name"] in self.functions:
+                raise ProteaError(f"duplicate function {fn['name']}")
+            self.functions[fn["name"]] = fn
+            if fn.get("method_owner"):
+                key = (
+                    fn["method_owner"],
+                    fn.get("source_name", fn["name"].split("__", 1)[-1]),
+                )
+                if key in self.method_signatures:
+                    raise ProteaError(f"duplicate method {key[0]}.{key[1]}")
+                self.method_signatures[key] = fn
+        for fn in program["externs"]:
+            if (
+                fn["name"] in INTRINSICS
+                or fn["name"] in SIMD_INTRINSICS
+                or fn["name"] in ("assert", "error", "type", "len")
+            ):
+                raise ProteaError(f"{fn['name']} is a reserved compiler intrinsic")
+            if fn["name"] in self.functions or fn["name"] in self.externs:
+                raise ProteaError(f"duplicate function declaration {fn['name']}")
+            self.externs[fn["name"]] = fn
+            if fn.get("method_owner"):
+                key = (
+                    fn["method_owner"],
+                    fn.get("source_name", fn["name"].split("__", 1)[-1]),
+                )
+                if key in self.method_signatures:
+                    raise ProteaError(f"duplicate method {key[0]}.{key[1]}")
+                self.method_signatures[key] = fn
+        self._validate_impls()
+        if "main" not in self.functions:
+            raise ProteaError("program must define fn main()")
+        main_params = self.functions["main"]["params"]
+        if main_params and not (
+            len(main_params) == 1
+            and isinstance(main_params[0][1], DynamicArrayType)
+            and main_params[0][1].element == "&str"
+        ):
+            raise ProteaError(
+                "main accepts either no parameters or one immutable `&str[]` command-line argument slice"
+            )
+
+    def _validate_lifetimes(self) -> None:
+        """Validate explicit lifetime names and reference-ret provenance."""
+        for fn in (*self.program["funcs"], *self.program["externs"]):
+            declared = set(fn.get("lifetimes", []))
+            used: set[str] = set()
+            parameter_lifetimes: set[str] = set()
+            for _name, typ in fn.get("params", []):
+                names = _explicit_lifetimes(typ)
+                used.update(names)
+                parameter_lifetimes.update(names)
+            used.update(_explicit_lifetimes(fn.get("ret")))
+
+            def visit(value: Any) -> None:
+                if isinstance(value, dict):
+                    if "type" in value:
+                        used.update(_explicit_lifetimes(value["type"]))
+                    for child in value.values():
+                        visit(child)
+                elif isinstance(value, (list, tuple)):
+                    for child in value:
+                        visit(child)
+
+            visit(fn.get("body", []))
+            unknown = sorted(used - declared - {"static"})
+            if unknown:
+                raise ProteaError(
+                    f"function {fn['name']}: unknown lifetime parameter(s): "
+                    + ", ".join(f"'{name}" for name in unknown)
+                )
+            returned = _explicit_lifetimes(fn.get("ret")) - {"static"}
+            if returned - parameter_lifetimes:
+                name = sorted(returned - parameter_lifetimes)[0]
+                raise ProteaError(
+                    f"function {fn['name']}: returned lifetime '{name} "
+                    "does not come from a reference parameter"
+                )
+
+    def _resolve_type(self, typ: Any, self_type: str | None = None) -> Any:
+        if isinstance(typ, FunctionType):
+            params = tuple(self._resolve_type(item, self_type) for item in typ.params)
+            ret = self._resolve_type(typ.ret, self_type)
+            if _has_unsupported_range_return(ret):
+                raise ProteaError("function types cannot ret Range<T> values yet")
+            return FunctionType(params, ret)
+        if isinstance(typ, ArrayType):
+            return ArrayType(self._resolve_type(typ.element, self_type), typ.count)
+        if isinstance(typ, DynamicArrayType):
+            return DynamicArrayType(self._resolve_type(typ.element, self_type))
+        if isinstance(typ, MultiReturnType):
+            items = tuple(self._resolve_type(item, self_type) for item in typ.items)
+            if any(_has_unsupported_range_return(item) for item in items):
+                raise ProteaError("multi-ret values cannot contain Range<T> yet")
+            return MultiReturnType(items)
+        if isinstance(typ, RangeType):
+            element = self._resolve_type(typ.element, self_type)
+            if not is_integer_type(element):
+                raise ProteaError("Range<T> requires an integer or char element type")
+            return RangeType(element)
+        if not isinstance(typ, str):
+            return typ
+        # `&str` is the builtin immutable UTF-8 slice (pointer + byte length).
+        # `String` is currently the owning UTF-8 byte-buffer representation used
+        # by std::string: the existing heap-backed i8[] handle. Keeping this
+        # alias at type resolution makes String and i8[] ABI-compatible while
+        # the language's nominal owning-string/drop model is developed.
+        if typ == "&str":
+            return typ
+        # `str` is an unsized UTF-8 sequence. It is a valid associated-type
+        # target (for example AsRef<Target = str>) but never a by-value value.
+        if typ == "str":
+            return typ
+        if typ == "String":
+            return DynamicArrayType("i8")
+        for prefix in ("&mut ", "&", "*"):
+            if typ.startswith(prefix):
+                inner = typ[len(prefix) :]
+                if prefix == "&" and inner == "str":
+                    return "&str"
+                resolved = self._resolve_type(inner, self_type)
+                return prefix + type_name(resolved)
+        if typ == "Self" and self_type is not None:
+            return self._resolve_type(self_type)
+        if typ.endswith("[]"):
+            element_name = typ[:-2]
+            element = self._resolve_type(element_name)
+            if not (is_numeric(element) or element in ("bool", "error")):
+                raise ProteaError(
+                    f"dynamic arrays do not support elements of type {type_name(element)!r}; "
+                    "supported elements are integer, floating-point, bool, char, and error scalars"
+                )
+            return DynamicArrayType(element)
+        if typ in self.struct_types:
+            return self.struct_types[typ]
+        if typ in self.enum_types:
+            return self.enum_types[typ]
+        if typ in (
+            "i8",
+            "i16",
+            "i32",
+            "i64",
+            "u8",
+            "u16",
+            "u32",
+            "u64",
+            "f32",
+            "f64",
+            "char",
+            "bool",
+            "error",
+            "void",
+            "infer",
+            "null",
+            "&str",
+        ):
+            return typ
+        raise ProteaError(f"unknown type {typ!r}")
+
+    def _build_user_types(self) -> None:
+        for declaration in self.program.get("enums", []):
+            name = declaration["name"]
+            if name in self.enum_types or any(
+                s["name"] == name for s in self.program.get("structs", [])
+            ):
+                raise ProteaError(f"duplicate type declaration {name}")
+            self.enum_types[name] = EnumType(name, tuple(declaration["variants"]))
+        raw_structs = {item["name"]: item for item in self.program.get("structs", [])}
+        for name in raw_structs:
+            if name in self.enum_types or name in self.struct_types:
+                raise ProteaError(f"duplicate type declaration {name}")
+
+        building: set[str] = set()
+
+        def build(name: str) -> StructType:
+            existing = self.struct_types.get(name)
+            if existing is not None:
+                return existing
+            if name in building:
+                raise ProteaError(
+                    f"type {name}: recursive by-value fields are not allowed; use a pointer or reference"
+                )
+            declaration = raw_structs.get(name)
+            if declaration is None:
+                raise ProteaError(f"unknown type {name!r}")
+            building.add(name)
+            fields: list[tuple[str, Any, int]] = []
+            cursor = 0
+            max_align = 1
+            seen: set[str] = set()
+            for field_name, raw_type in declaration["fields"]:
+                if field_name in seen:
+                    raise ProteaError(f"type {name}: duplicate field {field_name!r}")
+                seen.add(field_name)
+                field_type = self._resolve_type(raw_type)
+                if field_type == "str":
+                    raise ProteaError(
+                        f"type {name}: unsized str cannot be stored by value; use a reference"
+                    )
+                if isinstance(field_type, str) and field_type in raw_structs:
+                    field_type = build(field_type)
+                if isinstance(field_type, ArrayType):
+                    raise ProteaError(
+                        f"type {name}: fixed-size array fields are not supported yet"
+                    )
+                if isinstance(field_type, RangeType):
+                    raise ProteaError(
+                        f"type {name}: Range<T> fields are not supported yet"
+                    )
+                alignment = (
+                    8 if isinstance(field_type, StructType) else scalar_size(field_type)
+                )
+                alignment = min(alignment, 8)
+                size = type_size(field_type)
+                if declaration.get("repr_c"):
+                    c_field_ok = (
+                        field_type in (
+                            "bool", "i8", "u8", "i16", "u16", "i32", "u32",
+                            "i64", "u64", "f32", "f64", "char",
+                        )
+                        or (isinstance(field_type, StructType) and field_type.repr_c)
+                        or (isinstance(field_type, str) and field_type.startswith("*"))
+                    )
+                    if not c_field_ok:
+                        raise ProteaError(
+                            f"type {name}: field {field_name!r} has no supported C representation"
+                        )
+                cursor = (cursor + alignment - 1) // alignment * alignment
+                fields.append((field_name, field_type, cursor))
+                cursor += size
+                max_align = max(max_align, alignment)
+            cursor = (cursor + max_align - 1) // max_align * max_align
+            result = StructType(
+                name, tuple(fields), cursor, max_align,
+                repr_c=bool(declaration.get("repr_c", False)),
+            )
+            self.struct_types[name] = result
+            building.remove(name)
+            return result
+
+        for name in raw_structs:
+            build(name)
+
+    def _resolve_program_types(self) -> None:
+        for fn in self.program["funcs"]:
+            owner = fn.get("method_owner")
+            fn["params"] = [
+                (name, self._resolve_type(typ, owner)) for name, typ in fn["params"]
+            ]
+            fn["ret"] = self._resolve_type(fn["ret"], owner)
+            if any(typ == "str" for _name, typ in fn["params"]) or fn["ret"] == "str":
+                raise ProteaError(
+                    f"function {fn['name']}: unsized str cannot be passed or returned by value; use &str"
+                )
+            if any(isinstance(typ, StructType) for _name, typ in fn["params"]):
+                raise ProteaError(
+                    f"function {fn['name']}: pass named-field types by reference, not by value"
+                )
+            if isinstance(fn["ret"], StructType):
+                raise ProteaError(
+                    f"function {fn['name']}: returning named-field types by value is not supported yet"
+                )
+            if isinstance(fn["ret"], RangeType):
+                raise ProteaError(
+                    f"function {fn['name']}: returning Range<T> values is not supported yet"
+                )
+            if _has_unsupported_range_return(fn["ret"]):
+                raise ProteaError(
+                    f"function {fn['name']}: ret type cannot contain a Range<T> value yet"
+                )
+            self._resolve_statement_types(fn.get("body", []), owner)
+        for fn in self.program["externs"]:
+            owner = fn.get("method_owner")
+            fn["params"] = [
+                (name, self._resolve_type(typ, owner)) for name, typ in fn["params"]
+            ]
+            fn["ret"] = self._resolve_type(fn["ret"], owner)
+            fn["_c_pointer_structs"] = {
+                name: self.struct_types[pointee]
+                for name, typ in fn["params"]
+                if is_raw_pointer_type(typ)
+                for pointee in [typ[1:]]
+                if pointee in self.struct_types
+            }
+            if any(typ == "str" for _name, typ in fn["params"]) or fn["ret"] == "str":
+                raise ProteaError(
+                    f"extern function {fn['name']}: unsized str cannot be passed or returned by value; use &str"
+                )
+            if any(isinstance(typ, RangeType) for _name, typ in fn["params"]):
+                raise ProteaError(
+                    f"extern function {fn['name']}: Range<T> parameters are only supported for Protea functions"
+                )
+            if _has_unsupported_range_return(fn["ret"]):
+                raise ProteaError(
+                    f"extern function {fn['name']}: ret type cannot contain a Range<T> value"
+                )
+        for implementation in self.program.get("impls", []):
+            target = implementation["target"]
+            resolved_target = self._resolve_type(target)
+            if not isinstance(resolved_target, (StructType, DynamicArrayType)) and resolved_target != "&str":
+                raise ProteaError(
+                    f"trait target {type_name(resolved_target)!r} must be a declared type, supported dynamic array, or built-in string slice"
+                )
+            implementation["_target_type"] = resolved_target
+            if (
+                implementation.get("trait")
+                and implementation["trait"] not in self.traits
+            ):
+                raise ProteaError(f"unknown iface {implementation['trait']!r}")
+            if implementation.get("trait") == "Drop" and not isinstance(
+                resolved_target, StructType
+            ):
+                raise ProteaError("Drop can only be implemented for declared types")
+        self.drop_struct_names = {
+            implementation["_target_type"].name
+            for implementation in self.program.get("impls", [])
+            if implementation.get("trait") == "Drop"
+            and isinstance(implementation.get("_target_type"), StructType)
+        }
+
+    def type_needs_drop(self, typ: Any) -> bool:
+        if isinstance(typ, DynamicArrayType):
+            return not is_str_type(typ.element)
+        return isinstance(typ, StructType) and (
+            typ.name in getattr(self, "drop_struct_names", set())
+            or any(
+                self.type_needs_drop(field_type)
+                for _field_name, field_type, _offset in typ.fields
+            )
+        )
+
+    def _resolve_statement_types(
+        self, statements: list[dict[str, Any]], self_type: str | None
+    ) -> None:
+        for st in statements:
+            if st.get("kind") == "var" and st.get("type") not in (None, "infer"):
+                st["type"] = self._resolve_type(st["type"], self_type)
+            if st.get("kind") == "for_in":
+                pass
+            for value in st.values():
+                if isinstance(value, list):
+                    if value and isinstance(value[0], dict):
+                        self._resolve_statement_types(value, self_type)
+                elif isinstance(value, dict) and "kind" in value:
+                    self._resolve_expression_types(value, self_type)
+
+    def _resolve_expression_types(
+        self, node: dict[str, Any], self_type: str | None
+    ) -> None:
+        for key, value in list(node.items()):
+            if key in ("type", "_type", "_element_type"):
+                continue
+            if isinstance(value, dict) and "kind" in value:
+                self._resolve_expression_types(value, self_type)
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, tuple) and len(item) == 2:
+                        continue
+                    if isinstance(item, dict) and "kind" in item:
+                        self._resolve_expression_types(item, self_type)
+        if node.get("kind") == "struct_lit":
+            pass
+
+    def _validate_impls(self) -> None:
+        for implementation in self.program.get("impls", []):
+            trait_name = implementation.get("trait")
+            if not trait_name:
+                continue
+            trait = self.traits[trait_name]
+            target_name = type_name(
+                implementation.get("_target_type", implementation["target"])
+            )
+            impl_method_names = {
+                method.get("source_name", method.get("name", "").split("__", 1)[-1])
+                for method in implementation.get("methods", [])
+            }
+            methods = {
+                method_name: self.method_signatures.get((target_name, method_name))
+                for method_name in impl_method_names
+            }
+            for required in trait["methods"]:
+                method_name = required["name"]
+                actual = methods.get(method_name)
+                if actual is None:
+                    raise ProteaError(
+                        f"trait {target_name}: {trait_name} is missing method {method_name!r}"
+                    )
+                trait_associated = trait.get("associated_types", [])
+                impl_associated = implementation.get("associated_types", {})
+                if not isinstance(trait_associated, list) or not isinstance(
+                    impl_associated, dict
+                ):
+                    raise ProteaError(
+                        f"trait {target_name}: {trait_name}: invalid associated type declarations"
+                    )
+                missing_associated = set(trait_associated) - set(impl_associated)
+                extra_associated = set(impl_associated) - set(trait_associated)
+                if missing_associated:
+                    raise ProteaError(
+                        f"trait {target_name}: {trait_name}: missing associated types "
+                        f"{', '.join(sorted(missing_associated))}"
+                    )
+                if extra_associated:
+                    raise ProteaError(
+                        f"trait {target_name}: {trait_name}: unknown associated types "
+                        f"{', '.join(sorted(extra_associated))}"
+                    )
+
+                def resolve_trait_type(raw_type: Any) -> Any:
+                    if isinstance(raw_type, str):
+                        if raw_type in impl_associated:
+                            raw_type = impl_associated[raw_type]
+                        else:
+                            for prefix in ("&mut ", "&", "*"):
+                                if raw_type.startswith(prefix):
+                                    associated_name = raw_type[len(prefix):]
+                                    if associated_name in impl_associated:
+                                        raw_type = prefix + impl_associated[associated_name]
+                                    break
+                    elif isinstance(raw_type, MultiReturnType):
+                        raw_type = MultiReturnType(
+                            tuple(
+                                impl_associated.get(item, item)
+                                if isinstance(item, str)
+                                else item
+                                for item in raw_type.items
+                            )
+                        )
+                    return self._resolve_type(raw_type, target_name)
+
+                expected_params = [
+                    (name, resolve_trait_type(typ)) for name, typ in required["params"]
+                ]
+                if [typ for _name, typ in expected_params] != [
+                    typ for _name, typ in actual["params"]
+                ]:
+                    raise ProteaError(
+                        f"trait {target_name}: {trait_name}: method {method_name} has an incompatible parameter signature"
+                    )
+                expected_ret = resolve_trait_type(required["ret"])
+                if actual["ret"] not in ("infer", expected_ret):
+                    raise ProteaError(
+                        f"trait {target_name}: {trait_name}: method {method_name} has an incompatible ret type"
+                    )
+                if trait_name == "Drop" and (
+                    expected_params != [("self", "&mut " + target_name)]
+                    or expected_ret != "void"
+                ):
+                    raise ProteaError(
+                        f"trait {target_name}: Drop: drop must have signature fn drop(self: &mut Self)"
+                    )
+            extra = set(methods) - {item["name"] for item in trait["methods"]}
+            if extra:
+                raise ProteaError(
+                    f"trait {target_name}: {trait_name}: methods not declared by iface: {', '.join(sorted(extra))}"
+                )
+
+    def run(self) -> dict[str, Any]:
+        self._infer_returns()
+        for fn in self.program["funcs"]:
+            FunctionSemantics(self, fn).run()
+        self.program["_struct_types"] = dict(self.struct_types)
+        main_ret = self.functions["main"]["ret"]
+        if main_ret not in ("void", "error"):
+            raise ProteaError(
+                "main must not ret a value; use `fn main()` or `fn main() -> error`"
+            )
+        return self.program
+
+    def _infer_returns(self) -> None:
+        # The process entry point is deliberately not an integer-returning
+        # function. A plain `fn main()` has no result; error reporting is the
+        # explicit `fn main() -> error` form.
+        if self.functions["main"]["ret"] == "infer":
+            self.functions["main"]["ret"] = "void"
+        pending = [fn for fn in self.program["funcs"] if fn["ret"] == "infer"]
+        for fn in pending:
+            fn["ret"] = "i64"  # provisional type for recursive call graphs
+        for _ in range(max(1, len(pending) + 1)):
+            changed = False
+            for fn in pending:
+                tail = fn["body"][-1] if fn["body"] else None
+                candidate: Any = None
+                if tail and tail["kind"] == "tail":
+                    candidate = _rough_expr_type(
+                        tail["value"], self.functions, self.externs
+                    )
+                else:
+                    returns = _find_returns(fn["body"])
+                    if any(item.get("values") is not None for item in returns):
+                        raise ProteaError(
+                            f"function {fn['name']}: functions with multiple ret values must declare an explicit `(T, U)` ret signature"
+                        )
+                    value_types = [
+                        _rough_expr_type(item["value"], self.functions, self.externs)
+                        for item in returns
+                        if item["value"] is not None
+                    ]
+                    if value_types:
+                        candidate = value_types[0]
+                        if any(typ != candidate for typ in value_types):
+                            raise ProteaError(
+                                f"function {fn['name']}: ret statements have inconsistent types"
+                            )
+                    elif not value_types:
+                        candidate = "void"
+                if candidate is not None and fn["ret"] != candidate:
+                    fn["ret"] = candidate
+                    changed = True
+            if not changed:
+                break
+
+    def signature(self, name: str) -> dict[str, Any] | None:
+        return self.functions.get(name) or self.externs.get(name)
+
+
+class FunctionSemantics:
+    def __init__(self, owner: SemanticAnalyzer, fn: dict[str, Any]):
+        self.owner = owner
+        self.fn = fn
+        self.name = fn["name"]
+        self.symbols: dict[str, dict[str, Any]] = {
+            name: {
+                "type": item["type"],
+                "mutable": item.get("mutable", True),
+                "reassignable": item.get("mutable", True),
+                "param": False,
+                "external_global": True,
+            }
+            for name, item in owner.asm_globals.items()
+        }
+        self._collect_symbols(fn["body"])
+        for name, typ in fn["params"]:
+            if name in self.symbols:
+                raise ProteaError(
+                    f"function {self.name}: duplicate parameter/local {name}"
+                )
+            self.symbols[name] = {"type": typ, "mutable": False, "reassignable": False, "param": True}
+        self.ref_bindings: dict[str, dict[str, Any]] = {}
+        self.match_binding_types: dict[str, Any] = {}
+        self.active_loop_headers: set[str] = set()
+        self.loop_depth = 0
+
+    def _collect_symbols(self, statements: list[dict[str, Any]]) -> None:
+        def walk(items: list[dict[str, Any]]) -> None:
+            for st in items:
+                if st["kind"] == "var":
+                    name = st["name"]
+                    if name in self.symbols:
+                        raise ProteaError(
+                            f"function {self.name}: duplicate variable {name}; shadowing is not supported"
+                        )
+                    self.symbols[name] = {
+                        "type": st["type"],
+                        "mutable": st.get("mutable", True),
+                        "reassignable": True,
+                        "param": False,
+                        "loop_header": st.get("loop_header", False),
+                    }
+                elif st["kind"] == "if":
+                    walk(st["yes"])
+                    walk(st["no"])
+                elif st["kind"] == "while":
+                    walk(st["body"])
+                elif st["kind"] == "for":
+                    resolved_init: list[dict[str, Any]] = []
+                    for item in st.get("init", []):
+                        if item["kind"] == "for_init_candidate":
+                            name = item["name"]
+                            if name in self.symbols:
+                                item = {
+                                    "kind": "assign",
+                                    "target": {"kind": "var", "name": name},
+                                    "value": item["init"],
+                                    "op": "=",
+                                }
+                            else:
+                                item = {
+                                    "kind": "var",
+                                    "name": name,
+                                    "type": "infer",
+                                    "init": item["init"],
+                                    "mutable": True,
+                                    "loop_header": True,
+                                }
+                        resolved_init.append(item)
+                        if item["kind"] == "var":
+                            item["loop_header"] = True
+                            walk([item])
+                    st["init"] = resolved_init
+                    walk(st["body"])
+                elif st["kind"] == "for_in":
+                    name = st["name"]
+                    if name in self.symbols:
+                        raise ProteaError(
+                            f"function {self.name}: duplicate variable {name}; shadowing is not supported"
+                        )
+                    self.symbols[name] = {
+                        "type": "infer",
+                        "mutable": False,
+                        "param": False,
+                        "loop_item": True,
+                    }
+                    walk(st["body"])
+                elif st["kind"] == "block":
+                    walk(st["body"])
+
+        walk(statements)
+
+    def run(self) -> None:
+        # Resolve and annotate every expression before data-flow checks.
+        for st in self.fn["body"]:
+            self._check_stmt_types(st)
+        initial = {name for name, info in self.symbols.items() if info["param"]}
+        # Arrays without initializers preserve Protea's zero-initialized-array rule.
+        for name, info in self.symbols.items():
+            if isinstance(info["type"], ArrayType) and not info["param"]:
+                decl = self._find_decl(name)
+                if decl is not None and decl["init"] is None:
+                    initial.add(name)
+        self._definite_init_block(self.fn["body"], initial)
+        self._ownership_check()
+        self._resource_scope_check()
+        self._borrow_check()
+
+    def _find_decl(self, name: str) -> dict[str, Any] | None:
+        def walk(items: list[dict[str, Any]]) -> dict[str, Any] | None:
+            for st in items:
+                if st["kind"] == "var" and st["name"] == name:
+                    return st
+                if st["kind"] == "if":
+                    found = walk(st["yes"]) or walk(st["no"])
+                    if found:
+                        return found
+                elif st["kind"] in ("while", "block", "for", "for_in"):
+                    if st["kind"] == "for":
+                        found = walk(st.get("init", []))
+                        if found:
+                            return found
+                    found = walk(st["body"])
+                    if found:
+                        return found
+            return None
+
+        return walk(self.fn["body"])
+
+    def expr_type(self, node: dict[str, Any]) -> Any:
+        kind = node["kind"]
+        if kind == "fn_ref":
+            signature = self.owner.signature(node["name"])
+            if signature is None:
+                raise ProteaError(
+                    f"function {self.name}: unknown function reference {node['name']!r}"
+                )
+            typ = FunctionType(
+                tuple(param_type for _param_name, param_type in signature["params"]),
+                signature["ret"],
+            )
+        elif kind == "struct_lit":
+            struct_type = self.owner.struct_types.get(node["name"])
+            if struct_type is None:
+                raise ProteaError(
+                    f"function {self.name}: unknown declared type {node['name']!r}"
+                )
+            supplied: dict[str, dict[str, Any]] = {}
+            for field_name, value in node["fields"]:
+                if field_name in supplied:
+                    raise ProteaError(
+                        f"function {self.name}: duplicate initializer for {node['name']}.{field_name}"
+                    )
+                field_info = struct_type.field(field_name)
+                if field_info is None:
+                    raise ProteaError(
+                        f"function {self.name}: type {node['name']} has no field {field_name!r}"
+                    )
+                field_type, _offset = field_info
+                self.check_expected(
+                    self.expr_type(value),
+                    field_type,
+                    f"initializer for {node['name']}.{field_name}",
+                    value,
+                )
+                supplied[field_name] = value
+            missing = [
+                field_name
+                for field_name, _field_type, _offset in struct_type.fields
+                if field_name not in supplied
+            ]
+            if missing:
+                raise ProteaError(
+                    f"function {self.name}: missing fields for type {node['name']}: {', '.join(missing)}"
+                )
+            node["_field_values"] = [
+                supplied[field_name]
+                for field_name, _field_type, _offset in struct_type.fields
+            ]
+            typ = struct_type
+        elif kind == "member":
+            base_type = self.expr_type(node["base"])
+            if is_ref_type(base_type) or is_raw_pointer_type(base_type):
+                base_name = pointee_type(base_type)
+                base_type = self.owner.struct_types.get(base_name, base_type)
+            if not isinstance(base_type, (StructType, RangeType)):
+                raise ProteaError(
+                    f"function {self.name}: field access requires a declared type or range, got {type_name(base_type)}"
+                )
+            field = base_type.field(node["name"])
+            if field is None:
+                owner_name = (
+                    "Range"
+                    if isinstance(base_type, RangeType)
+                    else f"type {base_type.name}"
+                )
+                raise ProteaError(
+                    f"function {self.name}: {owner_name} has no field {node['name']!r}"
+                )
+            typ, node["_field_offset"] = field
+            node["_struct_type"] = base_type
+        elif kind == "method_call":
+            receiver = node["receiver"]
+            receiver_type = self.expr_type(receiver)
+            if is_ref_type(receiver_type):
+                receiver_name = pointee_type(receiver_type)
+            elif isinstance(receiver_type, StructType):
+                receiver_name = receiver_type.name
+            else:
+                receiver_name = type_name(receiver_type)
+            signature = self.owner.method_signatures.get(
+                (receiver_name, node["method"])
+            )
+            # Resolve methods through a bounded Deref chain. Each successful
+            # step wraps the receiver in the implementation's deref call,
+            # preserving the actual conversion for code generation.
+            deref_seen = {receiver_name}
+            for _ in range(32):
+                if signature is not None:
+                    break
+                deref_signature = self.owner.method_signatures.get(
+                    (receiver_name, "deref")
+                )
+                deref_impl = next(
+                    (
+                        implementation
+                        for implementation in self.owner.program.get("impls", [])
+                        if implementation.get("trait") == "Deref"
+                        and type_name(
+                            implementation.get("_target_type", implementation.get("target"))
+                        ) == receiver_name
+                    ),
+                    None,
+                )
+                if deref_impl is None or deref_signature is None:
+                    break
+                target_name = deref_impl.get("associated_types", {}).get("Target")
+                if not target_name:
+                    break
+                target_name = type_name(self.owner._resolve_type(target_name))
+                if target_name in deref_seen:
+                    break
+                receiver = {
+                    "kind": "call",
+                    "name": deref_signature["name"],
+                    "args": [receiver],
+                    "_method": True,
+                    "_method_name": "deref",
+                    "_deref_coercion": True,
+                }
+                receiver_type = self.expr_type(receiver)
+                receiver_name = (
+                    pointee_type(receiver_type)
+                    if is_ref_type(receiver_type)
+                    else type_name(receiver_type)
+                )
+                deref_seen.add(target_name)
+                # Deref<Target = T> returns &T, so method implementations
+                # may be registered against either T or its borrowed form.
+                candidate_names = [receiver_name]
+                if target_name not in candidate_names:
+                    candidate_names.append(target_name)
+                borrowed_target = f"&{target_name}"
+                if borrowed_target not in candidate_names:
+                    candidate_names.append(borrowed_target)
+                if receiver_name not in (target_name, borrowed_target):
+                    break
+                signature = next(
+                    (
+                        self.owner.method_signatures.get((candidate, node["method"]))
+                        for candidate in candidate_names
+                        if self.owner.method_signatures.get((candidate, node["method"]))
+                        is not None
+                    ),
+                    None,
+                )
+            if signature is None:
+                raise ProteaError(
+                    f"function {self.name}: no method {node['method']!r} for {receiver_name}"
+                )
+            args = list(node["args"])
+            if not signature["params"]:
+                raise ProteaError(
+                    f"method {receiver_name}.{node['method']} must declare a receiver as its first parameter"
+                )
+            expected_receiver = signature["params"][0][1]
+            if isinstance(receiver_type, StructType) and is_ref_type(expected_receiver):
+                borrow_op = "&mut" if is_mut_ref_type(expected_receiver) else "&"
+                receiver = {"kind": "unary", "op": borrow_op, "value": receiver}
+            elif (
+                is_ref_type(receiver_type)
+                and not is_ref_type(expected_receiver)
+                and type_name(self.owner._resolve_type(pointee_type(receiver_type)))
+                == type_name(expected_receiver)
+            ):
+                # Method calls on borrowed values may use an implementation
+                # whose receiver is the value type (rather than &Value).
+                # Load the referenced handle/value before dispatching. This
+                # also enables String methods through &String.
+                receiver = {"kind": "unary", "op": "*", "value": receiver}
+            method_name = node["method"]
+            node.clear()
+            node.update(
+                {
+                    "kind": "call",
+                    "name": signature["name"],
+                    "args": [receiver, *args],
+                    "_method": True,
+                    "_method_name": method_name,
+                }
+            )
+            native_method_spec = self.owner.native_call_specs.get(
+                signature["name"], {}
+            )
+            if native_method_spec.get("lowering") == "string_append":
+                node["_native_lowering"] = "string_append"
+            typ = self.expr_type(node)
+        elif kind == "cast":
+            target_type = node["target"]
+            # `literal as T[N]` is a typed array constructor, not a runtime
+            # cast. Apply the target type recursively before inferring a
+            # default element type, so mixed numeric literals are coerced
+            # directly to their final storage representation.
+            if isinstance(target_type, ArrayType) and node["value"].get("kind") == "arraylit":
+                value = node["value"]
+                self.check_expected(
+                    target_type, target_type,
+                    "typed array literal construction", value,
+                )
+                node.clear()
+                node.update(value)
+                node["_type"] = target_type
+                node["_array_literal_constructor"] = True
+                typ = target_type
+            else:
+                source_type = self.expr_type(node["value"])
+                if isinstance(target_type, ArrayType) and isinstance(source_type, RangeType):
+                    value = node["value"]
+                    if not is_integer_type(target_type.element):
+                        raise ProteaError(
+                            f"function {self.name}: range elements cannot initialize fixed array element type {type_name(target_type.element)}"
+                        )
+
+                    # A named Range<T> is a runtime descriptor, not a range AST
+                    # literal. Preserve the cast for codegen, which validates
+                    # the descriptor length and materializes its elements.
+                    if value.get("kind") == "var":
+                        if source_type.element != target_type.element:
+                            raise ProteaError(
+                                f"function {self.name}: runtime range-to-array casts require matching element types, got {type_name(source_type.element)} and {type_name(target_type.element)}"
+                            )
+                        node["_source_type"] = source_type
+                        node["_range_to_array"] = True
+                        node["_type"] = target_type
+                        typ = target_type
+                    elif value.get("kind") == "range":
+                        start = _const_int(value["start"])
+                        end = _const_int(value["end"])
+                        if start is None or end is None:
+                            raise ProteaError(
+                                f"function {self.name}: range-to-fixed-array casts require constant bounds or a named Range<T> value"
+                            )
+                        stop = end + (1 if value.get("inclusive") else 0)
+                        if stop < start:
+                            raise ProteaError(
+                                f"function {self.name}: descending ranges cannot initialize fixed arrays"
+                            )
+                        count = stop - start
+                        if count != target_type.count:
+                            raise ProteaError(
+                                f"function {self.name}: range contains {count} elements but target array {type_name(target_type)} requires {target_type.count}"
+                            )
+                        items = []
+                        for item_value in range(start, stop):
+                            item = {"kind": "int", "value": item_value, "_coerce_to": target_type.element}
+                            self.check_expected(
+                                "i64", target_type.element,
+                                "range-to-fixed-array element", item,
+                            )
+                            self.expr_type(item)
+                            items.append(item)
+                        node.clear()
+                        node.update({"kind": "arraylit", "items": items, "_type": target_type, "_range_cast": True})
+                        typ = target_type
+                    else:
+                        raise ProteaError(
+                            f"function {self.name}: range-to-fixed-array cast requires a range literal or named Range<T> value"
+                        )
+                else:
+                    scalar_cast_types = {"bool"}
+                    if not (
+                        (is_numeric(source_type) or source_type in scalar_cast_types)
+                        and (is_numeric(target_type) or target_type in scalar_cast_types)
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: `as` casts require numeric or bool scalar types, "
+                            f"got {type_name(source_type)} as {type_name(target_type)}"
+                        )
+                    node["_source_type"] = source_type
+                    typ = target_type
+        elif kind == "int":
+            typ = "i64"
+        elif kind == "float":
+            typ = "f64"
+        elif kind == "range":
+            start_type = self.expr_type(node["start"])
+            end_type = self.expr_type(node["end"])
+            if not is_integer_type(start_type) or not is_integer_type(end_type):
+                raise ProteaError(
+                    f"function {self.name}: range endpoints must be integer or char values"
+                )
+            if start_type != end_type:
+                if start_type == "i64" and can_coerce(
+                    start_type, end_type, node["start"]
+                ):
+                    node["start"]["_coerce_to"] = end_type
+                    start_type = end_type
+                elif end_type == "i64" and can_coerce(
+                    end_type, start_type, node["end"]
+                ):
+                    node["end"]["_coerce_to"] = start_type
+                    end_type = start_type
+                else:
+                    raise ProteaError(
+                        f"function {self.name}: range endpoints must have the same integer type"
+                    )
+            contextual_element = node.get("_coerce_element")
+            if contextual_element is not None:
+                self.check_expected(
+                    start_type,
+                    contextual_element,
+                    "range start endpoint",
+                    node["start"],
+                )
+                self.check_expected(
+                    end_type, contextual_element, "range end endpoint", node["end"]
+                )
+                start_type = contextual_element
+            node["_element_type"] = start_type
+            typ = RangeType(start_type)
+        elif kind == "bool":
+            typ = "bool"
+        elif kind == "null":
+            typ = "null"
+        elif kind == "char":
+            typ = "char"
+        elif kind == "string":
+            typ = "&str"
+        elif kind == "var":
+            if "::" in node["name"]:
+                enum_name, variant_name = node["name"].split("::", 1)
+                enum_type = self.owner.enum_types.get(enum_name)
+                if enum_type is not None and variant_name in enum_type.variants:
+                    node["_enum_type"] = enum_type
+                    node["_enum_value"] = enum_type.variants.index(variant_name)
+                    typ = enum_type
+                else:
+                    raise ProteaError(
+                        f"function {self.name}: unknown enum variant {node['name']!r}"
+                    )
+            else:
+                info = self.symbols.get(node["name"])
+                if info is None:
+                    signature = self.owner.signature(node["name"])
+                    if signature is None:
+                        raise ProteaError(
+                            f"function {self.name}: unknown variable {node['name']!r}"
+                        )
+                    node["kind"] = "fn_ref"
+                    typ = FunctionType(
+                        tuple(
+                            param_type
+                            for _param_name, param_type in signature["params"]
+                        ),
+                        signature["ret"],
+                    )
+                else:
+                    if (
+                        info.get("loop_header")
+                        and node["name"] not in self.active_loop_headers
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: loop initializer variable {node['name']!r} is only available inside its for-loop"
+                        )
+                    typ = info["type"]
+                    if info.get("external_global"):
+                        node["_external_global"] = True
+        elif kind == "arraylit":
+            typ = node.get("_type")
+            if typ is None:
+                items = node.get("items", [])
+                if not items:
+                    raise ProteaError(
+                        f"function {self.name}: an empty array literal needs an explicit fixed-array type"
+                    )
+                element_types = [self.expr_type(item) for item in items]
+                element_type = element_types[0]
+                if any(item_type != element_type for item_type in element_types[1:]):
+                    rendered = ", ".join(type_name(item_type) for item_type in element_types)
+                    raise ProteaError(
+                        f"function {self.name}: array literal elements must have one type (got {rendered}); "
+                        "use `as` with an explicit array type to coerce numeric literals"
+                    )
+                typ = ArrayType(element_type, len(items))
+                node["_type"] = typ
+        elif kind == "index":
+            base_type = self.expr_type(node["base"])
+            if isinstance(base_type, (ArrayType, DynamicArrayType)):
+                typ = base_type.element
+                if isinstance(base_type, DynamicArrayType):
+                    node["_dynamic_array"] = True
+            elif is_raw_pointer_type(base_type):
+                typ = pointee_type(base_type)
+            else:
+                raise ProteaError(
+                    f"function {self.name}: indexing requires an array or raw pointer, got {type_name(base_type)}"
+                )
+            idx_type = self.expr_type(node["index"])
+            if idx_type != "i64":
+                raise ProteaError(
+                    f"function {self.name}: array index must be i64, got {type_name(idx_type)}"
+                )
+            if isinstance(base_type, ArrayType):
+                constant_index = _const_int(node["index"])
+                if (
+                    constant_index is not None
+                    and not 0 <= constant_index < base_type.count
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: constant array index {constant_index} is outside 0..{base_type.count - 1}"
+                    )
+        elif kind == "unary":
+            op = node["op"]
+            inner = self.expr_type(node["value"])
+            if op in ("&", "&mut", "&raw"):
+                place = node["value"]
+                if not self.is_lvalue(place):
+                    raise ProteaError(
+                        f"function {self.name}: {op} requires an assignable variable or array element"
+                    )
+                # A raw pointer dereference/index is not a trustworthy source
+                # for a safe reference: non-null does not imply live, aligned,
+                # in-bounds, or uniquely borrowed. Keep that operation raw.
+                raw_pointer_place = (
+                    place.get("kind") == "unary"
+                    and place.get("op") == "*"
+                    and is_raw_pointer_type(self.expr_type(place["value"]))
+                ) or (
+                    place.get("kind") == "index"
+                    and is_raw_pointer_type(self.expr_type(place["base"]))
+                )
+                if op in ("&", "&mut") and raw_pointer_place:
+                    raise ProteaError(
+                        f"function {self.name}: cannot create a safe reference from a raw-pointer dereference; "
+                        "keep it as a raw pointer"
+                    )
+                if isinstance(inner, ArrayType) or inner == "void" or inner == "&str":
+                    raise ProteaError(
+                        f"function {self.name}: cannot take a reference to {type_name(inner)}"
+                    )
+                if op == "&":
+                    typ = "&" + type_name(inner)
+                elif op == "&mut":
+                    typ = "&mut " + type_name(inner)
+                else:
+                    typ = "*" + type_name(inner)
+            elif op == "*":
+                if not is_address_type(inner):
+                    raise ProteaError(
+                        f"function {self.name}: cannot dereference non-pointer type {type_name(inner)}"
+                    )
+                typ = self.owner._resolve_type(
+                    pointee_type(inner), self.fn.get("method_owner")
+                )
+            elif op == "!":
+                if inner != "bool":
+                    raise ProteaError(
+                        f"function {self.name}: logical ! requires bool, got {type_name(inner)}"
+                    )
+                typ = "bool"
+            elif op == "~":
+                if not is_integer_type(inner):
+                    raise ProteaError(
+                        f"function {self.name}: bitwise ~ requires an integer, got {type_name(inner)}"
+                    )
+                typ = inner
+            elif op == "+":
+                if not is_numeric(inner):
+                    raise ProteaError(
+                        f"function {self.name}: unary + requires a numeric value, got {type_name(inner)}"
+                    )
+                typ = inner
+            else:
+                if not is_numeric(inner):
+                    raise ProteaError(
+                        f"function {self.name}: unary - requires a numeric value, got {type_name(inner)}"
+                    )
+                if is_unsigned_type := (inner.startswith("u") or inner == "char"):
+                    raise ProteaError(
+                        f"function {self.name}: unary - is not defined for unsigned type {type_name(inner)}"
+                    )
+                typ = inner
+        elif kind == "call":
+            indirect_info = self.symbols.get(node["name"])
+            if indirect_info is not None and isinstance(
+                indirect_info.get("type"), FunctionType
+            ):
+                function_type = indirect_info["type"]
+                if len(node["args"]) != len(function_type.params):
+                    raise ProteaError(
+                        f"function {self.name}: function value expects {len(function_type.params)} arguments, got {len(node['args'])}"
+                    )
+                for arg, param_type in zip(node["args"], function_type.params):
+                    self.check_expected(
+                        self.expr_type(arg), param_type, "function value argument", arg
+                    )
+                node["_indirect"] = True
+                node["_function_type"] = function_type
+                typ = function_type.ret
+            elif node["name"] == "error":
+                if len(node["args"]) != 1 or node["args"][0].get("kind") != "string":
+                    raise ProteaError(
+                        f"function {self.name}: error() expects exactly one string literal; errors are static and heap-free"
+                    )
+                message = node["args"][0]["value"]
+                if "\x00" in message:
+                    raise ProteaError(
+                        f"function {self.name}: error message cannot contain a NUL byte"
+                    )
+                self.expr_type(
+                    node["args"][0]
+                )  # Annotate the nested literal for typed IR.
+                node["_error_literal"] = True
+                typ = "error"
+            elif node.get("_native_lowering") == "format":
+                if not node.get("args") or node["args"][0].get("kind") != "string":
+                    raise ProteaError(
+                        f"function {self.name}: string::format requires a string literal as its first argument"
+                    )
+                self.expr_type(node["args"][0])
+                template = node["args"][0]["value"]
+                parts: list[str] = []
+                current: list[str] = []
+                index = 0
+                while index < len(template):
+                    char = template[index]
+                    if char == "{" and index + 1 < len(template) and template[index + 1] == "{":
+                        current.append("{")
+                        index += 2
+                    elif char == "}" and index + 1 < len(template) and template[index + 1] == "}":
+                        current.append("}")
+                        index += 2
+                    elif char == "{" and index + 1 < len(template) and template[index + 1] == "}":
+                        parts.append("".join(current))
+                        current = []
+                        index += 2
+                    elif char in "{}":
+                        raise ProteaError(
+                            f"function {self.name}: string::format supports only {{}} placeholders and escaped {{{{ or }}}}"
+                        )
+                    else:
+                        current.append(char)
+                        index += 1
+                parts.append("".join(current))
+                format_args = node["args"][1:]
+                if len(format_args) != len(parts) - 1:
+                    raise ProteaError(
+                        f"function {self.name}: string::format has {len(parts) - 1} placeholders but received {len(format_args)} values"
+                    )
+                arg_types = []
+                for arg in format_args:
+                    arg_type = self.expr_type(arg)
+                    is_borrowed_string = arg_type == "&i8[]"
+                    if arg_type not in ("&str", "i64", "u8", "bool", "char", "error") and not is_borrowed_string:
+                        raise ProteaError(
+                            f"function {self.name}: string::format does not support values of type {type_name(arg_type)}"
+                        )
+                    arg_types.append(arg_type)
+                node["_format_parts"] = parts
+                node["_format_types"] = arg_types
+                typ = DynamicArrayType("i8")
+            elif node.get("_native_lowering") == "display":
+                descriptor = node.get("_native_descriptor", {})
+                arg_types = []
+                for arg in node["args"]:
+                    arg_type = self.expr_type(arg)
+                    if descriptor.get("error_only"):
+                        supported = is_error_type(arg_type) or arg_type == "&str"
+                    elif isinstance(arg_type, ArrayType):
+                        leaf_type = arg_type
+                        while isinstance(leaf_type, ArrayType):
+                            leaf_type = leaf_type.element
+                        # Fixed arrays are printed from their static shape. The
+                        # compiler expands nested dimensions and dispatches each
+                        # leaf through the ordinary scalar formatter.
+                        supported = type_name(leaf_type) in descriptor.get("formatters", {})
+                    elif isinstance(arg_type, DynamicArrayType):
+                        supported = str(arg_type.element) in descriptor.get(
+                            "array_formatters", {}
+                        )
+                    elif isinstance(arg_type, RangeType):
+                        # Ranges are displayed as their source-level bounds
+                        # (`start..end` or `start..=end`) using the endpoint's
+                        # ordinary scalar formatter.
+                        supported = type_name(arg_type.element) in descriptor.get(
+                            "formatters", {}
+                        ) and not descriptor.get("error_only")
+                    else:
+                        # Unrecognized scalar types fall back to printing their
+                        # type name, so `io::print`/`println` accept any value.
+                        supported = True
+                    if not supported:
+                        raise ProteaError(
+                            f"function {self.name}: {descriptor.get('module', 'display')} formatter "
+                            f"does not support {type_name(arg_type)}"
+                        )
+                    direct_formatted_bytes = (
+                        isinstance(arg_type, DynamicArrayType)
+                        and arg_type.element == "i8"
+                        and arg.get("kind") == "call"
+                        and arg.get("_native_lowering") == "format"
+                    )
+                    if (
+                        isinstance(arg_type, DynamicArrayType)
+                        and arg.get("kind") != "var"
+                        and not direct_formatted_bytes
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: printing a dynamic array currently requires a named array"
+                        )
+                    arg_types.append(arg_type)
+                if descriptor.get("error_only") and len(arg_types) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: this formatter expects exactly one error value"
+                    )
+                node["_format_types"] = arg_types
+                node["_format_newline"] = bool(descriptor.get("newline", False))
+                node["_format_stream"] = descriptor.get("stream", "stdout")
+                typ = "void"
+            elif node["name"] == "type":
+                if len(node["args"]) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: {node['name']} expects exactly one argument"
+                    )
+                arg_type = self.expr_type(node["args"][0])
+                node["_type_display"] = type_name(arg_type)
+                typ = "&str"
+            elif node["name"] == "len":
+                if len(node["args"]) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: len expects exactly one array argument"
+                    )
+                array_type = self.expr_type(node["args"][0])
+                if not isinstance(array_type, (ArrayType, DynamicArrayType)):
+                    raise ProteaError(
+                        f"function {self.name}: len expects a fixed-size or dynamic array, got {type_name(array_type)}"
+                    )
+                node["_len_type"] = array_type
+                typ = "i64"
+            elif node["name"] == "assert":
+                if len(node["args"]) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: assert expects exactly one bool argument"
+                    )
+                if self.expr_type(node["args"][0]) != "bool":
+                    raise ProteaError(
+                        f"function {self.name}: assert expects bool, got {type_name(self.expr_type(node['args'][0]))}"
+                    )
+                node["_assert_intrinsic"] = True
+                typ = "void"
+            elif node["name"] in INTRINSICS:
+                param_types, typ, _feature = INTRINSICS[node["name"]]
+                if len(node["args"]) != len(param_types):
+                    raise ProteaError(
+                        f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}"
+                    )
+                for arg, param_type in zip(node["args"], param_types):
+                    self.check_expected(
+                        self.expr_type(arg),
+                        param_type,
+                        f"argument to {node['name']}",
+                        arg,
+                    )
+            elif node["name"] in SIMD_INTRINSICS:
+                spec = SIMD_INTRINSICS[node["name"]]
+                param_types = spec["params"]
+                if len(node["args"]) != len(param_types):
+                    raise ProteaError(
+                        f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}"
+                    )
+                for arg, param_type in zip(node["args"], param_types):
+                    self.check_expected(
+                        self.expr_type(arg),
+                        param_type,
+                        f"argument to {node['name']}",
+                        arg,
+                    )
+                # These routines access four i64 elements through each pointer.
+                # The caller intentionally opts into raw-pointer semantics.
+                node["_simd_intrinsic"] = True
+                typ = spec["ret"]
+            else:
+                sig = self.owner.signature(node["name"])
+                if sig is None:
+                    raise ProteaError(
+                        f"function {self.name}: unknown function {node['name']!r}"
+                    )
+                if len(node["args"]) != len(sig["params"]):
+                    raise ProteaError(
+                        f"function {self.name}: {node['name']} expects {len(sig['params'])} arguments, got {len(node['args'])}"
+                    )
+                for arg, (_param_name, param_type) in zip(node["args"], sig["params"]):
+                    got = self.expr_type(arg)
+                    self.check_expected(
+                        got, param_type, f"argument to {node['name']}", arg
+                    )
+                native_spec = self.owner.native_call_specs.get(node["name"], {})
+                external_sig = self.owner.externs.get(node["name"], {})
+                external_link = external_sig.get("link_name", node["name"])
+                legacy_array_mutator = _is_array_mutating_symbol(external_link)
+                if native_spec.get("mutates_first_arg") or legacy_array_mutator:
+                    target = node["args"][0] if node["args"] else None
+                    if isinstance(target, dict) and target.get("kind") == "var":
+                        target_info = self.lookup(target["name"])
+                        if (
+                            not isinstance(target_info["type"], DynamicArrayType)
+                            or not target_info["mutable"]
+                        ):
+                            raise ProteaError(
+                                f"function {self.name}: {node['name']} requires a mutable dynamic array declared with var or an exclusive reference"
+                            )
+                    elif (
+                        isinstance(target, dict)
+                        and target.get("kind") == "unary"
+                        and target.get("op") == "*"
+                        and target.get("value", {}).get("kind") == "var"
+                    ):
+                        reference_info = self.lookup(target["value"]["name"])
+                        reference_type = reference_info["type"]
+                        if not is_mut_ref_type(
+                            reference_type
+                        ) or self.owner._resolve_type(
+                            pointee_type(reference_type), self.fn.get("method_owner")
+                        ) != self.expr_type(target):
+                            raise ProteaError(
+                                f"function {self.name}: {node['name']} requires an exclusive reference to a dynamic array"
+                            )
+                    elif (
+                        isinstance(target, dict)
+                        and target.get("kind") == "member"
+                        and isinstance(self.expr_type(target), DynamicArrayType)
+                    ):
+                        # A dynamic-array field is mutable when its owning
+                        # struct place is mutable. `check_member_write`
+                        # applies the same rule recursively through fields or
+                        # an exclusive struct reference.
+                        def check_member_write(place: dict[str, Any]) -> None:
+                            if place.get("kind") == "member":
+                                check_member_write(place["base"])
+                            elif place.get("kind") == "var":
+                                info = self.lookup(place["name"])
+                                if is_ref_type(info["type"]):
+                                    if not is_mut_ref_type(info["type"]):
+                                        raise ProteaError(
+                                            f"function {self.name}: {node['name']} requires a mutable type reference"
+                                        )
+                                elif not info["mutable"]:
+                                    raise ProteaError(
+                                        f"function {self.name}: {node['name']} requires a mutable type binding"
+                                    )
+                            elif place.get("kind") == "unary" and place.get("op") == "*":
+                                ref_type = self.expr_type(place["value"])
+                                if not is_mut_ref_type(ref_type):
+                                    raise ProteaError(
+                                        f"function {self.name}: {node['name']} requires a mutable type reference"
+                                    )
+
+                        check_member_write(target["base"])
+                    else:
+                        raise ProteaError(
+                            f"function {self.name}: {node['name']} requires a named mutable array or an exclusive reference as its first argument"
+                        )
+                typ = sig["ret"]
+        elif kind == "compare_chain":
+            operands = node["operands"]
+            if len(operands) < 2 or len(node.get("ops", [])) != len(operands) - 1:
+                raise ProteaError(f"function {self.name}: malformed chained comparison")
+            operand_types = [self.expr_type(item) for item in operands]
+            fixed_types = [
+                value_type
+                for item, value_type in zip(operands, operand_types)
+                if not is_numeric_literal_expression(item)
+            ]
+            if fixed_types:
+                first_type = fixed_types[0]
+                if any(value_type != first_type for value_type in fixed_types[1:]):
+                    raise ProteaError(
+                        f"function {self.name}: chained comparisons require operands of one numeric/character type"
+                    )
+            else:
+                first_type = (
+                    "f64"
+                    if any(is_float_type(value_type) for value_type in operand_types)
+                    else operand_types[0]
+                )
+            if not is_numeric(first_type) and first_type != "char":
+                raise ProteaError(
+                    f"function {self.name}: chained comparisons require operands of one ordered numeric/character type"
+                )
+            for item, value_type in zip(operands, operand_types):
+                if value_type != first_type:
+                    if not can_coerce(value_type, first_type, item):
+                        raise ProteaError(
+                            f"function {self.name}: chained comparisons require operands of one numeric/character type"
+                        )
+                    self.check_expected(
+                        value_type, first_type, "chained comparison", item
+                    )
+            typ = "bool"
+        elif kind == "binary":
+            op = node["op"]
+            left = self.expr_type(node["left"])
+            right = self.expr_type(node["right"])
+            if op in ("&&", "||", "and", "or"):
+                if left != "bool" or right != "bool":
+                    raise ProteaError(
+                        f"function {self.name}: {op} requires bool operands"
+                    )
+                typ = "bool"
+            elif op == "in":
+                if not isinstance(right, (ArrayType, DynamicArrayType)):
+                    raise ProteaError(
+                        f"function {self.name}: right operand of 'in' must be a fixed-size array or dynamic array"
+                    )
+                if node["right"].get("kind") != "var":
+                    raise ProteaError(
+                        f"function {self.name}: 'in' currently requires a named array"
+                    )
+                if is_str_type(right.element):
+                    raise ProteaError(
+                        f"function {self.name}: string-slice array membership is not supported; use a for-in loop"
+                    )
+                self.check_expected(
+                    left, right.element, "left operand of 'in'", node["left"]
+                )
+                typ = "bool"
+                node["_array_type"] = right
+            elif op in (
+                "+",
+                "-",
+                "*",
+                "/",
+                "%",
+                "&",
+                "|",
+                "^",
+                "<<",
+                ">>",
+                ">>>",
+                "**",
+            ):
+                # Unsuffixed numeric literals may adopt the type of the other
+                # operand. All non-literal operands remain strictly typed.
+                if left != right:
+                    if is_numeric_literal_expression(node["right"]) and can_coerce(
+                        right, left, node["right"]
+                    ):
+                        self.check_expected(
+                            right, left, f"right operand of {op}", node["right"]
+                        )
+                        right = left
+                    elif is_numeric_literal_expression(node["left"]) and can_coerce(
+                        left, right, node["left"]
+                    ):
+                        self.check_expected(
+                            left, right, f"left operand of {op}", node["left"]
+                        )
+                        left = right
+                if left != right or not is_numeric(left):
+                    raise ProteaError(
+                        f"function {self.name}: operator {op} requires operands of the same numeric type"
+                    )
+                if op in ("&", "|", "^", "<<", ">>", ">>>") and not is_integer_type(
+                    left
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: operator {op} requires integer operands"
+                    )
+                if op == "%" and not is_integer_type(left):
+                    raise ProteaError(
+                        f"function {self.name}: remainder requires integer operands"
+                    )
+                if op == "**" and left != "i64":
+                    raise ProteaError(
+                        f"function {self.name}: exponentiation currently requires i64 operands"
+                    )
+                if op == "**":
+                    exponent = _const_int(node["right"])
+                    if exponent is not None and exponent < 0:
+                        raise ProteaError(
+                            f"function {self.name}: integer exponent cannot be negative"
+                        )
+                if op in ("/", "%") and _const_int(node["right"]) == 0:
+                    raise ProteaError(
+                        f"function {self.name}: division or remainder by zero is a compile-time error"
+                    )
+                if is_signed_integer(left) and op in ("/", "%"):
+                    bits = integer_bits(left)
+                    if (
+                        _const_int(node["left"]) == -(1 << (bits - 1))
+                        and _const_int(node["right"]) == -1
+                    ):
+                        message = (
+                            "INT64_MIN divided by -1"
+                            if left == "i64"
+                            else f"minimum {left} divided by -1"
+                        )
+                        raise ProteaError(
+                            f"function {self.name}: {message} overflows {left}"
+                        )
+                typ = left
+            else:
+                pointer_comparison = op in ("==", "!=") and (
+                    (is_raw_pointer_type(left) and right == "null")
+                    or (left == "null" and is_raw_pointer_type(right))
+                    or (is_raw_pointer_type(left) and left == right)
+                    or (isinstance(left, DynamicArrayType) and right == "null")
+                    or (left == "null" and isinstance(right, DynamicArrayType))
+                    or (
+                        isinstance(left, DynamicArrayType)
+                        and left == right
+                        and left != DynamicArrayType("i8")
+                    )
+                    or (is_error_type(left) and right in ("error", "null"))
+                    or (is_error_type(right) and left == "null")
+                )
+                if (
+                    left == DynamicArrayType("i8")
+                    and right == DynamicArrayType("i8")
+                    and op in ("==", "!=")
+                ):
+                    self.check_expected(
+                        left, "&str", "left string comparison operand", node["left"]
+                    )
+                    self.check_expected(
+                        right, "&str", "right string comparison operand", node["right"]
+                    )
+                    left = right = "&str"
+                if not pointer_comparison and left != right:
+                    if (
+                        left == DynamicArrayType("i8")
+                        and is_str_type(right)
+                        and op in ("==", "!=")
+                    ):
+                        self.check_expected(
+                            left, right, "left string comparison operand", node["left"]
+                        )
+                        left = right
+                    elif (
+                        right == DynamicArrayType("i8")
+                        and is_str_type(left)
+                        and op in ("==", "!=")
+                    ):
+                        self.check_expected(
+                            right, left, "right string comparison operand", node["right"]
+                        )
+                        right = left
+                    elif is_numeric_literal_expression(node["right"]) and can_coerce(
+                        right, left, node["right"]
+                    ):
+                        self.check_expected(
+                            right, left, "right comparison operand", node["right"]
+                        )
+                        right = left
+                    elif is_numeric_literal_expression(node["left"]) and can_coerce(
+                        left, right, node["left"]
+                    ):
+                        self.check_expected(
+                            left, right, "left comparison operand", node["left"]
+                        )
+                        left = right
+                enum_comparison = (
+                    isinstance(left, EnumType) and left == right and op in ("==", "!=")
+                )
+                if (
+                    not pointer_comparison
+                    and not enum_comparison
+                    and (
+                        left != right
+                        or not (
+                            is_numeric(left)
+                            or left in ("char", "bool")
+                            or (is_str_type(left) and op in ("==", "!="))
+                        )
+                    )
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: cannot compare {type_name(left)} with {type_name(right)}"
+                    )
+                if op not in ("==", "!=") and not (is_numeric(left) or left == "char"):
+                    raise ProteaError(
+                        f"function {self.name}: ordered comparisons are not defined for {type_name(left)}"
+                    )
+                typ = "bool"
+        elif kind == "postfix":
+            target = node["target"]
+            typ = self.expr_type(target)
+            if target.get("kind") != "var" or not is_integer_type(typ):
+                raise ProteaError(
+                    f"function {self.name}: {node['op']} requires an integer variable"
+                )
+            info = self.lookup(target["name"])
+            if not info["mutable"]:
+                raise ProteaError(
+                    f"function {self.name}: cannot modify immutable binding {target['name']!r}"
+                )
+        elif kind == "match":
+            value_type = self.expr_type(node["value"])
+            if not (
+                is_integer_type(value_type)
+                or value_type == "bool"
+                or isinstance(value_type, EnumType)
+            ):
+                raise ProteaError(
+                    f"function {self.name}: match does not support {type_name(value_type)}"
+                )
+            wildcard = False
+            bool_values: set[bool] = set()
+            seen_literals: set[tuple[str, int | bool]] = set()
+            arm_types: list[Any] = []
+            for arm in node["arms"]:
+                patterns = arm["patterns"]
+                binding_patterns = [
+                    p for p in patterns if p["pattern_kind"] == "binding"
+                ]
+                if binding_patterns and (
+                    len(patterns) != 1 or len(binding_patterns) != 1
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: a match binding must be the only pattern in its arm"
+                    )
+                binding_name = None
+                if binding_patterns:
+                    binding_name = binding_patterns[0]["name"]
+                    if binding_name in self.symbols:
+                        raise ProteaError(
+                            f"function {self.name}: match binding {binding_name!r} conflicts with an existing variable"
+                        )
+                    previous_type = self.match_binding_types.get(binding_name)
+                    if previous_type is not None and previous_type != value_type:
+                        raise ProteaError(
+                            f"function {self.name}: match binding {binding_name!r} is reused with a different type"
+                        )
+                    self.match_binding_types[binding_name] = value_type
+                    self.symbols[binding_name] = {
+                        "type": value_type,
+                        "mutable": False,
+                        "param": False,
+                        "match_binding": True,
+                    }
+                    arm["_binding"] = binding_name
+                    arm["_binding_type"] = value_type
+                    binding_patterns[0]["_type"] = value_type
+
+                try:
+                    for pattern in patterns:
+                        pk = pattern["pattern_kind"]
+                        if pk in ("wildcard", "binding"):
+                            if arm.get("guard") is None:
+                                if wildcard:
+                                    raise ProteaError(
+                                        f"function {self.name}: duplicate wildcard/binding match arm"
+                                    )
+                                wildcard = True
+                        elif pk == "enum_variant":
+                            if not isinstance(value_type, EnumType):
+                                raise ProteaError(
+                                    f"function {self.name}: enum variant pattern used with non-enum value"
+                                )
+                            enum_name, variant_name = pattern["name"].split("::", 1)
+                            if (
+                                enum_name != value_type.name
+                                or variant_name not in value_type.variants
+                            ):
+                                raise ProteaError(
+                                    f"function {self.name}: enum pattern {pattern['name']!r} does not match {type_name(value_type)}"
+                                )
+                            pattern["value"] = value_type.variants.index(variant_name)
+                            key = (pk, pattern["value"])
+                            if arm.get("guard") is None:
+                                if key in seen_literals:
+                                    raise ProteaError(
+                                        f"function {self.name}: duplicate enum pattern {pattern['name']!r}"
+                                    )
+                                seen_literals.add(key)
+                        elif pk == "range":
+                            if not is_integer_type(value_type):
+                                raise ProteaError(
+                                    f"function {self.name}: ranges are supported only for integer and char matches"
+                                )
+                            if pattern["end"] < pattern["start"]:
+                                raise ProteaError(
+                                    f"function {self.name}: match range end precedes its start"
+                                )
+                            if value_type == "char" and (
+                                pattern["start"] < 0
+                                or pattern["end"] > 0x10FFFF
+                                or 0xD800 <= pattern["start"] <= 0xDFFF
+                                or 0xD800 <= pattern["end"] <= 0xDFFF
+                            ):
+                                raise ProteaError(
+                                    f"function {self.name}: char match range must contain Unicode scalar values"
+                                )
+                        elif is_integer_type(value_type):
+                            bits = integer_bits(value_type)
+                            low = (
+                                -(1 << (bits - 1))
+                                if is_signed_integer(value_type)
+                                else 0
+                            )
+                            high = (
+                                (1 << (bits - 1)) - 1
+                                if is_signed_integer(value_type)
+                                else (1 << bits) - 1
+                            )
+                            if not low <= pattern["value"] <= high:
+                                raise ProteaError(
+                                    f"function {self.name}: {type_name(value_type)} match pattern is out of range"
+                                )
+                        else:
+                            expected_kind = "bool" if value_type == "bool" else "char"
+                            if pk != expected_kind:
+                                raise ProteaError(
+                                    f"function {self.name}: match pattern type does not match {type_name(value_type)}"
+                                )
+                            key = (pk, pattern["value"])
+                            if arm.get("guard") is None:
+                                if key in seen_literals:
+                                    raise ProteaError(
+                                        f"function {self.name}: duplicate match pattern {pattern['value']!r}"
+                                    )
+                                seen_literals.add(key)
+                                if pk == "bool":
+                                    bool_values.add(bool(pattern["value"]))
+                    if (
+                        arm.get("guard") is not None
+                        and self.expr_type(arm["guard"]) != "bool"
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: match guard must have type bool"
+                        )
+                    arm_types.append(self.expr_type(arm["value"]))
+                finally:
+                    if binding_name is not None:
+                        self.symbols.pop(binding_name, None)
+            if value_type == "bool" and not wildcard and bool_values != {True, False}:
+                raise ProteaError(
+                    f"function {self.name}: non-exhaustive bool match; add the missing value or '_' arm"
+                )
+            if isinstance(value_type, EnumType) and not wildcard:
+                matched = {
+                    pattern.get("value")
+                    for arm in node["arms"]
+                    if arm.get("guard") is None
+                    for pattern in arm["patterns"]
+                    if pattern.get("pattern_kind") == "enum_variant"
+                }
+                if matched != set(range(len(value_type.variants))):
+                    raise ProteaError(
+                        f"function {self.name}: non-exhaustive {value_type.name} match; cover every variant or add '_'"
+                    )
+            if (
+                value_type != "bool"
+                and not isinstance(value_type, EnumType)
+                and not wildcard
+            ):
+                raise ProteaError(
+                    f"function {self.name}: non-exhaustive match; add a '_' arm"
+                )
+            if any(t != arm_types[0] for t in arm_types[1:]):
+                raise ProteaError(
+                    f"function {self.name}: all match arms must ret the same type"
+                )
+            typ = arm_types[0]
+        elif kind == "if_expr":
+            if self.expr_type(node["cond"]) != "bool":
+                raise ProteaError(
+                    f"function {self.name}: if expression condition must be bool"
+                )
+            yes_type = self._check_value_block(node["yes"], "if true branch")
+            no_type = self._check_value_block(node["no"], "if false branch")
+            if yes_type != no_type:
+                raise ProteaError(
+                    f"function {self.name}: if expression branches have different types ({type_name(yes_type)} and {type_name(no_type)})"
+                )
+            typ = yes_type
+        else:
+            raise ProteaError(f"function {self.name}: unknown expression kind {kind}")
+        node["_type"] = typ
+        return typ
+
+    def _check_value_block(self, block: list[dict[str, Any]], where: str) -> Any:
+        if not block or block[-1]["kind"] != "tail":
+            raise ProteaError(
+                f"function {self.name}: {where} must end with a value expression"
+            )
+        for st in block[:-1]:
+            self._check_stmt_types(st)
+        return self.expr_type(block[-1]["value"])
+
+    def lookup(self, name: str) -> dict[str, Any]:
+        if name not in self.symbols:
+            raise ProteaError(f"function {self.name}: unknown variable {name!r}")
+        return self.symbols[name]
+
+    def check_expected(
+        self, got: Any, expected: Any, where: str, node: dict[str, Any] | None = None
+    ) -> None:
+        if node is not None and node.get("kind") == "arraylit" and isinstance(expected, ArrayType):
+            items = node.get("items", [])
+            if len(items) != expected.count:
+                raise ProteaError(
+                    f"function {self.name}: {where} requires {expected.count} array elements, got {len(items)}"
+                )
+            for index, item in enumerate(items):
+                # Do not infer a nested literal before applying its expected
+                # array shape and leaf type. This permits contextual typing of
+                # mixed numeric leaves such as [[1, 2.5], [3, 4.5]] as
+                # f32[2][2] without first constructing intermediate arrays.
+                item_type = (
+                    expected.element
+                    if isinstance(expected.element, ArrayType)
+                    and item.get("kind") == "arraylit"
+                    else self.expr_type(item)
+                )
+                self.check_expected(
+                    item_type, expected.element,
+                    f"element {index} of {where}", item,
+                )
+            node["_type"] = expected
+            return
+        if (
+            node is not None
+            and node.get("kind") == "range"
+            and isinstance(expected, RangeType)
+        ):
+            self.check_expected(
+                self.expr_type(node["start"]),
+                expected.element,
+                f"start endpoint of {where}",
+                node["start"],
+            )
+            self.check_expected(
+                self.expr_type(node["end"]),
+                expected.element,
+                f"end endpoint of {where}",
+                node["end"],
+            )
+            node["_coerce_element"] = expected.element
+            node["_type"] = expected
+            return
+        if not can_coerce(got, expected, node):
+            raise ProteaError(
+                f"function {self.name}: {where} expects {type_name(expected)}, got {type_name(got)}"
+            )
+        if node is not None and got != expected:
+            node["_coerce_to"] = expected
+            if got == DynamicArrayType("i8") and expected == "&str":
+                node["_string_to_str_view"] = True
+            if (
+                is_float_type(expected)
+                and node.get("kind") == "unary"
+                and node.get("op") in ("+", "-")
+            ):
+                self._mark_float_literal_coercion(node["value"], expected)
+
+    @staticmethod
+    def _mark_float_literal_coercion(node: dict[str, Any], expected: Any) -> None:
+        if node.get("kind") == "float":
+            node["_coerce_to"] = expected
+        elif node.get("kind") == "unary" and node.get("op") in ("+", "-"):
+            FunctionSemantics._mark_float_literal_coercion(node["value"], expected)
+
+    @staticmethod
+    def is_lvalue(node: dict[str, Any]) -> bool:
+        return node["kind"] in ("var", "index", "member") or (
+            node["kind"] == "unary" and node["op"] == "*"
+        )
+
+    def _check_stmt_types(self, st: dict[str, Any]) -> None:
+        kind = st["kind"]
+        if kind == "var":
+            typ, init = st["type"], st["init"]
+            if typ == "infer":
+                if init is None:
+                    raise ProteaError(
+                        f"function {self.name}: inferred variable {st['name']} requires an initializer"
+                    )
+                typ = self.expr_type(init)
+                if isinstance(typ, MultiReturnType):
+                    raise ProteaError(
+                        f"function {self.name}: a multi-ret call must be assigned to two explicit variables"
+                    )
+                if typ in ("void", "arraylit", "null"):
+                    detail = (
+                        "null; add an explicit raw-pointer type such as *i64"
+                        if typ == "null"
+                        else type_name(typ)
+                    )
+                    raise ProteaError(
+                        f"function {self.name}: cannot infer a variable type from {detail}"
+                    )
+                st["type"] = typ
+                self.symbols[st["name"]]["type"] = typ
+            if isinstance(typ, ArrayType):
+                if init is not None:
+                    if init.get("kind") == "arraylit":
+                        self.check_expected(
+                            typ, typ,
+                            f"array initializer for {st['name']}", init,
+                        )
+                    else:
+                        # Fixed arrays are value types: initializing one from
+                        # another copies all elements, provided the complete
+                        # nested shape and leaf type match.
+                        self.check_expected(
+                            self.expr_type(init), typ,
+                            f"initializer for fixed array {st['name']}", init,
+                        )
+                        if not isinstance(self.expr_type(init), ArrayType):
+                            raise ProteaError(
+                                f"function {self.name}: fixed array {st['name']} must be initialized with an array literal or another fixed array of type {type_name(typ)}"
+                            )
+            elif isinstance(typ, DynamicArrayType):
+                if init is not None:
+                    if init.get("kind") == "arraylit":
+                        raise ProteaError(
+                            f"function {self.name}: dynamic array {st['name']} must be initialized with a dynamic-array constructor"
+                        )
+                    self.check_expected(
+                        self.expr_type(init), typ, f"initializer for {st['name']}", init
+                    )
+            elif isinstance(typ, RangeType):
+                if init is not None:
+                    if init.get("kind") not in ("range", "var"):
+                        raise ProteaError(
+                            f"function {self.name}: Range<T> must be initialized from a range expression or another range variable"
+                        )
+                    self.check_expected(
+                        self.expr_type(init), typ, f"initializer for {st['name']}", init
+                    )
+            elif init is not None:
+                self.check_expected(
+                    self.expr_type(init), typ, f"initializer for {st['name']}", init
+                )
+            if is_ref_type(typ) and (
+                init is None
+                or init["kind"] != "unary"
+                or init["op"] not in ("&", "&mut")
+            ):
+                raise ProteaError(
+                    f"function {self.name}: safe reference {st['name']} must be initialized directly from &place or &mut place"
+                )
+        elif kind == "assign":
+            target_type = self.expr_type(st["target"])
+            value_type = self.expr_type(st["value"])
+            op = st.get("op", "=")
+            if op == "=":
+                self.check_expected(value_type, target_type, "assignment", st["value"])
+                if (
+                    isinstance(target_type, DynamicArrayType)
+                    and st["target"].get("kind") != "var"
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: owned dynamic arrays can only be replaced through an owning variable binding"
+                    )
+            else:
+                binary_op = op[:-1]
+                if (
+                    target_type != value_type
+                    or not is_numeric(target_type)
+                    or binary_op
+                    not in ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>")
+                    or (
+                        binary_op in ("&", "|", "^", "<<", ">>", ">>>", "%")
+                        and not is_integer_type(target_type)
+                    )
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: compound assignment {op} requires matching numeric operands"
+                    )
+                if binary_op in ("/", "%") and _const_int(st["value"]) == 0:
+                    raise ProteaError(
+                        f"function {self.name}: division or remainder by zero is a compile-time error"
+                    )
+            if st["target"]["kind"] == "var":
+                info = self.lookup(st["target"]["name"])
+                if not info.get("reassignable", info.get("mutable", False)):
+                    raise ProteaError(
+                        f"function {self.name}: cannot assign to immutable binding {st['target']['name']!r}; declare it with var"
+                    )
+                if is_ref_type(info["type"]):
+                    raise ProteaError(
+                        f"function {self.name}: reference bindings cannot be reassigned"
+                    )
+            elif st["target"]["kind"] == "unary" and st["target"]["op"] == "*":
+                ref_type = self.expr_type(st["target"]["value"])
+                if is_ref_type(ref_type) and not is_mut_ref_type(ref_type):
+                    raise ProteaError(
+                        f"function {self.name}: cannot write through an immutable reference"
+                    )
+            elif (
+                st["target"]["kind"] == "index"
+                and st["target"]["base"]["kind"] == "var"
+            ):
+                base_name = st["target"]["base"]["name"]
+                base_info = self.lookup(base_name)
+                if (
+                    isinstance(base_info["type"], (ArrayType, DynamicArrayType))
+                    and not base_info["mutable"]
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: cannot modify elements of immutable array {base_name!r}"
+                    )
+                if is_ref_type(base_info["type"]) and not is_mut_ref_type(
+                    base_info["type"]
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: cannot modify through an immutable reference"
+                    )
+            elif st["target"]["kind"] == "member":
+
+                def check_member_write(place: dict[str, Any]) -> None:
+                    if place.get("kind") == "member":
+                        check_member_write(place["base"])
+                    elif place.get("kind") == "var":
+                        info = self.lookup(place["name"])
+                        if is_ref_type(info["type"]):
+                            if not is_mut_ref_type(info["type"]):
+                                raise ProteaError(
+                                    f"function {self.name}: cannot modify through an immutable reference"
+                                )
+                        elif not info["mutable"]:
+                            raise ProteaError(
+                                f"function {self.name}: cannot modify a field of immutable binding {place['name']!r}"
+                            )
+                    elif place.get("kind") == "unary" and place.get("op") == "*":
+                        ref_type = self.expr_type(place["value"])
+                        if is_ref_type(ref_type) and not is_mut_ref_type(ref_type):
+                            raise ProteaError(
+                                f"function {self.name}: cannot modify through an immutable reference"
+                            )
+
+                check_member_write(st["target"]["base"])
+        elif kind == "assign_multi":
+            value_type = self.expr_type(st["value"])
+            if not isinstance(value_type, MultiReturnType):
+                raise ProteaError(
+                    f"function {self.name}: multiple assignment requires a function returning two values"
+                )
+            if len(st["targets"]) != 2:
+                raise ProteaError(
+                    f"function {self.name}: multiple assignment requires exactly two destinations"
+                )
+            seen: set[str] = set()
+            for target, result_type in zip(st["targets"], value_type.items):
+                if target.get("kind") != "var":
+                    raise ProteaError(
+                        f"function {self.name}: multiple assignment destinations must be local variables or '_' "
+                    )
+                name = target["name"]
+                if name == "_":
+                    target["_type"] = result_type
+                    continue
+                if name in seen:
+                    raise ProteaError(
+                        f"function {self.name}: duplicate destination {name!r} in multiple assignment"
+                    )
+                seen.add(name)
+                info = self.lookup(name)
+                if not info.get("reassignable", info.get("mutable", False)):
+                    raise ProteaError(
+                        f"function {self.name}: cannot assign to immutable binding {name!r}; declare it with var"
+                    )
+                self.check_expected(
+                    result_type, info["type"], f"result assigned to {name}"
+                )
+                target["_type"] = info["type"]
+            if st["value"].get("kind") != "call":
+                raise ProteaError(
+                    f"function {self.name}: multiple assignment right-hand side must be a function call"
+                )
+        elif kind == "expr":
+            result_type = self.expr_type(st["value"])
+            if isinstance(result_type, MultiReturnType):
+                raise ProteaError(
+                    f"function {self.name}: cannot discard a multi-ret call; assign both results"
+                )
+        elif kind == "tail":
+            got = self.expr_type(st["value"])
+            if self.name == "main" and self.fn["ret"] == "void":
+                if isinstance(got, MultiReturnType):
+                    raise ProteaError(
+                        "function main: cannot discard a multi-ret call; assign both results"
+                    )
+                # A final expression in a void main is evaluated for its side
+                # effects and its value is discarded.
+            elif isinstance(self.fn["ret"], MultiReturnType):
+                if got != self.fn["ret"]:
+                    raise ProteaError(
+                        f"function {self.name}: implicit ret requires {type_name(self.fn['ret'])}, got {type_name(got)}; use `ret value, err;`"
+                    )
+            else:
+                self.check_expected(
+                    got,
+                    self.fn["ret"],
+                    f"implicit return from {self.name}",
+                    st["value"],
+                )
+            if not (self.name == "main" and self.fn["ret"] == "void"):
+                self._check_reference_escape(st["value"])
+        elif kind == "ret":
+            declared = self.fn["ret"]
+            values = st.get("values")
+            if values is None:
+                value = st.get("value")
+                if value is None:
+                    if declared != "void":
+                        raise ProteaError(
+                            f"function {self.name}: ret value of type {type_name(declared)} is required"
+                        )
+                else:
+                    got = self.expr_type(value)
+                    is_discarded_main_return = (
+                        self.name == "main" and declared == "void"
+                    )
+                    if is_discarded_main_return:
+                        if isinstance(got, MultiReturnType):
+                            raise ProteaError(
+                                "function main: cannot discard a multi-ret call; assign both results"
+                            )
+                    elif isinstance(declared, MultiReturnType):
+                        if got != declared:
+                            raise ProteaError(
+                                f"function {self.name}: returning one expression requires a {type_name(declared)} function call"
+                            )
+                    else:
+                        self.check_expected(
+                            got, declared, f"return from {self.name}", value
+                        )
+                    if not is_discarded_main_return:
+                        self._check_reference_escape(value)
+            else:
+                if not isinstance(declared, MultiReturnType):
+                    raise ProteaError(
+                        f"function {self.name}: multiple ret values require a `(T, U)` ret signature"
+                    )
+                if len(values) != 2:
+                    raise ProteaError(
+                        f"function {self.name}: expected two return values"
+                    )
+                for index, (value, expected) in enumerate(
+                    zip(values, declared.items), 1
+                ):
+                    self.check_expected(
+                        self.expr_type(value),
+                        expected,
+                        f"ret value {index} from {self.name}",
+                        value,
+                    )
+                    self._check_reference_escape(value)
+        elif kind == "if":
+            if self.expr_type(st["cond"]) != "bool":
+                raise ProteaError(f"function {self.name}: if condition must be bool")
+            for child in st["yes"] + st["no"]:
+                self._check_stmt_types(child)
+        elif kind == "while":
+            if self.expr_type(st["cond"]) != "bool":
+                raise ProteaError(f"function {self.name}: while condition must be bool")
+            self.loop_depth += 1
+            for child in st["body"]:
+                self._check_stmt_types(child)
+            self.loop_depth -= 1
+        elif kind == "for":
+            header_names = {
+                item["name"]
+                for item in st.get("init", [])
+                if item["kind"] == "var" and item.get("loop_header")
+            }
+            previous_active = set(self.active_loop_headers)
+            self.active_loop_headers.update(header_names)
+            try:
+                for item in st.get("init", []):
+                    self._check_stmt_types(item)
+                if self.expr_type(st["cond"]) != "bool":
+                    raise ProteaError(
+                        f"function {self.name}: for-loop condition must be bool"
+                    )
+                for item in st.get("post", []):
+                    self._check_stmt_types(item)
+                self.loop_depth += 1
+                try:
+                    for child in st["body"]:
+                        self._check_stmt_types(child)
+                finally:
+                    self.loop_depth -= 1
+            finally:
+                self.active_loop_headers = previous_active
+        elif kind == "for_in":
+            iterable_type = self.expr_type(st["iterable"])
+            if isinstance(iterable_type, RangeType):
+                st["_range_type"] = iterable_type
+                st["_element_type"] = iterable_type.element
+                self.symbols[st["name"]]["type"] = iterable_type.element
+            elif isinstance(iterable_type, (ArrayType, DynamicArrayType)):
+                if st["iterable"].get("kind") != "var":
+                    raise ProteaError(
+                        f"function {self.name}: array for-in currently requires a named array"
+                    )
+                st["_element_type"] = iterable_type.element
+                self.symbols[st["name"]]["type"] = iterable_type.element
+            else:
+                raise ProteaError(
+                    f"function {self.name}: for-in requires an array or integer range"
+                )
+            self.loop_depth += 1
+            for child in st["body"]:
+                self._check_stmt_types(child)
+            self.loop_depth -= 1
+        elif kind in ("break", "continue"):
+            if self.loop_depth <= 0:
+                raise ProteaError(
+                    f"function {self.name}: {kind} is only valid inside a loop"
+                )
+        elif kind == "block":
+            for child in st["body"]:
+                self._check_stmt_types(child)
+
+    def _read_expr(self, node: dict[str, Any], initialized: set[str]) -> None:
+        kind = node["kind"]
+        if kind == "var":
+            if "_enum_value" in node:
+                return
+            name = node["name"]
+            if self.symbols.get(name, {}).get("external_global"):
+                return
+            if name not in initialized:
+                raise ProteaError(
+                    f"function {self.name}: variable {name!r} may be read before it is initialized"
+                )
+        elif kind in ("unary", "cast"):
+            self._read_expr(node["value"], initialized)
+        elif kind == "range":
+            self._read_expr(node["start"], initialized)
+            self._read_expr(node["end"], initialized)
+        elif kind == "postfix":
+            self._read_expr(node["target"], initialized)
+        elif kind == "if_expr":
+            self._read_expr(node["cond"], initialized)
+            for branch in (node["yes"], node["no"]):
+                for st in branch:
+                    if st["kind"] == "tail":
+                        self._read_expr(st["value"], initialized)
+                    else:
+                        self._read_stmt_reads(st, initialized)
+        elif kind == "match":
+            self._read_expr(node["value"], initialized)
+            for arm in node["arms"]:
+                arm_state = set(initialized)
+                if arm.get("_binding"):
+                    arm_state.add(arm["_binding"])
+                if arm.get("guard") is not None:
+                    self._read_expr(arm["guard"], arm_state)
+                self._read_expr(arm["value"], arm_state)
+        elif kind == "compare_chain":
+            for operand in node["operands"]:
+                self._read_expr(operand, initialized)
+        elif kind == "binary":
+            self._read_expr(node["left"], initialized)
+            if (
+                node["op"] in ("&&", "and")
+                and node["left"].get("kind") == "bool"
+                and not node["left"]["value"]
+            ):
+                return
+            if (
+                node["op"] in ("||", "or")
+                and node["left"].get("kind") == "bool"
+                and node["left"]["value"]
+            ):
+                return
+            self._read_expr(node["right"], initialized)
+        elif kind == "call":
+            for arg in node["args"]:
+                self._read_expr(arg, initialized)
+        elif kind == "index":
+            self._read_expr(node["base"], initialized)
+            self._read_expr(node["index"], initialized)
+        elif kind == "member":
+            self._read_expr(node["base"], initialized)
+        elif kind == "struct_lit":
+            for _name, value in node["fields"]:
+                self._read_expr(value, initialized)
+        elif kind == "arraylit":
+            for item in node["items"]:
+                self._read_expr(item, initialized)
+
+    def _read_stmt_reads(self, st: dict[str, Any], initialized: set[str]) -> None:
+        kind = st["kind"]
+        if kind == "var" and st.get("init") is not None:
+            self._read_expr(st["init"], initialized)
+        elif kind == "assign":
+            if st.get("op", "=") != "=" or st["target"].get("kind") != "var":
+                self._read_expr(st["target"], initialized)
+            self._read_expr(st["value"], initialized)
+        elif kind == "assign_multi":
+            self._read_expr(st["value"], initialized)
+        elif kind in ("expr", "tail"):
+            self._read_expr(st["value"], initialized)
+        elif kind == "ret":
+            if st.get("values") is not None:
+                for value in st["values"]:
+                    self._read_expr(value, initialized)
+            elif st.get("value") is not None:
+                self._read_expr(st["value"], initialized)
+        elif kind == "if":
+            self._read_expr(st["cond"], initialized)
+        elif kind in ("while", "for"):
+            if st.get("cond") is not None:
+                self._read_expr(st["cond"], initialized)
+        elif kind == "for_in":
+            self._read_expr(st["iterable"], initialized)
+
+    def _definite_init_block(
+        self, statements: list[dict[str, Any]], initialized: set[str]
+    ) -> tuple[set[str], bool]:
+        state = set(initialized)
+        reachable = True
+        for st in statements:
+            if not reachable:
+                break
+            kind = st["kind"]
+            if kind == "var":
+                init = st["init"]
+                if init is not None:
+                    if isinstance(st["type"], ArrayType) and init.get("kind") == "arraylit":
+                        for item in init["items"]:
+                            self._read_expr(item, state)
+                    else:
+                        self._read_expr(init, state)
+                    state.add(st["name"])
+                elif isinstance(st["type"], ArrayType):
+                    state.add(
+                        st["name"]
+                    )  # Arrays without an initializer are zero-filled.
+            elif kind == "assign":
+                target = st["target"]
+                if target["kind"] == "var":
+                    if st.get("op", "=") != "=":
+                        self._read_expr(target, state)
+                    self._read_expr(st["value"], state)
+                    state.add(target["name"])
+                else:
+                    if target["kind"] == "index":
+                        self._read_expr(target["base"], state)
+                        self._read_expr(target["index"], state)
+                    elif target["kind"] == "unary":
+                        self._read_expr(target["value"], state)
+                    self._read_expr(st["value"], state)
+            elif kind == "assign_multi":
+                self._read_expr(st["value"], state)
+                for target in st["targets"]:
+                    if target["name"] != "_":
+                        state.add(target["name"])
+            elif kind == "expr":
+                self._read_expr(st["value"], state)
+            elif kind == "tail":
+                self._read_expr(st["value"], state)
+                reachable = False
+            elif kind == "ret":
+                if st.get("values") is not None:
+                    for value in st["values"]:
+                        self._read_expr(value, state)
+                elif st.get("value") is not None:
+                    self._read_expr(st["value"], state)
+                reachable = False
+            elif kind == "if":
+                self._read_expr(st["cond"], state)
+                known = _const_bool(st["cond"])
+                if known is not None:
+                    chosen = st["yes"] if known else st["no"]
+                    state, reachable = self._definite_init_block(chosen, state)
+                else:
+                    yes_state, yes_reachable = self._definite_init_block(
+                        st["yes"], set(state)
+                    )
+                    no_state, no_reachable = self._definite_init_block(
+                        st["no"], set(state)
+                    )
+                    if yes_reachable and no_reachable:
+                        state = yes_state & no_state
+                    elif yes_reachable:
+                        state = yes_state
+                    elif no_reachable:
+                        state = no_state
+                    else:
+                        reachable = False
+            elif kind == "while":
+                self._read_expr(st["cond"], state)
+                known = _const_bool(st["cond"])
+                if known is not False:
+                    self._definite_init_block(st["body"], set(state))
+                if known is True:
+                    reachable = False
+            elif kind == "for":
+                for item in st.get("init", []):
+                    state, _ = self._definite_init_block([item], state)
+                self._read_expr(st["cond"], state)
+                body_state, _ = self._definite_init_block(st["body"], set(state))
+                post_state = set(body_state)
+                for item in st.get("post", []):
+                    post_state, _ = self._definite_init_block([item], post_state)
+            elif kind == "for_in":
+                self._read_expr(st["iterable"], state)
+                body_state = set(state)
+                body_state.add(st["name"])
+                self._definite_init_block(st["body"], body_state)
+            elif kind in ("break", "continue"):
+                pass
+            elif kind == "block":
+                state, reachable = self._definite_init_block(st["body"], state)
+        return state, reachable
+
+    def _check_reference_escape(self, value: dict[str, Any]) -> None:
+        if not is_ref_type(self.fn["ret"]):
+            return
+        # Returning `&local` (including an address of a parameter's stack slot) is
+        # never valid. Returning an existing reference parameter is a safe passthrough.
+        if value.get("kind") == "unary" and value.get("op") in ("&", "&mut"):
+            root = self._borrow_root(value["value"])
+            place = root or "temporary"
+            raise ProteaError(
+                f"function {self.name}: cannot ret a reference created from {place!r}; ret a reference parameter instead"
+            )
+        if value.get("kind") == "var":
+            name = value["name"]
+            info = self.symbols.get(name)
+            if info and info["param"] and is_ref_type(info["type"]):
+                return
+            if info and not info["param"]:
+                raise ProteaError(
+                    f"function {self.name}: returning a reference to local binding {name!r} would outlive its stack storage"
+                )
+        raise ProteaError(
+            f"function {self.name}: reference ret must ret an existing reference parameter"
+        )
+
+    def _ownership_check(self) -> None:
+        """Check move-only ownership for arrays and Drop-bearing structs.
+
+        Reads borrow resources; local initialization, assignment, by-value array
+        calls, and returns transfer ownership. Drop-bearing structs are movable
+        between local bindings, but remain reference-passed at function boundaries.
+        """
+
+        def is_owned_type(typ: Any) -> bool:
+            return (
+                isinstance(typ, DynamicArrayType) and not is_str_type(typ.element)
+            ) or self.owner.type_needs_drop(typ)
+
+        owned = {
+            name
+            for name, info in self.symbols.items()
+            if is_owned_type(info.get("type"))
+        }
+        # Even a function with no owned local handles must be checked when it
+        # returns an owning array: returning `*borrowed_ref` would otherwise
+        # turn a borrowed pointer into an owning handle and cause a dangling
+        # reference or double free in the caller.
+        has_resource_borrow = any(
+            is_ref_type(info.get("type"))
+            and is_owned_type(
+                self.owner._resolve_type(
+                    pointee_type(info["type"]), self.fn.get("method_owner")
+                )
+            )
+            for info in self.symbols.values()
+        )
+        if (
+            not owned
+            and not has_resource_borrow
+            and not is_owned_type(self.fn.get("ret"))
+        ):
+            return
+
+        unavailable: set[str] = {
+            name for name in owned if not self.symbols[name].get("param")
+        }
+
+        def require_available(node: dict[str, Any], state: set[str]) -> str | None:
+            name = node.get("name")
+            if name not in owned:
+                return None
+            if name in state:
+                typ = self.symbols[name].get("type")
+                noun = (
+                    "dynamic array"
+                    if isinstance(typ, DynamicArrayType)
+                    else "Drop-managed value"
+                )
+                raise ProteaError(
+                    f"function {self.name}: use of {noun} {name!r} after it was moved or freed"
+                )
+            return name
+
+        def call_consumes(node: dict[str, Any]) -> set[int]:
+            if node.get("_method"):
+                # Array methods borrow their receiver, except free(), which
+                # consumes the handle and ends its ownership.
+                return {0} if node.get("_method_name") == "free" else set()
+            if node.get("_native_lowering") == "display":
+                return set()
+            if node.get("_indirect"):
+                function_type = node.get("_function_type")
+                params = getattr(function_type, "params", ())
+                return {
+                    i
+                    for i, typ in enumerate(params)
+                    if isinstance(typ, DynamicArrayType)
+                }
+            signature = self.owner.functions.get(node.get("name"))
+            if signature is not None:
+                return {
+                    i
+                    for i, (_param, typ) in enumerate(signature.get("params", []))
+                    if isinstance(typ, DynamicArrayType)
+                }
+            signature = self.owner.externs.get(node.get("name"))
+            if signature is not None:
+                dynamic_positions = {
+                    i
+                    for i, (_param, typ) in enumerate(signature.get("params", []))
+                    if isinstance(typ, DynamicArrayType)
+                    and not is_str_type(typ.element)
+                }
+                if dynamic_positions:
+                    link_name = signature.get("link_name", node.get("name", ""))
+                    # The bundled low-level array ABI is a trusted borrowing
+                    # interface. Its free primitive consumes the owning handle;
+                    # other array_* routines borrow it (mutating functions are
+                    # additionally checked below by the borrow checker).
+                    if link_name == "array_free":
+                        return dynamic_positions
+                    if _is_array_runtime_symbol(link_name):
+                        return set()
+                    raise ProteaError(
+                        f"function {self.name}: extern function {node['name']} cannot take ownership of a dynamic array implicitly; "
+                        "use a reference parameter or a safe Array method"
+                    )
+            return set()
+
+        def visit_expr(node: Any, state: set[str], *, consume: bool = False) -> None:
+            if not isinstance(node, dict) or "kind" not in node:
+                return
+            kind = node["kind"]
+            if kind == "var":
+                name = require_available(node, state)
+                if name is not None and consume:
+                    node["_move_out"] = True
+                    state.add(name)
+                return
+            if kind == "call":
+                consumed = call_consumes(node)
+                for index, arg in enumerate(node.get("args", [])):
+                    visit_expr(arg, state, consume=index in consumed)
+                return
+            if kind == "struct_lit":
+                struct_type = self.expr_type(node)
+                if not isinstance(struct_type, StructType):
+                    raise ProteaError(
+                        f"function {self.name}: internal error: type literal has a non-record type"
+                    )
+                for (_field_name, field_type, _offset), value in zip(
+                    struct_type.fields, node.get("_field_values", [])
+                ):
+                    # Constructing an owning struct transfers each owning
+                    # field into the new value. Scalar fields remain ordinary
+                    # copies; dynamic arrays and Drop-managed nested structs
+                    # become owned by the containing struct.
+                    visit_expr(value, state, consume=is_owned_type(field_type))
+                return
+            if kind == "member":
+                member_type = self.expr_type(node)
+                if consume and is_owned_type(member_type):
+                    raise ProteaError(
+                        f"function {self.name}: moving a Drop-managed field out of its type is not supported yet"
+                    )
+                visit_expr(node.get("base"), state)
+                return
+            if kind == "unary":
+                # Dereferencing a borrowed array handle does not transfer its
+                # ownership. Reject attempts to consume it by value (including
+                # returning it, passing it to an owning parameter, or freeing
+                # it through the reference); callers must clone explicitly.
+                consumed_type = self.expr_type(node)
+                if consume and isinstance(consumed_type, DynamicArrayType):
+                    raise ProteaError(
+                        f"function {self.name}: cannot transfer a borrowed dynamic array; use clone() to create an owner"
+                    )
+                if consume and self.owner.type_needs_drop(consumed_type):
+                    raise ProteaError(
+                        f"function {self.name}: cannot transfer a borrowed Drop-managed value; move an owning local binding instead"
+                    )
+                # Creating/dereferencing a reference otherwise borrows its place.
+                visit_expr(node.get("value"), state)
+                return
+            if kind in ("int", "float", "bool", "char", "string", "null", "fn_ref"):
+                return
+            if kind == "if_expr":
+                visit_expr(node.get("cond"), state)
+                known_condition = _const_bool(node.get("cond", {}))
+                branches = (
+                    [node.get("yes", [])]
+                    if known_condition is True
+                    else [node.get("no", [])]
+                    if known_condition is False
+                    else [node.get("yes", []), node.get("no", [])]
+                )
+                branch_states: list[set[str]] = []
+                for branch in branches:
+                    if not branch or branch[-1].get("kind") != "tail":
+                        raise ProteaError(
+                            f"function {self.name}: malformed ownership-bearing if expression"
+                        )
+                    branch_state, branch_reachable = visit_block(
+                        branch[:-1], set(state)
+                    )
+                    if branch_reachable:
+                        visit_expr(branch[-1]["value"], branch_state, consume=consume)
+                        branch_states.append(branch_state)
+                if branch_states:
+                    state.update(join_states(*branch_states))
+                return
+            if kind == "match":
+                visit_expr(node.get("value"), state)
+                arm_states: list[set[str]] = []
+                for arm in node.get("arms", []):
+                    arm_state = set(state)
+                    if arm.get("guard") is not None:
+                        visit_expr(arm["guard"], arm_state)
+                    visit_expr(arm.get("value"), arm_state, consume=consume)
+                    arm_states.append(arm_state)
+                if arm_states:
+                    state.update(join_states(*arm_states))
+                return
+            for key, value in node.items():
+                if key.startswith("_") or key in ("name", "type", "op", "inclusive"):
+                    continue
+                if isinstance(value, dict):
+                    visit_expr(value, state)
+                elif isinstance(value, list):
+                    for item in value:
+                        if isinstance(item, dict) and "kind" in item:
+                            visit_expr(item, state)
+                        elif isinstance(item, tuple):
+                            for part in item:
+                                if isinstance(part, dict) and "kind" in part:
+                                    visit_expr(part, state)
+
+        def join_states(*states: set[str]) -> set[str]:
+            result: set[str] = set()
+            for state in states:
+                result |= state
+            return result
+
+        def mutates_owner_in_block(
+            items: list[dict[str, Any]], owner_name: str
+        ) -> bool:
+            mutating_links = {
+                "array_push",
+                "array_insert",
+                "array_set",
+                "array_clear",
+                "array_reserve",
+            }
+
+            def inspect(value: Any) -> bool:
+                if isinstance(value, dict):
+                    if value.get("kind") == "assign":
+                        target = value.get("target", {})
+                        if (
+                            target.get("kind") == "var"
+                            and target.get("name") == owner_name
+                        ):
+                            return True
+                        if (
+                            target.get("kind") == "index"
+                            and target.get("base", {}).get("kind") == "var"
+                            and target["base"].get("name") == owner_name
+                        ):
+                            return True
+                    if value.get("kind") == "unary" and value.get("op") == "&mut":
+                        if self._borrow_root(value.get("value", {})) == owner_name:
+                            # A mutable alias created in the loop body could
+                            # mutate the iterated storage through another call.
+                            return True
+                    if value.get("kind") == "call" and value.get("args"):
+                        target = value["args"][0]
+                        target_name = (
+                            target.get("name") if target.get("kind") == "var" else None
+                        )
+                        external = self.owner.externs.get(value.get("name"), {})
+                        link_name = external.get("link_name", value.get("name", ""))
+                        native_spec = self.owner.native_call_specs.get(
+                            value.get("name"), {}
+                        )
+                        mutating = native_spec.get(
+                            "mutates_first_arg"
+                        ) or _is_array_mutating_symbol(link_name)
+                        if mutating and target_name == owner_name:
+                            return True
+                        if (
+                            value.get("_method_name") == "free"
+                            and target_name == owner_name
+                        ):
+                            return True
+                    return any(
+                        inspect(child)
+                        for key, child in value.items()
+                        if not key.startswith("_")
+                    )
+                if isinstance(value, (list, tuple)):
+                    return any(inspect(child) for child in value)
+                return False
+
+            return inspect(items)
+
+        loop_depth = 0
+
+        def visit_block(
+            items: list[dict[str, Any]], state: set[str]
+        ) -> tuple[set[str], bool]:
+            nonlocal loop_depth
+            state = set(state)
+            reachable = True
+            for st in items:
+                if not reachable:
+                    break
+                kind = st["kind"]
+                if kind == "var":
+                    init = st.get("init")
+                    name = st["name"]
+                    if init is not None:
+                        visit_expr(init, state, consume=is_owned_type(st.get("type")))
+                    if name in owned:
+                        if init is None:
+                            state.add(name)
+                        else:
+                            state.discard(name)
+                elif kind == "assign":
+                    target = st["target"]
+                    value = st["value"]
+                    target_name = (
+                        target.get("name") if target.get("kind") == "var" else None
+                    )
+                    target_owned = target_name in owned
+                    target_type = self.expr_type(target)
+                    if is_owned_type(target_type) and not target_owned:
+                        noun = (
+                            "dynamic array"
+                            if isinstance(target_type, DynamicArrayType)
+                            else "Drop-managed type"
+                        )
+                        raise ProteaError(
+                            f"function {self.name}: replacing an owning {noun} through a reference or indirect place is not supported yet"
+                        )
+                    if (
+                        target_owned
+                        and isinstance(target_type, StructType)
+                        and st.get("value", {}).get("kind") != "var"
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: a Drop-managed type can only be replaced by moving another local binding"
+                        )
+                    visit_expr(value, state, consume=target_owned)
+                    if target_owned:
+                        state.discard(target_name)
+                    else:
+                        visit_expr(target, state)
+                elif kind == "assign_multi":
+                    value_type = self.expr_type(st["value"])
+                    if isinstance(value_type, MultiReturnType) and any(
+                        isinstance(item, DynamicArrayType) for item in value_type.items
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: multi-ret ownership transfers are not supported; ret one owned value at a time"
+                        )
+                    visit_expr(st["value"], state)
+                elif kind in ("expr",):
+                    visit_expr(st["value"], state)
+                elif kind in ("tail", "ret"):
+                    if kind == "tail":
+                        value = st["value"]
+                        visit_expr(
+                            value, state, consume=is_owned_type(self.fn.get("ret"))
+                        )
+                    else:
+                        values = st.get("values")
+                        if values is not None:
+                            if any(
+                                isinstance(self.expr_type(value), DynamicArrayType)
+                                for value in values
+                            ):
+                                raise ProteaError(
+                                    f"function {self.name}: multi-ret ownership transfers are not supported; ret one owned value at a time"
+                                )
+                            for value in values:
+                                visit_expr(value, state)
+                        elif st.get("value") is not None:
+                            value = st["value"]
+                            visit_expr(
+                                value, state, consume=is_owned_type(self.fn.get("ret"))
+                            )
+                    reachable = False
+                elif kind == "if":
+                    visit_expr(st["cond"], state)
+                    known = _const_bool(st["cond"])
+                    if known is True:
+                        state, reachable = visit_block(st["yes"], state)
+                    elif known is False:
+                        state, reachable = visit_block(st["no"], state)
+                    else:
+                        yes_state, yes_reachable = visit_block(st["yes"], set(state))
+                        no_state, no_reachable = visit_block(st["no"], set(state))
+                        if yes_reachable and no_reachable:
+                            state = join_states(yes_state, no_state)
+                        elif yes_reachable:
+                            state = yes_state
+                        elif no_reachable:
+                            state = no_state
+                            reachable = True
+                        else:
+                            state = join_states(yes_state, no_state)
+                            reachable = False
+                elif kind in ("while", "for"):
+                    loop_state = set(state)
+                    if kind == "for":
+                        for item in st.get("init", []):
+                            loop_state, loop_reachable = visit_block([item], loop_state)
+                            if not loop_reachable:
+                                break
+                    entry_state = set(loop_state)
+                    # Iterate the abstract state to a fixed point. This catches
+                    # a move on iteration one followed by a use on iteration two.
+                    body_state = set(entry_state)
+                    for _ in range(max(2, len(owned) + 2)):
+                        iteration = set(body_state)
+                        if st.get("cond") is not None:
+                            visit_expr(st["cond"], iteration)
+                        loop_depth += 1
+                        try:
+                            iteration, _body_reachable = visit_block(
+                                st["body"], iteration
+                            )
+                        finally:
+                            loop_depth -= 1
+                        if kind == "for":
+                            loop_depth += 1
+                            try:
+                                iteration, _ = visit_block(
+                                    st.get("post", []), iteration
+                                )
+                            finally:
+                                loop_depth -= 1
+                        merged = join_states(entry_state, iteration)
+                        if merged == body_state:
+                            break
+                        body_state = merged
+                    state = join_states(entry_state, body_state)
+                elif kind == "for_in":
+                    visit_expr(st["iterable"], state)
+                    iterable_name = (
+                        st["iterable"].get("name")
+                        if st["iterable"].get("kind") == "var"
+                        else None
+                    )
+                    entry_state = set(state)
+                    body_state = set(entry_state)
+                    for _ in range(max(2, len(owned) + 2)):
+                        loop_depth += 1
+                        try:
+                            body_state, _ = visit_block(st["body"], set(body_state))
+                        finally:
+                            loop_depth -= 1
+                        if body_state == entry_state:
+                            break
+                        merged = join_states(entry_state, body_state)
+                        if merged == body_state:
+                            break
+                        body_state = merged
+                    if iterable_name in owned:
+                        if iterable_name in body_state:
+                            raise ProteaError(
+                                f"function {self.name}: cannot move or free array {iterable_name!r} while iterating over it"
+                            )
+                        if mutates_owner_in_block(st["body"], iterable_name):
+                            raise ProteaError(
+                                f"function {self.name}: cannot mutate array {iterable_name!r} while iterating over it"
+                            )
+                    state = join_states(entry_state, body_state)
+                elif kind == "block":
+                    state, reachable = visit_block(st["body"], state)
+                elif kind in ("break", "continue"):
+                    pass
+            return state, reachable
+
+        visit_block(self.fn["body"], unavailable)
+
+    def _resource_scope_check(self) -> None:
+        """Annotate destructible locals and constrain resources/borrows to scopes.
+
+        The backend emits deterministic cleanup at lexical scope boundaries.
+        Owner handles and references therefore may not escape nested regions.
+        """
+
+        def is_resource_type(typ: Any) -> bool:
+            return (
+                isinstance(typ, DynamicArrayType) and not is_str_type(typ.element)
+            ) or self.owner.type_needs_drop(typ)
+
+        def annotate_and_collect(
+            items: list[dict[str, Any]],
+        ) -> tuple[set[str], set[str]]:
+            resources: set[str] = set()
+            references: set[str] = set()
+
+            def walk(block: list[dict[str, Any]]) -> None:
+                for statement in block:
+                    if statement.get("kind") == "var":
+                        typ = statement.get("type")
+                        if is_resource_type(typ):
+                            resources.add(statement["name"])
+                        if self.owner.type_needs_drop(typ):
+                            # Preserve construction through all optimizer levels:
+                            # even an unread binding has an observable destructor.
+                            statement["_needs_drop"] = True
+                        if is_ref_type(typ):
+                            references.add(statement["name"])
+                    kind = statement.get("kind")
+                    if kind == "if":
+                        walk(statement.get("yes", []))
+                        walk(statement.get("no", []))
+                    elif kind in ("while", "for", "for_in", "block"):
+                        if kind == "for":
+                            walk(statement.get("init", []))
+                        walk(statement.get("body", []))
+                        if kind == "for":
+                            walk(statement.get("post", []))
+
+            walk(items)
+            return resources, references
+
+        # Top-level function locals also need the marker; only nested scopes are
+        # cleanup boundaries, but function-exit Drop is just as observable.
+        annotate_and_collect(self.fn.get("body", []))
+
+        def check(items: list[dict[str, Any]]) -> None:
+            for index, statement in enumerate(items):
+                kind = statement.get("kind")
+                later_uses = (
+                    set().union(*(_names_used(item) for item in items[index + 1 :]))
+                    if index + 1 < len(items)
+                    else set()
+                )
+                regions: list[tuple[str, list[dict[str, Any]]]] = []
+                if kind == "if":
+                    regions.extend(
+                        (
+                            ("if branch", statement.get("yes", [])),
+                            ("if branch", statement.get("no", [])),
+                        )
+                    )
+                elif kind in ("while", "for", "for_in"):
+                    regions.append(("loop body", statement.get("body", [])))
+                    if kind == "for":
+                        init_resources, init_refs = annotate_and_collect(
+                            statement.get("init", [])
+                        )
+                        body_uses = set().union(
+                            *(_names_used(item) for item in statement.get("body", [])),
+                            *(_names_used(item) for item in statement.get("post", [])),
+                        )
+                        escaping = init_resources & later_uses
+                        if escaping:
+                            name = sorted(escaping)[0]
+                            raise ProteaError(
+                                f"function {self.name}: owning resource {name!r} declared in a for initializer cannot be used after the loop"
+                            )
+                        escaping_refs = init_refs & later_uses
+                        if escaping_refs:
+                            name = sorted(escaping_refs)[0]
+                            raise ProteaError(
+                                f"function {self.name}: borrowed reference {name!r} cannot outlive its for initializer scope"
+                            )
+                        # Initializer resources/references remain valid across the
+                        # condition, body and post clauses of this loop.
+                        if init_resources & body_uses or init_refs & body_uses:
+                            pass
+                elif kind == "block":
+                    regions.append(("block", statement.get("body", [])))
+
+                for region_name, region in regions:
+                    scoped_resources, scoped_refs = annotate_and_collect(region)
+                    escaping_resources = scoped_resources & later_uses
+                    if escaping_resources:
+                        name = sorted(escaping_resources)[0]
+                        raise ProteaError(
+                            f"function {self.name}: owning resource {name!r} declared in a {region_name} cannot be used after that scope"
+                        )
+                    escaping_refs = scoped_refs & later_uses
+                    if escaping_refs:
+                        name = sorted(escaping_refs)[0]
+                        raise ProteaError(
+                            f"function {self.name}: borrowed reference {name!r} cannot outlive its {region_name}"
+                        )
+                    check(region)
+
+        check(self.fn.get("body", []))
+
+    def _borrow_check(self) -> None:
+        # This first borrow checker deliberately supports direct local bindings such as
+        # `let r: &mut i64 = &mut value;`. Raw pointers (`*T`, `&raw`) stay unchecked.
+        flat: list[dict[str, Any]] = []
+
+        def flatten(items: list[dict[str, Any]]) -> None:
+            for st in items:
+                flat.append(st)
+                if st["kind"] == "if":
+                    flatten(st["yes"])
+                    flatten(st["no"])
+                elif st["kind"] in ("while", "block", "for", "for_in"):
+                    if st["kind"] == "for":
+                        flatten(st.get("init", []))
+                    flatten(st["body"])
+                    if st["kind"] == "for":
+                        flatten(st.get("post", []))
+
+        flatten(self.fn["body"])
+
+        decls: dict[
+            str, tuple[int, str, bool, str | None, tuple[str, tuple[tuple[str, str], ...]]]
+        ] = {}
+        for idx, st in enumerate(flat):
+            if st["kind"] == "var" and is_ref_type(st["type"]):
+                init = st["init"]
+                op = init["op"]
+                parent_ref = self._borrow_reference_source(init["value"])
+                if parent_ref is not None:
+                    parent_info = self.lookup(parent_ref)
+                    if op == "&mut" and not is_mut_ref_type(parent_info["type"]):
+                        raise ProteaError(
+                            f"function {self.name}: cannot mutably reborrow through shared reference {parent_ref!r}"
+                        )
+                    if parent_ref in decls:
+                        owner = decls[parent_ref][1]
+                    else:
+                        # A reference parameter has no local loan record, but
+                        # still needs a stable identity for conflict checks.
+                        owner = f"@reference:{parent_ref}"
+                else:
+                    place = self._borrow_place(init["value"])
+                    owner = place[0] if place is not None else None
+                if parent_ref is not None:
+                    source_place = self._borrow_place(init["value"])
+                    if parent_ref in decls:
+                        parent_place = decls[parent_ref][4]
+                    else:
+                        parent_place = (owner, ()) if owner is not None else None
+                    suffix = source_place[1] if source_place is not None else ()
+                    place = (
+                        (parent_place[0], parent_place[1] + suffix)
+                        if parent_place is not None
+                        else None
+                    )
+                if owner is None:
+                    raise ProteaError(
+                        f"function {self.name}: references must borrow a local variable or array element"
+                    )
+                if (
+                    op == "&mut"
+                    and parent_ref is None
+                    and not self.lookup(owner)["mutable"]
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: cannot mutably borrow immutable binding {owner!r}"
+                    )
+                assert place is not None
+                decls[st["name"]] = (
+                    idx,
+                    owner,
+                    op == "&mut",
+                    parent_ref,
+                    place,
+                )
+
+        ref_names = set(decls)
+
+        def direct_expressions(st: dict[str, Any]) -> list[dict[str, Any]]:
+            """Return expressions evaluated by this CFG node, excluding child blocks."""
+            kind = st.get("kind")
+            if kind in ("if", "while", "for"):
+                return [st["cond"]]
+            if kind == "for_in":
+                return [st["iterable"]]
+            if kind in ("block", "break", "continue"):
+                return []
+            if kind == "var":
+                return [st["init"]] if st.get("init") is not None else []
+            if kind == "assign":
+                return [st["target"], st["value"]]
+            if kind == "assign_multi":
+                return [*st["targets"], st["value"]]
+            if kind == "ret":
+                return [st["value"]] if st.get("value") is not None else list(st.get("values", []))
+            if kind in ("expr", "tail"):
+                return [st["value"]]
+            if kind == "for_init_candidate":
+                return [st["init"]]
+            return [st]
+
+        def direct_uses(st: dict[str, Any]) -> set[str]:
+            return set().union(
+                *(_names_used(expr) for expr in direct_expressions(st))
+            ) & ref_names
+
+        def combine_name_paths(
+            left: list[set[str]], right: list[set[str]]
+        ) -> list[set[str]]:
+            paths = [a | b for a in left for b in right]
+            unique = list({frozenset(path) for path in paths})
+            # Keep pathological nested conditional expressions from multiplying
+            # checker work without bound. Merging is conservative: it can retain
+            # a loan for an extra path, but cannot hide a conflict.
+            if len(unique) > 256:
+                return [set().union(*(set(path) for path in unique))]
+            return [set(path) for path in unique]
+
+        def expression_name_paths(expr: Any) -> list[set[str]]:
+            if isinstance(expr, (list, tuple)):
+                paths = [set()]
+                for item in expr:
+                    paths = combine_name_paths(paths, expression_name_paths(item))
+                return paths
+            if not isinstance(expr, dict):
+                return [set()]
+
+            kind = expr.get("kind")
+            if kind == "var":
+                return [{expr["name"]}]
+            if kind in ("fn_ref", "lambda"):
+                return [set()]
+            if kind == "if_expr":
+                condition = expression_name_paths(expr.get("cond"))
+                yes_paths = expression_name_paths(expr.get("yes", []))
+                no_paths = expression_name_paths(expr.get("no", []))
+                return (
+                    combine_name_paths(condition, yes_paths)
+                    + combine_name_paths(condition, no_paths)
+                )
+            if kind == "match":
+                value_paths = expression_name_paths(expr.get("value"))
+                paths: list[set[str]] = []
+                for arm in expr.get("arms", []):
+                    arm_paths = expression_name_paths(arm.get("guard"))
+                    arm_paths = combine_name_paths(
+                        arm_paths, expression_name_paths(arm.get("value"))
+                    )
+                    paths.extend(combine_name_paths(value_paths, arm_paths))
+                return paths
+            if kind == "binary" and expr.get("op") in (
+                "&&",
+                "||",
+                "and",
+                "or",
+            ):
+                left_paths = expression_name_paths(expr.get("left"))
+                right_paths = expression_name_paths(expr.get("right"))
+                return left_paths + combine_name_paths(left_paths, right_paths)
+
+            paths = [set()]
+            for key, child in expr.items():
+                if key in ("kind", "name", "type", "mutable", "op") or key.startswith("_"):
+                    continue
+                if isinstance(child, (dict, list, tuple)):
+                    paths = combine_name_paths(paths, expression_name_paths(child))
+            return paths
+
+        def combine_effect_paths(
+            left: list[tuple[set[str], list[dict[str, Any]], set[str]]],
+            right: list[tuple[set[str], list[dict[str, Any]], set[str]]],
+        ) -> list[tuple[set[str], list[dict[str, Any]], set[str]]]:
+            paths = [
+                (left_names | right_names, left_calls + right_calls, left_moves | right_moves)
+                for left_names, left_calls, left_moves in left
+                for right_names, right_calls, right_moves in right
+            ]
+            if len(paths) > 256:
+                names: set[str] = set()
+                calls: dict[int, dict[str, Any]] = {}
+                moves: set[str] = set()
+                for path_names, path_calls, path_moves in paths:
+                    names.update(path_names)
+                    calls.update((id(call), call) for call in path_calls)
+                    moves.update(path_moves)
+                return [(names, list(calls.values()), moves)]
+            return paths
+
+        def expression_effect_paths(
+            expr: Any,
+        ) -> list[tuple[set[str], list[dict[str, Any]], set[str]]]:
+            empty = [ (set(), [], set()) ]
+            if isinstance(expr, (list, tuple)):
+                paths = empty
+                for item in expr:
+                    paths = combine_effect_paths(
+                        paths, expression_effect_paths(item)
+                    )
+                return paths
+            if not isinstance(expr, dict):
+                return empty
+
+            kind = expr.get("kind")
+            if kind == "var":
+                moves = {expr["name"]} if expr.get("_move_out") else set()
+                return [({expr["name"]}, [], moves)]
+            if kind in ("fn_ref", "lambda"):
+                return empty
+            if kind == "if_expr":
+                condition = expression_effect_paths(expr.get("cond"))
+                yes_paths = combine_effect_paths(
+                    condition, expression_effect_paths(expr.get("yes", []))
+                )
+                no_paths = combine_effect_paths(
+                    condition, expression_effect_paths(expr.get("no", []))
+                )
+                return yes_paths + no_paths
+            if kind == "match":
+                value_paths = expression_effect_paths(expr.get("value"))
+                paths: list[tuple[set[str], list[dict[str, Any]], set[str]]] = []
+                for arm in expr.get("arms", []):
+                    arm_paths = combine_effect_paths(
+                        expression_effect_paths(arm.get("guard")),
+                        expression_effect_paths(arm.get("value")),
+                    )
+                    paths.extend(combine_effect_paths(value_paths, arm_paths))
+                return paths
+            if kind == "binary" and expr.get("op") in (
+                "&&",
+                "||",
+                "and",
+                "or",
+            ):
+                left_paths = expression_effect_paths(expr.get("left"))
+                right_paths = expression_effect_paths(expr.get("right"))
+                return left_paths + combine_effect_paths(left_paths, right_paths)
+
+            paths = empty
+            for key, child in expr.items():
+                if key in ("kind", "name", "type", "mutable", "op") or key.startswith("_"):
+                    continue
+                if isinstance(child, (dict, list, tuple)):
+                    paths = combine_effect_paths(
+                        paths, expression_effect_paths(child)
+                    )
+            if kind in ("call", "method_call"):
+                paths = [
+                    (names, calls + [expr], moves)
+                    for names, calls, moves in paths
+                ]
+            return paths
+
+        def statement_effect_paths(
+            st: dict[str, Any],
+        ) -> list[tuple[set[str], list[dict[str, Any]], set[str]]]:
+            paths = [ (set(), [], set()) ]
+            for expr in direct_expressions(st):
+                paths = combine_effect_paths(
+                    paths, expression_effect_paths(expr)
+                )
+            return paths
+
+        def active_for_path(
+            st: dict[str, Any], path_names: set[str]
+        ) -> dict[
+            str,
+            tuple[str, bool, int, str | None, tuple[str, tuple[tuple[str, str], ...]]],
+        ]:
+            live_refs = (live_out[id(st)] - direct_defs(st)) | (path_names & ref_names)
+            return {
+                name: (owner, mutable, decl_idx, parent_ref, place)
+                for name, (decl_idx, owner, mutable, parent_ref, place) in decls.items()
+                if name in live_refs
+            }
+
+        def statement_read_paths(st: dict[str, Any]) -> list[set[str]]:
+            kind = st.get("kind")
+            if kind == "assign":
+                roots = [st["value"]]
+                if st["target"].get("kind") != "var":
+                    roots.append(st["target"])
+            elif kind == "assign_multi":
+                roots = [st["value"]]
+            else:
+                roots = direct_expressions(st)
+            return expression_name_paths(roots)
+
+        def direct_defs(st: dict[str, Any]) -> set[str]:
+            if st.get("kind") == "var" and st.get("name") in ref_names:
+                return {st["name"]}
+            return set()
+
+        successors: dict[int, set[int]] = {id(st): set() for st in flat}
+
+        def link_sequence(
+            items: list[dict[str, Any]],
+            follow: int | None,
+            break_target: int | None = None,
+            continue_target: int | None = None,
+        ) -> int | None:
+            entry = follow
+            for statement in reversed(items):
+                entry = link_statement(
+                    statement, entry, break_target, continue_target
+                )
+            return entry
+
+        def link_statement(
+            statement: dict[str, Any],
+            follow: int | None,
+            break_target: int | None,
+            continue_target: int | None,
+        ) -> int:
+            node = id(statement)
+            kind = statement.get("kind")
+            if kind == "if":
+                yes_entry = link_sequence(
+                    statement.get("yes", []), follow, break_target, continue_target
+                )
+                no_entry = link_sequence(
+                    statement.get("no", []), follow, break_target, continue_target
+                )
+                successors[node] = {
+                    target
+                    for target in (yes_entry, no_entry, follow)
+                    if target is not None
+                }
+            elif kind == "block":
+                body_entry = link_sequence(
+                    statement.get("body", []), follow, break_target, continue_target
+                )
+                successors[node] = {
+                    body_entry if body_entry is not None else follow
+                } - {None}
+            elif kind == "while":
+                body_entry = link_sequence(
+                    statement.get("body", []),
+                    node,
+                    follow,
+                    node,
+                )
+                successors[node] = {
+                    target
+                    for target in (body_entry, follow)
+                    if target is not None
+                }
+            elif kind == "for":
+                post_entry = link_sequence(
+                    statement.get("post", []), node, follow, node
+                )
+                body_entry = link_sequence(
+                    statement.get("body", []),
+                    post_entry,
+                    follow,
+                    post_entry,
+                )
+                successors[node] = {
+                    target
+                    for target in (body_entry, follow)
+                    if target is not None
+                }
+                init_entry = link_sequence(statement.get("init", []), node)
+                if init_entry is not None:
+                    return init_entry
+            elif kind == "for_in":
+                body_entry = link_sequence(
+                    statement.get("body", []), node, follow, node
+                )
+                successors[node] = {
+                    target
+                    for target in (body_entry, follow)
+                    if target is not None
+                }
+            elif kind == "break":
+                successors[node] = {target for target in (break_target,) if target is not None}
+            elif kind == "continue":
+                successors[node] = {
+                    target for target in (continue_target,) if target is not None
+                }
+            elif kind in ("ret", "tail"):
+                successors[node] = set()
+            else:
+                successors[node] = {follow} if follow is not None else set()
+            return node
+
+        link_sequence(self.fn["body"], None)
+        live_in: dict[int, set[str]] = {id(st): set() for st in flat}
+        live_out: dict[int, set[str]] = {id(st): set() for st in flat}
+        changed = True
+        while changed:
+            changed = False
+            for st in reversed(flat):
+                node = id(st)
+                next_live = set().union(
+                    *(live_in[target] for target in successors[node])
+                ) if successors[node] else set()
+                incoming = direct_uses(st) | (next_live - direct_defs(st))
+                if next_live != live_out[node] or incoming != live_in[node]:
+                    live_out[node] = next_live
+                    live_in[node] = incoming
+                    changed = True
+
+        for idx, st in enumerate(flat):
+            # A loan is active at a CFG node exactly while its reference binding
+            # is live there. Derive this set from the fixed-point solution instead
+            # of carrying a mutable set through the flattened source order; the
+            # latter can mix loans from mutually exclusive branches.
+            active: dict[
+                str,
+                tuple[
+                    str,
+                    bool,
+                    int,
+                    str | None,
+                    tuple[str, tuple[tuple[str, str], ...]],
+                ],
+            ] = {
+                name: (owner, mutable, decl_idx, parent_ref, place)
+                for name, (
+                    decl_idx,
+                    owner,
+                    mutable,
+                    parent_ref,
+                    place,
+                ) in decls.items()
+                if name in live_in[id(st)]
+            }
+            if st["kind"] == "var" and st["name"] in decls:
+                _decl_idx, owner, mutable, parent_ref, place = decls[st["name"]]
+                conflicts = [
+                    (name, rec)
+                    for name, rec in active.items()
+                    if name != parent_ref
+                    and self._borrow_places_overlap(rec[4], place)
+                ]
+                if parent_ref is not None and parent_ref in self.symbols:
+                    parent_loan = active.get(parent_ref)
+                    if parent_loan is None and not self.symbols[parent_ref].get(
+                        "param"
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: cannot reborrow inactive reference {parent_ref!r}"
+                        )
+                if mutable and conflicts:
+                    raise ProteaError(
+                        f"function {self.name}: cannot create mutable borrow of {owner!r} while another borrow is active"
+                    )
+                if not mutable and any(rec[1] for _name, rec in conflicts):
+                    raise ProteaError(
+                        f"function {self.name}: cannot create shared borrow of {owner!r} while a mutable borrow is active"
+                    )
+            if st["kind"] == "assign":
+                target = st["target"]
+                through_ref = (
+                    target.get("kind") == "unary"
+                    and target.get("op") == "*"
+                    and target["value"].get("kind") == "var"
+                )
+                if through_ref:
+                    ref_name = target["value"]["name"]
+                    if ref_name in active and not active[ref_name][1]:
+                        raise ProteaError(
+                            f"function {self.name}: cannot mutate through shared reference {ref_name!r}"
+                        )
+                    if ref_name in active:
+                        parent_ref = active[ref_name][3]
+                        target_place = self._borrow_access_place(target, active)
+                        if any(
+                            name != ref_name
+                            and name != parent_ref
+                            and target_place is not None
+                            and self._borrow_places_overlap(rec[4], target_place)
+                            for name, rec in active.items()
+                        ):
+                            raise ProteaError(
+                                f"function {self.name}: cannot use mutable reference {ref_name!r} while it is reborrowed"
+                            )
+                else:
+                    target_place = self._borrow_access_place(target, active)
+                    if target_place and any(
+                        self._borrow_places_overlap(rec[4], target_place)
+                        for rec in active.values()
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: cannot modify {target_place[0]!r} while it is borrowed"
+                        )
+            elif st["kind"] == "assign_multi":
+                for target in st["targets"]:
+                    name = target.get("name")
+                    if name and name != "_":
+                        if is_ref_type(self.lookup(name)["type"]):
+                            raise ProteaError(
+                                f"function {self.name}: reference bindings cannot be reassigned"
+                            )
+                        target_place = (name, ())
+                        if any(
+                            self._borrow_places_overlap(rec[4], target_place)
+                            for rec in active.values()
+                        ):
+                            raise ProteaError(
+                                f"function {self.name}: cannot modify {name!r} while it is borrowed"
+                            )
+
+            effect_paths = statement_effect_paths(st)
+
+            # Calls may create short-lived borrows directly in their argument list.
+            # Keep calls in mutually exclusive expression arms on separate paths.
+            for path_names, path_calls, _path_moves in effect_paths:
+                path_active = active_for_path(st, path_names)
+                for call_node in path_calls:
+                    self._check_call_borrows(call_node, path_active, decls)
+                    native_spec = self.owner.native_call_specs.get(
+                        call_node.get("name"), {}
+                    )
+                    external = self.owner.externs.get(call_node.get("name"), {})
+                    link_name = external.get("link_name", call_node.get("name", ""))
+                    mutates_first = bool(
+                        native_spec.get("mutates_first_arg")
+                    ) or _is_array_mutating_symbol(link_name)
+                    if mutates_first and call_node.get("args"):
+                        receiver = call_node["args"][0]
+                        if receiver.get("kind") == "var":
+                            owner = receiver["name"]
+                            if any(
+                                rec[0] == owner for rec in path_active.values()
+                            ):
+                                raise ProteaError(
+                                    f"function {self.name}: cannot mutate {owner!r} while it is borrowed"
+                                )
+                        elif (
+                            receiver.get("kind") == "unary"
+                            and receiver.get("op") == "*"
+                            and receiver.get("value", {}).get("kind") == "var"
+                        ):
+                            reference_name = receiver["value"]["name"]
+                            reference_type = self.lookup(reference_name)["type"]
+                            if is_ref_type(reference_type) and not is_mut_ref_type(
+                                reference_type
+                            ):
+                                raise ProteaError(
+                                    f"function {self.name}: cannot mutate an array through shared reference {reference_name!r}"
+                                )
+
+            # Moving or freeing an owner while any reference to it is live is
+            # forbidden. `_move_out` is attached by the ownership analysis.
+            for path_names, _path_calls, moved_names in effect_paths:
+                path_active = active_for_path(st, path_names)
+                for moved_name in moved_names:
+                    if any(rec[0] == moved_name for rec in path_active.values()):
+                        raise ProteaError(
+                            f"function {self.name}: cannot move or free {moved_name!r} while it is borrowed"
+                        )
+
+            # Reading the original owner while a mutable borrow is active is forbidden.
+            ignored = set()
+            if st["kind"] == "var" and st["name"] in decls:
+                ignored.add(st["name"])
+                ignored.add(decls[st["name"]][1])
+                parent_ref = decls[st["name"]][3]
+                if parent_ref is not None:
+                    ignored.add(parent_ref)
+            for path_names in statement_read_paths(st):
+                reads = path_names - ignored
+                path_active = active_for_path(st, path_names)
+                for owner in {
+                    rec[0] for rec in path_active.values() if rec[1]
+                }:
+                    if owner in reads:
+                        # Access through the borrowed reference is not a read of the owner name.
+                        raise ProteaError(
+                            f"function {self.name}: cannot read {owner!r} while it is mutably borrowed"
+                        )
+                for ref_name, (
+                    _owner,
+                    _mutable,
+                    _created,
+                    parent_ref,
+                    _place,
+                ) in path_active.items():
+                    if parent_ref is None:
+                        continue
+                    child = path_active.get(ref_name)
+                    if child is not None and child[1] and parent_ref in reads:
+                        if not (
+                            st["kind"] == "var"
+                            and st.get("name") in decls
+                            and decls[st["name"]][3] == parent_ref
+                        ):
+                            raise ProteaError(
+                                f"function {self.name}: cannot use mutable reference {parent_ref!r} while it is reborrowed"
+                            )
+
+    def _check_call_borrows(
+        self,
+        call: dict[str, Any],
+        active: dict[
+            str, tuple[str, bool, int, str | None, tuple[str, tuple[tuple[str, str], ...]]]
+        ],
+        declarations: dict[
+            str,
+            tuple[
+                int,
+                str,
+                bool,
+                str | None,
+                tuple[str, tuple[tuple[str, str], ...]],
+            ],
+        ],
+    ) -> None:
+        borrow_args: list[
+            tuple[int, str, bool, tuple[str, tuple[tuple[str, str], ...]]]
+        ] = []
+        for index, arg in enumerate(call["args"]):
+            if arg.get("kind") == "unary" and arg.get("op") in ("&", "&mut"):
+                place = self._borrow_access_place(arg["value"], active)
+                if place is not None:
+                    borrow_args.append((index, place[0], arg["op"] == "&mut", place))
+            elif arg.get("kind") == "var":
+                name = arg["name"]
+                if name in active:
+                    owner, mutable, _decl, _parent, place = active[name]
+                    borrow_args.append((index, owner, mutable, place))
+                elif name in self.symbols and is_ref_type(self.symbols[name]["type"]):
+                    place = (f"@reference:{name}", ())
+                    borrow_args.append(
+                        (
+                            index,
+                            place[0],
+                            is_mut_ref_type(self.symbols[name]["type"]),
+                            place,
+                        )
+                    )
+
+        def consumes_dynamic_array_argument(index: int) -> bool:
+            if call.get("_method"):
+                return index == 0 and call.get("_method_name") == "free"
+            if call.get("_indirect"):
+                function_type = call.get("_function_type")
+                params = getattr(function_type, "params", ())
+                return index < len(params) and isinstance(
+                    params[index], DynamicArrayType
+                )
+            signature = self.owner.functions.get(call.get("name"))
+            if signature is not None:
+                params = signature.get("params", [])
+                return index < len(params) and isinstance(
+                    params[index][1], DynamicArrayType
+                )
+            external = self.owner.externs.get(call.get("name"))
+            if external is not None:
+                params = external.get("params", [])
+                if index >= len(params) or not isinstance(
+                    params[index][1], DynamicArrayType
+                ):
+                    return False
+                return external.get("link_name", call.get("name")) == "array_free"
+            return False
+
+        def argument_owner(arg: dict[str, Any]) -> str | None:
+            if arg.get("kind") == "var":
+                name = arg.get("name")
+                if name in self.symbols and isinstance(
+                    self.symbols[name].get("type"), DynamicArrayType
+                ):
+                    return name
+                if name in active:
+                    return active[name][0]
+            if arg.get("kind") == "unary" and arg.get("op") == "*":
+                ref = arg.get("value", {})
+                if ref.get("kind") == "var" and ref.get("name") in active:
+                    return active[ref["name"]][0]
+            return None
+
+        for position, owner, mutable, place in borrow_args:
+            for other_index, other_arg in enumerate(call["args"]):
+                if other_index == position or not consumes_dynamic_array_argument(
+                    other_index
+                ):
+                    continue
+                if argument_owner(other_arg) == owner:
+                    raise ProteaError(
+                        f"function {self.name}: call to {call['name']} borrows and transfers ownership of {owner!r} at the same time"
+                    )
+            for other_position, other_owner, other_mutable, other_place in borrow_args:
+                if position >= other_position or not self._borrow_places_overlap(
+                    place, other_place
+                ):
+                    continue
+                if mutable or other_mutable:
+                    raise ProteaError(
+                        f"function {self.name}: call to {call['name']} passes conflicting borrows of {owner!r}"
+                    )
+            for other_index, arg in enumerate(call["args"]):
+                if other_index == position:
+                    continue
+                if mutable and owner in _names_used(arg):
+                    raise ProteaError(
+                        f"function {self.name}: call to {call['name']} reads {owner!r} while passing it as a mutable borrow"
+                    )
+            passed_refs = {
+                arg["name"] for arg in call["args"] if arg.get("kind") == "var"
+            }
+            for ref_name, (
+                borrowed_owner,
+                active_mutable,
+                _created,
+                _parent_ref,
+                _place,
+            ) in active.items():
+                if (
+                    borrowed_owner == owner
+                    and ref_name not in passed_refs
+                    and (mutable or active_mutable)
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: call to {call['name']} creates a conflicting borrow of {owner!r} while another borrow is active"
+                    )
+
+    def _borrow_root(self, node: dict[str, Any]) -> str | None:
+        """Return the owning local behind a directly addressable place.
+
+        This root-only helper remains for ownership and escape diagnostics;
+        ``_borrow_place`` below performs the field-sensitive loan checks.
+        """
+        if node["kind"] == "var":
+            return node["name"]
+        if node["kind"] in ("index", "member"):
+            return self._borrow_root(node["base"])
+        return None
+
+    def _borrow_reference_source(self, node: dict[str, Any]) -> str | None:
+        """Return the safe reference used as the base of a reborrow place."""
+        if node.get("kind") == "unary" and node.get("op") == "*":
+            value = node.get("value", {})
+            if value.get("kind") == "var":
+                info = self.symbols.get(value.get("name"))
+                if info is not None and is_ref_type(info.get("type")):
+                    return value["name"]
+        if node.get("kind") in ("index", "member"):
+            return self._borrow_reference_source(node.get("base", {}))
+        return None
+
+    def _borrow_place(
+        self, node: dict[str, Any]
+    ) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+        """Return a root plus a conservative field/index path for a place."""
+        kind = node.get("kind")
+        if kind == "var":
+            return node["name"], ()
+        if kind == "member":
+            base = self._borrow_place(node.get("base", {}))
+            if base is None:
+                return None
+            return base[0], base[1] + (("field", node["name"]),)
+        if kind == "index":
+            base = self._borrow_place(node.get("base", {}))
+            if base is None:
+                return None
+            index = node.get("index", {})
+            constant_index = _const_int(index)
+            index_key = str(constant_index) if constant_index is not None else "*"
+            return base[0], base[1] + (("index", index_key),)
+        if kind == "unary" and node.get("op") == "*":
+            value = node.get("value", {})
+            if value.get("kind") == "var":
+                info = self.symbols.get(value.get("name"))
+                if info is not None and is_ref_type(info.get("type")):
+                    return f"@reference:{value['name']}", ()
+        return None
+
+    def _borrow_access_place(
+        self,
+        node: dict[str, Any],
+        active: dict[
+            str, tuple[str, bool, int, str | None, tuple[str, tuple[tuple[str, str], ...]]]
+        ],
+    ) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+        place = self._borrow_place(node)
+        if place is None or not place[0].startswith("@reference:"):
+            return place
+        ref_name = place[0][len("@reference:") :]
+        loan = active.get(ref_name)
+        if loan is None:
+            return place
+        parent_place = loan[4]
+        return parent_place[0], parent_place[1] + place[1]
+
+    @staticmethod
+    def _borrow_places_overlap(
+        first: tuple[str, tuple[tuple[str, str], ...]],
+        second: tuple[str, tuple[tuple[str, str], ...]],
+    ) -> bool:
+        if first[0] != second[0]:
+            return False
+        left, right = first[1], second[1]
+        for left_part, right_part in zip(left, right):
+            if left_part[0] != right_part[0]:
+                return True
+            if left_part[1] == "*" or right_part[1] == "*":
+                return True
+            if left_part[1] != right_part[1]:
+                return False
+        return True
+
+
+_ARRAY_RUNTIME_BASE_SYMBOLS = frozenset(
+    {
+        "array_new_sized",
+        "array_len",
+        "array_capacity",
+        "array_push",
+        "array_get",
+        "array_set",
+        "array_pop",
+        "array_insert",
+        "array_append_bytes",
+        "array_remove",
+        "array_clear",
+        "array_contains",
+        "array_clone",
+        "array_free",
+    }
+)
+
+
+def _is_array_runtime_symbol(name: str) -> bool:
+    return name in _ARRAY_RUNTIME_BASE_SYMBOLS or name.startswith(
+        (
+            "array_new_",
+            "array_push_",
+            "array_get_",
+            "array_pop_",
+            "array_remove_",
+            "array_contains_",
+            "array_append_",
+        )
+    )
+
+
+def _is_array_mutating_symbol(name: str) -> bool:
+    return name in {
+        "array_push",
+        "array_set",
+        "array_pop",
+        "array_insert",
+        "array_append_bytes",
+        "array_remove",
+        "array_clear",
+    } or name.startswith(("array_push_", "array_pop_", "array_remove_"))
+
+
+def _call_expressions(value: Any):
+    if isinstance(value, dict):
+        if value.get("kind") == "call":
+            yield value
+        for child in value.values():
+            yield from _call_expressions(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _call_expressions(child)
+
+
+def _move_out_nodes(value: Any):
+    if isinstance(value, dict):
+        if value.get("kind") == "var" and value.get("_move_out"):
+            yield value
+        for child in value.values():
+            yield from _move_out_nodes(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from _move_out_nodes(child)
+
+
+def _names_used(st: dict[str, Any]) -> set[str]:
+    result: set[str] = set()
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            if value.get("kind") == "var" and value["name"] != "_":
+                result.add(value["name"])
+            for key, child in value.items():
+                if key not in ("name", "type", "mutable"):
+                    visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(st)
+    return result
+
+
+def _read_names(st: dict[str, Any]) -> set[str]:
+    # Exclude the direct variable l-value but retain reads of the same variable
+    # on the right-hand side (e.g. `x = x + 1`).
+    if st.get("kind") == "assign":
+        result = _names_used(st["value"])
+        target = st["target"]
+        if target.get("kind") != "var":
+            result |= _names_used(target)
+        return result
+    if st.get("kind") == "assign_multi":
+        return _names_used(st["value"])
+    return _names_used(st)
+
+
+def _wrap_const_i64(value: int) -> int:
+    value &= (1 << 64) - 1
+    return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def _const_int(node: dict[str, Any]) -> int | None:
+    kind = node.get("kind")
+    if kind == "int":
+        return _wrap_const_i64(int(node["value"]))
+    if kind == "unary":
+        value = _const_int(node["value"])
+        if value is None:
+            return None
+        if node.get("op") == "-":
+            return _wrap_const_i64(-value)
+        if node.get("op") == "+":
+            return value
+        if node.get("op") == "~":
+            return _wrap_const_i64(~value)
+    if kind == "binary":
+        left, right = _const_int(node["left"]), _const_int(node["right"])
+        if left is None or right is None:
+            return None
+        op = node["op"]
+        if op == "+":
+            return _wrap_const_i64(left + right)
+        if op == "-":
+            return _wrap_const_i64(left - right)
+        if op == "*":
+            return _wrap_const_i64(left * right)
+        if op == "/" and right != 0 and not (left == -(1 << 63) and right == -1):
+            return _wrap_const_i64(
+                abs(left) // abs(right) * (-1 if (left < 0) != (right < 0) else 1)
+            )
+        if op == "%" and right != 0 and not (left == -(1 << 63) and right == -1):
+            quotient = (
+                abs(left) // abs(right) * (-1 if (left < 0) != (right < 0) else 1)
+            )
+            return _wrap_const_i64(left - quotient * right)
+        if op == "&":
+            return _wrap_const_i64(left & right)
+        if op == "|":
+            return _wrap_const_i64(left | right)
+        if op == "^":
+            return _wrap_const_i64(left ^ right)
+        if op == "<<":
+            return _wrap_const_i64(left << (right & 63))
+        if op == ">>":
+            return _wrap_const_i64(left >> (right & 63))
+        if op == ">>>":
+            return _wrap_const_i64((left & ((1 << 64) - 1)) >> (right & 63))
+        if op == "**" and right >= 0:
+            return _wrap_const_i64(pow(left, right, 1 << 64))
+    return None
+
+
+def _const_bool(node: dict[str, Any]) -> bool | None:
+    kind = node.get("kind")
+    if kind == "bool":
+        return bool(node["value"])
+    if kind == "unary" and node.get("op") == "!":
+        value = _const_bool(node["value"])
+        return not value if value is not None else None
+    if kind == "compare_chain":
+        values = [_const_int(item) for item in node["operands"]]
+        if any(value is None for value in values):
+            return None
+        for op, left, right in zip(node["ops"], values, values[1:]):
+            if not {
+                "<": left < right,
+                "<=": left <= right,
+                ">": left > right,
+                ">=": left >= right,
+            }[op]:
+                return False
+        return True
+    if kind == "binary":
+        op = node["op"]
+        if op in ("&&", "||", "and", "or"):
+            left = _const_bool(node["left"])
+            right = _const_bool(node["right"])
+            if op in ("&&", "and") and left is False:
+                return False
+            if op in ("||", "or") and left is True:
+                return True
+            if left is not None and right is not None:
+                return left and right if op in ("&&", "and") else left or right
+        left, right = _const_int(node["left"]), _const_int(node["right"])
+        if left is not None and right is not None:
+            return {
+                "==": left == right,
+                "!=": left != right,
+                "<": left < right,
+                "<=": left <= right,
+                ">": left > right,
+                ">=": left >= right,
+            }.get(op)
+    return None
+
+
+def _find_returns(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    for st in statements:
+        if st["kind"] == "ret":
+            found.append(st)
+        elif st["kind"] == "if":
+            found.extend(_find_returns(st["yes"]))
+            found.extend(_find_returns(st["no"]))
+        elif st["kind"] in ("while", "block", "for", "for_in"):
+            found.extend(_find_returns(st["body"]))
+    return found
+
+
+def _rough_expr_type(
+    node: dict[str, Any],
+    funcs: dict[str, dict[str, Any]],
+    externs: dict[str, dict[str, Any]],
+) -> Any:
+    kind = node["kind"]
+    if kind == "fn_ref":
+        sig = funcs.get(node["name"]) or externs.get(node["name"])
+        return (
+            FunctionType(tuple(typ for _name, typ in sig["params"]), sig["ret"])
+            if sig
+            else "i64"
+        )
+    if kind == "int":
+        return "i64"
+    if kind == "float":
+        return "f64"
+    if kind == "bool":
+        return "bool"
+    if kind == "null":
+        return "null"
+    if kind == "char":
+        return "char"
+    if kind == "null":
+        return "null"
+    if kind == "string":
+        return "&str"
+    if kind == "call":
+        if node["name"] == "assert" or node.get("_native_lowering") == "display":
+            return "void"
+        if node["name"] == "type":
+            return "&str"
+        if node["name"] == "len":
+            return "i64"
+        if node["name"] == "error":
+            return "error"
+        intrinsic = INTRINSICS.get(node["name"])
+        if intrinsic is not None:
+            return intrinsic[1]
+        simd_intrinsic = SIMD_INTRINSICS.get(node["name"])
+        if simd_intrinsic is not None:
+            return simd_intrinsic["ret"]
+        sig = funcs.get(node["name"]) or externs.get(node["name"])
+        return sig["ret"] if sig else "i64"
+    if kind == "unary":
+        op = node["op"]
+        inner = _rough_expr_type(node["value"], funcs, externs)
+        if op == "&":
+            return "&" + type_name(inner)
+        if op == "&mut":
+            return "&mut " + type_name(inner)
+        if op == "&raw":
+            return "*" + type_name(inner)
+        if op == "*":
+            return pointee_type(inner) if is_address_type(inner) else "i64"
+        if op == "!":
+            return "bool"
+        return "i64"
+    if kind == "compare_chain":
+        return "bool"
+    if kind == "binary":
+        return (
+            "bool"
+            if node["op"]
+            in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "and", "or", "in")
+            else "i64"
+        )
+    if kind == "postfix":
+        return "i64"
+    if kind == "if_expr":
+        return (
+            _rough_expr_type(node["yes"][-1]["value"], funcs, externs)
+            if node["yes"]
+            else "i64"
+        )
+    if kind == "match":
+        return _rough_expr_type(node["arms"][0]["value"], funcs, externs)
+    if kind == "var":
+        return "i64"
+    if kind == "index":
+        return "i64"
+    return "i64"

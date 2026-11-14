@@ -1,0 +1,6 @@
+# Short Rust-like namespace for compile-time-checked string formatting.
+dependencies:
+- std::string
+functions:
+  format:
+    lowering: format

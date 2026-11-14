@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from .errors import ProteaError
+
+
+class ReferenceType(str):
+    """A reference type with an optional source-level lifetime annotation.
+
+    The runtime representation remains the existing ``&T``/``&mut T`` ABI;
+    the lifetime is semantic metadata and intentionally does not affect type
+    compatibility after the declaration checks run.
+    """
+
+    def __new__(cls, value: str, lifetime: str | None = None):
+        instance = str.__new__(cls, value)
+        instance.lifetime = lifetime
+        return instance
+
+SIGNED_INTEGERS = {"i8": 8, "i16": 16, "i32": 32, "i64": 64}
+UNSIGNED_INTEGERS = {"u8": 8, "u16": 16, "u32": 32, "u64": 64}
+FLOAT_TYPES = {"f32": 32, "f64": 64}
+INTEGER_TYPES = frozenset((*SIGNED_INTEGERS, *UNSIGNED_INTEGERS))
+NUMERIC_TYPES = INTEGER_TYPES | frozenset(FLOAT_TYPES)
+
+
+@dataclass(frozen=True)
+class FunctionType:
+    params: tuple[Any, ...]
+    ret: Any
+
+    def __str__(self) -> str:
+        return f"fn({', '.join(type_name(item) for item in self.params)}) -> {type_name(self.ret)}"
+
+
+@dataclass(frozen=True)
+class EnumType:
+    name: str
+    variants: tuple[str, ...]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+@dataclass(frozen=True)
+class StructType:
+    name: str
+    fields: tuple[tuple[str, Any, int], ...]
+    size: int
+    alignment: int
+    repr_c: bool = False
+
+    def __str__(self) -> str:
+        return self.name
+
+    def field(self, name: str) -> tuple[Any, int] | None:
+        for field_name, field_type, offset in self.fields:
+            if field_name == name:
+                return field_type, offset
+        return None
+
+
+@dataclass(frozen=True)
+class MultiReturnType:
+    """Two scalar ret values, placed in RAX and RDX by the Protea ABI."""
+
+    items: tuple[Any, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.items) != 2:
+            raise ProteaError(
+                "Protea currently supports exactly two ret values per function"
+            )
+
+
+@dataclass(frozen=True)
+class ArrayType:
+    element: Any
+    count: int
+
+    def __str__(self) -> str:
+        return _array_type_name(self)
+
+
+@dataclass(frozen=True)
+class DynamicArrayType:
+    """Heap-backed array handle; the value is a pointer to its runtime header."""
+
+    element: Any
+
+    def __str__(self) -> str:
+        return f"{type_name(self.element)}[]"
+
+
+@dataclass(frozen=True)
+class RangeType:
+    """A first-class integer range value (start, end, inclusive)."""
+
+    element: Any
+
+    def __str__(self) -> str:
+        return f"Range<{type_name(self.element)}>"
+
+    def field(self, name: str) -> tuple[Any, int] | None:
+        # Runtime layout: start:u64 at +0, end:u64 at +8, inclusive:bool at +16.
+        if name == "start":
+            return self.element, 0
+        if name == "end":
+            return self.element, 8
+        if name == "inclusive":
+            return "bool", 16
+        return None
+
+
+def _array_type_name(typ: ArrayType) -> str:
+    dimensions: list[int] = []
+    element = typ
+    while isinstance(element, ArrayType):
+        dimensions.append(element.count)
+        element = element.element
+    return type_name(element) + "".join(f"[{count}]" for count in dimensions)
+
+
+def type_name(typ: Any) -> str:
+    if isinstance(typ, MultiReturnType):
+        return "(" + ", ".join(type_name(item) for item in typ.items) + ")"
+    if isinstance(typ, (FunctionType, EnumType, StructType)):
+        return str(typ)
+    if isinstance(typ, ArrayType):
+        return _array_type_name(typ)
+    if isinstance(typ, DynamicArrayType):
+        return f"{type_name(typ.element)}[]"
+    if isinstance(typ, RangeType):
+        return str(typ)
+    return str(typ)
+
+
+def is_integer_type(typ: Any) -> bool:
+    return typ in INTEGER_TYPES or typ == "char"
+
+
+def is_signed_integer(typ: Any) -> bool:
+    return typ in SIGNED_INTEGERS
+
+
+def is_unsigned_integer(typ: Any) -> bool:
+    return typ in UNSIGNED_INTEGERS or typ in ("char", "bool")
+
+
+def is_float_type(typ: Any) -> bool:
+    return typ in FLOAT_TYPES
+
+
+def integer_bits(typ: Any) -> int:
+    if typ in SIGNED_INTEGERS:
+        return SIGNED_INTEGERS[typ]
+    if typ in UNSIGNED_INTEGERS:
+        return UNSIGNED_INTEGERS[typ]
+    if typ == "char":
+        return 32
+    raise ProteaError(f"type {type_name(typ)} is not an integer type")
+
+
+def is_str_type(typ: Any) -> bool:
+    return typ == "&str"
+
+
+def is_error_type(typ: Any) -> bool:
+    return typ == "error"
+
+
+def is_raw_pointer_type(typ: Any) -> bool:
+    return isinstance(typ, str) and typ.startswith("*")
+
+
+def is_ref_type(typ: Any) -> bool:
+    return isinstance(typ, str) and (
+        typ.startswith("&mut ") or (typ.startswith("&") and typ != "&str")
+    )
+
+
+def is_address_type(typ: Any) -> bool:
+    return is_raw_pointer_type(typ) or is_ref_type(typ)
+
+
+def is_mut_ref_type(typ: Any) -> bool:
+    return isinstance(typ, str) and typ.startswith("&mut ")
+
+
+def pointee_type(typ: str) -> str:
+    if typ.startswith("&mut "):
+        return typ[5:]
+    if typ.startswith("&"):
+        return typ[1:]
+    if typ.startswith("*"):
+        return typ[1:]
+    raise ProteaError(f"type {typ} is not a pointer or reference")
+
+
+def scalar_size(typ: Any) -> int:
+    if typ in ("bool", "i8", "u8"):
+        return 1
+    if typ in ("i16", "u16"):
+        return 2
+    if typ in ("char", "i32", "u32", "f32"):
+        return 4
+    if typ == "&str":
+        return 16
+    if (
+        is_address_type(typ)
+        or isinstance(typ, (DynamicArrayType, FunctionType, EnumType))
+        or typ in ("i64", "u64", "f64", "error")
+    ):
+        return 8
+    raise ProteaError(f"type {type_name(typ)} cannot be stored as a scalar")
+
+
+def type_size(typ: Any) -> int:
+    if isinstance(typ, ArrayType):
+        return type_size(typ.element) * typ.count
+    if isinstance(typ, RangeType):
+        return 24
+    if isinstance(typ, StructType):
+        return typ.size
+    if isinstance(typ, DynamicArrayType):
+        return 8
+    return scalar_size(typ)
+
+
+def type_align(typ: Any) -> int:
+    if isinstance(typ, ArrayType):
+        return type_align(typ.element)
+    if isinstance(typ, RangeType):
+        return 8
+    if isinstance(typ, StructType):
+        return typ.alignment
+    if isinstance(typ, DynamicArrayType):
+        return 8
+    return min(scalar_size(typ), 8)
+
+
+def is_numeric(typ: Any) -> bool:
+    return typ in NUMERIC_TYPES or typ == "char"
+
+
+def is_numeric_literal_expression(node: dict[str, Any] | None) -> bool:
+    if not isinstance(node, dict):
+        return False
+    if node.get("kind") in ("int", "float"):
+        return True
+    return (
+        node.get("kind") == "unary"
+        and node.get("op") in ("+", "-")
+        and is_numeric_literal_expression(node.get("value"))
+    )
+
+
+def _constant_integer(node: dict[str, Any] | None) -> int | None:
+    if not isinstance(node, dict):
+        return None
+    kind = node.get("kind")
+    if kind == "int":
+        return int(node["value"])
+    if kind == "char":
+        return int(node["value"])
+    if kind == "unary" and node.get("op") in ("+", "-"):
+        value = _constant_integer(node.get("value"))
+        if value is not None:
+            return value if node["op"] == "+" else -value
+    return None
+
+
+def _constant_float(node: dict[str, Any] | None) -> float | None:
+    if not isinstance(node, dict):
+        return None
+    kind = node.get("kind")
+    if kind == "float":
+        return float(node["value"])
+    if kind == "unary" and node.get("op") in ("+", "-"):
+        value = _constant_float(node.get("value"))
+        if value is not None:
+            return value if node["op"] == "+" else -value
+    return None
+
+
+def can_coerce(got: Any, expected: Any, node: dict[str, Any] | None = None) -> bool:
+    if got == expected:
+        return True
+    # The current owning String representation is i8[]. Borrowing it as &str
+    # is a zero-copy view conversion performed by std::string.string_as_str.
+    if got == DynamicArrayType("i8") and expected == "&str":
+        return True
+    if got == "null" and (
+        is_raw_pointer_type(expected)
+        or expected == "error"
+        or isinstance(expected, DynamicArrayType)
+    ):
+        return True
+    # Integer literals are contextually representable in any fixed-width integer
+    # type. Non-literal integer expressions remain strictly typed.
+    if got == "f64" and expected == "f32" and is_numeric_literal_expression(node):
+        value = _constant_float(node)
+        return value is not None and abs(value) <= 3.4028234663852886e38
+    # Unsuffixed integer literals can be contextually converted to a floating
+    # type. This is a literal-only rule; numeric variables never convert
+    # implicitly, so mixed-width arithmetic remains predictable.
+    if got == "i64" and expected in FLOAT_TYPES and node is not None:
+        return _constant_integer(node) is not None
+    if got == "i64" and expected in INTEGER_TYPES and node is not None:
+        value = _constant_integer(node)
+        if value is not None:
+            bits = integer_bits(expected)
+            if expected in SIGNED_INTEGERS:
+                return -(1 << (bits - 1)) <= value < (1 << (bits - 1))
+            return 0 <= value < (1 << bits)
+    if got == "u8" and expected == "i64":
+        return True
+    if is_mut_ref_type(got) and expected == "&" + pointee_type(got):
+        return True
+    return False

@@ -1,0 +1,2295 @@
+; Bounded, blocking i64 channels for Linux x86-64.
+;
+; MPMC/MPSC use a 640-byte header with cache-line-separated shared metadata.
+; MPMC uses producer/consumer locks at 512 and 320, with monotonic HEAD/TAIL
+; at 128 and 192. Specialized MPSC uses an atomic TAIL reservation plus a
+; per-slot sequence array (pointer at 104), avoiding the MPMC producer lock on
+; its send fast path; it requires exactly one consumer. MPSC uses the high TAIL
+; bit as a close/reservation-stop bit. SPSC has a 512-byte header and places its
+; ring at offset 512; this reuses the MPMC_SEND_LOCK line, which SPSC does not
+; access. The SPSC ring retains its single-producer/single-consumer cursor
+; protocol. MPMC and MPSC physical rings are power-of-two sized and indexed
+; with a mask; logical capacity remains exactly the requested value. R8 carries
+; scalar messages across Linux futex syscalls. Close wakes all waiters; receivers
+; drain accepted values before reporting closed. Free only after all users stop.
+
+bits 64
+default rel
+
+%define SYS_MMAP        9
+%define SYS_MUNMAP       11
+%define SYS_FUTEX        202
+%define PROT_READ_WRITE  3
+%define MAP_PRIVATE_ANON 0x22
+%define FUTEX_WAIT       128
+%define FUTEX_WAKE       129
+%define CHANNEL_HEADER   640 ; MPMC/MPSC header and ring offset
+%define SPSC_HEADER      512 ; SPSC ring offset; MPMC_SEND_LOCK is unused in SPSC mode
+%define FUTEX_WAKE_ALL   0x7fffffff
+%define CHANNEL_RECV_WAITERS 64 ; legacy header fields, retained for layout compatibility
+%define CHANNEL_SEND_WAITERS 68
+%define CHANNEL_MODE     80
+%define CHANNEL_MPSC_SEQ       104 ; MPSC per-slot sequence array (separate mapping)
+%define CHANNEL_MPSC_SEQ_SIZE  112 ; byte length of the sequence mapping (MPSC-only metadata)
+%define MPSC_SEQ_STRIDE         64 ; isolate each sequence counter on its own cache line
+%define MPSC_SEQ_SHIFT           6
+%if (1 << MPSC_SEQ_SHIFT) != MPSC_SEQ_STRIDE
+    %error "MPSC sequence stride and shift must match"
+%endif
+; MPMC monotonic sequences are written by only one endpoint each.
+%define MPMC_HEAD        128
+%define MPMC_TAIL        192
+; Keep the producer lock on a dedicated line: the receiver increments
+; RECV_WAITERS while registering a futex sleep, and must not invalidate the
+; line that contending producers poll. The endpoint wait metadata remains on
+; its existing lines.
+%define MPMC_SEND_LOCK   512
+%define MPMC_RECV_WAITERS 260
+%define MPMC_RECV_EPOCH  264
+%define MPMC_RECV_LOCK   320
+%define MPMC_SEND_WAITERS 324
+%define MPMC_SEND_EPOCH  328
+; The producer/consumer refresh remote sequences only on full/empty slow paths.
+%if (MPMC_SEND_LOCK % 64) != 0
+    %error "MPMC_SEND_LOCK must begin on a cache-line boundary"
+%endif
+%if (CHANNEL_HEADER % 64) != 0
+    %error "CHANNEL_HEADER must preserve cache-line alignment"
+%endif
+%if (SPSC_HEADER % 64) != 0
+    %error "SPSC_HEADER must preserve cache-line alignment"
+%endif
+%define MPMC_CACHED_HEAD 384
+%define MPMC_CACHED_TAIL 448
+; Batch tail publication for the generic MPMC path. The producer stores a
+; consumer-visible tail once per publication stride and unconditionally when a
+; consumer is registered as waiting, so the tail line moves between cores once
+; per stride instead of once per message. The published cursor never runs ahead
+; of the exact tail: a consumer that finds it behind its own head waits one
+; publication window, then reads the exact tail once to take the residue below
+; the next publication boundary. Neither wakeup nor termination depends on the
+; published value.
+%define MPMC_PUB_TAIL 576 ; written by producers, polled by consumers
+%define MPMC_PUB_MASK 584 ; read-only publication mask (stride - 1)
+%define MPMC_PUB_WAIT 592 ; read-only consumer wait budget, 0 disables the wait
+; The stride is derived per channel from the logical capacity: the largest
+; power of two not above capacity/4, clamped to 1..MPMC_PUB_BATCH_MAX. A stale
+; published cursor hides at most one stride of values, so a small ring keeps a
+; short stride - a stride of one publishes every send - while a large ring
+; amortises the cursor transfer over proportionally more values.
+%define MPMC_PUB_BATCH_MAX 64
+%ifndef MPMC_RECV_BATCH_WAIT_PER_VALUE
+%define MPMC_RECV_BATCH_WAIT_PER_VALUE 32
+%endif
+%ifndef MPMC_RECV_BATCH_WAIT_MAX
+%define MPMC_RECV_BATCH_WAIT_MAX 1024
+%endif
+; --- 2026-02-27: raise derived stride divisor from capacity/8 (shr 3) to
+; capacity/4 (shr 2). This moves the stride table to: 64->8, 128->16,
+; 256->32, 512 and up->64 (cap). At 128 slots the stride jumps from 16 to
+; 32, which the scratch stride experiment measured as the optimum at that
+; capacity (closing ~60-80% of the excess over parity there) without touching
+; the per-value wait budget.
+%if (MPMC_PUB_TAIL % 64) != 0
+    %error "MPMC_PUB_TAIL must begin on a cache-line boundary"
+%endif
+%if (MPMC_PUB_MASK + 8) > CHANNEL_HEADER
+    %error "MPMC_PUB_MASK must fit inside CHANNEL_HEADER"
+%endif
+%if (MPMC_PUB_WAIT + 4) > CHANNEL_HEADER
+    %error "MPMC_PUB_WAIT must fit inside CHANNEL_HEADER"
+%endif
+; MPSC producer-lock contention, full-queue waiting, and empty-receive
+; waiting are independent tuning points. MPMC keeps its fixed 8-PAUSE path.
+%ifndef MPSC_SEND_LOCK_PAUSES
+%define MPSC_SEND_LOCK_PAUSES 64
+%endif
+; Maximum PAUSE instructions spent in one producer-lock backoff window before
+; retrying the lock acquisition. The lock is polled read-only after each
+; MPSC_SEND_LOCK_POLL_INTERVAL pauses, allowing an early retry as soon as the
+; owner releases it. Set the interval equal to the pause budget to retain the
+; previous fixed-delay behavior. The interval must divide the pause budget.
+%ifndef MPSC_SEND_LOCK_POLL_INTERVAL
+%define MPSC_SEND_LOCK_POLL_INTERVAL MPSC_SEND_LOCK_PAUSES
+%endif
+%if MPSC_SEND_LOCK_PAUSES > 0
+    %if MPSC_SEND_LOCK_POLL_INTERVAL < 1
+        %error "MPSC_SEND_LOCK_POLL_INTERVAL must be >= 1 when PAUSE budget is nonzero"
+    %endif
+    %if (MPSC_SEND_LOCK_PAUSES % MPSC_SEND_LOCK_POLL_INTERVAL) != 0
+        %error "MPSC_SEND_LOCK_POLL_INTERVAL must divide MPSC_SEND_LOCK_PAUSES"
+    %endif
+%endif
+%ifndef MPSC_SEND_ADAPTIVE_SPINS
+%define MPSC_SEND_ADAPTIVE_SPINS 32
+%endif
+%ifndef MPSC_RECV_ADAPTIVE_SPINS
+%define MPSC_RECV_ADAPTIVE_SPINS 32
+%endif
+; Backoff after a lost tail-reservation CMPXCHG. A failed reservation means the
+; other producer owns the TAIL cache line; retrying immediately re-issues a
+; locked RMW that only renews the invalidation, so two producers thrash the
+; line and both slow down enough to trip the full-ring park path. The delay is
+; emitted only on the collision path, so single-producer throughput is
+; unaffected. Zero disables the backoff.
+%ifndef MPSC_SEND_RETRY_PAUSES
+%define MPSC_SEND_RETRY_PAUSES 8
+%endif
+; Generic MPMC endpoint budgets. A producer that finds the ring full, or a
+; consumer that finds it empty, spins this many PAUSE iterations while the
+; peer is still running before registering a futex waiter. Without it a
+; producer/consumer pair that oscillates around the capacity boundary pays a
+; sleep/wake round trip for nearly every message.
+%ifndef MPMC_SEND_ADAPTIVE_SPINS
+%define MPMC_SEND_ADAPTIVE_SPINS 32
+%endif
+%ifndef MPMC_RECV_ADAPTIVE_SPINS
+%define MPMC_RECV_ADAPTIVE_SPINS 32
+%endif
+%define CHANNEL_RING_CAPACITY 88 ; MPMC physical slots
+%define CHANNEL_RING_MASK     96 ; MPMC physical ring mask
+; SPSC logical capacity and physical ring mask.
+%define SPSC_CAPACITY    88
+%define SPSC_MASK        96
+%define SPSC_HEAD        128
+%define SPSC_CACHED_TAIL 448
+%define SPSC_TAIL        192
+%define SPSC_CACHED_HEAD 384
+%define SPSC_RECV_WAITERS 256
+%define SPSC_RECV_EPOCH  260
+%define SPSC_SEND_WAITERS 320
+%define SPSC_SEND_EPOCH  324
+; Maximum time a parked SPSC endpoint sleeps without rechecking the ring. The
+; publish path is fence-free: it publishes with a plain store and then makes a
+; hopeful plain load of the peer waiter word, so a peer that registers after
+; that load is not woken by the current message. Such a peer wakes on this
+; timeout instead and observes the published cursor, which bounds a lost
+; wakeup to the timeout rather than turning it into a deadlock.
+%ifndef SPSC_PARK_TIMEOUT_NS
+%define SPSC_PARK_TIMEOUT_NS 1000000
+%endif
+; Bounded park for the MPSC endpoints. MPSC publishes a per-slot sequence with
+; a plain store and then observes the peer waiter state hopefully, so a peer
+; that registers in that window recovers on this timeout instead of stalling.
+
+; ---- capacity/4 stride (shr 2) published 2026-02-27 ----
+; Shipped stride table moves from capacity/8 (shr 3) to capacity/4 (shr 2):
+; 64 -> 16, 128 -> 32, 256 -> 64, 512+ -> 64 (cap). The scratch experiment
+; found 32 at 128 to close ~60-80% of the excess there without changing the
+; per-value wait budget. The ramp still stops at MPMC_PUB_BATCH_MAX and the
+; single-publish fallback for stride==1 remains.
+%define MPMC_PUB_BATCH_MAX 64
+%define MPMC_RECV_BATCH_WAIT_PER_VALUE 32
+%define MPMC_RECV_BATCH_WAIT_MAX 1024
+
+
+%ifndef MPSC_PARK_TIMEOUT_NS
+%define MPSC_PARK_TIMEOUT_NS SPSC_PARK_TIMEOUT_NS
+%endif
+
+section .rodata
+channel_null_error: db "channel: null handle", 0
+
+section .text
+global protea_channel_new
+global protea_channel_mpsc_new
+global protea_channel_spsc_new
+global protea_channel_send
+global protea_channel_mpsc_send
+global protea_channel_mpsc_recv
+global protea_channel_spsc_send
+global protea_channel_spsc_try_send
+global protea_channel_spsc_try_send_unchecked
+global protea_channel_spsc_spin_send
+global protea_channel_spsc_spin_send_unchecked
+global protea_channel_spsc_send_batch
+global protea_channel_send_batch
+global protea_channel_recv
+global protea_channel_spsc_recv
+global protea_channel_spsc_try_recv
+global protea_channel_spsc_spin_recv
+global protea_channel_spsc_spin_recv_unchecked
+global protea_channel_spsc_recv_batch
+global protea_channel_recv_batch
+global protea_channel_close
+global protea_channel_free
+
+protea_channel_new:
+    test rdi, rdi
+    jle .new_fail
+    mov rax, 0x0fffffffffffffff
+    cmp rdi, rax
+    ja .new_fail
+    push r12
+    push r13
+    push r14
+    mov r12, rdi                    ; logical queue capacity
+
+    ; MPMC rings use a power-of-two physical stride. Monotonic HEAD/TAIL
+    ; sequences enforce the requested logical capacity; indexing wraps with AND
+    ; instead of INC/CMP/CMOV on every send and receive. The extra allocation
+    ; is less than one ring's worth of slots.
+    mov r14, 1
+.new_round_capacity:
+    cmp r14, r12
+    jae .new_capacity_ready
+    shl r14, 1
+    test r14, r14
+    jg .new_round_capacity
+    jmp .new_fail_pushed
+.new_capacity_ready:
+    mov rsi, r14
+    shl rsi, 3
+    test rsi, rsi
+    js .new_fail_pushed             ; reject a ring size with the sign bit set
+
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, CHANNEL_HEADER
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .new_fail_pushed
+    mov r13, rax
+    mov qword [r13], r12
+    mov qword [r13 + 8], 0
+    mov qword [r13 + 16], 0
+    mov qword [r13 + 24], 0
+    mov dword [r13 + 32], 0
+    mov dword [r13 + 36], 0
+    mov dword [r13 + 40], 0
+    mov dword [r13 + 44], 0
+    mov qword [r13 + 48], 0
+    mov qword [r13 + 72], CHANNEL_HEADER
+    mov qword [r13 + CHANNEL_MODE], 0
+    mov qword [r13 + CHANNEL_RING_CAPACITY], r14
+    lea rax, [r14 - 1]
+    mov qword [r13 + CHANNEL_RING_MASK], rax
+    mov qword [r13 + MPMC_HEAD], 0
+    mov qword [r13 + MPMC_TAIL], 0
+    mov dword [r13 + MPMC_SEND_LOCK], 0
+    mov dword [r13 + MPMC_SEND_WAITERS], 0
+    mov dword [r13 + MPMC_SEND_EPOCH], 0
+    mov dword [r13 + MPMC_RECV_LOCK], 0
+    mov dword [r13 + MPMC_RECV_WAITERS], 0
+    mov dword [r13 + MPMC_RECV_EPOCH], 0
+    mov qword [r13 + MPMC_CACHED_HEAD], 0
+    mov qword [r13 + MPMC_CACHED_TAIL], 0
+    mov dword [r13 + SPSC_RECV_WAITERS], 0
+    mov dword [r13 + SPSC_RECV_EPOCH], 0
+    mov dword [r13 + SPSC_SEND_WAITERS], 0
+    mov dword [r13 + SPSC_SEND_EPOCH], 0
+    mov dword [r13 + CHANNEL_RECV_WAITERS], 0
+    mov dword [r13 + CHANNEL_SEND_WAITERS], 0
+
+    ; capacity/4 pub stride selection
+    mov rax, r14
+    shr rax, 2
+    mov rcx, 1
+.new_pub_stride_scale:
+    cmp rcx, rax
+    jae .new_pub_stride_ready
+    cmp rcx, MPMC_PUB_BATCH_MAX
+    ja .new_pub_stride_dump
+    shl rcx, 1
+    jmp .new_pub_stride_scale
+.new_pub_stride_dump:
+    mov rcx, MPMC_PUB_BATCH_MAX
+    jmp .new_pub_stride_done
+.new_pub_stride_done:
+    cmp ecx, 1
+    jbe .new_pub_stride_single
+    mov eax, ecx
+    imul eax, MPMC_RECV_BATCH_WAIT_PER_VALUE
+    cmp eax, MPMC_RECV_BATCH_WAIT_MAX
+    jbe .new_pub_stride_wait_ready
+    mov eax, MPMC_RECV_BATCH_WAIT_MAX
+.new_pub_stride_wait_ready:
+    mov dword [r13 + MPMC_PUB_WAIT], eax
+.new_pub_stride_single:
+    dec rcx
+    jbe .new_pub_stride_confirmed
+    cmp rcx, MPMC_PUB_BATCH_MAX
+    ja .new_pub_stride_wait_ready
+.new_pub_stride_confirmed:
+    mov qword [r13 + MPMC_PUB_MASK], rcx
+.new_pub_stride_ready:
+
+    mov rsi, r14
+    shl rsi, 3
+    test rsi, rsi
+    js .new_free_header
+    mov qword [r13 + 56], rsi
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .new_free_header
+    mov qword [r13 + 48], rax
+    mov rax, r13
+    pop r14
+    pop r13
+    pop r12
+    ret
+.new_free_header:
+    mov rdi, r13
+    mov esi, CHANNEL_HEADER
+    mov eax, SYS_MUNMAP
+    syscall
+.new_fail_pushed:
+    xor eax, eax
+    pop r14
+    pop r13
+    pop r12
+    ret
+.new_fail:
+    xor eax, eax
+    ret
+
+; MPSC channels share the bounded ring allocation and serialized producer
+    ; path with MPMC, but promise exactly one consumer. Mode 2 lets recv use a
+    ; lock-free consumer fast path; the consumer lock is acquired only when it
+    ; must coordinate with a producer registering a full-queue waiter.
+protea_channel_mpsc_new:
+    ; The specialized MPSC queue uses a per-slot sequence array so producers
+    ; can reserve tail positions atomically without holding the MPMC send lock.
+    ; Keep the payload ring allocated by the common constructor and allocate
+    ; one cache-line-sized sequence entry per physical slot.
+    push rbx
+    call protea_channel_new
+    test rax, rax
+    jz .mpsc_new_done
+    mov rbx, rax
+
+    mov rsi, qword [rbx + CHANNEL_RING_CAPACITY]
+    mov rax, 0x01ffffffffffffff     ; ensure capacity * 64 cannot overflow
+    cmp rsi, rax
+    ja .mpsc_new_fail
+    shl rsi, MPSC_SEQ_SHIFT
+    mov qword [rbx + CHANNEL_MPSC_SEQ_SIZE], rsi       ; byte length of the sequence mapping
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .mpsc_new_fail
+
+    mov rdi, rax
+    mov qword [rbx + CHANNEL_MPSC_SEQ], rdi
+    mov rcx, qword [rbx + CHANNEL_RING_CAPACITY]
+    xor edx, edx
+.mpsc_new_init_seq:
+    mov rax, rdx
+    shl rax, MPSC_SEQ_SHIFT
+    mov qword [rdi + rax], rdx
+    inc rdx
+    cmp rdx, rcx
+    jb .mpsc_new_init_seq
+
+    mov qword [rbx + CHANNEL_MODE], 2
+    mov rax, rbx
+    jmp .mpsc_new_done
+
+.mpsc_new_fail:
+    ; The common constructor already allocated the payload ring and header.
+    mov rdi, qword [rbx + 48]
+    mov rsi, qword [rbx + 56]
+    mov eax, SYS_MUNMAP
+    syscall
+    mov rdi, rbx
+    mov esi, CHANNEL_HEADER
+    mov eax, SYS_MUNMAP
+    syscall
+    xor eax, eax
+.mpsc_new_done:
+    pop rbx
+    ret
+
+; Construct an SPSC ring as one contiguous mapping. The fixed 512-byte
+; header is followed immediately by the power-of-two slot array. This avoids
+; the second mmap used by MPMC channels and lets SPSC fast paths form the data
+; address with LEA instead of loading the buffer pointer from the header.
+protea_channel_spsc_new:
+    test rdi, rdi
+    jle .spsc_new_fail
+    push r12
+    push r13
+    push r14
+    mov r12, rdi                    ; requested logical capacity
+    cmp rdi, 1
+    je .spsc_new_stride_ready
+    dec rdi
+    bsr rcx, rdi
+    inc rcx
+    mov rdi, 1
+    shl rdi, cl                    ; physical power-of-two capacity
+.spsc_new_stride_ready:
+    mov rax, 0x0fffffffffffffff
+    cmp rdi, rax
+    ja .spsc_new_fail_pushed
+    mov r14, rdi                    ; keep physical capacity
+    mov rsi, rdi
+    shl rsi, 3                     ; ring byte size
+    jc .spsc_new_fail_pushed
+    add rsi, SPSC_HEADER        ; one mapping: header + ring
+    jc .spsc_new_fail_pushed
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .spsc_new_fail_pushed
+    mov r13, rax                    ; mapping base / channel handle
+
+    ; Common channel header fields.
+    mov qword [r13], r14
+    mov qword [r13 + 8], 0
+    mov qword [r13 + 16], 0
+    mov qword [r13 + 24], 0
+    mov dword [r13 + 32], 0
+    mov dword [r13 + 36], 0
+    mov dword [r13 + 40], 0
+    mov dword [r13 + 44], 0
+    lea rax, [r13 + SPSC_HEADER]
+    mov qword [r13 + 48], rax      ; compatibility pointer for generic helpers
+    mov rax, r14
+    shl rax, 3
+    mov qword [r13 + 56], rax      ; ring byte size (not total mapping size)
+    mov qword [r13 + 72], SPSC_HEADER
+
+    ; SPSC metadata. Logical capacity can be smaller than physical stride.
+    mov qword [r13 + CHANNEL_MODE], 1
+    mov qword [r13 + SPSC_CAPACITY], r12
+    mov rdx, r14
+    dec rdx
+    mov qword [r13 + SPSC_MASK], rdx
+    mov qword [r13 + SPSC_HEAD], 0
+    mov qword [r13 + SPSC_CACHED_TAIL], 0
+    mov qword [r13 + SPSC_TAIL], 0
+    mov qword [r13 + SPSC_CACHED_HEAD], 0
+    mov dword [r13 + SPSC_RECV_WAITERS], 0
+    mov dword [r13 + SPSC_RECV_EPOCH], 0
+    mov dword [r13 + SPSC_SEND_WAITERS], 0
+    mov dword [r13 + SPSC_SEND_EPOCH], 0
+    mov dword [r13 + CHANNEL_RECV_WAITERS], 0
+    mov dword [r13 + CHANNEL_SEND_WAITERS], 0
+
+    mov rax, r13
+    pop r14
+    pop r13
+    pop r12
+    ret
+.spsc_new_fail_pushed:
+    xor eax, eax
+    pop r14
+    pop r13
+    pop r12
+    ret
+.spsc_new_fail:
+    xor eax, eax
+    ret
+
+protea_channel_send:
+    test rdi, rdi
+    jz .send_fail
+    mov r9, rdi
+    mov r8, rsi
+.send_retry:
+    cmp dword [r9 + MPMC_SEND_LOCK], 0
+    jne .send_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_SEND_LOCK], edx
+    je ..@protea_channel_send_locked
+.send_spin:
+    ; Read-only backoff polls only the producer lock's cache line.
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    jmp .send_retry
+..@protea_channel_send_locked:
+    cmp dword [r9 + 32], 0
+    jne .send_closed
+    mov r10, qword [r9 + MPMC_TAIL]
+    mov r11, qword [r9 + MPMC_CACHED_HEAD]
+    mov rax, r10
+    sub rax, r11                    ; conservative occupancy estimate
+    cmp rax, qword [r9]             ; exact logical capacity
+    jb .send_has_space
+    mov r11, qword [r9 + MPMC_HEAD] ; refresh only when apparently full
+    mov qword [r9 + MPMC_CACHED_HEAD], r11
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r9]
+    jae .send_full
+.send_has_space:
+    ; Waiters are registered under SEND -> RECV. Refresh HEAD when sleepers
+    ; exist so a stale cached cursor cannot unnecessarily limit this send.
+    mov eax, dword [r9 + MPMC_RECV_WAITERS] ; snapshot under SEND lock
+    test eax, eax
+    je .send_store_value
+    mov r11, qword [r9 + MPMC_HEAD]
+    mov qword [r9 + MPMC_CACHED_HEAD], r11
+.send_store_value:
+    mov rcx, r10
+    and rcx, qword [r9 + CHANNEL_RING_MASK]
+    mov rsi, qword [r9 + 48]
+    mov qword [rsi + rcx * 8], r8
+    inc r10
+    mov qword [r9 + MPMC_TAIL], r10 ; publish only after slot data
+    ; Publish the consumer-visible cursor once per stride, and unconditionally
+    ; when a consumer is registered as waiting so a parked reader cannot miss a
+    ; partially filled batch. A stride of one makes the mask zero, which
+    ; publishes every send.
+    mov rcx, qword [r9 + MPMC_PUB_MASK]
+    test r10, rcx
+    jz .send_publish_tail
+    test eax, eax                   ; a waiting consumer must see this value
+    jz .send_publish_skip
+.send_publish_tail:
+    mov qword [r9 + MPMC_PUB_TAIL], r10
+.send_publish_skip:
+    ; SEND lock prevents new registrations after the snapshot. One wake per
+    ; scalar publication handles multiple consumers sleeping on an empty ring.
+    test eax, eax
+    je .send_unlock
+    inc dword [r9 + MPMC_RECV_EPOCH]
+    mov dword [r9 + MPMC_SEND_LOCK], 0
+    lea rdi, [r9 + MPMC_RECV_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+    mov eax, 1
+    ret
+.send_unlock:
+    mov dword [r9 + MPMC_SEND_LOCK], 0
+    mov eax, 1
+    ret
+.send_full:
+    ; A short bounded spin while retaining SEND_LOCK lets the consumer publish
+    ; HEAD without paying a futex round trip for transient full states. The
+    ; consumer never needs SEND_LOCK to make progress, so a full ring always
+    ; resolves here. If no slot is freed quickly, fall through to the unchanged
+    ; SEND -> RECV waiter-registration protocol.
+%if (MPMC_SEND_ADAPTIVE_SPINS > 0) || (MPSC_SEND_ADAPTIVE_SPINS > 0)
+    mov ecx, MPMC_SEND_ADAPTIVE_SPINS
+    cmp qword [r9 + CHANNEL_MODE], 2
+    jne .send_full_budget
+    mov ecx, MPSC_SEND_ADAPTIVE_SPINS
+.send_full_budget:
+    test ecx, ecx
+    jz .send_wait_recv_retry
+.send_full_spin:
+    pause
+    mov r10, qword [r9 + MPMC_TAIL]
+    mov r11, qword [r9 + MPMC_HEAD]
+    mov qword [r9 + MPMC_CACHED_HEAD], r11
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r9]
+    jb .send_has_space
+    dec ecx
+    jnz .send_full_spin
+%endif
+    ; Keep the producer lock held until the existing dual-lock recheck, so
+    ; another producer cannot invalidate the capacity snapshot.
+.send_wait_recv_retry:
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .send_wait_recv_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx
+    je .send_wait_both_locked
+.send_wait_recv_spin:
+    pause
+    jmp .send_wait_recv_retry
+.send_wait_both_locked:
+    mov r10, qword [r9 + MPMC_TAIL]
+    mov r11, qword [r9 + MPMC_HEAD]
+    mov qword [r9 + MPMC_CACHED_HEAD], r11
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r9]
+    jb .send_wait_retry_now
+    cmp dword [r9 + 32], 0
+    jne .send_wait_closed
+    mov r10d, dword [r9 + MPMC_SEND_EPOCH]
+    lock inc dword [r9 + MPMC_SEND_WAITERS]
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    mov dword [r9 + MPMC_SEND_LOCK], 0
+    lea rdi, [r9 + MPMC_SEND_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    xor r10d, r10d
+    mov eax, SYS_FUTEX
+    syscall
+    lock dec dword [r9 + MPMC_SEND_WAITERS]
+    cmp qword [r9 + CHANNEL_MODE], 2
+    je ..@protea_channel_mpsc_send_retry
+    jmp .send_retry
+.send_wait_retry_now:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    mov dword [r9 + MPMC_SEND_LOCK], 0
+    cmp qword [r9 + CHANNEL_MODE], 2
+    je ..@protea_channel_mpsc_send_retry
+    jmp .send_retry
+.send_wait_closed:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+.send_closed:
+    mov dword [r9 + MPMC_SEND_LOCK], 0
+    xor eax, eax
+    ret
+.send_fail:
+    xor eax, eax
+    ret
+
+; MPSC shares the same locked publication/wait body as MPMC, but has its
+; own producer-lock acquisition loop so its PAUSE budget can be tuned without
+; changing the general MPMC path. Full-queue and receive-empty budgets remain
+; controlled independently by MPSC_SEND_ADAPTIVE_SPINS and
+; MPSC_RECV_ADAPTIVE_SPINS.
+protea_channel_mpsc_send:
+    test rdi, rdi
+    jz .mpsc_send_fail
+    mov r9, rdi
+    mov r8, rsi
+
+; Fast path: reserve a unique queue position with CAS on TAIL. The high bit
+; of TAIL is the close bit; positions occupy the low 63 bits. Slot sequence
+; publication makes an enqueue visible only after its payload has been stored.
+..@protea_channel_mpsc_send_retry:
+.mpsc_send_retry:
+    mov r10, qword [r9 + MPMC_TAIL]
+
+.mpsc_send_retry_tail_loaded:
+    bt r10, 63
+    jc .mpsc_send_fail
+    ; Conservative producer-side HEAD cache.
+    mov r11, qword [r9 + MPMC_CACHED_HEAD]
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r9]
+    jb .mpsc_send_capacity_ok
+
+    mov r11, qword [r9 + MPMC_HEAD]
+    mov qword [r9 + MPMC_CACHED_HEAD], r11
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r9]
+    jae .mpsc_send_full
+
+.mpsc_send_capacity_ok:
+
+    mov rcx, r10
+    and rcx, qword [r9 + CHANNEL_RING_MASK]
+    mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]
+    mov rax, rcx
+    shl rax, MPSC_SEQ_SHIFT
+    add rsi, rax                    ; padded per-slot sequence address
+    cmp qword [rsi], r10            ; slot must belong to this position
+    jne .mpsc_send_retry
+
+    lea rdx, [r10 + 1]
+    mov rax, r10
+    lock cmpxchg qword [r9 + MPMC_TAIL], rdx
+    je .mpsc_send_reserved
+
+    ; Reuse the TAIL value returned by a failed CMPXCHG.
+    mov r10, rax
+%if MPSC_SEND_RETRY_PAUSES > 0
+    %rep MPSC_SEND_RETRY_PAUSES
+    pause
+    %endrep
+%endif
+    jmp .mpsc_send_retry_tail_loaded
+
+.mpsc_send_reserved:
+    ; RCX still holds the slot index used to locate its sequence entry.
+    mov rdx, qword [r9 + 48]
+    mov qword [rdx + rcx * 8], r8
+    lea rax, [r10 + 1]
+    mov qword [rsi], rax
+    ; Publish the slot sequence with a plain store. The receiver-waiter
+    ; observations below are hopeful: a receiver that registers between this
+    ; store and those checks is not woken here; it wakes on
+    ; MPSC_PARK_TIMEOUT_NS and rechecks the slot sequence.
+
+    ; Waiter registration is serialized by RECV_LOCK on the slow path only.
+    ; Check the lock before the waiter count so a concurrent registration
+    ; cannot slip between the two observations and lose its wakeup.
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .mpsc_send_signal_recv
+    cmp dword [r9 + MPMC_RECV_WAITERS], 0
+    je .mpsc_send_success
+.mpsc_send_signal_recv:
+.mpsc_send_signal_lock_retry:
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .mpsc_send_signal_lock_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx
+    je .mpsc_send_signal_locked
+.mpsc_send_signal_lock_spin:
+    pause
+    jmp .mpsc_send_signal_lock_retry
+.mpsc_send_signal_locked:
+    cmp dword [r9 + MPMC_RECV_WAITERS], 0
+    je .mpsc_send_signal_unlock
+    inc dword [r9 + MPMC_RECV_EPOCH]
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    lea rdi, [r9 + MPMC_RECV_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+    mov eax, 1
+    ret
+.mpsc_send_signal_unlock:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+.mpsc_send_success:
+    mov eax, 1
+    ret
+
+; Full queue: spin briefly, then register a sender under RECV_LOCK and recheck
+; capacity before sleeping. The single consumer uses the same lock when it
+; publishes freed slots and wakes blocked producers.
+.mpsc_send_full:
+%if MPSC_SEND_ADAPTIVE_SPINS > 0
+    mov ecx, MPSC_SEND_ADAPTIVE_SPINS
+.mpsc_send_full_spin:
+    pause
+    mov r10, qword [r9 + MPMC_TAIL]
+    bt r10, 63
+    jc .mpsc_send_fail
+    mov r11, qword [r9 + MPMC_HEAD]
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r9]
+    jb .mpsc_send_retry
+    dec ecx
+    jnz .mpsc_send_full_spin
+%endif
+.mpsc_send_wait_lock_retry:
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .mpsc_send_wait_lock_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx
+    je .mpsc_send_wait_locked
+.mpsc_send_wait_lock_spin:
+    pause
+    jmp .mpsc_send_wait_lock_retry
+.mpsc_send_wait_locked:
+    mov r10, qword [r9 + MPMC_TAIL]
+    bt r10, 63
+    jc .mpsc_send_wait_closed
+    mov r11, qword [r9 + MPMC_HEAD]
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r9]
+    jb .mpsc_send_wait_retry_now
+
+    mov r10d, dword [r9 + MPMC_SEND_EPOCH]
+    lock inc dword [r9 + MPMC_SEND_WAITERS]
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    lea rdi, [r9 + MPMC_SEND_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    ; Bounded park: the fence-free sequence publication relies on this timeout
+    ; to recover a wakeup that a racing registration missed.
+    sub rsp, 16
+    mov qword [rsp], 0
+    mov qword [rsp + 8], MPSC_PARK_TIMEOUT_NS
+    mov r10, rsp
+    mov eax, SYS_FUTEX
+    syscall
+    add rsp, 16
+    lock dec dword [r9 + MPMC_SEND_WAITERS]
+    jmp .mpsc_send_retry
+.mpsc_send_wait_retry_now:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    jmp .mpsc_send_retry
+.mpsc_send_wait_closed:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+.mpsc_send_fail:
+    xor eax, eax
+    ret
+
+; SPSC fast path: exactly one producer and one consumer may use this handle.
+protea_channel_spsc_send:
+    test rdi, rdi
+    jz .spsc_send_fail
+    mov r9, rdi
+    mov r8, rsi
+.spsc_send_retry:
+    cmp dword [r9 + 32], 0
+    jne .spsc_send_closed
+    mov r10, qword [r9 + SPSC_TAIL] ; producer-owned sequence
+    mov rax, r10
+    sub rax, qword [r9 + SPSC_CACHED_HEAD]
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_send_has_space
+    mov rcx, qword [r9 + SPSC_HEAD]
+    mov qword [r9 + SPSC_CACHED_HEAD], rcx
+    mov rax, r10
+    sub rax, rcx
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jae .spsc_send_full
+.spsc_send_has_space:
+    mov rcx, r10
+    and rcx, qword [r9 + SPSC_MASK]
+    lea rdx, [r9 + SPSC_HEADER]
+    mov qword [rdx + rcx * 8], r8
+    inc r10
+    ; Publish TAIL after writing the slot with a plain store: the payload is
+    ; stored first, so a consumer that observes TAIL also observes it. The
+    ; waiter check is a hopeful plain load, and the locked XCHG below is the
+    ; Store->Load barrier, so it runs only when a receiver may actually be
+    ; parked. A registration that races this load is covered by the bounded
+    ; park timeout instead of by a per-message fence.
+    mov qword [r9 + SPSC_TAIL], r10
+    cmp dword [r9 + SPSC_RECV_WAITERS], 0
+    je .spsc_send_success
+    xor eax, eax
+    xchg dword [r9 + SPSC_RECV_WAITERS], eax ; barrier + consume a waiter
+    test eax, eax
+    jz .spsc_send_success
+    lock inc dword [r9 + SPSC_RECV_EPOCH]
+    lea rdi, [r9 + SPSC_RECV_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+.spsc_send_success:
+    mov eax, 1
+    ret
+.spsc_send_full:
+    mov r11d, 64
+.spsc_send_spin:
+    pause
+    mov rax, qword [r9 + SPSC_TAIL]
+    mov rcx, qword [r9 + SPSC_HEAD]
+    mov qword [r9 + SPSC_CACHED_HEAD], rcx
+    sub rax, rcx
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_send_retry
+    dec r11d
+    jnz .spsc_send_spin
+    mov r10d, dword [r9 + SPSC_SEND_EPOCH]
+    mov eax, 1
+    xchg dword [r9 + SPSC_SEND_WAITERS], eax
+    cmp dword [r9 + 32], 0
+    jne .spsc_send_closed
+    mov rax, qword [r9 + SPSC_TAIL]
+    mov rcx, qword [r9 + SPSC_HEAD]
+    mov qword [r9 + SPSC_CACHED_HEAD], rcx
+    sub rax, rcx
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_send_retry
+    lea rdi, [r9 + SPSC_SEND_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    sub rsp, 16
+    mov qword [rsp], 0
+    mov qword [rsp + 8], SPSC_PARK_TIMEOUT_NS
+    mov r10, rsp
+    mov eax, SYS_FUTEX
+    syscall
+    add rsp, 16
+    xor eax, eax
+    xchg dword [r9 + SPSC_SEND_WAITERS], eax
+    jmp .spsc_send_retry
+
+.spsc_send_closed:
+.spsc_send_fail:
+    xor eax, eax
+    ret
+
+protea_channel_recv:
+    test rdi, rdi
+    jz .recv_null
+    mov r9, rdi
+.recv_retry:
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .recv_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx
+    je .recv_locked
+.recv_spin:
+    ; Consumer contention is isolated from producer lock traffic.
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    jmp .recv_retry
+.recv_locked:
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov r11, qword [r9 + MPMC_CACHED_TAIL]
+    cmp r10, r11
+    jb .recv_has_data               ; cached cursor still ahead of HEAD
+    mov r11, qword [r9 + MPMC_PUB_TAIL]
+    cmp r10, r11
+    jb .recv_adopt_tail
+    ; A zero budget means the stride is one: every send publishes, so there is
+    ; nothing to wait for and the exact cursor is next. Otherwise wait one
+    ; publication window so a whole stride is drained per transfer.
+    mov ecx, dword [r9 + MPMC_PUB_WAIT]
+    test ecx, ecx
+    jz .recv_exact_tail
+.recv_batch_wait_spin:
+    pause
+    mov r11, qword [r9 + MPMC_PUB_TAIL]
+    cmp r10, r11
+    jb .recv_adopt_tail
+    dec ecx
+    jnz .recv_batch_wait_spin
+.recv_exact_tail:
+    ; Read the exact tail once to expose the residue below the next publication
+    ; boundary, or every value when this ring cannot batch at all.
+    mov r11, qword [r9 + MPMC_TAIL]
+    cmp r10, r11
+    jb .recv_adopt_tail
+    je .recv_empty
+    jmp .recv_empty                 ; HEAD beyond TAIL: treat as empty
+.recv_adopt_tail:
+    mov qword [r9 + MPMC_CACHED_TAIL], r11
+    jmp .recv_has_data
+.recv_has_data:
+    mov rax, r10
+    and rax, qword [r9 + CHANNEL_RING_MASK]
+    mov rcx, qword [r9 + 48]
+    mov r8, qword [rcx + rax * 8]
+    inc r10
+    mov qword [r9 + MPMC_HEAD], r10 ; publish consumed slot
+    cmp dword [r9 + MPMC_SEND_WAITERS], 0
+    je .recv_unlock
+    inc dword [r9 + MPMC_SEND_EPOCH]
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    lea rdi, [r9 + MPMC_SEND_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+    mov rax, r8
+    mov edx, 1
+    ret
+.recv_unlock:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    mov rax, r8
+    mov edx, 1
+    ret
+.recv_empty:
+    cmp dword [r9 + 32], 0
+    jne .recv_closed_now
+%if MPMC_RECV_ADAPTIVE_SPINS > 0
+    ; Mirror the producer-side budget: spin briefly on the empty state before
+    ; registering a waiter. RECV_LOCK is retained, which is safe because a
+    ; producer publishes with SEND_LOCK only and an empty ring cannot be full.
+    mov ecx, MPMC_RECV_ADAPTIVE_SPINS
+.recv_empty_spin:
+    pause
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov r11, qword [r9 + MPMC_TAIL]
+    mov qword [r9 + MPMC_CACHED_TAIL], r11
+    cmp r10, r11
+    jne .recv_has_data
+    dec ecx
+    jnz .recv_empty_spin
+%endif
+    ; Drop RECV before taking locks in the global SEND -> RECV order.
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+.recv_wait_send_retry:
+    cmp dword [r9 + MPMC_SEND_LOCK], 0
+    jne .recv_wait_send_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_SEND_LOCK], edx
+    je .recv_wait_recv_retry
+.recv_wait_send_spin:
+    pause
+    jmp .recv_wait_send_retry
+.recv_wait_recv_retry:
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .recv_wait_recv_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx
+    je .recv_wait_both_locked
+.recv_wait_recv_spin:
+    pause
+    jmp .recv_wait_recv_retry
+.recv_wait_both_locked:
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov r11, qword [r9 + MPMC_TAIL]
+    mov qword [r9 + MPMC_CACHED_TAIL], r11
+    cmp r10, r11
+    jne .recv_wait_retry_now
+    cmp dword [r9 + 32], 0
+    jne .recv_wait_closed
+    mov r10d, dword [r9 + MPMC_RECV_EPOCH]
+    lock inc dword [r9 + MPMC_RECV_WAITERS]
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    mov dword [r9 + MPMC_SEND_LOCK], 0
+    lea rdi, [r9 + MPMC_RECV_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    xor r10d, r10d
+    mov eax, SYS_FUTEX
+    syscall
+    lock dec dword [r9 + MPMC_RECV_WAITERS]
+    jmp .recv_retry
+.recv_wait_retry_now:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    mov dword [r9 + MPMC_SEND_LOCK], 0
+    jmp .recv_retry
+.recv_wait_closed:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    mov dword [r9 + MPMC_SEND_LOCK], 0
+    xor eax, eax
+    xor edx, edx
+    ret
+.recv_closed_now:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    xor eax, eax
+    xor edx, edx
+    ret
+.recv_null:
+    xor eax, eax
+    xor edx, edx
+    ret
+
+; MPSC receive: exactly one consumer may call this API. The common dequeue
+; path owns HEAD by contract, so it does not acquire MPMC_RECV_LOCK for every
+; item. That lock is used only for the rare handoff with a producer that is
+; registering a full-queue waiter, and on the empty/futex slow path.
+protea_channel_mpsc_recv:
+    test rdi, rdi
+    jz .mpsc_recv_null
+    mov r9, rdi
+
+; Single-consumer fast path. HEAD is consumer-owned; a slot is ready only
+; when its sequence equals HEAD+1. The sequence is returned to the producer
+; with HEAD+physical_capacity after the payload has been read.
+.mpsc_recv_retry:
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov rcx, r10
+    and rcx, qword [r9 + CHANNEL_RING_MASK]
+    mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]
+    mov rax, rcx
+    shl rax, MPSC_SEQ_SHIFT
+    add rsi, rax
+    mov r11, qword [rsi]
+    lea rax, [r10 + 1]
+    cmp r11, rax
+    jne .mpsc_recv_empty
+
+    mov rdx, qword [r9 + 48]
+    mov r8, qword [rdx + rcx * 8]
+    mov rax, qword [r9 + CHANNEL_RING_CAPACITY]
+    add rax, r10
+    mov qword [rsi], rax              ; release the slot
+    lea rax, [r10 + 1]
+    mov qword [r9 + MPMC_HEAD], rax   ; then publish consumed position
+    ; Fence-free publication: the sender-waiter observations below are hopeful.
+    ; A producer that registers between this HEAD store and those checks is not
+    ; woken by this release; it wakes on MPSC_PARK_TIMEOUT_NS and rechecks HEAD.
+
+    ; Wake a blocked producer only when a sender may be waiting. RECV_LOCK
+    ; protects both sender and receiver waiter registration on this MPSC path.
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .mpsc_recv_signal_senders
+    cmp dword [r9 + MPMC_SEND_WAITERS], 0
+    je .mpsc_recv_return_value
+.mpsc_recv_signal_senders:
+.mpsc_recv_signal_lock_retry:
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .mpsc_recv_signal_lock_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx
+    je .mpsc_recv_signal_locked
+.mpsc_recv_signal_lock_spin:
+    pause
+    jmp .mpsc_recv_signal_lock_retry
+.mpsc_recv_signal_locked:
+    cmp dword [r9 + MPMC_SEND_WAITERS], 0
+    je .mpsc_recv_signal_unlock
+    inc dword [r9 + MPMC_SEND_EPOCH]
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    lea rdi, [r9 + MPMC_SEND_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .mpsc_recv_return_value
+.mpsc_recv_signal_unlock:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+.mpsc_recv_return_value:
+    mov rax, r8
+    mov edx, 1
+    ret
+
+; Empty or temporarily unpublished head slot. A producer may already have
+; reserved this position, so the slow path checks the slot sequence again and
+; registers a futex waiter under RECV_LOCK. A publishing producer uses the
+; same handshake before deciding whether a wake is needed.
+.mpsc_recv_empty:
+%if MPSC_RECV_ADAPTIVE_SPINS > 0
+    mov edi, MPSC_RECV_ADAPTIVE_SPINS
+.mpsc_recv_empty_spin:
+    pause
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov rcx, r10
+    and rcx, qword [r9 + CHANNEL_RING_MASK]
+    mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]
+    mov rax, rcx
+    shl rax, MPSC_SEQ_SHIFT
+    add rsi, rax
+    mov r11, qword [rsi]
+    lea rax, [r10 + 1]
+    cmp r11, rax
+    je .mpsc_recv_retry
+    dec edi
+    jnz .mpsc_recv_empty_spin
+%endif
+.mpsc_recv_wait_lock_retry:
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .mpsc_recv_wait_lock_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx
+    je .mpsc_recv_wait_locked
+.mpsc_recv_wait_lock_spin:
+    pause
+    jmp .mpsc_recv_wait_lock_retry
+.mpsc_recv_wait_locked:
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov rcx, r10
+    and rcx, qword [r9 + CHANNEL_RING_MASK]
+    mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]
+    mov rax, rcx
+    shl rax, MPSC_SEQ_SHIFT
+    add rsi, rax
+    mov r11, qword [rsi]
+    lea rax, [r10 + 1]
+    cmp r11, rax
+    je .mpsc_recv_wait_retry_now
+
+    ; If closed and no reservation remains, the queue is fully drained.
+    ; A reserved-but-unpublished item must still be awaited after close.
+    mov r11, qword [r9 + MPMC_TAIL]
+    mov rax, r11
+    btr rax, 63
+    cmp rax, r10
+    jne .mpsc_recv_register_waiter
+    bt r11, 63
+    jc .mpsc_recv_wait_closed
+
+.mpsc_recv_register_waiter:
+    mov r10d, dword [r9 + MPMC_RECV_EPOCH]
+    lock inc dword [r9 + MPMC_RECV_WAITERS]
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    lea rdi, [r9 + MPMC_RECV_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    ; Bounded park: see MPSC_PARK_TIMEOUT_NS.
+    sub rsp, 16
+    mov qword [rsp], 0
+    mov qword [rsp + 8], MPSC_PARK_TIMEOUT_NS
+    mov r10, rsp
+    mov eax, SYS_FUTEX
+    syscall
+    add rsp, 16
+    lock dec dword [r9 + MPMC_RECV_WAITERS]
+    jmp .mpsc_recv_retry
+
+.mpsc_recv_wait_retry_now:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    jmp .mpsc_recv_retry
+.mpsc_recv_wait_closed:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    xor eax, eax
+    xor edx, edx
+.mpsc_recv_null:
+    ret
+
+; Nonblocking SPSC operations. These functions never sleep and never wake
+; another participant. Their successful path therefore needs only the x86-64
+; TSO release/acquire ordering provided by ordinary aligned MOV loads/stores:
+; slot data is stored before TAIL, and a consumer loads TAIL before the slot.
+; Full/empty returns immediately. Callers may retry, pause, or yield.
+protea_channel_spsc_try_send:
+    test rdi, rdi
+    jz .spsc_try_send_fail
+    mov r9, rdi
+    mov r8, rsi
+    cmp dword [r9 + 32], 0
+    jne .spsc_try_send_fail
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov rax, r10
+    sub rax, qword [r9 + SPSC_CACHED_HEAD]
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_try_send_has_space
+    mov rcx, qword [r9 + SPSC_HEAD]
+    mov qword [r9 + SPSC_CACHED_HEAD], rcx
+    mov rax, r10
+    sub rax, rcx
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jae .spsc_try_send_fail
+.spsc_try_send_has_space:
+    mov rcx, r10
+    and rcx, qword [r9 + SPSC_MASK]
+    lea rdx, [r9 + SPSC_HEADER]
+    mov qword [rdx + rcx * 8], r8
+    inc r10
+    mov qword [r9 + SPSC_TAIL], r10
+    mov eax, 1
+    ret
+.spsc_try_send_fail:
+    xor eax, eax
+    ret
+
+; Nonblocking SPSC send for a channel whose lifetime is externally managed.
+; Unlike spsc_try_send, this does not read the closed flag. The caller must
+; guarantee that close/free cannot race with this operation. It returns false
+; only for a null handle or a full ring.
+protea_channel_spsc_try_send_unchecked:
+    test rdi, rdi
+    jz .spsc_try_send_unchecked_fail
+    mov r9, rdi
+    mov r8, rsi
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov rax, r10
+    sub rax, qword [r9 + SPSC_CACHED_HEAD]
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_try_send_unchecked_has_space
+    mov rcx, qword [r9 + SPSC_HEAD]
+    mov qword [r9 + SPSC_CACHED_HEAD], rcx
+    mov rax, r10
+    sub rax, rcx
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jae .spsc_try_send_unchecked_fail
+.spsc_try_send_unchecked_has_space:
+    mov rcx, r10
+    and rcx, qword [r9 + SPSC_MASK]
+    lea rdx, [r9 + SPSC_HEADER]
+    mov qword [rdx + rcx * 8], r8
+    inc r10
+    mov qword [r9 + SPSC_TAIL], r10
+    mov eax, 1
+    ret
+.spsc_try_send_unchecked_fail:
+    xor eax, eax
+    ret
+
+; SPSC receive path. The consumer publishes head only after loading the value.
+protea_channel_spsc_recv:
+    test rdi, rdi
+    jz .spsc_recv_null
+    mov r9, rdi
+.spsc_recv_retry:
+    mov rax, qword [r9 + SPSC_HEAD] ; consumer-owned sequence
+    mov r10, qword [r9 + SPSC_CACHED_TAIL]
+    cmp rax, r10
+    jne .spsc_recv_has_data
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov qword [r9 + SPSC_CACHED_TAIL], r10
+    cmp rax, r10
+    je .spsc_recv_empty
+.spsc_recv_has_data:
+    mov rcx, rax
+    and rcx, qword [r9 + SPSC_MASK]
+    lea rdx, [r9 + SPSC_HEADER]
+    mov r8, qword [rdx + rcx * 8]
+    inc rax
+    ; Publish the consumed slot before the wake handoff. As on the send side the
+    ; store is plain and the waiter check is a hopeful load; the locked XCHG is
+    ; the Store->Load barrier and runs only when a sender may be parked. A
+    ; registration racing this load is bounded by the park timeout.
+    mov qword [r9 + SPSC_HEAD], rax
+    cmp dword [r9 + SPSC_SEND_WAITERS], 0
+    je .spsc_recv_success
+    xor eax, eax
+    xchg dword [r9 + SPSC_SEND_WAITERS], eax ; barrier + consume a waiter
+    test eax, eax
+    jz .spsc_recv_success
+    lock inc dword [r9 + SPSC_SEND_EPOCH]
+    lea rdi, [r9 + SPSC_SEND_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+.spsc_recv_success:
+    mov rax, r8
+    mov edx, 1
+    ret
+.spsc_recv_empty:
+    cmp dword [r9 + 32], 0
+    jne .spsc_recv_closed
+    mov r11d, 64
+.spsc_recv_spin:
+    pause
+    mov rax, qword [r9 + SPSC_HEAD]
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov qword [r9 + SPSC_CACHED_TAIL], r10
+    cmp rax, r10
+    jne .spsc_recv_retry
+    cmp dword [r9 + 32], 0
+    jne .spsc_recv_closed
+    dec r11d
+    jnz .spsc_recv_spin
+    mov r8d, dword [r9 + SPSC_RECV_EPOCH]
+    mov eax, 1
+    xchg dword [r9 + SPSC_RECV_WAITERS], eax
+    mov rax, qword [r9 + SPSC_HEAD]
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov qword [r9 + SPSC_CACHED_TAIL], r10
+    cmp rax, r10
+    jne .spsc_recv_unwait_retry
+    cmp dword [r9 + 32], 0
+    jne .spsc_recv_unwait_retry
+    lea rdi, [r9 + SPSC_RECV_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r8d
+    ; Bounded park: a wakeup missed by the fence-free publish path is retried
+    ; after this timeout, so the receiver cannot sleep past it.
+    sub rsp, 16
+    mov qword [rsp], 0
+    mov qword [rsp + 8], SPSC_PARK_TIMEOUT_NS
+    mov r10, rsp
+    mov eax, SYS_FUTEX
+    syscall
+    add rsp, 16
+    xor eax, eax
+    xchg dword [r9 + SPSC_RECV_WAITERS], eax
+    jmp .spsc_recv_retry
+.spsc_recv_unwait_retry:
+    xor eax, eax
+    xchg dword [r9 + SPSC_RECV_WAITERS], eax
+    jmp .spsc_recv_retry
+.spsc_recv_closed:
+    xor eax, eax
+    xor edx, edx
+    ret
+.spsc_recv_null:
+    xor eax, eax
+    xor edx, edx
+    ret
+
+; Nonblocking SPSC receive. The return ABI is RAX=value, RDX=available.
+; It intentionally does not inspect waiter flags or issue fences/syscalls.
+protea_channel_spsc_try_recv:
+    test rdi, rdi
+    jz .spsc_try_recv_empty
+    mov r9, rdi
+    mov rax, qword [r9 + SPSC_HEAD]
+    mov r10, qword [r9 + SPSC_CACHED_TAIL]
+    cmp rax, r10
+    jne .spsc_try_recv_has_data
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov qword [r9 + SPSC_CACHED_TAIL], r10
+    cmp rax, r10
+    je .spsc_try_recv_empty
+.spsc_try_recv_has_data:
+    mov rcx, rax
+    and rcx, qword [r9 + SPSC_MASK]
+    lea rdx, [r9 + SPSC_HEADER]
+    mov r8, qword [rdx + rcx * 8]
+    inc rax
+    mov qword [r9 + SPSC_HEAD], rax
+    mov rax, r8
+    mov edx, 1
+    ret
+.spsc_try_recv_empty:
+    xor eax, eax
+    xor edx, edx
+    ret
+
+; Busy-waiting SPSC operations for callers that dedicate one runnable thread
+; to each endpoint. Both endpoints must use the spin API: these functions do
+; not register waiters or wake FUTEX sleepers. They drain queued values after
+; close; a closed empty queue returns unavailable. The successful path uses
+; only aligned MOV operations and PAUSE, with no MFENCE or locked RMW.
+protea_channel_spsc_spin_send:
+    test rdi, rdi
+    jz .spsc_spin_send_closed
+    mov r9, rdi
+    mov r8, rsi
+.spsc_spin_send_retry:
+    cmp dword [r9 + 32], 0
+    jne .spsc_spin_send_closed
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov rax, r10
+    sub rax, qword [r9 + SPSC_CACHED_HEAD]
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_spin_send_has_space
+    mov rcx, qword [r9 + SPSC_HEAD]
+    mov qword [r9 + SPSC_CACHED_HEAD], rcx
+    mov rax, r10
+    sub rax, rcx
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_spin_send_has_space
+    pause
+    jmp .spsc_spin_send_retry
+.spsc_spin_send_has_space:
+    mov rcx, r10
+    and rcx, qword [r9 + SPSC_MASK]
+    lea rdx, [r9 + SPSC_HEADER]
+    mov qword [rdx + rcx * 8], r8
+    inc r10
+    mov qword [r9 + SPSC_TAIL], r10
+    mov eax, 1
+    ret
+.spsc_spin_send_closed:
+    xor eax, eax
+    ret
+
+protea_channel_spsc_spin_recv:
+    test rdi, rdi
+    jz .spsc_spin_recv_empty
+    mov r9, rdi
+.spsc_spin_recv_retry:
+    mov rax, qword [r9 + SPSC_HEAD]
+    mov r10, qword [r9 + SPSC_CACHED_TAIL]
+    cmp rax, r10
+    jne .spsc_spin_recv_has_data
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov qword [r9 + SPSC_CACHED_TAIL], r10
+    cmp rax, r10
+    jne .spsc_spin_recv_has_data
+    cmp dword [r9 + 32], 0
+    jne .spsc_spin_recv_empty
+    pause
+    jmp .spsc_spin_recv_retry
+.spsc_spin_recv_has_data:
+    mov rcx, rax
+    and rcx, qword [r9 + SPSC_MASK]
+    lea rdx, [r9 + SPSC_HEADER]
+    mov r8, qword [rdx + rcx * 8]
+    inc rax
+    mov qword [r9 + SPSC_HEAD], rax
+    mov rax, r8
+    mov edx, 1
+    ret
+.spsc_spin_recv_empty:
+    xor eax, eax
+    xor edx, edx
+    ret
+
+; Busy-wait SPSC send with no per-item closed-state check. Use only when the
+; producer owns the channel lifetime and close/free occur after the producer
+; has returned. The consumer must remain active until all values are transferred.
+protea_channel_spsc_spin_send_unchecked:
+    test rdi, rdi
+    jz .spsc_spin_send_unchecked_closed
+    mov r9, rdi
+    mov r8, rsi
+.spsc_spin_send_unchecked_retry:
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov rax, r10
+    sub rax, qword [r9 + SPSC_CACHED_HEAD]
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_spin_send_unchecked_has_space
+    mov rcx, qword [r9 + SPSC_HEAD]
+    mov qword [r9 + SPSC_CACHED_HEAD], rcx
+    mov rax, r10
+    sub rax, rcx
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_spin_send_unchecked_has_space
+    pause
+    jmp .spsc_spin_send_unchecked_retry
+.spsc_spin_send_unchecked_has_space:
+    mov rcx, r10
+    and rcx, qword [r9 + SPSC_MASK]
+    lea rdx, [r9 + SPSC_HEADER]
+    mov qword [rdx + rcx * 8], r8
+    inc r10
+    mov qword [r9 + SPSC_TAIL], r10
+    mov eax, 1
+    ret
+.spsc_spin_send_unchecked_closed:
+    xor eax, eax
+    ret
+
+; Busy-wait SPSC receive for a fixed-count consumer. It deliberately does not
+; consult the closed flag; callers must know how many values will be produced.
+protea_channel_spsc_spin_recv_unchecked:
+    test rdi, rdi
+    jz .spsc_spin_recv_unchecked_empty
+    mov r9, rdi
+.spsc_spin_recv_unchecked_retry:
+    mov rax, qword [r9 + SPSC_HEAD]
+    mov r10, qword [r9 + SPSC_CACHED_TAIL]
+    cmp rax, r10
+    jne .spsc_spin_recv_unchecked_has_data
+    mov r10, qword [r9 + SPSC_TAIL]
+    mov qword [r9 + SPSC_CACHED_TAIL], r10
+    cmp rax, r10
+    jne .spsc_spin_recv_unchecked_has_data
+    pause
+    jmp .spsc_spin_recv_unchecked_retry
+.spsc_spin_recv_unchecked_has_data:
+    mov rcx, rax
+    and rcx, qword [r9 + SPSC_MASK]
+    lea rdx, [r9 + SPSC_HEADER]
+    mov r8, qword [rdx + rcx * 8]
+    inc rax
+    mov qword [r9 + SPSC_HEAD], rax
+    mov rax, r8
+    mov edx, 1
+    ret
+.spsc_spin_recv_unchecked_empty:
+    xor eax, eax
+    xor edx, edx
+    ret
+
+; SPSC batch send; publishes one tail update for each contiguous batch.
+protea_channel_spsc_send_batch:
+    test rdi, rdi
+    jz .spsc_send_batch_zero
+    test rdx, rdx
+    jle .spsc_send_batch_zero
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    xor r15d, r15d
+.spsc_send_batch_retry:
+    cmp dword [r12 + 32], 0
+    jne .spsc_send_batch_closed
+    mov rbx, qword [r12 + SPSC_TAIL]
+    mov rcx, qword [r12 + SPSC_HEAD]
+    mov qword [r12 + SPSC_CACHED_HEAD], rcx
+    mov rax, rbx
+    sub rax, rcx
+    mov rdx, qword [r12 + SPSC_CAPACITY]
+    sub rdx, rax                    ; free slots = logical capacity - used
+    jz .spsc_send_batch_full
+    mov r8, r14
+    cmp r8, rdx
+    cmova r8, rdx                   ; take = min(remaining, free slots)
+
+    mov rax, rbx
+    and rax, qword [r12 + SPSC_MASK]
+    mov rcx, qword [r12]
+    sub rcx, rax                    ; contiguous slots until ring end
+    mov r11, r8
+    cmp r11, rcx
+    cmovb rcx, r11
+    mov rdx, rcx                    ; first segment count
+    lea rdi, [r12 + SPSC_HEADER]
+    lea rdi, [rdi + rax * 8]
+    mov rsi, r13
+    mov rcx, rdx
+    rep movsq
+    sub r11, rdx
+    jz .spsc_send_batch_copy_done
+    lea rdi, [r12 + SPSC_HEADER]
+    mov rcx, r11
+    rep movsq
+.spsc_send_batch_copy_done:
+    mov r13, rsi
+    lea rax, [rbx + r8]
+    ; Publish the completed batch with a plain store, then make a hopeful plain
+    ; load of the receiver waiter word. The locked XCHG is the Store->Load
+    ; barrier and only runs when a receiver may be parked; a registration that
+    ; races this load is bounded by SPSC_PARK_TIMEOUT_NS instead of a fence.
+    mov qword [r12 + SPSC_TAIL], rax
+    sub r14, r8
+    add r15, r8
+    cmp dword [r12 + SPSC_RECV_WAITERS], 0
+    je .spsc_send_batch_continue
+    xor eax, eax
+    xchg dword [r12 + SPSC_RECV_WAITERS], eax
+    test eax, eax
+    jz .spsc_send_batch_continue
+    lock inc dword [r12 + SPSC_RECV_EPOCH]
+    lea rdi, [r12 + SPSC_RECV_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+.spsc_send_batch_continue:
+    test r14, r14
+    jnz .spsc_send_batch_retry
+    mov rax, r15
+    jmp .spsc_send_batch_done
+.spsc_send_batch_full:
+    mov r11d, 64
+.spsc_send_batch_spin:
+    pause
+    mov rax, qword [r12 + SPSC_TAIL]
+    mov rcx, qword [r12 + SPSC_HEAD]
+    mov qword [r12 + SPSC_CACHED_HEAD], rcx
+    sub rax, rcx
+    cmp rax, qword [r12 + SPSC_CAPACITY]
+    jb .spsc_send_batch_retry
+    dec r11d
+    jnz .spsc_send_batch_spin
+    mov r10d, dword [r12 + SPSC_SEND_EPOCH]
+    mov eax, 1
+    xchg dword [r12 + SPSC_SEND_WAITERS], eax
+    cmp dword [r12 + 32], 0
+    jne .spsc_send_batch_closed
+    mov rax, qword [r12 + SPSC_TAIL]
+    mov rcx, qword [r12 + SPSC_HEAD]
+    mov qword [r12 + SPSC_CACHED_HEAD], rcx
+    sub rax, rcx
+    cmp rax, qword [r12 + SPSC_CAPACITY]
+    jb .spsc_send_batch_unwait_retry
+    lea rdi, [r12 + SPSC_SEND_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    sub rsp, 16
+    mov qword [rsp], 0
+    mov qword [rsp + 8], SPSC_PARK_TIMEOUT_NS
+    mov r10, rsp
+    mov eax, SYS_FUTEX
+    syscall
+    add rsp, 16
+    xor eax, eax
+    xchg dword [r12 + SPSC_SEND_WAITERS], eax
+    jmp .spsc_send_batch_retry
+.spsc_send_batch_unwait_closed:
+    xor eax, eax
+    xchg dword [r12 + SPSC_SEND_WAITERS], eax
+    jmp .spsc_send_batch_closed
+.spsc_send_batch_unwait_retry:
+    xor eax, eax
+    xchg dword [r12 + SPSC_SEND_WAITERS], eax
+    jmp .spsc_send_batch_retry
+.spsc_send_batch_closed:
+    xor eax, eax
+    xchg dword [r12 + SPSC_SEND_WAITERS], eax
+    jmp .spsc_send_batch_retry
+.spsc_send_batch_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.spsc_send_batch_zero:
+    xor eax, eax
+    ret
+
+; SPSC batch receive; returns immediately after draining currently available data.
+protea_channel_spsc_recv_batch:
+    test rdi, rdi
+    jz .spsc_recv_batch_zero
+    test rdx, rdx
+    jle .spsc_recv_batch_zero
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    xor r15d, r15d
+.spsc_recv_batch_retry:
+    mov rbx, qword [r12 + SPSC_HEAD]
+    mov rcx, qword [r12 + SPSC_TAIL]
+    mov qword [r12 + SPSC_CACHED_TAIL], rcx
+    cmp rbx, rcx
+    jne .spsc_recv_batch_has_data
+    jmp .spsc_recv_batch_empty
+.spsc_recv_batch_has_data:
+    mov rax, rcx
+    sub rax, rbx
+    mov r8, r14
+    cmp r8, rax
+    cmova r8, rax                   ; take = min(max_count, available)
+
+    mov rax, rbx
+    and rax, qword [r12 + SPSC_MASK]
+    mov rcx, qword [r12]
+    sub rcx, rax                    ; contiguous values from head to end
+    mov r11, r8
+    cmp r11, rcx
+    cmovb rcx, r11
+    mov rdx, rcx                    ; first segment count
+    mov rdi, r13
+    lea rsi, [r12 + SPSC_HEADER]
+    lea rsi, [rsi + rax * 8]
+    mov rcx, rdx
+    rep movsq
+    sub r11, rdx
+    jz .spsc_recv_batch_copy_done
+    lea rsi, [r12 + SPSC_HEADER]
+    mov rcx, r11
+    rep movsq
+.spsc_recv_batch_copy_done:
+    mov r13, rdi
+    lea rax, [rbx + r8]
+    ; Fence-free publish: plain store, then a hopeful plain load of the sender
+    ; waiter word. The locked XCHG below is the barrier and the handoff, and it
+    ; runs only when a sender may be parked; the park timeout bounds the race.
+    mov qword [r12 + SPSC_HEAD], rax
+    sub r14, r8
+    add r15, r8
+    cmp dword [r12 + SPSC_SEND_WAITERS], 0
+    je .spsc_recv_batch_continue
+    xor eax, eax
+    xchg dword [r12 + SPSC_SEND_WAITERS], eax
+    test eax, eax
+    jz .spsc_recv_batch_continue
+    lock inc dword [r12 + SPSC_SEND_EPOCH]
+    lea rdi, [r12 + SPSC_SEND_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+.spsc_recv_batch_continue:
+    test r14, r14
+    jnz .spsc_recv_batch_retry
+    mov rax, r15
+    jmp .spsc_recv_batch_done
+.spsc_recv_batch_empty:
+    test r15, r15
+    jnz .spsc_recv_batch_return
+    cmp dword [r12 + 32], 0
+    jne .spsc_recv_batch_return
+    mov r11d, 64
+.spsc_recv_batch_spin:
+    pause
+    mov rax, qword [r12 + SPSC_HEAD]
+    mov rcx, qword [r12 + SPSC_TAIL]
+    mov qword [r12 + SPSC_CACHED_TAIL], rcx
+    cmp rax, rcx
+    jne .spsc_recv_batch_retry
+    cmp dword [r12 + 32], 0
+    jne .spsc_recv_batch_return
+    dec r11d
+    jnz .spsc_recv_batch_spin
+    mov r10d, dword [r12 + SPSC_RECV_EPOCH]
+    mov eax, 1
+    xchg dword [r12 + SPSC_RECV_WAITERS], eax
+    mov rax, qword [r12 + SPSC_HEAD]
+    mov rcx, qword [r12 + SPSC_TAIL]
+    mov qword [r12 + SPSC_CACHED_TAIL], rcx
+    cmp rax, rcx
+    jne .spsc_recv_batch_unwait_retry
+    cmp dword [r12 + 32], 0
+    jne .spsc_recv_batch_unwait_retry
+    lea rdi, [r12 + SPSC_RECV_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    ; Bounded park: a wakeup missed by the fence-free batch publish path is
+    ; retried after this timeout, so the receiver cannot sleep past it.
+    sub rsp, 16
+    mov qword [rsp], 0
+    mov qword [rsp + 8], SPSC_PARK_TIMEOUT_NS
+    mov r10, rsp
+    mov eax, SYS_FUTEX
+    syscall
+    add rsp, 16
+    xor eax, eax
+    xchg dword [r12 + SPSC_RECV_WAITERS], eax
+    jmp .spsc_recv_batch_retry
+.spsc_recv_batch_unwait_retry:
+    xor eax, eax
+    xchg dword [r12 + SPSC_RECV_WAITERS], eax
+    jmp .spsc_recv_batch_retry
+.spsc_recv_batch_return:
+    mov rax, r15
+.spsc_recv_batch_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.spsc_recv_batch_zero:
+    xor eax, eax
+    ret
+
+; RDI=channel, RSI=source i64*, RDX=count. Blocks as needed and returns the
+; number of values accepted; a closed channel may return a partial count.
+protea_channel_send_batch:
+    test rdi, rdi
+    jz .send_batch_zero
+    test rdx, rdx
+    jle .send_batch_zero
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    xor r15d, r15d
+.send_batch_retry:
+    cmp dword [r12 + MPMC_SEND_LOCK], 0
+    jne .send_batch_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r12 + MPMC_SEND_LOCK], edx
+    je .send_batch_locked
+.send_batch_spin:
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    jmp .send_batch_retry
+.send_batch_locked:
+    cmp dword [r12 + 32], 0
+    jne .send_batch_closed
+    mov r10, qword [r12 + MPMC_TAIL]
+    mov r11, qword [r12 + MPMC_CACHED_HEAD]
+    mov rbx, r10
+    sub rbx, r11                     ; conservative occupancy estimate
+    mov rsi, qword [r12]             ; logical capacity
+    cmp rbx, rsi
+    jb .send_batch_has_space
+    mov r11, qword [r12 + MPMC_HEAD]
+    mov qword [r12 + MPMC_CACHED_HEAD], r11
+    mov rbx, r10
+    sub rbx, r11
+    cmp rbx, rsi
+    jae .send_batch_full
+.send_batch_has_space:
+    mov r9d, dword [r12 + MPMC_RECV_WAITERS] ; snapshot under SEND lock
+    test r9d, r9d
+    je .send_batch_space_ready
+    mov r11, qword [r12 + MPMC_HEAD]
+    mov qword [r12 + MPMC_CACHED_HEAD], r11
+    mov rbx, r10
+    sub rbx, r11                     ; exact occupancy after cursor refresh
+.send_batch_space_ready:
+    sub rsi, rbx                     ; remaining logical slots
+    mov r8, r14
+    cmp r8, rsi
+    cmova r8, rsi                    ; take = min(remaining, free slots)
+
+    ; Copy in at most two segments using the masked physical index.
+    mov rax, r10
+    and rax, qword [r12 + CHANNEL_RING_MASK]
+    mov rcx, qword [r12 + CHANNEL_RING_CAPACITY]
+    sub rcx, rax
+    mov r11, r8
+    cmp r11, rcx
+    cmovb rcx, r11
+    mov rdx, rcx
+    mov rdi, qword [r12 + 48]
+    lea rdi, [rdi + rax * 8]
+    mov rsi, r13
+    mov rcx, rdx
+    rep movsq
+    sub r11, rdx
+    jz .send_batch_copy_done
+    mov rdi, qword [r12 + 48]
+    mov rcx, r11
+    rep movsq
+.send_batch_copy_done:
+    mov r13, rsi
+    add r10, r8
+    mov qword [r12 + MPMC_TAIL], r10 ; publish complete batch
+    mov qword [r12 + MPMC_PUB_TAIL], r10 ; one call is one publication
+    sub r14, r8
+    add r15, r8
+    ; Wake up to one sleeping consumer per newly published value. No new
+    ; waiter can register until SEND is released, so the earlier snapshot is
+    ; sufficient; FUTEX_WAKE naturally ignores sleepers that already left.
+    test r9d, r9d
+    je .send_batch_unlock
+    inc dword [r12 + MPMC_RECV_EPOCH]
+    mov dword [r12 + MPMC_SEND_LOCK], 0
+    mov edx, r9d
+    cmp rdx, r8
+    cmova rdx, r8
+    lea rdi, [r12 + MPMC_RECV_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .send_batch_continue
+.send_batch_unlock:
+    mov dword [r12 + MPMC_SEND_LOCK], 0
+.send_batch_continue:
+    test r14, r14
+    jnz .send_batch_retry
+    mov rax, r15
+    jmp .send_batch_done
+.send_batch_full:
+    ; Wait registration takes the peer lock only on the cold/full path.
+.send_batch_wait_recv_retry:
+    cmp dword [r12 + MPMC_RECV_LOCK], 0
+    jne .send_batch_wait_recv_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r12 + MPMC_RECV_LOCK], edx
+    je .send_batch_wait_both_locked
+.send_batch_wait_recv_spin:
+    pause
+    jmp .send_batch_wait_recv_retry
+.send_batch_wait_both_locked:
+    mov r10, qword [r12 + MPMC_TAIL]
+    mov r11, qword [r12 + MPMC_HEAD]
+    mov qword [r12 + MPMC_CACHED_HEAD], r11
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r12]
+    jb .send_batch_wait_retry_now
+    cmp dword [r12 + 32], 0
+    jne .send_batch_wait_closed
+    mov r10d, dword [r12 + MPMC_SEND_EPOCH]
+    lock inc dword [r12 + MPMC_SEND_WAITERS]
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+    mov dword [r12 + MPMC_SEND_LOCK], 0
+    lea rdi, [r12 + MPMC_SEND_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    xor r10d, r10d
+    mov eax, SYS_FUTEX
+    syscall
+    lock dec dword [r12 + MPMC_SEND_WAITERS]
+    jmp .send_batch_retry
+.send_batch_wait_retry_now:
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+    mov dword [r12 + MPMC_SEND_LOCK], 0
+    jmp .send_batch_retry
+.send_batch_wait_closed:
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+.send_batch_closed:
+    mov dword [r12 + MPMC_SEND_LOCK], 0
+    mov rax, r15
+.send_batch_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.send_batch_zero:
+    xor eax, eax
+    ret
+
+protea_channel_recv_batch:
+    test rdi, rdi
+    jz .recv_batch_zero
+    test rdx, rdx
+    jle .recv_batch_zero
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+.recv_batch_retry:
+    cmp dword [r12 + MPMC_RECV_LOCK], 0
+    jne .recv_batch_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r12 + MPMC_RECV_LOCK], edx
+    je .recv_batch_locked
+.recv_batch_spin:
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    pause
+    jmp .recv_batch_retry
+.recv_batch_locked:
+    mov r10, qword [r12 + MPMC_HEAD]
+    mov r11, qword [r12 + MPMC_CACHED_TAIL]
+    mov rbx, r11
+    sub rbx, r10                     ; conservative available count
+    cmp rbx, r14
+    jae .recv_batch_have_count
+    mov r11, qword [r12 + MPMC_TAIL]
+    mov qword [r12 + MPMC_CACHED_TAIL], r11
+    mov rbx, r11
+    sub rbx, r10
+.recv_batch_have_count:
+    test rbx, rbx
+    je .recv_batch_empty
+    mov r8, r14
+    cmp r8, rbx
+    cmova r8, rbx                    ; take = min(max_count, queued)
+
+    ; Copy from the physical power-of-two ring in at most two segments.
+    mov rax, r10
+    and rax, qword [r12 + CHANNEL_RING_MASK]
+    mov rcx, qword [r12 + CHANNEL_RING_CAPACITY]
+    sub rcx, rax
+    mov r11, r8
+    cmp r11, rcx
+    cmovb rcx, r11
+    mov rdx, rcx
+    mov rdi, r13
+    mov rsi, qword [r12 + 48]
+    lea rsi, [rsi + rax * 8]
+    mov rcx, rdx
+    rep movsq
+    sub r11, rdx
+    jz .recv_batch_copy_done
+    mov rsi, qword [r12 + 48]
+    mov rcx, r11
+    rep movsq
+.recv_batch_copy_done:
+    mov r9d, dword [r12 + MPMC_SEND_WAITERS] ; snapshot under RECV lock
+    mov rax, qword [r12 + MPMC_HEAD]
+    add rax, r8
+    mov qword [r12 + MPMC_HEAD], rax ; publish the consumed batch
+    test r9d, r9d
+    je .recv_batch_unlock
+    inc dword [r12 + MPMC_SEND_EPOCH]
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+    mov edx, r9d
+    cmp rdx, r8
+    cmova rdx, r8
+    lea rdi, [r12 + MPMC_SEND_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .recv_batch_done
+.recv_batch_unlock:
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+.recv_batch_done:
+    mov rax, r8
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.recv_batch_empty:
+    cmp dword [r12 + 32], 0
+    jne .recv_batch_closed
+    ; Reacquire both locks in SEND -> RECV order before registering a waiter.
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+.recv_batch_wait_send_retry:
+    cmp dword [r12 + MPMC_SEND_LOCK], 0
+    jne .recv_batch_wait_send_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r12 + MPMC_SEND_LOCK], edx
+    je .recv_batch_wait_recv_retry
+.recv_batch_wait_send_spin:
+    pause
+    jmp .recv_batch_wait_send_retry
+.recv_batch_wait_recv_retry:
+    cmp dword [r12 + MPMC_RECV_LOCK], 0
+    jne .recv_batch_wait_recv_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r12 + MPMC_RECV_LOCK], edx
+    je .recv_batch_wait_both_locked
+.recv_batch_wait_recv_spin:
+    pause
+    jmp .recv_batch_wait_recv_retry
+.recv_batch_wait_both_locked:
+    mov r10, qword [r12 + MPMC_HEAD]
+    mov r11, qword [r12 + MPMC_TAIL]
+    mov qword [r12 + MPMC_CACHED_TAIL], r11
+    cmp r10, r11
+    jne .recv_batch_wait_retry_now
+    cmp dword [r12 + 32], 0
+    jne .recv_batch_wait_closed
+    mov r10d, dword [r12 + MPMC_RECV_EPOCH]
+    lock inc dword [r12 + MPMC_RECV_WAITERS]
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+    mov dword [r12 + MPMC_SEND_LOCK], 0
+    lea rdi, [r12 + MPMC_RECV_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    xor r10d, r10d
+    mov eax, SYS_FUTEX
+    syscall
+    lock dec dword [r12 + MPMC_RECV_WAITERS]
+    jmp .recv_batch_retry
+.recv_batch_wait_retry_now:
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+    mov dword [r12 + MPMC_SEND_LOCK], 0
+    jmp .recv_batch_retry
+.recv_batch_wait_closed:
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+    mov dword [r12 + MPMC_SEND_LOCK], 0
+    xor r8d, r8d
+    jmp .recv_batch_done
+.recv_batch_closed:
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+    xor r8d, r8d
+    jmp .recv_batch_done
+.recv_batch_zero:
+    xor eax, eax
+    ret
+
+protea_channel_close:
+    test rdi, rdi
+    jz .close_done
+    push r12
+    mov r12, rdi
+    cmp qword [r12 + CHANNEL_MODE], 1
+    je .close_spsc
+    cmp qword [r12 + CHANNEL_MODE], 2
+    jne .close_mpmc_begin
+    lock bts qword [r12 + MPMC_TAIL], 63 ; reject new MPSC reservations
+.close_mpmc_begin:
+
+    ; MPMC close serializes with both endpoint critical sections. Every path
+    ; that acquires both locks uses this same SEND -> RECV lock order.
+.close_mpmc_send_retry:
+    cmp dword [r12 + MPMC_SEND_LOCK], 0
+    jne .close_mpmc_send_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r12 + MPMC_SEND_LOCK], edx
+    je .close_mpmc_recv_retry
+.close_mpmc_send_spin:
+    pause
+    jmp .close_mpmc_send_retry
+.close_mpmc_recv_retry:
+    cmp dword [r12 + MPMC_RECV_LOCK], 0
+    jne .close_mpmc_recv_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r12 + MPMC_RECV_LOCK], edx
+    je .close_mpmc_locked
+.close_mpmc_recv_spin:
+    pause
+    jmp .close_mpmc_recv_retry
+.close_mpmc_locked:
+    mov dword [r12 + 32], 1
+    cmp dword [r12 + MPMC_RECV_WAITERS], 0
+    je .close_mpmc_no_recv_waiters
+    inc dword [r12 + MPMC_RECV_EPOCH]
+.close_mpmc_no_recv_waiters:
+    cmp dword [r12 + MPMC_SEND_WAITERS], 0
+    je .close_mpmc_no_send_waiters
+    inc dword [r12 + MPMC_SEND_EPOCH]
+.close_mpmc_no_send_waiters:
+    mov dword [r12 + MPMC_RECV_LOCK], 0
+    mov dword [r12 + MPMC_SEND_LOCK], 0
+    cmp dword [r12 + MPMC_RECV_WAITERS], 0
+    je .close_mpmc_no_recv_wake
+    lea rdi, [r12 + MPMC_RECV_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    mov eax, SYS_FUTEX
+    syscall
+.close_mpmc_no_recv_wake:
+    cmp dword [r12 + MPMC_SEND_WAITERS], 0
+    je .close_done_unlock
+    lea rdi, [r12 + MPMC_SEND_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .close_done_unlock
+
+.close_spsc:
+    ; SPSC retains its single close lock and its established waiter handshake.
+    mov edx, 1
+.close_spsc_lock:
+    cmp dword [r12 + 36], 0
+    jne .close_spsc_spin
+    xor eax, eax
+    lock cmpxchg dword [r12 + 36], edx
+    je .close_spsc_locked
+.close_spsc_spin:
+    pause
+    jmp .close_spsc_lock
+.close_spsc_locked:
+    mov dword [r12 + 32], 1
+    cmp dword [r12 + SPSC_RECV_WAITERS], 0
+    je .close_spsc_no_recv_waiters
+    inc dword [r12 + SPSC_RECV_EPOCH]
+.close_spsc_no_recv_waiters:
+    cmp dword [r12 + SPSC_SEND_WAITERS], 0
+    je .close_spsc_unlock
+    inc dword [r12 + SPSC_SEND_EPOCH]
+.close_spsc_unlock:
+    mov dword [r12 + 36], 0
+    cmp dword [r12 + SPSC_RECV_WAITERS], 0
+    je .close_spsc_no_recv_wake
+    lea rdi, [r12 + SPSC_RECV_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    mov eax, SYS_FUTEX
+    syscall
+.close_spsc_no_recv_wake:
+    cmp dword [r12 + SPSC_SEND_WAITERS], 0
+    je .close_done_unlock
+    lea rdi, [r12 + SPSC_SEND_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    mov eax, SYS_FUTEX
+    syscall
+.close_done_unlock:
+    pop r12
+.close_done:
+    ret
+
+protea_channel_free:
+    test rdi, rdi
+    jz .free_done
+    push r12
+    mov r12, rdi
+    cmp qword [r12 + CHANNEL_MODE], 1
+    je .free_spsc_contiguous
+    cmp qword [r12 + CHANNEL_MODE], 2
+    jne .free_mpmc_ring
+    mov rdi, qword [r12 + CHANNEL_MPSC_SEQ]
+    mov rsi, qword [r12 + CHANNEL_MPSC_SEQ_SIZE]       ; padded sequence-mapping byte length
+    mov eax, SYS_MUNMAP
+    syscall
+.free_mpmc_ring:
+    ; MPMC/MPSC channels retain separate header and payload-ring mappings.
+    mov rdi, qword [r12 + 48]
+    mov rsi, qword [r12 + 56]
+    mov eax, SYS_MUNMAP
+    syscall
+    mov rdi, r12
+    mov esi, CHANNEL_HEADER
+    mov eax, SYS_MUNMAP
+    syscall
+    jmp .free_pop
+.free_spsc_contiguous:
+    ; SPSC header and ring are one mapping.
+    mov rdi, r12
+    mov rsi, qword [r12 + 56]
+    add rsi, SPSC_HEADER
+    mov eax, SYS_MUNMAP
+    syscall
+.free_pop:
+    pop r12
+.free_done:
+    ret

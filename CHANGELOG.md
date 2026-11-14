@@ -1,0 +1,609 @@
+## [Unreleased]
+
+- Ship the capacity/4 tail publication stride for the MPMC constructor (`lib/std/channel.asm`): change the stride divisor from `capacity/8` (`shr rax, 3`) to `capacity/4` (`shr rax, 2`), so 64 slots now derives 16, 128 derives 32, 256 derives 64 (clamped), and larger rings stay clamped at `MPMC_PUB_BATCH_MAX`. Reassembles cleanly with NASM; the concurrency suite passes. Measurement of the resulting 64/128/256 (and 256/512) runs is pending before claiming any speedup.
+
+- Add a `channel-small-throughput` workload at 128 slots, inside the band where the generic MPMC path still loses to Rust. A capacity sweep with paired interleaved runs (`taskset -c 0,2`, 15 rounds, 200,000 values, alternating order) measured Protea at 4.13 ms against Rust's 2.45 ms at 64 slots (1.685x) and 3.75 against 2.71 ms at 128 (1.383x), against 0.909x at 256 and 0.702x at 4096, so the crossing sat between 128 and 256 while the shipped workloads bracketed it from both sides without measuring inside it. The 128-slot ring derives a tail publication stride of 16, between the 8 of the 64-slot default and the 32 of `channel-medium-throughput`, so it also extends the covered doubling sequence. The workload transfers the same 200,000 values with the same checksum through `channel::new(128)` and Rust's `sync_channel(128)`, and is registered in the runner with the default `0,2` pinning. Runtime, existing workloads, and checksums are unchanged.
+
+- Add a `channel-capped-throughput` workload at 512 slots, the boundary of the capacity-scaled tail publication stride. The stride is the largest power of two not above `capacity >> 3`, clamped to 64, so `capacity >> 3` reaches 64 for the first time at 512 slots and every larger ring is clamped to the same value: the workload therefore pins where the clamp begins, which `channel-large-throughput` (4096 slots) only pins from the far side. It transfers the same 200,000 values with the same checksum through `channel::new(512)` and Rust's `sync_channel(512)`, and is registered in the runner with the default `0,2` pinning. Runtime, existing workloads, and checksums are unchanged.
+
+- Add a `channel-medium-throughput` workload at 256 slots, the only capacity whose derived tail publication stride is an intermediate value. The stride is the largest power of two not above capacity/8, clamped to 64, so 64 slots derives 8 and everything from 512 slots up derives the capped 64; a 1024-slot ring would therefore add nothing beyond `channel-large-throughput`. 256 slots derives 32, which is the value that actually exercises the scaling law between those ends. The workload transfers the same 200,000 values with the same checksum through `channel::new(256)` and Rust's `sync_channel(256)`, and is registered in the runner with the default `0,2` pinning. Runtime, existing workloads, and checksums are unchanged.
+
+- Add a `channel-large-throughput` workload so the capacity-scaled MPMC tail publication stride stays covered. Every shipped generic MPMC workload used a 64-slot ring or a one-slot ring, so nothing measured the stride rule that came in with `MPMC_PUB_TAIL`: 64 slots derives a stride of 8, which is also what the earlier fixed-stride tuning chose, so the two agree there and only a large ring separates them (on this host 4096 slots measure 5.03 ms with the derived stride of 64 versus 6.83 ms with a fixed stride of 8, 0.741x across 25 interleaved rounds). The new workload transfers the same 200,000 values with the same checksum through `channel::new(4096)` and Rust's `sync_channel(4096)`, keeping the capacity equal on both sides, and is registered in the runner with the default `0,2` pinning like `channel-throughput`. Runtime, existing workloads, and checksums are unchanged.
+
+- Poll the generic MPMC tail once per batch instead of once per message. CPU placement showed where the generic path actually spends its time: with both endpoints on separate physical cores `channel-throughput` took 21.85 ms against Rust's 7.14 ms (3.06x), but on SMT siblings sharing one L1/L2 the same binaries measured 5.88 ms and 6.02 ms (0.98x) - Rust barely moved (0.84x of its cross-core time) while Protea fell to 0.27x, so the gap was the tail and head lines moving between cores, not the locks, the receive protocol, or the capacity. The consumer refreshed the exact `MPMC_TAIL` on every message it caught up with; each refresh moved the line out of the producer's cache, and the producer's next store had to reclaim it, so the line ping-ponged once per message. `protea_channel_send` now mirrors the tail into `MPMC_PUB_TAIL` (new cache line at 576, `CHANNEL_HEADER` 576 -> 640) once per publication stride, which it derives from the ring's logical capacity (8 values at 64 slots, up to 64 at 512 slots or more), and unconditionally when the `MPMC_RECV_WAITERS` snapshot it already takes under the send lock shows a registered sleeper, so a parked reader cannot miss a partially filled batch. `protea_channel_recv` polls that cursor and adopts it only when it advances past `HEAD`. The published cursor only ever lags the exact tail, so it can only hide values: after a `PAUSE` window that scales with that stride (32 iterations per published value, folded into the header at construction so the miss path pays one load) the consumer reads the exact tail once, which takes the residue below the publication boundary and preserves `HEAD <= TAIL`, the invariant the producer's capacity check depends on. Wakeups and termination still key on the exact cursor and the epoch protocol, so no lost-wakeup window was introduced. `protea_channel_send_batch` publishes once per call, which is already one publication per batch. Measured pinned on `taskset -c 0,2` (15 interleaved rounds, paired medians): baseline 11.17 ms, batch-8/256 6.49 ms (0.472x, faster in 15/15 rounds), batch-8/64 7.23 ms (0.528x, 15/15), against Rust at 3.69 ms, moving `channel-throughput` from 3.02x to 1.76x. A larger *fixed* stride regressed on that same 64-slot ring (stride 16: 0.90-0.97x, stride 32: 1.03-1.04x), because a stale cursor hides as many slots as a small ring can spare - which is the rule the stride now follows, an eighth of the capacity. That rule is what large rings were missing: at 4096 slots a fixed stride still moved the line every 8 values, and the derived stride of 64 measures 5.03 ms against 6.83 ms for the fixed stride (0.741x, faster in 24/25 rounds, IQR 0.648-0.782) and 16.95 ms for the pre-batching baseline (0.320x). Capacity 64 is unaffected by the derivation (10.58 ms versus 10.25 ms, 0.998x, 13/25 rounds) and capacity 1 is unaffected within noise (91.38 ms versus 91.06 ms, 1.015x, 11/25). A capacity that yields a stride of one stores a zero wait budget: every send then publishes, so the consumer reads the exact cursor immediately instead of paying a window per message, which reproduces the previous behaviour for rings too small to batch. The stride and budget are read-only after construction and share the published cursor's cache line (`MPMC_PUB_MASK` at 584, `MPMC_PUB_WAIT` at 592), so neither costs a line of its own. The exact cursors, lock protocol, MPSC mode-2 per-slot sequences, SPSC paths, and the batch copy loops are unchanged; checksums match (`339998300000`) and the concurrency suite passes.
+
+- Give the MPSC producer a bounded backoff when its tail reservation collides. `protea_channel_mpsc_send` reserves a slot with an unconditional `lock cmpxchg` on `MPMC_TAIL` and, when that CMPXCHG lost to the other producer, jumped straight back to reloading `TAIL`: two producers collided on nearly every message, and each collision immediately re-issued a serializing RMW on the same cache line (HEAD and TAIL are on separate lines, so this was collision retry, not false sharing). The generic MPMC path avoids comparable thrash because its producer lock is test-and-test-set with a PAUSE budget. A failed reservation now spends `MPSC_SEND_RETRY_PAUSES` (default 8) `PAUSE` instructions before retrying; the backoff is emitted only on the collision path, so the uncontended fast path is unchanged and single-producer throughput is unaffected. Measured on the pinned CachyOS host (`taskset -c 0,2,3`, 21 interleaved runs, median): `channel-mpsc-throughput` 17.61 ms with no backoff, 12.61 at 1 PAUSE, 10.16 at 2, 8.89 at 4, 8.11 at 8, and 7.58 at 16, against Rust at 10.19 ms, so 8 PAUSE moves the workload from 1.73x to 0.80x. Parking was a symptom rather than the cause: with a 4096-entry adaptive spin budget the sender made 1 futex wait instead of 6,676 and still took 13.0 ms. `MPSC_SEND_LOCK_PAUSES`, both adaptive spin budgets, the ring and per-slot sequence protocol, the receive path, and MPMC are unchanged.
+
+- Pin every benchmark child process to fixed CPUs. The runner executed each workload with the full CPU mask, so the same binary could land on a performance core in one suite and an efficiency core in the next: repeated 40-workload runs on the CachyOS host moved individual ratios by 20-40% with no source change (`channel-spsc-spin-throughput` 0.890x -> 0.480x and `channel-spsc-large-throughput` 1.122x -> 0.734x improved; `constant-division` 1.206x -> 1.319x and `channel-throughput` 2.551x -> 2.667x regressed). Every child is now launched as `taskset -c 0,2` (`DEFAULT_PIN_CPUS`, the two physical P-cores of the reference host), falling back to the first two CPUs available to the process when those are not in its affinity mask, and the resolved affinity is printed per workload. The six `channel-mpsc-affinity-*` workloads are marked `"placement": True` and keep the full CPU set, because they pin their own threads to specific P/E cores and a process-wide mask would make those `pin_cpu` calls fail or displace the benchmark. `threads`, `async-spawn`, and `waitgroup-fan-in` instead get `"pin": "0,1,2,3"` (the same two P-cores plus their SMT siblings): `protea_thread_spawn` refuses to create more than `runtime_parallelism()` children, whose lazy default is the affinity-mask size, so under a two-CPU mask the four-at-a-time spawns started returning null non-deterministically (`threads` checksum 744..1011 instead of 1024) and `waitgroup-fan-in` never completed. `channel-mpsc-throughput` and `channel-mpsc-generic-control` get `"pin": "0,2,3"` for the same reason in the other direction: they spawn two producers around a consumer main thread, and a two-CPU mask forced two of the three threads to time-share one logical CPU, which measurably penalised Protea's park/wake path (pinned suite: 3.79x and 4.91-5.06x) rather than the intended three-thread measurement. `--pin CPUS` overrides the set (including for the placement and four-CPU workloads) and `--pin none` reproduces the old unpinned numbers; `--memory-runs` uses the same affinity. Added a structural test that pins the placement opt-out and the four-CPU masks.
+
+- Make MPSC slot publication fence-free with a bounded park. `protea_channel_mpsc_send`'s per-slot sequence store and `protea_channel_mpsc_recv`'s HEAD publish previously issued an `MFENCE` before observing the peer waiter state, because a peer registering in that window would otherwise sleep without a wakeup. Both fences are gone: publication is a plain store and the waiter observations are hopeful, while both MPSC park paths now pass an `MPSC_PARK_TIMEOUT_NS`-bounded `FUTEX_WAIT` (defaults to `SPSC_PARK_TIMEOUT_NS`, 1 ms), so a racing registration recovers on the timeout. Tail reservation, per-slot sequences, RECV_LOCK handling, close/drain behavior, and MPMC remain unchanged.
+
+- Give `channel-spsc-batch-large-throughput` a four-batch ring on both sides. The benchmark used a one-batch buffer on each side (Protea `spsc_new(64)`, Rust `sync_channel::<[i64; 64]>(1)`), so with 64-value batches the producer always found zero free slots after each batch and every one of the 312,500 batches became a full drain-and-refill handoff. A capacity sweep with batch size fixed at 64 measured 252.5 ms at capacity 64 versus 76.3 ms at 256, 71.6 ms at 1024, and 70.7 ms at 4096 (pinned, median of 7), while batch-size scaling at capacity 4096 showed publish rate as only a secondary bound (about 41 ns per publish: 162.3 ms at 2.5M publishes versus 72.0 ms at 312,500). Futex traffic was identical at both capacities (131/127 versus 118/112 waits/wakes), so the gap was the per-batch full-ring spin, not parking. Protea now uses `spsc_new(256)` and Rust uses a four-message `sync_channel`, keeping equal capacity in batches so neither side is privileged. Checksum is unchanged.
+
+- Extend the fence-free publish plus bounded park to the SPSC batch paths. `protea_channel_spsc_send_batch` and `spsc_recv_batch` published each contiguous batch with `MOV` + `MFENCE` before inspecting the peer waiter word; they now publish with a plain store, make the same hopeful plain load, and take the locked `XCHG` (barrier plus handoff) only when a peer may be parked. Both batch park paths now use the `SPSC_PARK_TIMEOUT_NS`-bounded `FUTEX_WAIT`, so a registration racing the hopeful load recovers on the timeout instead of stalling. Segment copying, cached cursors, close/partial-count behavior, and the generic MPMC batch path in `protea_channel_send_batch`/`recv_batch` are unchanged; the batch structural test now pins the fence-free ordering and the bounded park.
+
+- Remove the Store->Load barrier from the SPSC scalar publish path and replace it with a bounded-park protocol. `protea_channel_spsc_send`/`spsc_recv` (and the `-O2`/`-O3` call-site fast paths in `_emit_spsc_send_inline`/`_emit_spsc_recv_inline`) now publish the cursor with a plain store and then make a hopeful plain load of the peer waiter word; the locked `XCHG` runs only when that load suggests a peer may be parked. This drops the last serializing operation from the per-message path. Safety no longer rests on the barrier: both park paths now issue `FUTEX_WAIT` with a relative timeout (`SPSC_PARK_TIMEOUT_NS`, default 1 ms), so an endpoint that registers between the producer's publish and its hopeful waiter load is woken by the timeout and rechecks the ring. That bounds a lost wakeup to one timeout instead of a deadlock. The trade-off is deliberate: a channel whose peer is idle wakes at most once per timeout per parked endpoint. Slot publication order, cached cursors, close/drain behavior, the SPSC try/spin paths, batch paths, and MPSC/MPMC are unchanged.
+
+- Collapse the SPSC scalar publish/wake handshake into a single locked `XCHG`. Publishing used to be `MOV` + `MFENCE` followed by a separate plain load of the peer waiter word and, only if that load saw a waiter, a locked `XCHG`; the fence plus the reload cost two serializing operations per message. The locked `XCHG` on the waiter word supplies the same Store->Load ordering and consumes a registered waiter in one operation, so the fast path no longer needs the fence or the pre-load. Applied to both `protea_channel_spsc_send`/`protea_channel_spsc_recv` in `lib/std/channel.asm` and to the `-O2`/`-O3` call-site fast paths in `_emit_spsc_send_inline`/`_emit_spsc_recv_inline`; the inlined copies are what the benchmarks execute, so runtime-only edits have no measurable effect at `-O3`. Measured on the CachyOS target host with both threads pinned to distinct P-cores (`taskset -c 0,2`, 7 runs, median), `channel-spsc-large-throughput` (20M messages, capacity 64) improves from 1143 ms to 812 ms. Removing the barrier entirely measures 192 ms, which bounds the remaining opportunity for a fence-free park/wake protocol. Batch publication, the SPSC try/spin paths, MPSC/MPMC behavior, and the blocking fallback paths are unchanged; updated the structural tests that pinned the previous MOV+MFENCE ordering.
+
+- Give the generic MPMC send/receive paths the bounded adaptive spin that MPSC already used. A producer that finds the ring full, or a consumer that finds it empty, now spins `MPMC_SEND_ADAPTIVE_SPINS`/`MPMC_RECV_ADAPTIVE_SPINS` (both default 32) `PAUSE` iterations before registering a futex waiter; a mode-2 handle keeps using `MPSC_SEND_ADAPTIVE_SPINS` for the shared send body, and a zero budget still skips the loop. Previously every full/empty transition dropped straight into the SEND -> RECV waiter handshake, so a producer/consumer pair oscillating around the capacity boundary paid a sleep/wake round trip for nearly every message: `channel-throughput` issued 255,025 futex syscalls for 200,000 messages where Rust issued 852. On the CachyOS target host futex traffic falls to ~2,100 calls and `channel-throughput` goes from 47.3 ms to 19.6 ms (5.66x -> 2.52x versus Rust), `channel-mpsc-generic-control` from 47.7 ms to 24.4 ms (3.72x -> 2.04x), and `channel-capacity-1` from 1190 ms to 83 ms (1.13x -> 0.058x). Ring publication, waiter registration, close/drain behavior, and the SPSC and batch paths are unchanged; benchmark checksums match and the concurrency suite passes.
+
+- Add an experimental MPSC test-and-test-and-set producer-lock backoff. The sender retains the measured 64-PAUSE maximum budget but now polls the lock with read-only loads at a configurable interval before attempting another locked CMPXCHG. An interval equal to the pause budget assembles the previous fixed-delay loop unchanged; smaller intervals allow an early retry after unlock. MPMC's eight-PAUSE path, ring publication protocol, queue-full/empty wait protocol, and close behavior remain unchanged. Add a randomized P-core/E-core matrix for polling intervals 1, 2, 4, 8, 16, 32, and 64. The default remains 64 (compatibility mode) pending target-host measurements.
+
+- Set the provisional MPSC producer-lock backoff default to 64 `PAUSE` instructions based on the 2026-11-12 CachyOS randomized matrix. The E-core ratio plateaued from 64 to 128 (1.704x versus 1.699x), while the P-core results were noisier and showed 2 and 64 effectively tied on paired ratios. Add a four-round confirmation runner for 2, 8, 32, 64, and 128. This does not alter the MPMC path or the independent full/empty spin budgets; the default remains provisional pending confirmation.
+
+## [Unreleased]
+
+- Expand the MPSC producer-lock backoff matrix to test 1, 2, 4, 8, 16, 32, 48,
+  64, 96, and 128 PAUSE instructions. Run two shuffled rounds by default, keep
+  Rust/Protea sample order alternating within each benchmark, and record raw
+  benchmark output plus per-round medians/ratios in a CSV for later comparison.
+  Queue-full and receive-empty spin budgets remain fixed at 32; the MPMC path
+  and runtime algorithm are unchanged.
+
+## [Unreleased]
+
+- The MPSC adaptive-spin matrix selected defaults of 32 iterations for producer waiting on a full queue (`MPSC_SEND_ADAPTIVE_SPINS`) and 32 for consumer waiting on an empty queue (`MPSC_RECV_ADAPTIVE_SPINS`). These settings do not tune contention on the producer lock: that path previously retained a fixed eight-`PAUSE` backoff shared with MPMC. Add an independent `MPSC_SEND_LOCK_PAUSES` setting (default 8) and a P-core/E-core matrix for testing 1, 2, 4, 8, 16, and 32 pauses. Keep the generic MPMC producer-lock backoff fixed. Native NASM/runtime tests and target-host measurements are still required.
+
+## [Unreleased]
+
+- Revert the experimental MPSC per-slot sequence-ring implementation after CachyOS measurements showed substantial regressions (MPSC 33.8–46.8 ms versus 15.1–23.5 ms in prior runs; the generic control also regressed). Restore the measured shared MPMC ring for producer publication, using the existing producer lock and bounded adaptive spin on transient full states, while retaining the specialized single-consumer MPSC dequeue path and its bounded empty-state spin. This removes per-message CAS reservation, per-slot sequence traffic, and the unconditional store-to-load MFENCEs from the MPSC fast path. Keep the MPMC API and its implementation unchanged. Update source-level regressions and API documentation to describe the restored contract. The best previously observed specialized MPSC result was 9.338 ms; this rollback must be rebenchmarked on the target host before claiming that result is recovered.
+
+## Unreleased
+
+- Replace MPSC per-slot futex epochs/waiter counters and 64-byte slot padding with compact 16-byte sequence/value slots and the channel-wide SEND/RECV epochs already present in the header. Publishers now perform the necessary MOV + MFENCE store-to-load ordering, inspect the corresponding waiter count, and only increment an epoch/call FUTEX_WAKE when a waiter exists. Waiters snapshot the global epoch, atomically register, recheck the epoch and queue predicate, then FUTEX_WAIT; close advances and wakes both epochs after draining reservations. This removes an unconditional locked epoch increment from every publish and release and reduces MPSC slot storage by 4x. Updated assembly regression coverage and runtime documentation. Native performance and concurrency validation remain required.
+
+## Unreleased
+
+- Replace MPSC's shared endpoint-lock/epoch waiter registration with per-slot futex epochs and waiter counts. A producer publishes a slot sequence, then uses a locked epoch increment as the store-to-load ordering point before checking whether a receiver is waiting; the consumer uses the symmetric protocol when releasing a slot. Waiters increment the same slot's waiter count, recheck the epoch and queue predicate, then wait on that slot epoch. This removes global SEND/RECV lock acquisition and MFENCE from MPSC's common send/receive path while preserving the futex compare-before-sleep guarantee. Non-power-of-two logical capacities retain a channel-wide send epoch because logical fullness may occur while the candidate physical slot is unused. MPSC close gates new reservations, drains pre-close reservations, publishes CLOSED, then advances/wakes all slot epochs and the non-power-of-two capacity epoch. Added source-level checks for waiter handshake, close wake coverage, and the non-power-of-two fallback. Native correctness and performance validation remain required.
+
+## Unreleased
+
+- Pad MPSC sequence-ring slots to a 64-byte cache-line stride. The sequence and `i64` payload remain at offsets 0 and 8, while padding isolates adjacent producer slots so two producers no longer write distinct 16-byte slots that share one cache line. MPSC allocation and every slot-index calculation use the same stride constant; MPMC and SPSC layouts are unchanged. This trades 4× MPSC slot-array memory for reduced producer/producer false sharing. Added a source regression for the stride. Native performance validation is required before keeping this layout as the default.
+
+## [Unreleased]
+
+- Optimize the MPSC sequence-ring hot paths after native CachyOS profiling showed repeated work inside the bounded full/empty spin loops. The producer now computes its candidate slot address once and polls only the TAIL reservation cursor and that slot's sequence; the single consumer keeps its expected slot pointer and sequence fixed while spinning. Replace per-item locked `XCHG` sequence publication/release with aligned single-writer stores plus one `MFENCE` before waiter-state loads, preserving x86 store-to-load ordering for the FUTEX handshake while removing locked read-modify-write operations from the slot lines. Add a closed-state slot recheck so a receiver cannot report unavailable based on a stale pre-publication slot read after close has drained outstanding reservations. Add assembly regressions for bounded polling, single-writer stores, fences, and the close recheck. Native timing and runtime concurrency validation remain required.
+
+- Replace the specialized MPSC producer lock with a bounded per-slot sequence ring. `mpsc_new` allocates 16-byte slots (`sequence` + `i64` payload); producers reserve monotonically increasing positions with CAS, publish payloads by advancing the slot sequence, and the sole consumer releases slots by advancing each sequence by the physical ring capacity. The ordinary MPSC path no longer acquires the global MPMC SEND lock. Exact non-power-of-two logical capacity is retained by checking the outstanding reservation distance against the requested capacity. Persistent full/empty conditions still use the SEND -> RECV waiter-registration protocol and FUTEX. MPSC close sets the high bit of the enqueue cursor to reject new reservations, wakes blocked producers, waits until all positions reserved before close are published or consumed, then exposes CLOSED and wakes the receiver. This is a lockless CAS-reservation design, not a wait-free guarantee: a producer preempted after reserving a position can temporarily block FIFO consumption behind that position. Added source-level regressions for allocation/layout, CAS publication, per-slot dequeue/release, waiter paths, and close draining. Native NASM/runtime and performance validation remains required.
+
+- Add bounded adaptive spinning to the specialized MPSC path. When a producer observes a full ring, it polls HEAD for a short fixed budget while retaining producer serialization before entering the existing SEND -> RECV futex-registration path; the sole consumer similarly polls TAIL briefly before registering an empty-queue waiter. Persistent full/empty states still use the original lock-and-recheck protocol, so the change does not remove or reorder the lost-wakeup handshake. Add `channel-mpsc-generic-control`, an identical two-producer/one-consumer workload using the general MPMC API, to compare specialized MPSC against the old path on the same host and run. Native timing is required to determine whether the spin budget helps.
+
+- Add an explicit MPSC channel API (`mpsc_new`, `mpsc_send`, `mpsc_recv`) for multi-producer/single-consumer workloads. Producers retain the existing serialized MPMC publication and futex handshake, while the sole consumer owns HEAD and skips `MPMC_RECV_LOCK` acquisition on the common dequeue path. The consumer checks the producer-waiter state after publishing HEAD and acquires the receiver lock only when a producer may be registering a full-queue waiter; empty-queue registration still takes SEND then RECV locks and rechecks before sleeping. Existing `new`/`send`/`recv` MPMC behavior is unchanged. The MPSC benchmark now uses the specialized API, and source-level plus native multi-producer/single-consumer regressions cover its contract. Native performance improvement still needs measurement on a Linux host.
+
+- Refine loop-local register lifetimes: scalar locals declared inside a loop body keep their actual lexical intervals instead of being conservatively pinned across the entire loop back edge. Loop-carried values declared outside the body and `for` initializer variables remain extended across the loop, and address-taken values remain excluded. Disjoint per-iteration temporaries can now reuse one physical register, reducing callee-saved register pushes/pops in scalar loop bodies. Added positive assembly coverage for three loop-local temporaries sharing one register and a negative test ensuring a live incoming `R8` argument is not clobbered.
+- Prefer free caller-saved `R8`/`R9` for expression temporaries in eligible call-free scalar functions before consuming `R12`-`R15`. The existing lowering-safety scan remains the gate: calls, division, strings, aggregate/pointer values, pointer dereference, array/index operations, membership, and SIMD keep the preserved-register path. This reduces unnecessary callee-save prologue/epilogue traffic when the pressure estimator reserves more temporaries than the emitted expression ultimately needs, and lets actual compare-chain temporaries use volatile registers directly. Added assembly regressions for both reserved-but-unused temporaries and a live compare-chain temporary.
+- Extend expression-temporary allocation in safe call-free scalar leaf functions to use otherwise-free caller-saved `R8`/`R9` in addition to `R12`-`R15`. Incoming argument registers are excluded, and the extra registers are disabled when calls, division, strings, array/index operations, membership, or SIMD lowering may clobber them. Parameter-only leaf functions prefer the free volatile temporaries and add preserved temporaries only when expression pressure requires them; the general allocator uses remaining `R8`/`R9` only after local allocation. This removes stack spills for eligible deeply nested expressions without changing call-containing or scratch-heavy code paths. Added positive deep-expression and negative membership-scratch assembly regressions.
+- At `-O3`, lower eligible pairs of register-resident `i64` power-neighbor products (such as `a * 17 + b * 31 + 11`) to two three-operand immediate `IMUL`s plus one `LEA` when both coefficients and the addend fit signed 32-bit immediates. The multiplies remain independent, while the final sum and constant are folded into one address-generation instruction. Larger coefficients retain the previous interleaved shift/add lowering because x86-64 immediate `IMUL` cannot encode them. Added code-generation tests for both paths.
+- At `-O3`, interleave two independent register-resident `i64` constant-product terms when they are summed, recognizing narrow `2^k + 1` / `2^k - 1` coefficients (for example `a * 17 + b * 31 + 11`). The fused lowering starts both partial products before finishing either shift/add chain, exposing instruction-level parallelism instead of serializing recursive expression evaluation. It is restricted to pure register-resident `i64` operands and leaves memory-backed, non-neighbor coefficients, coerced, and lower-optimization expressions on the normal path. Added positive and negative assembly regressions.
+- Correct MPMC wake cardinality for multiple blocked endpoints. Every scalar send now advances the receiver futex epoch and wakes one receiver when sleepers exist, even when the queue was already non-empty; batch send wakes up to the number of newly published values. Scalar and batch receives symmetrically wake up to the number of freed slots for blocked producers. This prevents additional consumers from remaining asleep while newly enqueued values are already available. Added generated-assembly regression coverage for scalar and batch notification counts.
+- Snapshot MPMC waiter counts once while holding the corresponding endpoint lock. The send path now reuses its receiver-waiter snapshot for cursor refresh and notification, and batch send/receive reuse the snapshot for wake cardinality. Since new waiters cannot register until that endpoint lock is released, this removes duplicate cache-line loads without missing a newly registered waiter. Added assembly checks that each hot batch/scalar sender loads its waiter count only once.
+- Split blocking MPMC channels into producer- and consumer-owned cache-line-isolated locks. MPMC now uses monotonic HEAD/TAIL sequences on separate cache lines rather than a single shared lock and a shared count; the logical capacity remains exact and physical ring indexing still uses the power-of-two mask. Each endpoint also caches the peer sequence on its own private cache line, refreshing only on apparent full/empty or waiter paths, so ordinary scalar transfers avoid remote sequence loads. Scalar and batch operations on opposite endpoints can now progress independently. Full/empty waiter registration and close take both endpoint locks in a fixed SEND-then-RECV order, recheck the queue condition before `FUTEX_WAIT`, and advance per-endpoint futex epochs while protected, preserving lost-wakeup safety without a per-transfer store-load fence. Added assembly regressions for lock separation, sequence publication, lock ordering, and futex rechecks. Native contention benchmarks are still required to establish the speedup.
+- Round MPMC backing rings up to a power-of-two physical slot count while retaining the exact requested logical capacity. Scalar send/receive now wrap indices with a mask instead of increment/compare/conditional-move sequences; batch copy segmentation uses the physical stride while full/empty checks and blocking semantics continue to use the logical capacity. The extra slot allocation is less than the requested ring size. Added assembly regressions and a native capacity-3 scalar wraparound test.
+- At `-O3`, fuse the fixed-count SPSC consumer polling pattern `value, ready = spsc_try_recv(...); if ready { break; }; thread::spin_loop()` into a direct branch. The successful receive publishes HEAD and jumps straight to the retry-loop exit; the empty/null path falls through to `PAUSE` and retries. The availability boolean is not materialized and the payload is written directly to its register-backed destination. This transformation is limited to a proven preloaded SPSC handle, a stable register-backed payload, an exact `while true` retry shape, and an availability local with no reads elsewhere in the function. All other cases retain the existing `(value, available)` ABI path. Added generated-assembly coverage and a negative test proving the bool is preserved when used after the loop.
+
+- At `-O2`/`-O3`, let an eligible preloaded SPSC `try_recv` write its `(value, available)` results directly into the two assigned local registers. The empty/null path still explicitly writes `(0, false)`, preserving the standard return semantics. This avoids routing successful payloads through `R8`/`RAX` and availability through `RDX` before copying to locals. The optimization is enabled only when both destination registers are distinct from the endpoint cursor/cache/metadata registers; other call sites retain the normal RAX/RDX ABI path. Added generated-assembly regression coverage.
+
+- At `-O2`/`-O3`, let inlined SPSC try/spin senders store an `i64` payload directly from its existing callee-saved local register. When the payload is a stable local distinct from the endpoint cursor registers, argument staging to `RSI` is skipped and the ring store consumes that source register directly. This removes one hot-path register-to-register move per send/retry without changing the SPSC publication protocol or the checked/unchecked API semantics. Added generated-assembly regression coverage for the large custom-ring producer.
+
+- At `-O3`, prove an SPSC handle non-null for the remainder of a function when a top-level `if handle == null { return; }` (or equivalent inverted guard) dominates every SPSC access. Eligible inlined try/spin loops now omit the repeated per-attempt null branch; unguarded, reassigned, aliased, or escaped handles retain the check. The pre-loop cursor initializer remains null-safe when it executes before the source guard.
+- Optimize boolean conditions and tuple assignments from native channel receive operations. Their ABI explicitly returns the availability flag as canonical `EDX = 0/1`, so a 32-bit destination move replaces a generic move-plus-`MOVZX`; `if bool_local` now tests its normalized register or byte slot directly instead of copying it through `RAX`. Added code-generation regressions for guarded and unguarded SPSC loops.
+- Extend the `-O3` SPSC register-preload analysis to accept safe `break` and `continue` statements in retry loops. This keeps the channel handle, ring base, mask, and cached peer cursor resident when a fixed-count consumer retries with `while true`/`break`. Restructure the small and 20-million-value custom-ring Protea benchmarks so each producer/consumer fast path has one static code site, matching the control-flow shape of the Rust reference more closely. Added generated-assembly regression coverage.
+- Extend `-O3` SPSC loop analysis to recognize `thread::spin_loop()` as an inline `PAUSE` hint and safely carry channel/ring metadata across nested try/retry loops. This enables register-resident channel handles, ring bases, masks, capacities, and cached peer cursors in explicit nonblocking retry loops without broadening the optimization to opaque calls. Added generated-assembly regression coverage.
+- Add a 20-million-value custom SPSC ring benchmark, mirroring the existing 200,000-value Rust Acquire/Release ring comparison. It uses the same fixed-count channel lifetime contract and checksum to distinguish sustained scalar-ring scaling from fused-spin behavior.
+
+- Add opt-in unchecked SPSC fast paths (`spsc_try_send_unchecked`, `spsc_spin_send_unchecked`, and `spsc_spin_recv_unchecked`) for fixed-count transfers with externally managed channel lifetime. They retain the existing boolean / `(value, bool)` result shapes but omit per-operation closed-state checks. The spin operations can wait indefinitely if the peer stops making progress, so callers must keep both endpoints active until the exact transfer count completes and must close/free only after both endpoints stop. Preserve the checked APIs and their close behavior. Inline the new paths at `-O2`/`-O3`, include them in SPSC cursor/metadata preloading, and use them in the Rust custom-ring/spin benchmarks so the benchmark compares fixed-count endpoint semantics. Added runtime assembly and generated-code regression coverage.
+
+- At `-O3`, preload immutable SPSC ring metadata in eligible call-free loops: the sender keeps the ring mask and capacity in registers, and the receiver keeps the mask in a scratch register that its restricted loop cannot clobber. This removes repeated loads of `SPSC_MASK` and `SPSC_CAPACITY` from the per-element path. The preload is guarded for null handles and disabled for loops with unsafe scratch usage or incoming-argument register conflicts; ordinary memory-backed lowering remains the fallback. Added assembly tests for send/receive metadata residency and conservative fallback.
+
+- At `-O3`, preload the stable SPSC channel handle into `r9` and its contiguous ring base into `rdi` in eligible call-free `while` loops. Inlined `try`/`spin` sends now consume their payload directly from `rsi`, and send/receive access ring slots through the preloaded base, removing repeated handle loads, argument shuffles, and per-item ring-base LEAs. The optimization is disabled when the loop contains other calls or either volatile register is allocated to a local/parameter; the conservative path remains the fallback. Added assembly tests for producer/consumer preheaders and for disabling preloading in a loop with an opaque call.
+
+- At `-O3`, keep the SPSC endpoint-local cached peer cursor in a register as well as the endpoint-owned HEAD/TAIL cursor for eligible single-direction loops. Refresh the peer cursor from the published shared index only when the ring appears empty/full, avoiding a cache-line load on each successful transfer. When callee-saved register pressure is high, a volatile `r11` cache is used only for a simple call-free `while` loop and is initialized in its preheader; complex loops, direct handle aliases, and ambiguous uses retain the conservative header-backed path. Added generated-assembly regression coverage for producer and consumer cache residency and header fallback.
+
+- At `-O3`, keep the local producer TAIL or consumer HEAD cursor for eligible SPSC `spin`/`try` loops in a callee-saved register across iterations, while continuing to publish each successful cursor update to the channel header for the peer. The optimization is restricted to a stable single handle and one direction per function; reassigned, aliased, escaped, mixed-direction, and otherwise ambiguous cases retain the memory-backed lowering. Added generated-assembly tests for register initialization, loop updates, callee-save handling, and conservative fallback at `-O2` and for reassigned handles.
+
+- Add fused busy-wait SPSC operations `channel::spsc_spin_send` and
+  `channel::spsc_spin_recv`. Their caller-side inline fast paths keep the channel
+  handle and send value in registers across retries, use only the ring's cached
+  remote indices, and avoid per-item FUTEX/waiter handling and MFENCE. These
+  operations require both endpoints to use the spin API; they intentionally
+  consume CPU while waiting and do not wake a peer using the blocking API.
+  Closed receivers drain queued values before returning unavailable. Added
+  small and 20M-value custom-Rust-ring benchmarks plus runtime and assembly
+  regression tests.
+
+- Allocate SPSC channel metadata and ring slots in one contiguous mapping. The
+  SPSC constructor now performs one `mmap` instead of allocating the header and
+  ring separately; SPSC runtime and `-O2`/`-O3` inline fast paths derive the
+  ring base with `lea` from the channel handle, avoiding a per-operation load
+  of the buffer pointer. MPMC allocation and free behavior remain unchanged.
+  Added regressions for allocation layout, mode-aware deallocation, and all
+  scalar/batch SPSC access paths.
+
+- Reduce SPSC false sharing by moving producer/consumer cached remote indices
+  to dedicated 64-byte cache lines in the channel header; increase the header
+  from 384 to 512 bytes and keep the published HEAD/TAIL lines isolated. Added
+  tests that verify the runtime layout and generated inline offsets.
+
+- Add nonblocking SPSC try APIs and spin-loop hint.
+- Add `channel-spsc-custom-ring-throughput` alongside the Rust `sync_channel`
+  SPSC workload. It compares Protea's nonblocking SPSC API with a Rust custom
+  ring using cache-line-padded monotonic indices, cached remote cursors, and
+  Acquire/Release publication. Both transfer 200,000 values and verify the
+  same checksum; the benchmark documents the `UnsafeCell` slot safety invariants.
+
+- Added `-O2`/`-O3` SPSC call-site fast-path lowering for `channel::spsc_send` and `channel::spsc_recv`. The compiler emits the uncontended ring read/write, sequence publication, and waiter notification inline; null, closed, full, and empty cases branch to the existing runtime routines, preserving their spin/FUTEX and close behavior. The inline path deliberately retains `MOV` + `MFENCE` before waiter checks; it does not replace single-writer sequence stores with locked `XCHG`. Added assembly tests for inline fast paths, cold runtime fallbacks, offset synchronization with the channel header, and unchanged out-of-line calls at `-O1`. Native execution benchmarks are still required to establish the performance effect.
+- Refined channel contention paths using native benchmark feedback. MPMC/MPSC shared-lock contention retains a short read-only `pause` backoff before retrying `cmpxchg`; the uncontended path is unchanged. Scalar SPSC send/receive retain caller-saved register usage and reuse the producer tail snapshot, but sequence publication was reverted from memory `xchg` to `mov` + `mfence`: user-host benchmarks showed that locked 64-bit exchanges materially regressed scalar SPSC throughput. The store-load fence remains before waiter checks to preserve the futex lost-wakeup handshake. The same correction applies to SPSC batch publication. Added assembly regressions to prevent reintroducing locked sequence exchanges without benchmark evidence.
+- Renamed the concurrency-limit API to `runtime::maxprocs` and its native symbol to `protea_runtime_maxprocs`. The function queries or updates the maximum number of active Protea child threads.
+- Fixed display constant propagation for locals assigned through multi-result calls. Both targets of `value, err = array.get/remove/pop(...)` are now treated as writes, preventing their zero initializers from replacing the runtime result in later `println` calls. Added assembly regressions across `-O0` through `-O3`; the existing native dynamic-array example also covers the runtime output values.
+- Strengthened `-O2`/`-O3` optimization with conservative elimination of unused scalar loop accumulators. The pass distinguishes declaration names from real reads, keeps values used after a loop or by loop conditions/iterables, and preserves address-taken or potentially trapping updates. Range-loop induction values are now preferentially held in callee-saved registers, avoiding per-iteration stack traffic. Small constant ranges whose sole effect is printing a compile-time scalar, string, or fixed array are expanded and coalesced into one static stdout write; fixed-array display reads known local storage directly without spilling a temporary base pointer. Added tests for dead/live accumulators, while-condition liveness, register induction, static range/array output, and mutation-sensitive display fallback.
+- Fixed printing a runtime `Range<T> as T[N]` expression directly: `println(range as i64[3])` now materializes the cast into a hidden fixed-array temporary before recursively formatting it, rather than incorrectly requiring the expression to be an assignable l-value. Added `-O0` and `-O1` regression coverage; optimized constant ranges remain eligible for compile-time folding.
+- Fixed `std::io::print`/`println` code generation for `Range<T>`: endpoint formatter symbols and `io_write_char` are now included in the generated external-symbol declarations. Removed a redundant jump to the immediately following range-display label that NASM could eliminate between passes, causing late label-redefinition errors. Added regressions for i64/char range externs and stable range-display labels.
+- Extended `std::io::print`/`println` to display `Range<T>` values in source notation (`start..end` or `start..=end`), formatting endpoints with the normal scalar formatter. Fixed-array type parsing now also accepts immutable string slices as elements (`&str[3]`, including multidimensional shapes), so fixed arrays of strings can be initialized and printed just like arrays of numeric and other supported scalar types. Added regressions for named and literal ranges, `Range<char>`, and fixed/inline `&str` arrays.
+- Added multidimensional fixed-size arrays using repeated dimensions such as `i64[2][3]`. Their layout is contiguous and row-major; type sizing/alignment, chained indexing with bounds checks, nested literal initialization, row iteration, and recursive nested-list printing are supported. Fixed arrays remain local stack values and are still not accepted as function parameters or return values. Dynamic arrays remain one-dimensional.
+- Added direct array-literal expressions and type-directed array construction. Integer array literals infer `i64` by default; `[1, 2, 3] as u32[3]` constructs a `u32[3]` directly rather than generating scalar cast operations. Explicitly typed initializers apply the same contextual element typing, and integer literals targeting `f32`/`f64` are stored as compile-time IEEE-754 bit patterns. Fixed arrays can be printed directly, including nested values, when a scalar formatter exists for the leaf type; floating-point output remains unsupported by `std::io`.
+- Extended default-level optimization with conservative propagation of named constant `Range<T>` values into fixed-array casts. Named constant ranges now become compile-time array literals, so unused range-to-array conversions and their stack storage, validation branches, and element stores disappear; dynamic range casts retain their runtime validation and scratch storage. Added regressions for unused, used, aliased, and dynamic ranges.
+- Simplified `for-in` loops over syntactic range expressions: their inclusive/exclusive test is now selected at compile time instead of storing and testing a hidden runtime boolean on every iteration. The loop compares allocated induction/bound registers directly and uses `inc` for `i64`/`u64` induction values where possible. Iteration over a named `Range<T>` keeps the runtime flag because the value can be dynamic.
+- Pruned unused external symbols from every generated assembly program, regardless of which standard-library API is used. Runtime modules loaded from standard manifests are now selected by the symbols referenced by generated code, then closed over each selected module's explicit assembly dependencies; macro-generated NASM exports are recognized, and explicit user assembly imports are preserved. This removes unrelated `array_*`, I/O, string, channel, time, and concurrency dependencies from programs that do not use them.
+- Added range-to-fixed-array casts such as `let values: i64[3] = 1..=3 as i64[3]` and `let values: i64[3] = range as i64[3]`. Constant range literals are expanded at compile time; named `Range<T>` values are validated at runtime for ascending order and an exact target length, then expanded directly into fixed-array storage. Runtime casts require identical range and array element types and trap on invalid bounds or lengths. Added regression tests for literal and named-range materialization.
+- Fixed fixed-size array value initialization: `let copy: T[N] = source` now accepts another fixed array only when element type and length match, copies its complete stack representation, and participates in normal definite-initialization checks. Fixed-array `for-in` iteration works on the copied value; added regression coverage for copying, iteration, and mismatched lengths.
+- Optimized static stdout displays: string, integer, boolean and character literals (plus simple constant integer arithmetic) are formatted at compile time into UTF-8 `.rodata`; small constant range loops (up to 64 iterations) whose sole effect is a simple `std::fmt::format` display are unrolled and formatted at compile time; adjacent `print`/`println` calls are coalesced into one write loop. For a display-only `main`, the backend removes the I/O runtime, `extern` declarations, `main` call/return and function frame, and emits a standalone `_start` entry. Direct writes retry `EINTR` and exit nonzero on other write failures. Added regression coverage for standalone output, constant formatting and dynamic fallback.
+- Added a narrowly matched `-O3` SSE2 reduction for pure `*i64` slice sums with the canonical zero-initialized accumulator/index loop. It processes 16 values per vector iteration with eight accumulators, uses a scalar tail, and preserves wrapping 64-bit arithmetic and empty/negative-count behavior. Other loop shapes, side effects, and `-O2` remain scalar. The SPSC batch benchmark consumers now use this path.
+- Optimized SPSC batch channel notifications: send/receive batch paths now read the waiter flag first and execute the locked `xchg` only when a peer may be sleeping. The existing register-before-recheck protocol prevents lost wakeups when a peer arrives after the read. Added assembly-shape regression coverage.
+
+- Reworked the O3 affine-XOR SSE2 reduction used by `nested-loops` and `nested-loops-low`: four affine pairs and four shifted-index pairs are now initialized once and advanced by constant vector increments. The vector hot loop drops from 43 to 23 instructions per eight source elements. The scalar tail now restores a low-qword-only base before horizontal reduction, preserving correct results for spans not divisible by eight. Added assembly-shape and native regression coverage.
+- Removed the full recursive AST copy at the typed-IR boundary in the normal compiler path. Semantic analysis now transfers ownership of function bodies directly to IR, while `lower_to_ir()` keeps defensive-copy behavior by default for callers that do not transfer ownership. This avoids copying unused type, trait, import, and module metadata; added tests for both ownership contracts.
+- Reduced module-expansion overhead by transferring parser-owned function and external-declaration AST nodes directly into the expanded program instead of recursively deep-copying them. Assembly imports now normalize their consumed declaration nodes in place, and external-declaration merging keeps owned records without a second clone. Literal AST substitutions still receive independent copies where sharing would be unsafe.
+
+- Reduced task-pool queue contention by letting each worker claim up to eight FIFO entries per spinlock acquisition, copy them to a private stack batch, and execute them outside the queue lock. Outstanding-task completion remains atomic per task, and shutdown still drains claimed and queued work before joining workers.
+- Added source-level regression coverage for bounded worker batches, queue-head/count updates, and releasing the queue lock before callbacks. Native execution and benchmark measurements are still required on a Linux host with NASM.
+
+# Changelog
+
+## Unreleased
+
+- At `-O3`, lower eligible preloaded SPSC `try_send` boolean conditions as direct control-flow branches. In retry conditions such as `while not spsc_try_send_unchecked(...)`, a successful publication jumps directly to the loop exit and a full ring falls through to the retry body; the compiler no longer materializes `true` in `EAX` only for the caller to test it immediately. Ordinary value-producing calls and conditions without a proven preloaded SPSC plan retain the normal boolean ABI. Added a generated-assembly regression for the fixed-count custom-ring producer.
+- Cached parsed standard-library YAML manifests by exact source content (bounded to 128 entries), avoiding repeated YAML construction across separate compilations while automatically invalidating edits. The cached manifest trees are treated as read-only; declarations are copied only when normalization requires mutation. Added cache-hit and content-change regression coverage.
+- Reduced code-generation analysis overhead by collecting address-taken names for every nested statement block in one function-tree traversal. by collecting address-taken names for every nested statement block in one function-tree traversal. Reused the block-scoped sets in register allocation, pressure estimation, frame selection, register updates, and dynamic-array fast paths instead of repeatedly walking overlapping subtrees.
+- Avoided recomputing register pressure for each physical register trial: pressure is now calculated at most once for each candidate local, and reused while checking compatible register slots. Removed a redundant loop-constant count pass and its unused temporary.
+- Batched standard-library function and trait signature parsing through one lexer/parser pass per manifest category, and kept an indexed external-declaration table to avoid rebuilding it on every merge.
+- Accelerated standard-library manifest loading by preferring PyYAML’s safe C loader when LibYAML is available, with the pure-Python safe loader retained as a fallback. This reduces manifest parsing overhead without changing accepted YAML or safety behavior.
+- Refactored module AST rewriting to share one traversal, and unified `.asm`/`.s`/`.S` path resolution between module expansion and the build driver. Removed a duplicate Assembly-interoperability explanation from the README.
+- Kept `-O1` through `-O3` active when Assembly globals are imported. Only functions that directly access those globals are protected from local-state optimizer passes; unrelated functions can still be inlined and optimized. Added O2/O3 regression coverage.
+- Removed an unused code-generator type import and reformatted its type imports.
+- Reduced task completion contention in `std::task`: workers now decrement the outstanding-task counter atomically without acquiring the queue spinlock. Submission increments the same counter atomically, while the zero transition still advances the idle sequence and wakes `pool_wait` callers. Removed the benchmark's redundant second wait after `pool_wait`; retained per-task completion accounting for parity with Rust's atomic counter.
+- Added all-or-nothing task-pool batch submission APIs for integer and pointer task arguments. A batch is inserted under one queue-lock acquisition, updates counters once, and notifies workers once; updated the task-pool benchmark to compare bulk enqueue against Rust's single-lock batch enqueue.
+- Reduced task-pool submission wakeups: workers are notified only when the queue transitions from empty to non-empty, broadcasting once for each newly arriving batch instead of issuing one futex wake per accepted task. Added a regression test for the transition guard.
+- Fixed task-pool shutdown broadcasts: `FUTEX_WAKE` now receives a positive `INT_MAX` wake count instead of `-1`, ensuring all sleeping workers are eligible to wake during shutdown and rollback. Added a regression test for broadcast wake arguments.
+
+- Added `std::task`, a bounded reusable worker pool layered over native Linux threads, with non-blocking task submission, completion waiting, queue draining, and worker joining.
+- Added a Rust/Protea worker-pool benchmark and native integration coverage for task completion and pool shutdown.
+
+- Removed the `.protea` source suffix; `.p` is now the sole Protea source extension for files and imports.
+- Standard-library manifests now require the `.pmod.yaml` suffix; legacy `.pmod.json` and `.pmod.toml` fallback loading has been removed.
+
+- Added Rust-style function attributes `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, and `#[noinline]`; the existing `inline fn` and `noinline fn` syntax remains supported.
+- Added the `std::fmt` shorthand, so `fmt::format(...)` can be used alongside `string::format(...)`.
+- Changed source declarations to `type Name { ... }` and `iface Name { ... }`; method blocks now use `trait Type { ... }` or `trait Type: Iface { ... }`. The old `struct` declaration and `impl Iface for Type` form are no longer accepted; interface declarations use `iface`, with method signatures ending in `;`. Loop `for` syntax is unchanged.
+
+## 0.12.0
+
+- Renamed the language, compiler package, CLI, examples, standard-library runtime symbols, benchmark runner and documentation to Protea. `proteac.py` and the `.p` extension are canonical; `pebblec.py` and `.peb` imports remain as deprecated migration compatibility paths.
+- Extended ownership from dynamic arrays to structs that implement `Drop` or contain nested Drop-managed struct fields. Whole local values can move between bindings; the source drop flag is cleared, the destination becomes the owner, assignment destroys the old destination first, and partial field moves are rejected.
+- Emits custom `Drop` and nested-field destruction at function and nested lexical-scope exits, in reverse local declaration order. Loop-body resources are dropped on normal iteration completion and on `break`/`continue`. Dead-store elimination preserves Drop-bearing locals, and tail-call lowering is disabled when it could bypass resource cleanup.
+- Improved local borrowing: borrows of struct fields are tied conservatively to their root binding, and last-use analysis allows shared or mutable borrows to expire before the enclosing block ends. Borrowed references cannot escape nested scopes or be converted into owning Drop-managed struct values.
+- Added assembly regression tests that count `CALL` instructions and inspect backward loop spans. Scalar while/range loops, fixed-array iteration, dynamic-array iteration and the CSE benchmark assert zero helper calls in hot loop spans; explicit `noinline` loop calls remain separately asserted. `len()` and `capacity()` queries on unchanged dynamic-array owners are now hoisted out of `while` conditions, while loop writes through `push`, `set`, `pop`, `insert`, `remove`, `clear`, and `free` prevent unsafe hoisting. Added tests for Drop moves, reassignment, nested destruction, early loop exits and call-preserving tail returns.
+- Compiler suite: 397 tests run; 374 passed and 23 native-execution tests skipped because NASM is unavailable in this environment.
+
+## 0.11.39
+
+- Introduced move-only ownership for heap-backed dynamic arrays (`T[]`): initializing/assigning another binding, passing to Protea by-value array parameters, and returning an array transfer the owner. Use-after-move and use-after-free are compile-time errors; `clone()` remains the explicit independent-copy operation.
+- Dynamic-array parameters and local owners receive runtime ownership flags. The backend automatically frees still-owned arrays at function exit, skips moved/freed handles, and drops the old value before replacing an owner during assignment. `std::array` must be imported so the runtime `array_free` destructor is available.
+- Added shared and exclusive borrows of dynamic-array handles (`&T[]` and `&mut T[]`). Exclusive references can call mutating Array methods; mutation, move, or free while conflicting local borrows are live is rejected. Mutating an array during `for-in` iteration is also rejected.
+- Kept `&str[]` main arguments as borrowed process-startup slices; they are not owners and are never passed to `array_free`.
+- Added safe restrictions for this milestone: dynamic-array owner declarations inside loop bodies are rejected until per-iteration lexical drop scopes are implemented; owned values inside structs, user-defined `Drop`, explicit lifetimes, general reborrowing and fully path-sensitive CFG borrowing remain unsupported.
+- Added regressions for moves, use-after-move/free, ownership transfer through function parameters and returns, shared/exclusive array references, conflicting mutation, control-flow expression moves, mutation during iteration, borrowed-handle escape and free, simultaneous borrow-and-transfer arguments, temporary mutable aliases during iteration, and indirect owner replacement.
+- Compiler suite: 363 tests run; 341 passed and 22 native execution tests skipped because NASM is unavailable.
+
+## 0.11.38
+
+- Refined expression-pressure estimation to match the backend's direct-operand lowering for pure commutative expressions and direct comparison conditions. This avoids reserving callee-saved expression registers that code generation never uses; the CSE benchmark no longer saves/restores unused R14/R15.
+- Optimized paired affine-state expressions of the form `7 * state + index + constant` with `LEA` plus `SUB`, avoiding a dependent immediate `IMUL` on the hot path while preserving modulo-2^64 semantics.
+- Updated paired affine state writeback to perform `IMUL` and `LEA` in the destination state register when source and target locations match, removing a redundant `RAX` copy.
+- Kept the ordinary non-inlined call benchmark ABI path unchanged; its most recent user-host result was 0.950x Rust median CPU time with a matching checksum. The common-subexpression loop contains no function calls, so its remaining cost is arithmetic and register scheduling rather than call overhead.
+- Added compiler regressions for exact paired-loop instruction selection and for avoiding unused temporary-register saves.
+- Compiler suite: 345 tests run; 323 passed and 22 native tests skipped because NASM is unavailable. Runtime timings for this release require re-running benchmarks on the target host.
+
+## 0.11.37
+
+- Added direct scalar tail-call lowering: `return callee(args)` and implicit tail expressions restore the current frame and jump to the callee instead of emitting `CALL` followed by `RET`. This also makes eligible scalar tail recursion stack-constant.
+- Tail calls are limited to direct calls with matching scalar return types and scalar by-value parameters. Indirect calls, pointers/references, strings, ranges, aggregates, and ABI-incompatible returns retain ordinary calls so caller-owned storage cannot be invalidated.
+- Extended automatic pure-function inlining to small imported Protea-module functions and iterate inlining to a fixed point, allowing wrapper chains to disappear after their leaf helpers are expanded.
+- Dead-store elimination removes pure call results once inlining exposes a side-effect-free expression; calls with observable side effects remain intact.
+- Added regressions for direct and recursive tail calls, pointer-argument frame lifetime, imported-module inlining, unused pure calls, and retained I/O calls.
+- Compiler suite: 344 tests run; 322 passed and 22 native tests skipped because NASM is unavailable (including the new million-step tail-recursion runtime check).
+
+
+## 0.11.36
+
+- Fixed the O3 paired-loop reduction for expressions that read the induction variable. The odd iteration now advances every induction-variable use by one (for example, `i + 1` becomes `i + 2` and `i + 2` becomes `i + 3`) while keeping the affine state transition anchored to the original pair index.
+- Added a regression assertion to the common-subexpression benchmark test to verify the shifted odd-iteration operands in IR and assembly.
+
+## 0.11.35
+
+- Optimized the generated O(log n) affine-recurrence kernel's register allocation.
+  Eligible leaf kernels now keep their state, remaining count, multiplier, and
+  increment in caller-saved registers, reusing an argument register only after
+  the corresponding parameter's last read. This removes per-call callee-save
+  push/pop traffic from the 4,096-call recurrence benchmark.
+- Restricted the fast path to scalar leaf functions without division, strings,
+  indexing/array scratch, or SIMD lowering that clobbers ABI argument registers.
+- Added a code-generation regression assertion that the affine kernel has no
+  callee-saved register prologue/epilogue.
+
+## 0.11.34
+
+- Extended the `-O3` paired counted-loop reduction transform to recognize left-associated accumulator sums such as `total = total + a + b`, not only the narrower `total = total + value` shape. The even and odd iterations accumulate independently, while the state at the second iteration is substituted as a pure affine expression.
+- Reworked paired affine-state lowering to retain the original state in one register and compute the two-step state update directly with `IMUL` plus `LEA`; the odd state is no longer copied into a hidden stack-backed local. The second iteration's shared multiply-add remains eligible for CSE.
+- Restricted pair-state collapsing when the state or accumulator is address-taken; counted-loop unrolling is also declined when the counter or bound is address-taken.
+- Added a specialized expression lowering for `state * factor + index + offset` in the paired reduction path, avoiding shift/sub sequences and repeated intermediate materialization.
+- Increased the recurrence benchmark duration by repeating 4,096 independent workloads with varying iteration counts. This avoids interpreting sub-microsecond measurements as meaningful speed ratios; the Rust and Protea references perform the same number of calls.
+- Updated CSE assembly regression tests for the register-only paired reduction. Compiler suite: 339 passed; 21 native tests skipped when NASM is unavailable. Benchmark timings must still be collected on the target host.
+
+## 0.11.33
+
+- Reordered `-O3` loop unrolling and CSE so materialized common-subexpression temporaries no longer block canonical counted-loop recognition; unrolled loop bodies now retain CSE reuse.
+- Refined scalar live intervals for compiler-generated CSE temporaries declared inside loops. Their lifetimes remain local to the iteration instead of being conservatively extended across the entire loop, allowing sequential temporaries in unrolled iterations to share a preserved register.
+- Added direct `LEA` lowering for register-local integer offsets such as `i + 1`/`i + 2`, eliminating a `MOV` plus `ADD` pair in common indexed loop expressions.
+- Added regression coverage proving that the common-subexpression benchmark receives two-way loop unrolling, computes the repeated multiply-add once per iteration, and reuses the same register for non-overlapping CSE temporaries.
+- Compiler suite: 338 passed; 21 native tests skipped where NASM is unavailable. Native benchmark timings still need to be measured on a host with NASM and Rust installed.
+
+## 0.11.32
+
+- Replaced the guarded eight-step affine-recurrence batching with binary exponentiation of `x = x * A + C`, reducing eligible `-O3` recurrences from O(n) updates to O(log n) updates modulo 2^64.
+- Tightened recurrence eligibility: the state, induction counter, and loop bound must not be address-taken, and the counter must not be read after the loop. This avoids changing behavior visible through raw-pointer aliases.
+- Added specialized `TEST`/`SHR`/`JNZ` lowering for the generated exponentiation loop and direct-operand x86-64 lowering for commutative `i64` operations, reducing branches and temporary-register copies.
+- Corrected the common-subexpression benchmark so its repeated multiply-add reaches CSE, and made the Rust recurrence reference use the same binary-exponentiation algorithm as Protea's optimized scalar source loop.
+- Added wrapping-arithmetic, raw-pointer eligibility, CSE-lowering, and direct-operand regressions. Compiler suite: 338 passed; 21 native tests skipped where NASM is unavailable.
+
+## 0.11.31
+
+- Replaced guarded x8 affine-recurrence batching with exact binary exponentiation of the affine transform `x = x * A + C`, reducing eligible counted recurrences from O(n) work to O(log n) work modulo 2^64.
+- Preserve the original zero/negative-trip-count behavior and reject the transform when the induction counter is read after the loop, or the state, counter, or bound has its address taken; loops outside the narrowly proven scalar pattern are unchanged.
+- Added a dedicated `TEST`/`SHR`/`JNZ` backend lowering for affine exponentiation, avoiding a general comparison and loop-condition branch on every bit.
+- Improved x86-64 lowering for commutative `i64` expressions with a direct local on the left and a pure scalar expression on the right; the backend now evaluates the right side first and consumes the local directly, avoiding unnecessary temporary-register copies.
+- Corrected the `common-subexpression` benchmark so the repeated multiply-add reaches CSE instead of being removed first by the independent `(x ^ y) + (x & y) -> (x | y)` identity; the expected checksum is now `4175310997484872816`. Updated the Rust recurrence reference to use the same binary-exponentiation algorithm as Protea’s transformed source, keeping the timed workloads algorithmically equivalent.
+- Added regression tests for wrapping affine exponentiation, address-taken counter safety, CSE benchmark lowering, and direct-operand code generation.
+
+## 0.11.30
+
+- Added selected imports with `use {name, original as local} from path;` for standard-library modules and Protea source files.
+- Added namespace-first aliases such as `use io as std::io;` and `use math as "math.p"`, including aliases for imported assembly files; existing `use path as alias` syntax remains supported.
+- Extended import alias and selected-symbol handling to imports nested inside Protea source modules.
+- Implemented explicit scalar casts with `value as Type` for integer widths, unsigned widths, `char`, `bool`, `f32`, and `f64`.
+- Defined integer casts as low-bit truncation followed by destination sign/zero extension; float casts use IEEE conversion, while float-to-integer casts truncate toward zero and saturate (NaN becomes zero). Invalid integer-to-`char` values become U+FFFD.
+- Added compiler tests for import forms, source/assembly file aliases, nested selected imports, cast type checking, and integer/float conversion code generation.
+
+## 0.11.29
+
+- Added first-class `Range<T>` values for signed/unsigned integer widths and `char`, with inferred and explicit declarations, `.start`, `.end`, and `.inclusive` fields, copying, assignment, and `type`/`type_of` inspection.
+- Added range iteration over stored `Range<T>` values while preserving the existing `for item in start..end` syntax; range loops snapshot their endpoints and inclusivity at loop entry.
+- Added the internal Protea function-parameter ABI for ranges and caller-side temporary descriptors so range literals can be passed directly to Protea functions.
+- Documented current boundaries: range returns by value, struct fields, and extern parameters are not supported yet.
+- Added compiler regressions and the `examples/range_values.p` example.
+
+## 0.11.28
+
+- Reworked the standard `Array` trait to use an associated `Item` type and added implementations for signed/unsigned integers, `f32`, `f64`, `bool`, `char`, and `error` scalar arrays.
+- Replaced suffixed array utility module functions with unsuffixed receiver methods (`push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, and `free`); element-type-specific constructors remain (`new_i8`, `new_i64`, `new_f32`, etc.).
+- Replaced the `i64`-only array storage routines with a width-aware runtime using a stable 32-byte header and 1/2/4/8-byte element storage.
+- Added sign-extending typed result wrappers for narrow signed integers and IEEE-equality handling for floating-point `contains` and `in` membership.
+- Added compiler regressions for all supported dynamic-array scalar types and float membership.
+
+## 0.11.25
+
+- Added manifest-defined native trait implementations. `std::array` now provides an `Array` trait for `i64[]`, enabling receiver syntax (`items.push`, `items.len`, `items.get`, etc.); mutating methods preserve the existing `var` enforcement. Legacy namespace functions remain available.
+- Extended `impl Trait for Type` parsing and validation to support dynamic-array targets such as `impl Array for i64[]`.
+- Added `std::thread` and `std::async` with Linux 1:1 OS-thread creation, typed function-pointer arguments, join/await, yield, sleep, thread IDs, per-thread CPU pinning, current-CPU reporting, per-process CPU-affinity detection, and a configurable active-thread limit (`runtime::maxprocs`).
+- Added `std::channel` with bounded blocking multi-producer/multi-consumer `i64` channels, futex-based waits, close/wakeup, and explicit lifetime management.
+- Added `std::sync` with futex-backed wait groups, plus `examples/concurrency.p` and `examples/parallel.p`.
+- Documented the concurrency model and its limitations: no M:N goroutine scheduler, automatic work queue, work stealing, growing stacks, or language-level preemption; a failed over-limit spawn returns `null`.
+
+## 0.11.24
+
+- Removed built-in numeric spelling aliases; only fixed-width primitive type names are accepted.
+- Added fixed-layout structs, fieldless enums, trait declarations, inherent and trait implementations, function types, named function values, and captureless lambda functions.
+- Added automatic inlining of very small pure scalar leaf functions at `-O2` and above, with `inline fn` and `noinline fn` controls for explicit tuning.
+- Extended common-subexpression elimination to `f32` and `f64` expressions.
+- Added regression coverage for new type declarations, dispatch, function values, lambda capture rejection, alias rejection, floating-point CSE, and inlining controls.
+
+## 0.11.23
+
+- Added signed `i8`/`i16`/`i32` and unsigned `u8`/`u16`/`u32`/`u64` scalar types alongside `i64`, plus `f32` and `f64` floating-point values. Added common integer and floating-point type aliases; `float` maps to `f32` and `double` to `f64`.
+- Added width-aware scalar loads, stores, sign/zero extension, integer arithmetic and signed/unsigned division and comparisons. Added scalar SSE arithmetic and unordered-aware floating-point comparisons.
+- Extended register allocation to numeric and boolean scalar locals, reducing memory traffic for hot values across the new types.
+- Added half-open (`start..end`) and inclusive (`start..=end`) integer/character ranges for `for-in` loops. Endpoints are evaluated once, and inclusive loops stop before incrementing the terminal value to avoid wraparound.
+- Added regression coverage for type aliases, narrow integer operations, floating-point operations/comparisons, register allocation, and range-loop semantics.
+
+## 0.11.22
+
+- Replaced the fixed standard-module allow-list with filesystem discovery: `std::x::y` resolves to `x/y.pmod.json` under the configured standard-library root.
+- Added `--std-path` and `PROTEA_STD_PATH` so projects and toolchains can select a standard-library root without changing compiler code.
+- Moved array, I/O, and time function signatures, assembly runtime files, display formatters, mutation contracts, and process-exit hooks into `std/*.pmod.json` manifests.
+- Removed standard-module names, function signature tables, mutating-array symbol lists, and standard module call rewriting from semantic analysis. Sema now validates standard native calls through the same external-function signatures and generic lowering descriptors as other calls.
+- Replaced I/O-specific private call names in codegen with a generic manifest-described `display` lowering. Formatter symbols, array formatters, newline, stderr, and flush symbols are provided by the module manifest.
+- Removed the driver's special-case time-to-I/O dependency; `std::time` declares its assembly runtime dependencies in its manifest.
+- Removed the code generator's `buffered_io`/`io_flush` process-exit special case. Modules now declare generic process-exit hooks and optional error-result registers/status values in their manifests.
+- Removed the last array-constructor and clone function names from semantic-analysis diagnostics; dynamic-array rules now describe language-level ownership constraints, not a particular standard-library API.
+- Added tests proving that an additional `std::math` module can be introduced with only a manifest and assembly file, that manifest signatures drive type checking, and that array mutation rules are manifest-driven.
+
+## 0.11.21
+
+- Removed custom module aliases from all import forms. An imported module's namespace is now derived from its canonical path component; quoted `.p` and `.asm` imports use the file stem.
+- Standard modules now have one canonical spelling after import: `io::`, `array::`, and `time::`. Removed the uppercase `Array::` spelling and all lowercase/uppercase compatibility aliases.
+- Protea and assembly modules use the same file-stem namespace rule, so imports such as `use "math.p";` and `use "platform.asm" { ... }` resolve to `math::...` and `platform::...`.
+- Duplicate canonical module names produce an explicit diagnostic instead of being silently renamed. Import paths and module namespaces are now the single source of truth.
+- Updated examples, compiler fixtures, module tests, and API documentation to the no-alias convention.
+
+## 0.11.20
+
+- Fixed the `io::eprintln`-only code-generation path; it now compiles without relying on symbol-discovery state from formatted stdout printing.
+- `io::eprintln` flushes pending buffered stdout before writing to stderr, preserving output ordering, and retries interrupted/partial stderr writes.
+- `time::print_utc` flushes buffered `std::io` output before its direct UTC write and propagates a flush error instead of silently discarding it. Importing `std::time` and calling `print_utc` automatically links the I/O runtime it needs.
+- Added regression tests for standalone stderr output, automatic I/O flushing, and the time-to-I/O dependency.
+
+## 0.11.19
+
+- Removed the global `print`, `println`, and `eprintln` compiler built-ins. Output is now accessed explicitly through `use std::io;` and `io::print`, `io::println`, `io::eprintln`, or the fallible `io::write_*` functions.
+- Added a 4 KiB buffered `std::io` output path. Formatted output is specialized at compile time from each argument's static type, queued in the buffer, and flushed when full or automatically before process exit. `io::flush` exposes explicit error handling.
+- Standard modules are imported with Rust-style `use std::io;`, `use std::array;`, and `use std::time;` paths. Module calls use `::`; `.` remains reserved for instance methods/fields.
+- Added Protea source-module imports (`use "module.p" as name;`) and `pub fn` exports. Imported functions are namespace-mangled, so multiple modules can export identically named functions without collisions. Private module helpers remain callable from within their defining module only.
+- Added aliased assembly-module imports (`use "module.asm" as name { fn symbol(...); }`) and qualified calls such as `name::symbol()`.
+- Kept `std::array` as the home of typed dynamic-array functions (`Array::new_i64`, `Array::push_i64`, etc.) and `std::time` as the home of Linux clock functions. The time runtime automatically links buffered I/O for its UTC-print ordering dependency.
+- Added import-cycle, visibility, duplicate-name, namespace, standard-module, and legacy-global-print regression tests and updated examples/documentation.
+
+## 0.11.18
+
+- Added `-O3` affine induction strength reduction for canonical zero-based
+  counted `while` loops. Repeated `i * coefficient + offset` expressions in
+  eligible straight-line loop bodies become a running scalar initialized to the
+  offset and incremented by the coefficient each iteration.
+- Restricted the transformation to loops whose induction variable and bound are
+  stable, whose counter is not address-taken or observed through unsupported
+  control flow, and whose body does not write the counter or bound. This
+  preserves wrapping `i64` behavior and leaves unmatched loops unchanged.
+- Added a regression that verifies affine call arguments are moved out of the
+  hot-loop multiply/add path; the 10-million-call benchmark now uses the
+  strength-reduced value.
+- Recorded optimizer pass metadata for affine induction strength reduction.
+
+## 0.11.16
+
+- Added command-line arguments as a read-only `&str[]` parameter on `fn main(args: &str[])`; the slice includes `argv[0]` (the executable path) followed by user arguments.
+- The Linux x86-64 startup wrapper reads `argc`/`argv` from the initial process stack, creates a slice header and 16-byte string-view descriptors with `mmap`, and passes the handle in `RDI` without copying argument bytes.
+- Added `len(array)` for fixed-size and dynamic arrays, `&str[]` indexing and `for-in` iteration, and string-slice element loading from the array's pointer/length descriptor.
+- Preserved both `fn main(args: &str[])` and `fn main(args: &str[]) -> error`; normal completion exits 0 and a returned error still prints to stderr and exits 1.
+- Added examples and compiler/native regression tests for argument count, indexed access, iteration, read-only enforcement, and error exits.
+
+## 0.11.15
+
+- Added heap-backed `i64[]` dynamic arrays through `std/array.asm`, using a stable 24-byte handle header and Linux `mmap`/`munmap` for explicit allocation and growth.
+- Added array utilities for creation, length/capacity, push, indexed get/set, pop, insert/remove, clear, contains, clone, and free. Fallible operations return explicit errors or boolean allocation status.
+- Added `let`/`var` enforcement for dynamic arrays: immutable bindings cannot modify elements or call mutating utilities; dynamic handles cannot be shallow-copied, and `array_clone_i64` creates an independent copy.
+- Added dynamic-array indexing, membership, and `for value in array` iteration to the compiler backend.
+- Added language-level `print` (no newline), `println` (newline), and `type`/`type_of` built-ins. They support integers, booleans, characters, strings, and errors, and automatically link `std/io.asm`.
+- Added end-to-end examples for dynamic arrays and a fallible `main` that returns an error, causing `Error: ...` on stderr and process exit status 1.
+- Added compiler regression tests for dynamic-array semantics, immutability, explicit cloning, array-runtime symbols, print utilities, type introspection, and fallible entry points.
+- Dynamic arrays currently support `i64` elements only; other array types remain available as fixed-size arrays.
+
+## 0.11.14
+
+- Removed `nil` as a null-literal alias; `null` is the sole null keyword.
+- Changed the process entry point to `fn main()` with no integer return value. The process exits successfully when `main` returns normally.
+- Added Rust-style entry-point error reporting via `fn main() -> error`: `null` means success, while a non-null error is printed as `Error: ...` to stderr and exits with status 1.
+- Updated examples, benchmarks, documentation, and regression tests for the entry-point and null-literal changes.
+
+## 0.11.13
+- Fixed a native crash in `-O3` fixed-array reductions: stack arrays are guaranteed only element alignment, so the memory-source `PADDQ` form could fault on an address that was 8-byte but not 16-byte aligned.
+- The SSE2 reduction now loads each 128-bit chunk with unaligned-safe `MOVDQU` and performs register-to-register `PADDQ`, preserving baseline x86-64 compatibility and wrapping `i64` semantics.
+- Added a native regression test matching the 256-element array benchmark and assembly checks forbidding aligned-only `PADDQ` memory operands.
+
+## 0.11.12
+
+- Added conservative `-O3` SSE2 vectorization for large fixed-array `i64` sum reductions of the exact form `acc = acc + item` / `acc += item`; four independent packed accumulators process eight values per loop iteration, then horizontally reduce and handle a scalar tail.
+- Restricted vectorization to pure one-statement range-loop bodies without calls or other side effects; all other array loops retain scalar code generation. SSE2 is part of the x86-64 baseline and packed addition preserves modulo-2^64 `i64` semantics.
+- Removed redundant per-iteration array-base `LEA` instructions from scalar `for value in array` loops by using direct RBP-relative indexed addressing.
+- Added assembly regressions for SIMD activation, scalar fallback at `-O2`, side-effect guards, non-multiple-of-eight tails, and a native checksum test.
+
+## 0.11.11
+
+- Optimized scalar function-call argument lowering: safe pure argument suffixes are placed directly into System V argument registers `RDI`, `RSI`, `R8`, and `R9`, avoiding push/pop staging for common calls.
+- Kept `RDX` and `RCX` on temporary stack slots because scalar arithmetic may use them as scratch; earlier arguments are also stack-staged if a later complex expression or nested call could clobber their assigned registers. String and complex call cases retain conservative staging.
+- Added regression coverage for direct argument-register placement, stack staging of scratch-register slots, and nested-call safety, plus a 10-million-call Rust/Protea benchmark with an independently checked checksum and generated assembly artifact.
+
+## 0.11.10
+
+- Expanded common-subexpression elimination from a single statement to straight-line basic-block regions at `-O2` and above. Expressions are keyed by the versions of their input locals, allowing reuse across unrelated assignments while invalidating after writes to an input.
+- Kept control-flow joins, memory-writing lvalues, address-taken inputs, short-circuit expressions, side effects, calls inside candidates, and potentially trapping arithmetic outside CSE regions.
+- Added conservative live-interval register reuse so non-overlapping scalar locals can share an ABI-preserved register. Variables referenced inside loops are conservatively live across the full loop region to preserve values across back edges.
+- Added regression tests for CSE reuse, write/postfix invalidation, branch boundaries, and physical-register reuse.
+- Updated the dedicated Rust/Protea CSE benchmark so the duplicate multiply-adds occur in separate local initializers, testing cross-statement reuse rather than only intra-expression reuse.
+
+## 0.11.9
+
+- Added statement-local common-subexpression elimination at `-O2` and above for repeated pure scalar expressions; calls, memory reads, pointer operations, short-circuit expressions, side effects, and potentially trapping operations are excluded.
+- Extended the preserved-register heuristic from loop-only scoring to frequently reused scalar parameters and locals throughout a function, using up to five callee-saved registers when estimated expression pressure permits, while retaining strong loop weighting and prioritizing short-lived CSE temporaries.
+- Lowered simple stack-local assignments as RHS evaluation followed by a direct fixed-offset store, avoiding an unnecessary lvalue-address temporary across calls.
+- Added a Rust/Protea common-subexpression microbenchmark with a matching checksum and assembly regressions for optimizer safety and register allocation.
+
+## 0.11.8
+
+- Added conservative `-O3` loop-invariant code motion for `while`, `for`, and `for_in` loops. Safe scalar arithmetic and comparisons over unchanged local values are evaluated in a preheader rather than on every iteration.
+- Restricted hoisting to non-trapping, side-effect-free scalar expressions; calls, division/remainder, exponentiation, memory reads, pointer dereferences, address-taken locals, loop-written values, and loop-scoped bindings are not hoisted.
+- Added a dedicated Rust/Protea loop-invariant arithmetic benchmark and regression tests for positive and negative LICM cases.
+
+## 0.11.7
+
+- Added signed magic-multiplier lowering for non-power-of-two constant division/remainder, with exact signed truncation and remainder semantics; dynamic divisors keep the checked `IDIV` path.
+- Improved fixed-array range-loop register-allocation scoring so the hidden induction variable, yielded item, and loop-carried accumulator are favored over setup-loop locals in nested-loop functions.
+- Expanded the Rust/Protea benchmark suite with independent constant-division and fixed-array traversal workloads, using matching per-thread CPU clocks and checksum validation.
+- Added code-generation and arithmetic property regressions for constant division/remainder and register-backed array loops.
+
+## 0.11.6
+
+- Added signed magic-multiplier lowering for division and remainder by nontrivial constant `i64` divisors, avoiding `IDIV` while preserving truncation toward zero and signed remainder semantics.
+- Retained the dedicated sign-bias/shift path for powers of two and the guarded `IDIV` path for dynamic divisors and the `-1` overflow case.
+- Optimized fixed-array range loops to keep the induction index and eligible `i64` item binding in callee-saved registers, with direct memory-to-register element loads.
+- Added arithmetic property tests, array-loop call-preservation coverage, and native edge-case coverage for positive/negative divisors and signed `i64` boundaries.
+
+## 0.11.5
+
+- Added a guarded `-O3` affine-recurrence batching pass for a narrow zero-based counted-loop pattern. It composes eight `state = state * A + C` updates modulo 2^64 and uses signed quotient/remainder for an exact scalar tail, including zero and negative iteration counts.
+- Added a countdown-loop code-generation form that emits one preheader check followed by a `DEC`/`JNZ` latch for compiler-generated affine batch and tail loops.
+- Prioritized the batch recurrence constants for loop-invariant register hoisting so both constants remain outside the hot loop.
+- Added optimizer and assembly regression coverage, plus a native test for counts around batch boundaries and negative counts.
+
+## 0.11.4
+
+- Added `time_thread_ns()` backed by Linux `CLOCK_THREAD_CPUTIME_ID` for measuring CPU time consumed by the calling thread.
+- Updated the Rust/Protea benchmark to use the same clock syscall on both sides, excluding scheduler wait from the internal timing.
+- Added median absolute deviation and paired timing ratios to help identify noisy benchmark runs.
+
+# Changelog
+
+## 0.11.11
+
+- Optimized scalar function-call argument lowering: the compiler evaluates arguments left-to-right and places the safe pure suffix directly into System V argument registers `RDI`, `RSI`, `R8`, and `R9`, avoiding push/pop staging for common one- and two-argument calls.
+- Kept `RDX` and `RCX` on temporary stack slots because arithmetic expressions can clobber them; any earlier argument is stack-staged when a later complex expression or nested call could clobber an already-used argument register. String, SIMD, intrinsic, and nested-call cases retain conservative staging as appropriate.
+- Added regression tests for direct register staging, scratch-slot staging, and nested-call safety, plus a 10-million-iteration Rust/Protea function-call benchmark with checksum validation.
+
+## 0.11.3
+
+- Added direct `CMP`/conditional-branch code generation for simple scalar conditions, avoiding boolean materialization in `RAX` in loop headers and `if` statements.
+- Added in-place generation for left-associated arithmetic updates rooted at a register-local variable, avoiding round-trips through `RAX`.
+- Expanded the conservative loop allocator to three hot `i64` values and eligible immutable `i64` parameters; register-backed parameters are copied directly from their incoming System V argument registers and no longer receive stack slots.
+- Refined expression-pressure estimates so direct conditions and in-place updates do not reserve unnecessary temporary registers.
+- Added regression tests for direct branches, in-place recurrence updates, and register-resident loop bounds.
+
+## 0.11.2
+
+- Added conservative register allocation for up to two hot loop-local `i64` variables using ABI-preserved registers, while keeping address-taken and compiler-generated bindings in memory.
+- Added loop-invariant hoisting for large integer literal operands, loading them into preserved registers before loop execution.
+- Preserved System V AMD64 callee-saved register rules across generated function calls and updated expression-temporary allocation to use only unreserved registers.
+- Added assembly regression tests for loop-local registers, call preservation, address-taking fallbacks, and large-constant hoisting.
+
+## 0.11.1
+
+- Fixed an optimizer correctness bug where level 2/3 dead-store elimination could remove loop-carried assignments from `while`, `for`, and `for_in` bodies.
+- Added an equivalent Rust/Protea scalar integer-loop microbenchmark, plus a runner that verifies matching checksums and reports repeated median timings.
+
+## 0.11.0
+
+- Added `std/time.asm` with UTC clock display, monotonic nanosecond timestamps for benchmarks, and realtime Unix nanosecond timestamps.
+- Time functions use the Linux x86-64 syscall interface and Protea's `(value, error)` return convention.
+- Added `examples/time.p` demonstrating UTC output and monotonic elapsed-time measurement.
+
+## 0.10.1
+
+- Fixed NASM symbol scoping for compiler-generated string literals. String data now uses non-local, uniquely numbered symbols (`__protea_string_N`) rather than dot-prefixed local labels.
+- Added regression tests for error literals referenced from multiple functions.
+- Documented why NASM local-label scoping matters for `.rodata` references.
+- No change to the Protea source-language syntax or calling convention.
+
+
+## 0.11.17
+
+- Added `Array.*` and `array.*` typed namespace calls for the i64 dynamic-array
+  runtime; the compiler generates matching external declarations and links the
+  assembly module automatically.
+- Added compile-time type-directed `print`/`println` formatting for i64 arrays
+  and the `&str[]` command-line argument slice.
+- Made `print` and `println` variadic. Each argument gets a statically selected
+  formatter; `println` emits one final newline and neither builtin inserts
+  implicit separators.
+- Added native array formatting helpers in `std/io.asm` and regression examples.
+- Array capacity growth now tries Linux `mremap(MREMAP_MAYMOVE)` before its
+  allocate/copy fallback, avoiding an extra userspace copy in the common case.
+
+## 0.11.26
+
+- Replaced bundled standard-library `.pmod.json` manifests with TOML `.pmod.yaml` manifests parsed by Python's `PyYAML`.
+- Added Rust-style selected imports (`use std::io::{println, print as write};`).
+- Added module aliases (`use std::io as console;`) and aliases on selected imports.
+- Kept legacy JSON manifest loading as a migration compatibility path for external stdlib roots.
+
+## 0.11.27
+
+- Replaced bundled standard-library `.pmod.toml` manifests with YAML 1.2 `.pmod.yaml` manifests.
+- Standard-module discovery now prefers YAML manifests; TOML and JSON remain supported as migration fallbacks.
+- Added `PyYAML` as an explicit runtime dependency (`requirements.txt`).
+
+## 0.11.37
+
+- Added direct scalar tail-call lowering: `return callee(args)` and implicit tail expressions restore the current frame and jump to the callee instead of emitting `CALL` followed by `RET`. This also makes eligible scalar tail recursion stack-constant.
+- Tail calls are limited to direct calls with matching scalar return types and scalar by-value parameters. Indirect calls, pointers/references, strings, ranges, aggregates, and ABI-incompatible returns retain ordinary calls so caller-owned storage cannot be invalidated.
+- Extended automatic pure-function inlining to small imported Protea-module functions and iterate inlining to a fixed point, allowing wrapper chains to disappear after their leaf helpers are expanded.
+- Dead-store elimination now removes pure call results once inlining exposes a side-effect-free expression; calls with observable side effects remain intact.
+- Added regressions for direct and recursive tail calls, pointer-argument frame lifetime, imported-module inlining, unused pure calls, and retained I/O calls.
+- Compiler suite: 343 passed; 21 native tests skipped where NASM is unavailable.
+
+## Unreleased
+
+- Added Sethi-Ullman evaluation scheduling for commutative `i64`/`bool` expression trees. When both operands are eager, side-effect-free scalar expressions, the backend evaluates the higher-pressure subtree first and uses the same schedule in expression-pressure estimation, reducing peak live temporaries and stack spills.
+- Kept source evaluation order for calls, external globals, address-taken locals, short-circuit expressions, memory operations, division/remainder, exponentiation, and other potentially trapping or effectful expressions.
+- Added regressions showing a deeply unbalanced commutative tree fits the six-register temporary pool without a stack spill, and verifying calls remain left-to-right and unsafe operands are not reordered.
+
+## Unreleased
+
+- Reverted the MPSC producer ticket lock after native benchmark results showed a substantial regression versus the adaptive binary-lock path.
+- Added an MPSC-only userspace wake-epoch preflight after waiter registration locks are released. If the peer has already advanced the epoch, the waiter decrements its registration count and retries without entering `FUTEX_WAIT`; races after the preflight remain protected by the futex kernel's atomic expected-value check.
+- Kept the existing bounded adaptive spin and MPMC synchronization path unchanged. Added assembly regressions for both producer-full and consumer-empty epoch preflights.
+
+
+## Unreleased
+
+- Fixed the MPSC sequence-ring state alias for logical capacity one. The
+  sequence protocol requires distinct published (`position + 1`) and released
+  (`position + physical_capacity`) states, so MPSC now allocates at least two
+  physical slots while preserving the exact requested logical capacity.
+- Added an assembly regression for the minimum physical slot count and retained
+  the native close/full-producer/drain regression for capacity one.
+
+
+## Unreleased
+
+- Added MPSC benchmark variants that pin both producer threads and the consumer
+  to explicit P-core and E-core logical CPUs.
+- Added matching generic-MPMC controls under the same per-thread placement to
+  isolate the benefit of the single-consumer specialization.
+- Rust uses Linux `sched_setaffinity`; Protea uses `thread::pin_cpu`. The pinning
+  is diagnostic-only and does not change runtime scheduling defaults.
+
+- Add an isolated MPSC adaptive-spin tuning matrix. Split the single 32-PAUSE
+  budget into independent producer-full and consumer-empty budgets, retaining
+  32/32 defaults. The benchmark runner accepts `--std-path` so each experiment
+  can compile against a private standard-library copy without mutating the
+  working tree. The matrix tests 0/8/32/128 on P-core producer-sharing and
+  distributed E-core placements, then independently varies producer and
+  consumer budgets on the P-core layout. This is diagnostic only; native
+  timing is required before changing defaults.
+
+
+## Unreleased
+
+- Changed the default MPSC adaptive spin budgets from 32/32 to 8/8 based on
+  the measured affinity matrix: 8/8 was substantially better than 32/32 on
+  the P-core producer-sharing placement (6.852 ms vs 9.650 ms) and slightly
+  better on the distributed E-core placement (11.916 ms vs 12.280 ms).
+- Documented 32/8 as an opt-in P-core-tuned profile (6.376 ms in the measured
+  P-core producer-sharing case); it is not the universal default because
+  32/8 has not yet been measured on E-cores.
+- Extended the adaptive-spin matrix with asymmetric E-core cases to measure
+  producer and consumer budgets independently across core types.
+
+- Isolate the MPMC/MPSC producer lock on its own 64-byte cache line by
+  extending the channel header from 512 to 576 bytes. Receiver waiter
+  registration previously modified metadata sharing the producer-lock line,
+  invalidating the line polled by contending producers. SPSC offsets and ring
+  semantics remain unchanged. Added a layout regression test; native benchmark
+  validation is still required.

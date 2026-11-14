@@ -1,0 +1,66 @@
+# Low-level bump-arena allocator for Linux x86-64.
+assembly:
+- arena.asm
+functions:
+  new:
+    symbol: arena_new
+    params:
+    - - capacity
+      - i64
+    return: '*u8'
+  alloc:
+    symbol: arena_alloc
+    params:
+    - - arena
+      - '*u8'
+    - - size
+      - i64
+    - - alignment
+      - i64
+    return: '*u8'
+  mark:
+    symbol: arena_mark
+    params:
+    - - arena
+      - '*u8'
+    return: i64
+  rewind:
+    symbol: arena_rewind
+    params:
+    - - arena
+      - '*u8'
+    - - mark
+      - i64
+    return: bool
+  reset:
+    symbol: arena_reset
+    params:
+    - - arena
+      - '*u8'
+    return: void
+  used:
+    symbol: arena_used
+    params:
+    - - arena
+      - '*u8'
+    return: i64
+  remaining:
+    symbol: arena_remaining
+    params:
+    - - arena
+      - '*u8'
+    return: i64
+  contains:
+    symbol: arena_contains
+    params:
+    - - arena
+      - '*u8'
+    - - pointer
+      - '*u8'
+    return: bool
+  free:
+    symbol: arena_free
+    params:
+    - - arena
+      - '*u8'
+    return: void

@@ -1,0 +1,557 @@
+"""End-to-end tests for UTF-8 strings, formatting, and buffered file input."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from protea.driver import compile_source
+from protea.errors import ProteaError
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class StandaloneDisplayCodegenTests(unittest.TestCase):
+    def compile_text(
+        self, source_text: str, *, optimize_level: int = 2
+    ) -> tuple[str, list[Path]]:
+        with tempfile.TemporaryDirectory(prefix="protea-static-display-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(source_text, encoding="utf-8")
+            assembly, imports, _ = compile_source(source, optimize_level=optimize_level)
+            return assembly, imports
+
+    def test_integer_literal_print_is_fully_standalone_and_inlined(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn main() { io::println(42); }
+        """)
+        self.assertEqual(imports, [])
+        self.assertIn("__protea_output_0: db 52, 50, 10", assembly)
+        self.assertNotIn("extern ", assembly)
+        self.assertNotIn("global main", assembly)
+        self.assertNotIn("call main", assembly)
+        self.assertNotIn("align 16", assembly)
+        self.assertNotIn("__protea_io_print_i64", assembly)
+        self.assertIn("global _start", assembly)
+
+    def test_static_scalars_and_constant_arithmetic_are_formatted_at_compile_time(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn main() {
+                io::print(-123, "|", true, "|", 'λ', "|");
+                io::println(10 + 32);
+            }
+        """)
+        self.assertEqual(imports, [])
+        expected = "-123|true|λ|42\n".encode("utf-8")
+        byte_list = ", ".join(str(byte) for byte in expected)
+        self.assertIn(f"__protea_output_0: db {byte_list}", assembly)
+        # Multiple display calls are coalesced into one static output blob.
+        self.assertEqual(assembly.count("mov eax, 1"), 1)  # one coalesced write syscall
+        self.assertNotIn("__protea_io_print_", assembly)
+
+    def test_unmodified_mutable_integer_local_is_constant_propagated_to_display(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn main() {
+                var answer: i64 = 40 + 2;
+                io::println(answer);
+            }
+        """)
+        self.assertEqual(imports, [])
+        self.assertIn("__protea_output_0: db 52, 50, 10", assembly)
+        self.assertNotIn("extern ", assembly)
+        self.assertNotIn("__protea_io_print_i64", assembly)
+        self.assertNotIn("global main", assembly)
+        self.assertNotIn("call main", assembly)
+        self.assertEqual(assembly.count("mov eax, 1"), 1)
+
+    def test_mutated_local_is_not_constant_propagated_to_display(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn main() {
+                var answer: i64 = 40;
+                answer++;
+                io::println(answer);
+            }
+        """)
+        self.assertTrue(imports)
+        self.assertIn("__protea_io_print_i64", assembly)
+        self.assertNotIn("__protea_output_0: db 52, 48, 10", assembly)
+
+
+    def test_multi_result_assignment_invalidates_scalar_display_constant(self):
+        source = """
+            use std::array;
+            use std::io;
+            fn main() {
+                var values: i64[] = array::new_i64(1);
+                if values == null { ret; }
+                values.push(15);
+
+                var selected: i64 = 0;
+                var selected_error: error = null;
+                selected, selected_error = values.get(0);
+                if selected_error != null { ret; }
+                io::println(selected);
+
+                var removed: i64 = 0;
+                var removed_error: error = null;
+                removed, removed_error = values.remove(0);
+                if removed_error != null { ret; }
+                io::println(removed);
+
+                var popped: i64 = 0;
+                var popped_error: error = null;
+                popped, popped_error = values.pop();
+                if popped_error != null { ret; }
+                io::println(popped);
+                values.free();
+            }
+        """
+        for optimize_level in range(4):
+            with self.subTest(optimize_level=optimize_level):
+                assembly, imports = self.compile_text(
+                    source, optimize_level=optimize_level
+                )
+                self.assertTrue(imports)
+                for symbol in ("array_get_i64", "array_remove_i64", "array_pop_i64"):
+                    self.assertIn(f"call {symbol}", assembly)
+                # These locals start at zero, but each is overwritten by the
+                # first return value in RAX. Display lowering must therefore
+                # load the runtime value instead of printing the initializer.
+                self.assertNotIn("__protea_output_0: db 48, 10", assembly)
+                self.assertIn("call __protea_io_print_i64", assembly)
+                self.assertGreaterEqual(assembly.count("mov rax, rbx"), 3)
+
+
+    def test_runtime_range_to_array_cast_can_be_printed_as_an_rvalue_at_o0_and_o1(self):
+        source = """
+            use std::io::{println};
+            fn main() {
+                let n: i64 = 1;
+                let m: i64 = 3;
+                let aeo: &str[3] = ["a", "e", "o"];
+                var rng: Range<i64> = n..=m;
+
+                println(rng as i64[3]);
+
+                var total: i64 = 0;
+                for value in rng {
+                    total += value;
+                    println(aeo);
+                }
+            }
+        """
+        for optimize_level in (0, 1):
+            with self.subTest(optimize_level=optimize_level):
+                assembly, imports = self.compile_text(
+                    source, optimize_level=optimize_level
+                )
+                self.assertTrue(imports)
+                # The temporary array is filled only after its runtime range
+                # descriptor has been validated, then formatted as a value.
+                self.assertIn("range_array_endpoint_ready", assembly)
+                self.assertIn("__protea_io_print_i64", assembly)
+                self.assertGreaterEqual(
+                    assembly.count("call __protea_io_print_i64"), 3
+                )
+                self.assertIn("call io_write_newline", assembly)
+                self.assertIn("array", assembly.lower())
+
+    def test_small_constant_range_and_format_are_fully_evaluated_at_compile_time(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn main() {
+                var answer: i64 = 40 + 2;
+                for i in 1..3 {
+                    io::println(std::fmt::format("{}.{}", i, answer));
+                }
+            }
+        """)
+        self.assertEqual(imports, [])
+        expected = b"1.42\n2.42\n"
+        byte_list = ", ".join(str(byte) for byte in expected)
+        self.assertIn(f"__protea_output_0: db {byte_list}", assembly)
+        self.assertNotIn("extern ", assembly)
+        self.assertNotIn("call main", assembly)
+        self.assertNotIn("global main", assembly)
+        self.assertNotIn("range_for", assembly)
+        self.assertNotIn("__protea_mod_std__fmt__format", assembly)
+        self.assertEqual(assembly.count("mov eax, 1"), 1)
+
+    def test_small_constant_range_of_scalar_displays_is_unrolled_and_coalesced(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn main() {
+                for value in 1..=3 { io::println(value); }
+            }
+        """)
+        self.assertEqual(imports, [])
+        expected = b"1\n2\n3\n"
+        byte_list = ", ".join(str(byte) for byte in expected)
+        self.assertIn(f"__protea_output_0: db {byte_list}", assembly)
+        self.assertNotIn("range_for", assembly)
+        self.assertNotIn("__protea_io_print_i64", assembly)
+        self.assertEqual(assembly.count("mov eax, 1"), 1)
+
+    def test_large_constant_range_is_not_unrolled(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn main() {
+                var answer: i64 = 42;
+                for i in 1..100 {
+                    io::println(std::fmt::format("{}.{}", i, answer));
+                }
+            }
+        """)
+        self.assertTrue(imports)
+        self.assertIn("range_for", assembly)
+        self.assertIn("io_write_i64", assembly)
+
+    def test_mutated_scalar_prevents_static_format_loop_unrolling(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn main() {
+                var answer: i64 = 40;
+                answer++;
+                for i in 1..3 {
+                    io::println(std::fmt::format("{}.{}", i, answer));
+                }
+            }
+        """)
+        self.assertTrue(imports)
+        self.assertIn("range_for", assembly)
+        self.assertIn("io_write_i64", assembly)
+
+    def test_dynamic_local_display_keeps_runtime_path(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn emit(value: i64) {
+                var answer: i64 = value;
+                io::println(answer);
+            }
+            fn main() { emit(42); }
+        """)
+        self.assertTrue(imports)
+        self.assertIn("__protea_io_print_i64", assembly)
+
+    def test_nonconstant_display_keeps_runtime_path(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn emit(value: i64) { io::println(value); }
+            fn main() { emit(42); }
+        """)
+        self.assertTrue(imports)
+        self.assertIn("__protea_io_print_i64", assembly)
+        self.assertIn("call main", assembly)
+
+
+@unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
+class NativeStringIoTests(unittest.TestCase):
+    def compile_and_run(self, source_text: str, *, stdin: str = "") -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory(prefix="protea-string-io-") as temp:
+            directory = Path(temp)
+            source = directory / "main.p"
+            executable = directory / "main"
+            source.write_text(source_text, encoding="utf-8")
+            built = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            return subprocess.run(
+                [str(executable)],
+                input=stdin,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+
+    def test_format_owned_result_supports_utf8_types_and_escaped_braces(self):
+        result = self.compile_and_run("""
+            use std::io;
+            use std::string;
+            fn main() {
+                var minimum: i64 = -9223372036854775807 - 1;
+                var value: i8[] = string::format("λ {} {} {} {} {{ok}}", "text", minimum, true, '😀');
+                io::println(value);
+            }
+        """)
+        self.assertEqual(
+            result.stdout,
+            "λ text -9223372036854775808 true 😀 {ok}\n",
+        )
+
+    def test_concat_allocates_once_and_joins_utf8_slices(self):
+        result = self.compile_and_run("""
+            use std::io;
+            use std::string;
+            fn main() {
+                var value: i8[] = string::concat("left ", "λ");
+                io::println(value);
+            }
+        """)
+        self.assertEqual(result.stdout, "left λ\n")
+
+    def test_format_borrows_owned_strings_for_materialized_and_streamed_output(self):
+        result = self.compile_and_run("""
+            use std::io;
+            use std::string;
+            fn main() {
+                var name: i8[] = string::concat("owned", " λ");
+                var formatted: i8[] = string::format("hello {}", &name);
+                io::println(formatted);
+                io::println(string::format("stream {}", &name));
+                var empty: i8[] = null;
+                io::println("empty=[", string::format("{}", &empty), "]");
+            }
+        """)
+        self.assertEqual(result.stdout, "hello owned λ\nstream owned λ\nempty=[]\n")
+
+    def test_fmt_module_is_a_short_alias_for_string_format(self):
+        result = self.compile_and_run("""
+            use std::io;
+            use std::fmt;
+            fn main() {
+                io::println(fmt::format("{} + {} = {}", 20, 22, 42));
+            }
+        """)
+        self.assertEqual(result.stdout, "20 + 22 = 42\n")
+
+    def test_format_rejects_bad_placeholder_counts_and_dynamic_templates(self):
+        with tempfile.TemporaryDirectory(prefix="protea-format-errors-") as temp:
+            source = Path(temp) / "main.p"
+            for body, message in (
+                ('string::format("{} {}", 1)', "has 2 placeholders but received 1 values"),
+                ('string::format("{name}", 1)', r"supports only \{\} placeholders"),
+                ('string::format(template, 1)', "requires a string literal"),
+            ):
+                with self.subTest(body=body):
+                    source.write_text(
+                        'use std::string; fn main() { var template: &str = "{}"; '
+                        'var out: i8[] = ' + body + '; }',
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(ProteaError, message):
+                        compile_source(source)
+
+    def test_format_println_streams_without_allocating_a_temporary_string(self):
+        source_text = """
+            use std::io;
+            use std::string;
+            fn main() {
+                io::println(string::format("answer={} enabled={}", 42, true));
+                var name: i8[] = string::concat("Protea", "!");
+                io::println(string::format("name={}", &name));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-format-stream-") as temp:
+            directory = Path(temp)
+            source = directory / "main.p"
+            executable = directory / "main"
+            assembly = directory / "main.asm"
+            source.write_text(source_text, encoding="utf-8")
+            built = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable), "--emit-asm", str(assembly)],
+                cwd=ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            emitted = assembly.read_text(encoding="utf-8")
+            main = emitted.split("\nmain:", 1)[1]
+            self.assertNotIn("call string_new", main)
+            self.assertNotIn("call array_append_bytes", main)
+            result = subprocess.run([str(executable)], capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, "answer=42 enabled=true\nname=Protea!\n")
+
+    def test_builder_appends_many_fragments_with_geometric_growth(self):
+        result = self.compile_and_run("""
+            use std::io;
+            use std::string;
+            fn main() {
+                var value: i8[] = string::new(0);
+                var index: i64 = 0;
+                while index < 20000 {
+                    value.append_str("abcde");
+                    index = index + 1;
+                }
+                var suffix: &str = "dynamic";
+                value.append_str(suffix);
+                io::println(value.len());
+                io::println(value[0] as i64);
+                io::println(value[100006] as i64);
+            }
+        """)
+        self.assertEqual(result.stdout, "100007\n97\n99\n")
+
+    def test_builder_append_reports_success_and_null_builder_failure(self):
+        result = self.compile_and_run("""
+            use std::io;
+            use std::string;
+            fn main() {
+                var valid: i8[] = string::new(4);
+                var missing: i8[] = null;
+                var suffix: &str = "ok";
+                let first: bool = valid.append_str(suffix);
+                let second: bool = missing.append_str("x");
+                io::println(first, "|", second);
+            }
+        """)
+        self.assertEqual(result.stdout, "true|false\n")
+
+    def test_read_all_handles_input_larger_than_one_buffer(self):
+        result = self.compile_and_run("""
+            use std::io;
+            fn main() {
+                var data: i8[] = io::read_all();
+                io::println(data.len(), "|", data[0] as i64, "|", data[9999] as i64);
+            }
+        """, stdin="x" * 10000)
+        self.assertEqual(result.stdout, "10000|120|120\n")
+
+    def test_read_file_handles_files_larger_than_one_buffer(self):
+        with tempfile.TemporaryDirectory(prefix="protea-file-large-") as temp:
+            source_file = Path(temp) / "large.txt"
+            source_file.write_bytes(b"A" * 12000)
+            escaped_path = str(source_file).replace("\\", "\\\\").replace('"', '\\"')
+            result = self.compile_and_run(f"""
+                use std::io;
+                fn main() {{
+                    var data: i8[] = io::read_file("{escaped_path}");
+                    io::println(data.len(), "|", data[0] as i64, "|", data[11999] as i64);
+                }}
+            """)
+            self.assertEqual(result.stdout, "12000|65|65\n")
+
+    def test_write_file_bytes_writes_a_large_builder(self):
+        with tempfile.TemporaryDirectory(prefix="protea-file-large-write-") as temp:
+            destination = Path(temp) / "large.txt"
+            escaped_path = str(destination).replace("\\", "\\\\").replace('"', '\\"')
+            result = self.compile_and_run(f"""
+                use std::io;
+                use std::string;
+                fn main() {{
+                    var contents: i8[] = string::new(0);
+                    var index: i64 = 0;
+                    while index < 1500 {{
+                        contents.append_str("12345678");
+                        index = index + 1;
+                    }}
+                    var count: i64;
+                    var err: error;
+                    count, err = io::write_file_bytes("{escaped_path}", &raw contents[0], contents.len());
+                    io::println(count, "|", err == null);
+                }}
+            """)
+            self.assertEqual(result.stdout, "12000|true\n")
+            self.assertEqual(destination.stat().st_size, 12000)
+
+    def test_read_line_preserves_following_prefetched_bytes_for_read_all(self):
+        result = self.compile_and_run("""
+            use std::io;
+            fn main() {
+                var line: i8[] = io::read_line();
+                var rest: i8[] = io::read_all();
+                io::println(line, "|", rest);
+            }
+        """, stdin="first λ\nsecond line\n")
+        self.assertEqual(result.stdout, "first λ|second line\n\n")
+
+    def test_read_line_returns_final_partial_line_at_eof(self):
+        result = self.compile_and_run("""
+            use std::io;
+            fn main() {
+                var line: i8[] = io::input();
+                io::println(line.len(), "|", line);
+            }
+        """, stdin="last line")
+        self.assertEqual(result.stdout, "9|last line\n")
+
+    def test_write_file_bytes_accepts_a_string_builder_without_copying(self):
+        with tempfile.TemporaryDirectory(prefix="protea-file-bytes-") as temp:
+            destination = Path(temp) / "bytes.txt"
+            escaped_path = str(destination).replace("\\", "\\\\").replace('"', '\\"')
+            result = self.compile_and_run(f"""
+                use std::io;
+                use std::string;
+                fn main() {{
+                    var contents: i8[] = string::format("file={{}}", 42);
+                    var count: i64;
+                    var err: error;
+                    count, err = io::write_file_bytes("{escaped_path}", &raw contents[0], contents.len());
+                    if err != null {{ io::println("write failed"); ret; }}
+                    var loaded: i8[] = io::read_file("{escaped_path}");
+                    io::println(count, "|", loaded);
+                }}
+            """)
+            self.assertEqual(result.stdout, "7|file=42\n")
+            self.assertEqual(destination.read_text(encoding="utf-8"), "file=42")
+
+    def test_file_write_append_and_read_round_trip_utf8(self):
+        with tempfile.TemporaryDirectory(prefix="protea-file-io-") as temp:
+            destination = Path(temp) / "data.txt"
+            escaped_path = str(destination).replace("\\", "\\\\").replace('"', '\\"')
+            result = self.compile_and_run(f"""
+                use std::io;
+                fn main() {{
+                    var count: i64;
+                    var err: error;
+                    count, err = io::write_file("{escaped_path}", "first λ");
+                    if err != null {{ io::println("write failed"); ret; }}
+                    count, err = io::append_file("{escaped_path}", " + second");
+                    if err != null {{ io::println("append failed"); ret; }}
+                    var contents: i8[] = io::read_file("{escaped_path}");
+                    io::println(count, "|", contents.len(), "|", contents);
+                }}
+            """)
+            self.assertEqual(result.stdout, "9|17|first λ + second\n")
+            self.assertEqual(destination.read_text(encoding="utf-8"), "first λ + second")
+
+    def test_read_missing_file_returns_null_and_file_write_reports_error(self):
+        with tempfile.TemporaryDirectory(prefix="protea-file-error-") as temp:
+            missing = Path(temp) / "missing"
+            escaped_path = str(missing).replace("\\", "\\\\").replace('"', '\\"')
+            result = self.compile_and_run(f"""
+                use std::io;
+                fn main() {{
+                    var contents: i8[] = io::read_file("{escaped_path}");
+                    var count: i64;
+                    var err: error;
+                    count, err = io::write_file("{escaped_path}/child", "x");
+                    io::println(contents == null, "|", err != null, "|", count);
+                }}
+            """)
+            self.assertEqual(result.stdout, "true|true|0\n")
+
+    def test_file_paths_with_embedded_nul_are_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="protea-file-nul-") as temp:
+            destination = Path(temp) / "should-not-exist"
+            escaped_path = str(destination).replace("\\", "\\\\").replace('"', '\\"')
+            result = self.compile_and_run(f"""
+                use std::io;
+                fn main() {{
+                    var count: i64;
+                    var err: error;
+                    count, err = io::write_file("{escaped_path}\\0suffix", "x");
+                    io::println(err != null);
+                }}
+            """)
+            self.assertEqual(result.stdout, "true\n")
+            self.assertFalse(destination.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

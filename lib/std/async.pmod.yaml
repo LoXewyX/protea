@@ -1,0 +1,30 @@
+# Protea standard-library module manifest (YAML 1.2)
+assembly:
+- thread.asm
+functions:
+  spawn:
+    symbol: protea_thread_spawn
+    params:
+    - - task
+      - fn(i64) -> void
+    - - argument
+      - i64
+    return: '*u8'
+  spawn_ptr:
+    symbol: protea_thread_spawn
+    params:
+    - - task
+      - fn(*u8) -> void
+    - - argument
+      - '*u8'
+    return: '*u8'
+  await:
+    symbol: protea_thread_join
+    params:
+    - - task
+      - '*u8'
+    return: bool
+  yield:
+    symbol: protea_thread_yield
+    params: []
+    return: void

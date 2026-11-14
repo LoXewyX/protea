@@ -1,0 +1,378 @@
+# Rust vs Protea microbenchmarks
+
+This directory contains thirty-four independent Rust/Protea workloads. They are
+intended to test specific compiler paths, not to rank the languages overall.
+
+## Workloads
+
+| Workload | What it tests | Expected checksum |
+|---|---|---:|
+| `tail-recursive-sum` | 1M independent tail-recursive triangular sums with varying 50M..51M inputs; Protea uses a proven closed form at `-O3` | `2341325580707438496` |
+| `recurrence` | 4,096 independent signed 64-bit affine recurrences, each with about 100M steps; Protea evaluates each affine transform with O(log n) exponentiation at `-O3` | `2852019822306277376` |
+| `constant-division` | Signed constant division/remainder and non-inlined function calls | `68000000` |
+| `array-range` | Repeated traversal/reduction of a fixed 256-element `i64` array | `1963520000` |
+| `loop-invariant` | 20M-iteration accumulation with a scalar expression invariant across the loop | `1813231650597248` |
+| `common-subexpression` | Repeated state-dependent multiply-add consumed twice in a 5M-iteration loop; directly exercises CSE | `4175310997484872816` |
+| `function-calls` | 10M non-inlined two-argument calls with arithmetic arguments | `5500001730000000` |
+| `branching` | 20M-iteration branch-heavy loop with a periodic `i & 7` selector | `7376928` |
+| `bitmix` | 8M-iteration xorshift-style shift/XOR/multiply loop | `-7755028274581573727` |
+| `dynamic-array` | Dynamic-array construction, owned iteration, XOR mixing, and automatic cleanup | `1999996276224` |
+| `string-concat` | 200,000 UTF-8 fragments appended into a geometrically grown string buffer | `27200113` |
+| `string-concat-reserved` | Same append workload with 1.6 MB capacity reserved up front in both languages | `27200113` |
+| `register-pressure` | 8M iterations with four independent carried states and mixed shifts/XORs | `-4329707022258827072` |
+| `nested-loops` | 6M nested-loop iterations with two induction variables and mixed arithmetic | `380872878528` |
+| `nested-loops-low` | 10,000 nested-loop iterations for low-trip-count overhead | `23773568` |
+| `threads` | 1,024 native thread creations, joins, and no-op task bodies | `1024` |
+| `task-pool` | 1,024 no-op tasks submitted to reusable bounded worker pools | `1024` |
+| `async-spawn` | Protea's current async facade versus Rust standard threads | `1024` |
+| `channel-throughput` | 200,000 values through a bounded producer/consumer channel | `339998300000` |
+| `channel-small-throughput` | Same values through a 128-slot ring, whose derived tail publication stride is 16 | `339998300000` |
+| `channel-medium-throughput` | Same values through a 256-slot ring, whose derived tail publication stride is 32 | `339998300000` |
+| `channel-capped-throughput` | Same values through a 512-slot ring, the smallest capacity whose derived stride reaches its cap | `339998300000` |
+| `channel-large-throughput` | Same values through a 4096-slot ring, exercising the capacity-scaled tail publication stride | `339998300000` |
+| `channel-mpmc-roundtrip` | 200,000 uncontended send/receive pairs on one thread | `339998300000` |
+| `channel-capacity-1` | 200,000 values through a capacity-one channel, stressing full/empty handoff | `339998300000` |
+| `channel-mpsc-throughput` | 200,000 values from two producers to one consumer | `169998300000` |
+| `channel-mpsc-generic-control` | Same workload using Protea general MPMC API, for direct comparison with specialized MPSC | `169998300000` |
+| `channel-spsc-throughput` | Same transfer through a bounded channel specialized for one producer and one consumer | `339998300000` |
+| `channel-spsc-try-throughput` | Nonblocking SPSC try-send/try-recv spin loops compared with Rust `sync_channel::try_send/try_recv` | `339998300000` |
+| `channel-spsc-custom-ring-throughput` | Protea nonblocking SPSC ring compared with a Rust custom SPSC ring using padded Acquire/Release indices and caller-managed spinning | `339998300000` |
+| `channel-spsc-custom-ring-large-throughput` | Same custom-ring comparison at 20 million values to expose scaling behavior | `3399999830000000` |
+| `channel-spsc-spin-throughput` | Fused Protea busy-wait SPSC send/receive compared with the same Rust custom Acquire/Release ring | `339998300000` |
+| `channel-spsc-spin-large-throughput` | 20M-value fused busy-wait SPSC comparison against the Rust custom ring | `3399999830000000` |
+| `channel-spsc-large-throughput` | 20 million scalar values through the same bounded SPSC channel | `3399999830000000` |
+| `channel-spsc-batch-throughput` | 3,125 repeated 64-value transfers through an SPSC ring; Rust sends fixed `[i64; 64]` messages | `107100000` |
+| `channel-spsc-batch-large-throughput` | 312,500 repeated 64-value transfers through a four-batch (256-value) SPSC ring | `10710000000` |
+| `channel-batch-throughput` | Same 200,000 values transferred 64 at a time; Rust sends fixed `[i64; 64]` messages | `339998300000` |
+| `waitgroup-fan-in` | 128 four-worker completion fan-ins versus Rust's standard `Barrier` | `512` |
+
+Both implementations use wrapping 64-bit arithmetic where required. The
+runner verifies that all runs produce the expected matching checksum.
+
+### Interpretation notes
+
+- `tail-recursive-sum` is an algorithmic-optimization test: Protea recognizes a
+  narrow tail-recursive triangular-sum pattern and replaces it with a closed
+  form, while the Rust reference executes the recursive formulation. Do not
+  treat this workload as a same-algorithm code-generation comparison.
+- `channel-spsc-throughput`, `channel-spsc-try-throughput`, and the large
+  scalar variant use Protea's dedicated SPSC API but Rust's
+  `std::sync::mpsc::sync_channel` with one sender and one receiver. Rust's
+  reference therefore has the standard MPSC contract rather than a dedicated
+  SPSC queue. `channel-spsc-custom-ring-throughput` and
+  `channel-spsc-custom-ring-large-throughput` are the matched custom-ring
+  comparisons described below.
+- `channel-spsc-custom-ring-throughput` and `channel-spsc-custom-ring-large-throughput` are the algorithm-focused SPSC comparisons at 200,000 and 20 million values. Rust uses a single-producer/single-consumer ring with 64 `MaybeUninit<i64>` slots, separately cache-line-padded monotonic indices, cached remote indices, and Acquire/Release publication. Protea uses its fixed-capacity SPSC ring with the close-independent `spsc_try_send_unchecked` producer operation and nonblocking `spsc_try_recv` consumer operation. Both endpoints spin externally when the ring is full/empty and transfer the same values. The producer retries directly in the `while` condition; the consumer uses a `while true`/`break` retry loop so the compiler emits one copy of the receive fast path and can keep ring metadata preloaded across the nested loop. The large variant is intended to reveal whether the small-workload result survives sustained transfers.
+- The Rust implementation's `UnsafeCell` access is justified by the single-producer/single-consumer ownership protocol and its Acquire/Release index handoff.
+
+- The SPSC batch workloads compare Protea's slice-based batch transfer with
+  Rust messages whose payload is `[i64; 64]`. They transfer the same scalar
+  values and check the same checksum, but the queue/storage APIs differ. The
+  batch consumer also exercises Protea's `-O3` fixed-slice SIMD reduction, so
+  these results include both channel and consumer-code effects.
+- `channel-mpsc-throughput` uses Protea's explicit MPSC API; `channel-mpsc-generic-control` runs the identical Protea workload through `channel::new/send/recv`, providing a same-host control for the specialized path. Both are compared with Rust's standard MPSC channel.
+- `channel-throughput` compares Protea's general
+  MPMC channel with Rust's standard MPSC channel. They use one and two
+  producers respectively, with one consumer; they are API-level comparisons,
+  not a comparison of identical internal algorithms.
+- `channel-large-throughput` repeats that transfer with a 4096-slot ring on
+  both sides (Rust `sync_channel(4096)`), so the generic MPMC path keeps a
+  shipped workload whose cost depends on the capacity-scaled tail publication
+  stride rather than only on the 64-slot default, where the derived stride
+  matches the value the fixed-stride tuning already chose.
+- `channel-capped-throughput` sits on the boundary of the stride rule: a 512-slot
+  ring is the first capacity whose `capacity >> 3` equals the 64-value cap, and
+  every larger ring is clamped to the same stride, so this workload pins the
+  clamp rather than only its result.
+- `channel-small-throughput` covers the 128-slot point between the 64-slot
+  default and `channel-medium-throughput`, where the derived stride is 16. It
+  measures the band in which the generic MPMC path still loses to Rust: paired
+  interleaved runs on the reference host (`taskset -c 0,2`, 15 rounds) put
+  Protea at 1.685x of Rust at 64 slots and 1.383x at 128, against 0.909x at
+  256, so the sign change happens between 128 and 256 and the larger workloads
+  bracketed it without measuring inside it.
+- `channel-medium-throughput` places a 256-slot ring between the smaller rings
+  and the capped stride. Its derived stride of 32 is double the 16 of
+  `channel-small-throughput` and half the 64 that `channel-capped-throughput`
+  and everything larger derive, so the three workloads together pin the
+  doubling sequence up to the clamp: a 1024-slot ring would already derive 64
+  and add nothing the large workload does not measure.
+
+## Build and run
+
+Requirements: Linux x86-64, Python 3, Rust (`rustc`), NASM, and GNU `ld`.
+From the repository root:
+
+```sh
+# Repeated recurrence benchmark (longer timed interval for stable measurements)
+python benchmarks/rust_protea/run_benchmarks.py
+
+# Compare tail-recursive accumulator lowering
+python benchmarks/rust_protea/run_benchmarks.py --workload tail-recursive-sum --warmups 3 --runs 15
+
+# Independently measure division or array traversal
+python benchmarks/rust_protea/run_benchmarks.py --workload constant-division
+python benchmarks/rust_protea/run_benchmarks.py --workload array-range
+
+# Measure loop-invariant code motion
+python benchmarks/rust_protea/run_benchmarks.py --workload loop-invariant --warmups 3 --runs 15
+
+# Measure within-expression common-subexpression elimination
+python benchmarks/rust_protea/run_benchmarks.py --workload common-subexpression --warmups 3 --runs 15
+
+# Measure call setup and argument staging
+python benchmarks/rust_protea/run_benchmarks.py --workload function-calls --warmups 3 --runs 15
+
+# Compare periodic branch folding and bit-mixing arithmetic
+python benchmarks/rust_protea/run_benchmarks.py --workload branching --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload bitmix --warmups 3 --runs 15
+
+# Compare ownership, register pressure, and nested-loop lowering
+python benchmarks/rust_protea/run_benchmarks.py --workload dynamic-array --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload string-concat --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload string-concat-reserved --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload register-pressure --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload nested-loops --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload nested-loops-low --warmups 3 --runs 15
+
+# Compare native threads, the async facade, channels, and waitgroup fan-in
+python benchmarks/rust_protea/run_benchmarks.py --workload threads --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload async-spawn --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-throughput --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-mpmc-roundtrip --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-capacity-1 --warmups 2 --runs 7
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-mpsc-throughput --warmups 2 --runs 7
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-mpsc-generic-control --warmups 2 --runs 7
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-throughput --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-try-throughput --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-custom-ring-throughput --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-custom-ring-large-throughput --warmups 5 --runs 30
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-spin-throughput --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-spin-large-throughput --warmups 2 --runs 7
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-large-throughput --warmups 2 --runs 7
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-batch-throughput --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-batch-large-throughput --warmups 2 --runs 7
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-batch-throughput --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload waitgroup-fan-in --warmups 3 --runs 15
+
+# Run all thirty-four workloads
+python benchmarks/rust_protea/run_benchmarks.py --workload all --warmups 3 --runs 15 --memory-runs 1
+```
+
+The runner compiles Rust with `-C opt-level=3 -C target-cpu=x86-64` and Protea
+with `-O3 --cpu baseline`. For recurrence, the Rust reference explicitly uses
+the same binary-exponentiation algorithm that Protea derives automatically
+from the scalar source loop; this keeps the timed algorithms equivalent. The
+recurrence workload runs 4,096 calls with iteration counts from 100,000,000
+through 100,004,095 so the measured interval is long enough for a useful CPU-time
+ratio; each language uses the same sequence of inputs. The runner alternates execution order, uses the Linux
+`clock_gettime(CLOCK_THREAD_CPUTIME_ID)` clock in both programs, verifies
+checksums, and reports median/min/max, median absolute deviation (MAD), paired
+ratios, whole-process wall time, and—when multiple workloads are selected—a
+geometric-mean aggregate for CPU and wall-time ratios. `--memory-runs` also
+reports peak resident set size for each executable in isolated child processes.
+On Linux, peak RSS comes from `getrusage(RUSAGE_CHILDREN)` and is reported in
+KiB. A ratio at or below `1.0x` means Protea is no slower than Rust for that
+metric.
+
+## Relevant Protea optimizations
+
+- Eligible `-O3` pairs of register-resident `i64` power-neighbor products now use two independent three-operand immediate `IMUL`s and a final `LEA` when both coefficients and the constant addend fit signed 32-bit immediates. Larger coefficients retain interleaved shift/add lowering. This reduces generated instruction count for patterns such as `a * 17 + b * 31 + 11`; native timing still needs confirmation on the target CPU.
+- Eligible SPSC try-receive tuple assignments write the payload and availability flag directly into their destination registers. The empty path still writes `(0, false)`, preserving the public API. Eligible try/spin send operations can also consume a stable `i64` payload directly from its callee-saved source register instead of staging it through `RSI`. SPSC endpoints also update their preserved cursor register directly, avoiding temporary cursor copies. In proven preloaded `try_send` conditions, the success path branches directly to the loop exit instead of materializing and re-testing a boolean. These are register-allocation/control-flow code-generation optimizations; confirm their runtime effect with the native benchmark runner.
+- A narrowly proven two-parameter tail recursion of the form `n <= 0 ? total :
+  accumulate(n - 1, total + n)` becomes the exact triangular-number formula at
+  `-O3`. The compiler divides the even factor before multiplication, preserving
+  wrapping `i64` results through `INT64_MAX`; other recursive functions retain
+  ordinary tail-call lowering.
+- Non-power-of-two signed constant `/` and `%` use exact signed magic-multiplier
+  sequences instead of `IDIV`. Powers of two use a sign-corrected shift;
+  dynamic divisors retain checked `IDIV`.
+- Fixed-array `for value in array` loops use direct RBP-relative indexed
+  addressing when the induction index is register-backed, avoiding a repeated
+  base-address `LEA`. At `-O3`, a large one-statement `i64` sum reduction over
+  a fixed array is vectorized with eight SSE2 accumulators (`PADDQ`), sixteen
+  values per inner iteration, a horizontal reduction, and a scalar tail. The
+  transformation is restricted to a pure accumulator-only loop body.
+- Canonical pure `*i64` slice-sum loops are vectorized at `-O3` with eight SSE2
+  accumulators and 16 input values per iteration, followed by a scalar tail.
+  The matcher requires a zero-initialized index and accumulator, a unit-stride
+  pointer-indexed read, and no loop side effects; other forms remain scalar.
+  The SPSC batch workloads exercise this path in their 64-element consumers.
+- Blocking SPSC send/receive paths publish the ring head/tail with a plain
+  aligned store, then read the peer waiter flag hopefully and take the locked
+  handoff only when the peer may already be parked. Instead of an `MFENCE`, the
+  park uses a bounded `FUTEX_WAIT` timeout (`SPSC_PARK_TIMEOUT_NS`,
+  `MPSC_PARK_TIMEOUT_NS`, default 1 ms), so a registration that races the
+  hopeful read costs a bounded delay rather than a deadlock. The MPSC per-slot
+  sequence store and consumed-position publish follow the same protocol. The nonblocking try and spin paths omit the waiter
+  protocol; the opt-in `_unchecked` variants also omit the per-operation
+  closed-state load and are suitable only for fixed-count transfers whose
+  endpoints remain active until completion. Do not close/free the channel
+  concurrently with either endpoint. Scalar SPSC calls use caller-saved
+  registers for the channel handle. The general MPMC producer-lock path retains
+  its fixed eight `PAUSE` instructions. The specialized MPSC producer-lock path
+  has its own `MPSC_SEND_LOCK_PAUSES` assembly-time setting (default `64`),
+  independent of `MPSC_SEND_ADAPTIVE_SPINS` for full-queue waiting and
+  `MPSC_RECV_ADAPTIVE_SPINS` for empty-receive waiting. A producer that loses
+  the `TAIL` reservation CMPXCHG backs off `MPSC_SEND_RETRY_PAUSES` `PAUSE`
+  instructions (default `8`, `0` disables) before retrying; the delay applies
+  only on the collision path. The lock matrix tests
+  `1, 2, 4, 8, 16, 32, 48, 64, 96, 128` pauses on P-core and E-core affinity
+  placements. It runs two rounds by default and shuffles all pause/placement jobs
+  within each round to reduce order-dependent thermal and load bias. Each case
+  still uses alternating Rust/Protea sample order. Raw output and a CSV summary
+  are written under `benchmarks/rust_protea/mpsc-lock-results/`:
+
+  ```sh
+  RUNS=30 WARMUPS=5 ROUNDS=2 bash benchmarks/rust_protea/run_mpsc_lock_matrix.sh
+  ```
+
+  Set `SHUFFLE_SEED=1234` to reproduce the job order, `PAUSE_VALUES='16 32 48 64'`
+  to test a subset, or `OUTPUT_DIR=/path/to/results` to change the result location.
+  The script never changes the checked-in standard library: it builds an isolated
+  copy for each pause value and modifies only `MPSC_SEND_LOCK_PAUSES`. Re-run the
+  channel benchmarks on the target host before treating any setting as a measured
+  throughput improvement. The target-host matrix on 2026-11-12 found the
+  E-core ratio nearly flat from 64 through 128 (`1.704x` to `1.699x`);
+  P-core measurements were noisier, with 2 and 64 statistically close.
+  Use `run_mpsc_lock_confirmation.sh` for four shuffled rounds of 2, 8,
+  32, 64, and 128 PAUSE values (30 measured runs and 5 warm-ups each).
+
+### MPSC lock polling-interval experiment
+
+The producer-lock backoff can also be tested as a test-and-test-and-set loop.
+`MPSC_SEND_LOCK_PAUSES` remains the maximum pause budget (64 in the current
+measured configuration); `MPSC_SEND_LOCK_POLL_INTERVAL` controls how many
+`PAUSE` instructions occur between read-only checks of the lock. An interval
+equal to the pause budget reproduces the previous fixed-delay loop, while 1,
+2, 4, 8, 16, or 32 can notice an unlock earlier without issuing repeated
+locked CMPXCHG operations while the lock remains held. The default interval follows the pause budget (64 in the measured
+configuration), preserving the previous fixed-delay behavior until the new
+matrix is measured. Run:
+
+  ```sh
+  RUNS=30 WARMUPS=5 ROUNDS=2 bash benchmarks/rust_protea/run_mpsc_lock_poll_matrix.sh
+  ```
+
+The script changes only the poll interval in isolated standard-library copies;
+it keeps the 64-PAUSE maximum, full/empty spin budgets at 32, and shuffles all
+P-core/E-core jobs each round.
+- The recurrence workload exercises Protea's narrow `-O3` affine-recurrence
+  exponentiation. The Protea source is the ordinary scalar recurrence; the
+  compiler composes `x = x*A+C` by binary exponentiation modulo 2^64, reducing
+  100M source iterations to at most 27 transform rounds per call. The timed
+  benchmark repeats 4,096 calls with slightly varying counts to avoid measuring
+  near the CPU clock's resolution limit. Rust implements that
+  same algorithm explicitly for an apples-to-apples code-generation comparison.
+  The optimization is conservatively disabled if the state, counter, or loop
+  bound is address-taken, or if the final counter value is observed.
+- The `loop-invariant` workload checks `-O3` loop-invariant code motion: safe
+  scalar arithmetic based only on unchanged local values is computed once in
+  the preheader instead of on every iteration.
+- The `function-calls` workload also checks `-O3` affine induction strength reduction: `i * 3 + 7` becomes a running value initialized to 7 and incremented by 3 each iteration, avoiding repeated multiply/add work at the call site.
+- The `common-subexpression` workload checks basic-block CSE at `-O2`/`-O3`
+  by embedding the same pure multiply-add twice in one stateful loop expression.
+  The Protea IR should contain one `__protea_cse_` temporary per iteration, and
+  the backend should reuse its register directly in both consumers. At `-O3`,
+  the counted loop is unrolled by two, the additive reduction is split into
+  even/odd accumulators, and affine state is advanced with one two-step update
+  rather than keeping an intermediate state in memory. The test
+  expression is deliberately not the `(x ^ y) + (x & y)` identity, which is
+  simplified earlier than CSE.
+- The `branching` workload checks the periodic-bit-branch pass. A counted loop
+  whose selector is `i & (2^n-1)` is grouped over one complete period; the
+  selector becomes a constant in each unrolled copy and a scalar tail handles
+  the remainder. This avoids evaluating all branch paths for every iteration.
+- The `bitmix` workload checks direct register arithmetic for shifts, XORs, and
+  wrapping multiplication without calls or memory traffic. Its unrolled pair
+  also checks the xorshift pipeline that carries the next state step while the
+  current state is accumulated.
+- The `dynamic-array` workload measures owned dynamic-array setup and iteration
+  while the array is automatically released at function exit. At `-O3`, the
+  pure `total += value ^ round` traversal uses an SSE2 reduction that loads the
+  runtime descriptor once, processes thirty-two values per trip, and handles the
+  short scalar tail safely. Non-growing local `i64[]` pushes use an inline store
+  with the runtime call retained as the null/full-capacity fallback. Setup is
+  inside the timed workload so allocation and cleanup are part of the comparison.
+- The `register-pressure` workload checks whether several loop-carried values
+  stay in registers without unnecessary stack round trips.
+- The `nested-loops` and `nested-loops-low` workloads check induction-variable lowering and latch
+  generation across nested counted loops. Their affine XOR reductions use four SSE2 accumulators; each vector pair is initialized once and advanced by constant increments instead of recomputing shifts and affine expressions in every vector trip. This reduces the emitted vector hot-loop body from 43 to 23 instructions per eight source values while retaining a scalar tail and modulo-2^64 arithmetic.
+- The channel runtime wraps ring indices with a conditional move instead of a
+  per-message division or branch. Its spinlock read-spins before attempting
+  `cmpxchg`; MPMC send/receive keep the channel handle in a Linux-syscall-safe
+  caller-clobbered register to avoid per-message stack saves. Futex epochs advance under the ring
+  lock, and waiter-aware empty/full transitions skip unnecessary wake syscalls
+  while waking all blocked peers for multi-producer/multi-consumer correctness.
+- `std::channel::spsc_new`, `spsc_send`, and `spsc_recv` provide an explicit
+  single-producer/single-consumer ring. Producer and consumer own separate
+  cache lines for their monotonic indices and use a mask over power-of-two
+  storage, so the hot path avoids the shared ring lock and index-wrap branches.
+  Full/empty paths briefly spin with `pause` before futex sleep.
+  Do not use these calls with additional senders or receivers.
+- `spsc_send_batch` and `spsc_recv_batch` publish ring indices once per copied
+  chunk, reducing synchronization overhead for workloads that naturally move
+  arrays of values. Their common no-waiter path now uses a shared waiter-flag
+  load and skips the locked exchange entirely; the exchange and futex wake are
+  retained only when a peer may already be sleeping.
+- `std::channel::send_batch` and `recv_batch` amortize the channel lock and
+  futex transitions over several `i64` values. `send_batch` blocks until all
+  requested values are accepted or the channel closes and returns the accepted
+  count; `recv_batch` blocks only while empty, then returns up to the requested
+  number of queued values. The batch benchmark transfers 64 values per call.
+
+Run on an otherwise idle machine for more repeatable results. The runner pins
+each benchmark process with `taskset`, so a suite cannot land on a performance
+core in one run and an efficiency core in the next. Workloads that do not place
+their own threads are pinned to CPUs `0,2` (the two physical P-cores on the
+reference host, whose SMT siblings are `1` and `3`); the
+`channel-mpsc-affinity-*` workloads keep the full CPU set because they place
+their own threads on specific P/E cores. `threads`, `async-spawn`, and
+`waitgroup-fan-in` use `0,1,2,3` (the same two P-cores plus their SMT siblings)
+instead, because `thread::spawn` caps concurrent children at the size of the
+affinity mask and those workloads run four spawns at a time: a two-CPU mask
+makes their third and fourth spawns return null, which turns `threads` into a
+timing-dependent checksum and leaves `waitgroup-fan-in` waiting forever. The
+two-producer MPSC workloads (`channel-mpsc-throughput`,
+`channel-mpsc-generic-control`) use `0,2,3`, so their producer/consumer triple
+runs on three logical CPUs instead of time-sharing two; CPUs `2` and `3` are
+SMT siblings, so two of the three threads still share one physical core. The
+resolved affinity is printed per workload. Override it with `--pin`:
+
+```sh
+# Pin every workload, including the affinity ones, to CPUs 2 and 4
+python benchmarks/rust_protea/run_benchmarks.py --workload all --pin 2,4
+
+# Disable pinning to compare against older, unpinned numbers
+python benchmarks/rust_protea/run_benchmarks.py --workload all --pin none
+```
+
+The scalar workloads use the internal thread CPU clock, which excludes time
+when a process is descheduled. The concurrency workloads use monotonic wall
+clock because scheduler wait and synchronization are part of what they measure.
+CPU-frequency changes, thermal limits, virtualization, host load, and compiler
+versions can still affect results. MAD and paired ratios help expose noise.
+These are targeted microbenchmarks, not a general language ranking, and do not
+replace application-level profiling. Protea's std::async is currently an alias
+over its native-thread runtime, so async-spawn measures lifecycle overhead
+rather than a Rust async executor. The waitgroup comparison is a matching
+completion fan-in shape (waitgroup versus Barrier), not a claim that the
+primitives are identical.
+
+
+The `task-pool` workload compares 1,024 no-op tasks dispatched through Protea's reusable bounded worker pool and a Rust worker pool. It reports elapsed monotonic time and verifies the task completion checksum. Run it with `python benchmarks/rust_protea/run_benchmarks.py --workload task-pool` (see the runner's `--help` for available flags).
+
+### SPSC cache-line layout
+
+The Protea SPSC channel keeps producer and consumer cached remote indices on
+separate 64-byte cache lines from the peer-published `HEAD` and `TAIL` counters.
+This avoids having a local cached-index store invalidate the cache line that the
+other endpoint polls. The channel header is 640 bytes. In addition to dedicated lines
+for `SPSC_CACHED_HEAD` and `SPSC_CACHED_TAIL`, the MPMC/MPSC producer lock
+occupies its own cache line so receiver waiter registration cannot invalidate
+the lock line polled by contending producers, and `MPMC_PUB_TAIL` owns a line
+of its own so a consumer polling it does not pull in the exact tail line that
+the producer rewrites on every send. The producer publishes that cursor once
+per stride, where the stride is the largest power of two not above an eighth of
+the ring's capacity (clamped to 1..64), so a large ring moves the line less
+often than a small one.
