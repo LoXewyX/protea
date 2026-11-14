@@ -1,4 +1,4 @@
-# Protea 0.12.0 — a small systems language
+# Protea 0.0.1 — a small systems language
 
 Protea is a deliberately small, statically typed teaching language that compiles to Linux x86-64 assembly in NASM Intel syntax. It is designed for learning how variables, fixed arrays, pointers, references, function calls, and assembly modules map to machine code.
 
@@ -6,7 +6,7 @@ Scalar locals and fixed-size arrays live in function stack frames; string litera
 
 > Protea is an experimental teaching compiler, not a production-safe language. Its safe-reference checker intentionally implements a limited subset of Rust's borrowing rules. Raw pointers and imported assembly remain unsafe escape hatches.
 
-## Performance and memory-safety improvements through 0.12.0
+## Performance and memory-safety improvements through 0.0.1
 
 - Ownership now covers heap-backed dynamic arrays and named-field types with user-defined `Drop`. Drop-managed values can move between local bindings and be reassigned; the source drop flag is cleared, the destination flag is activated, and an old destination is destroyed before replacement. Partial moves from fields are rejected.
 - `Drop` runs deterministically in reverse local declaration order at function and nested lexical-scope exits, including loop-body exits caused by `break` and `continue`. Nested Drop-managed fields are also destroyed. Dead-store elimination preserves locals with observable destructors, and tail-call lowering is disabled when it would skip resource cleanup.
@@ -462,13 +462,13 @@ Protea uses explicit error values rather than exceptions. A fallible function re
 ```protea
 fn divide(numerator: i64, denominator: i64) -> (i64, error) {
     if denominator == 0 {
-        return 0, error("division by zero");
+        ret 0, error("division by zero");
     }
-    return numerator / denominator, null;
+    ret numerator / denominator, null;
 }
 
 fn divide_forwarded(numerator: i64, denominator: i64) -> (i64, error) {
-    return divide(numerator, denominator); // forward both return registers
+    ret divide(numerator, denominator); // forward both return registers
 }
 
 fn double_if_valid(value: i64) -> (i64, error) {
@@ -476,9 +476,9 @@ fn double_if_valid(value: i64) -> (i64, error) {
     var err: error;
     result, err = divide_forwarded(value, 1);
     if err != null {
-        return 0, err;                    // explicit error propagation
+        ret 0, err;                    // explicit error propagation
     }
-    return result * 2, null;
+    ret result * 2, null;
 }
 ```
 
@@ -491,7 +491,7 @@ var err: error;
 value, err = double_if_valid(21);
 if err != null {
     io::eprintln(err);
-    return err;
+    ret err;
 }
 ```
 
@@ -719,9 +719,9 @@ let greeting: &str = "Hello, Protea!";
 var written: i64;
 var err: error;
 written, err = io::write_str(greeting);
-if err != null { return err; }
+if err != null { ret err; }
 written, err = io::write_char('λ');
-if err != null { return err; }
+if err != null { ret err; }
 ```
 
 `char` is a Unicode scalar value, not a UTF-8 byte. `&str` is a pointer-plus-byte-length pair over UTF-8 data. String literals live in `.rodata`; passing or returning the pair does not allocate or copy string bytes. `String` is currently an alias for the owned `i8[]` byte-buffer representation exposed by `std::string`; it is not yet a distinct nominal type with its own destructor or Rust-style `&String`-to-`&str` coercion. Use `&str` for borrowed UTF-8 slices.
@@ -812,7 +812,7 @@ Match arms return the same type. Guards use Rust-like `pattern if condition => e
 
 ```protea
 fn add(a: i64, b: i64) -> i64 {
-    return a + b;
+    ret a + b;
 }
 
 fn double(value: i64) {
@@ -865,7 +865,7 @@ fn main() -> error {
     var err: error;
     written, err = io::write_str("hello\n");
     if err != null {
-        return err;
+        ret err;
     }
     null
 }
@@ -975,7 +975,7 @@ Assembly files can also use a namespace-first alias while declaring their extern
 Bundled standard-library modules use YAML 1.2 manifests (`lib/std/*.pmod.yaml`). Install compiler dependencies with `python -m pip install -r requirements.txt`. YAML manifests are loaded with `yaml.safe_load`; JSON and TOML manifest fallbacks have been removed; use `.pmod.yaml` exclusively.
 
 
-Current release: **0.12.0**. Ownership covers move-only dynamic arrays and local named-field types with custom `Drop`, deterministic cleanup at nested lexical-scope exits, whole-value moves, and last-use-based shared/exclusive local borrowing. Named-field type parameters and return values remain reference-only. The checker is conservative and intentionally does not claim Rust-equivalent path-sensitive lifetime or alias analysis.
+Current release: **0.0.1**. Ownership covers move-only dynamic arrays and local named-field types with custom `Drop`, deterministic cleanup at nested lexical-scope exits, whole-value moves, and last-use-based shared/exclusive local borrowing. Named-field type parameters and return values remain reference-only. The checker is conservative and intentionally does not claim Rust-equivalent path-sensitive lifetime or alias analysis.
 
 ### Call-overhead optimization
 
