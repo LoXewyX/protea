@@ -70,5 +70,4 @@ fn main() -> error {
     io::println(numbers.len());
     numbers.free();
 
-    ret null;
 }

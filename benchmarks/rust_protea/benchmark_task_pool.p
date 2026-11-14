@@ -8,6 +8,7 @@ fn complete(group: *u8) {
     sync::waitgroup_done(group);
 }
 
+#[unsafe]
 fn main() -> error {
     let workers: i64 = 4;
     runtime::set_parallelism(workers);

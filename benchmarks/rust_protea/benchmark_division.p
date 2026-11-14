@@ -8,9 +8,9 @@ fn workload(span: i64) -> i64 {
     var total: i64 = 0;
     var i: i64 = 1;
     while i <= span {
-        total = total + transform(i);
-        total = total + transform(-i);
-        i = i + 1;
+        total += transform(i);
+        total += transform(-i);
+        i += 1;
     }
     total
 }

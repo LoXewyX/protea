@@ -150,7 +150,7 @@ class ProteaModuleImportTests(unittest.TestCase):
             counter: dq 100
         """)
         asm, imports, _ir = self.compile("""
-            use "data.asm" { let counter: i64; }
+            use "data.asm" { var counter: i64; }
             fn main() {
                 let before: i64 = data::counter;
                 data::counter = before + 1;
@@ -169,7 +169,7 @@ class ProteaModuleImportTests(unittest.TestCase):
                 .quad 0
         """)
         source_path = self.write("main.p", """
-            use "globals.s" { let counter: i64; }
+            use "globals.s" { var counter: i64; }
             fn add(left: i64, right: i64) -> i64 { left + right }
             fn read_counter() -> i64 { globals::counter }
             fn main() {
@@ -187,6 +187,24 @@ class ProteaModuleImportTests(unittest.TestCase):
                 self.assertIn("call read_counter", assembly)
                 self.assertIn("qword [rel counter]", assembly)
                 self.assertIn("mov qword [rel counter], rax", assembly)
+
+    def test_assembly_import_let_global_is_read_only(self):
+        self.write("readonly.asm", """
+            default rel
+            section .data
+            global counter
+            counter: dq 100
+        """)
+        asm, _imports, _ir = self.compile("""
+            use "readonly.asm" { let counter: i64; }
+            fn main() { let value: i64 = readonly::counter; }
+        """)
+        self.assertIn("extern counter", asm)
+        with self.assertRaisesRegex(ProteaError, "immutable"):
+            self.compile("""
+                use "readonly.asm" { let counter: i64; }
+                fn main() { readonly::counter = 10; }
+            """)
 
     def test_assembly_import_const_global_is_read_only(self):
         self.write("constants.asm", """
@@ -751,7 +769,7 @@ functions:
         with self.assertRaisesRegex(ProteaError, "immutable"):
             self.compile('use "settings.p"; fn main() { settings::overwrite(); }')
 
-    def test_imported_assembly_let_remains_mutable_inside_protea_module(self):
+    def test_imported_assembly_var_remains_mutable_inside_protea_module(self):
         self.write("state.s", """
             .data
             .globl SHARED_COUNTER
@@ -759,7 +777,7 @@ functions:
                 .quad 0
         """)
         self.write("state.p", """
-            use "state.s" { let SHARED_COUNTER: i64; }
+            use "state.s" { var SHARED_COUNTER: i64; }
             pub fn increment() -> i64 {
                 state::SHARED_COUNTER = state::SHARED_COUNTER + 1;
                 state::SHARED_COUNTER
@@ -921,6 +939,18 @@ functions:
         asm, _imports, _ir = self.compile('use "wrapper.p"; fn main() { let value: i64 = wrapper::run(21); }')
         self.assertNotIn("call __protea_mod_wrapper__math__double", asm)
         self.assertNotIn("call __protea_mod_wrapper__run", asm)
+
+    def test_internal_standard_module_cannot_be_imported_by_user_code(self):
+        with self.assertRaisesRegex(ProteaError, "is internal to the standard library"):
+            self.compile("use std::os_native; fn main() {}")
+        with self.assertRaisesRegex(ProteaError, "is internal to the standard library"):
+            self.compile("fn main() { let pid: i64 = std::os_native::getpid(); }")
+
+    def test_public_standard_module_can_use_its_internal_helper(self):
+        asm, _imports, _ir = self.compile(
+            "use std::os; fn main() { let pid: i64 = os::getpid(); }"
+        )
+        self.assertIn("jmp os_getpid", asm)
 
     def test_module_cannot_define_an_entry_point(self):
         self.write("bad.p", "pub fn main() {}")

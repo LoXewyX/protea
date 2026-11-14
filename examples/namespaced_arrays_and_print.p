@@ -25,5 +25,4 @@ fn main(args: &str[]) -> error {
 
     duplicate.free();
     values.free();
-    ret null;
 }

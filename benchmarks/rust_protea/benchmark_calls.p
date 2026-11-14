@@ -8,8 +8,8 @@ fn workload(span: i64) -> i64 {
     var total: i64 = 0;
     var i: i64 = 0;
     while i < span {
-        total = total + combine(i, i * 3 + 7);
-        i = i + 1;
+        total += combine(i, i * 3 + 7);
+        i += 1;
     }
     total
 }

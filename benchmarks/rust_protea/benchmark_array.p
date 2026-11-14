@@ -18,9 +18,9 @@ fn main() -> error {
 
     while round < 20000 {
         for value in values {
-            total = total + value;
+            total += value;
         }
-        round = round + 1;
+        round += 1;
     }
 
     finished, err = time::thread_ns();

@@ -34,6 +34,7 @@ functions:
     return: bool
   pool_submit_batch:
     symbol: protea_task_pool_submit_batch
+    unsafe: true
     params:
       - [pool, '*u8']
       - [task, 'fn(i64) -> void']
@@ -42,6 +43,7 @@ functions:
     return: bool
   pool_submit_ptr_batch:
     symbol: protea_task_pool_submit_ptr_batch
+    unsafe: true
     params:
       - [pool, '*u8']
       - [task, 'fn(*u8) -> void']

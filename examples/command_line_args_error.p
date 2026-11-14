@@ -3,5 +3,4 @@ fn main(args: &str[]) -> error {
     if len(args) > 1 {
         ret error("unexpected command-line argument");
     }
-    ret null;
 }

@@ -23,7 +23,7 @@ fn main() -> error {
         if second != null { if async::await(second) { completed = completed + 1; } }
         if third != null { if async::await(third) { completed = completed + 1; } }
         if fourth != null { if async::await(fourth) { completed = completed + 1; } }
-        round = round + 1;
+        round += 1;
     }
 
     finished, err = time::now_ns();

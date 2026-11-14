@@ -6,7 +6,13 @@ import copy
 from typing import Any
 
 from .errors import ProteaError
-from .intrinsics import FEATURE_FLAGS, INTRINSICS, SIMD_INTRINSICS
+from .intrinsics import (
+    BUILTIN_NAMES,
+    FEATURE_FLAGS,
+    FLOAT_INTRINSICS,
+    INTRINSICS,
+    SIMD_INTRINSICS,
+)
 from .registers import (
     CALLEE_SAVED_TEMP_REGS,
     can_reorder_commutative_operands,
@@ -19,6 +25,7 @@ from .typesys import (
     EnumType,
     MultiReturnType,
     RangeType,
+    SliceType,
     StructType,
     can_coerce,
     integer_bits,
@@ -2058,8 +2065,7 @@ class FunctionCompiler:
                 if value.get("kind") == "call":
                     name = value.get("name")
                     if (
-                        name not in INTRINSICS
-                        and name not in ("assert", "error")
+                        name not in BUILTIN_NAMES
                         and not value.get("_standalone_syscall")
                     ):
                         has_call = True
@@ -2154,6 +2160,7 @@ class FunctionCompiler:
                         "type": st["type"], "param": False,
                         "mutable": st.get("mutable", True),
                         "init": st.get("init") is not None,
+                        "uninit": "uninit" in (st.get("attributes") or []),
                         "cse_temp": st.get("_cse_temp", False),
                         "licm_temp": st.get("_licm_temp", False),
                         "unroll_temp": st.get("_unroll_temp", False),
@@ -3838,6 +3845,28 @@ class FunctionCompiler:
                     displacement = node["index"]["value"] * type_size(elem_type)
                     self.emit(f"lea rax, {self.mem_at('rbp', info['offset'], displacement)}")
                     return
+            elif isinstance(base_type, SliceType):
+                elem_type = base_type.element
+                scale = scalar_size(elem_type)
+                # A slice is (data pointer, count), so preserve both words
+                # while evaluating the index and trap before forming the address.
+                self.gen_expr(node["base"])
+                self.push_rax()
+                self.push_reg("rdx")
+                self.gen_expr(node["index"])
+                self.pop("r11")
+                self.pop("r10")
+                self.emit("cmp rax, r11")
+                self.emit(f"jae {self.bounds_fail_label}")
+                self.bounds_fail_used = True
+                if scale == 1:
+                    self.emit("lea rax, [r10 + rax]")
+                elif scale in (2, 4, 8):
+                    self.emit(f"lea rax, [r10 + rax*{scale}]")
+                else:
+                    self.emit(f"imul rax, {scale}")
+                    self.emit("add rax, r10")
+                return
             elif is_raw_pointer_type(base_type):
                 elem_type = pointee_type(base_type)
             else:
@@ -4957,6 +4986,8 @@ class FunctionCompiler:
             op = node["op"]
             if op in ("&", "&mut", "&raw"):
                 self.gen_addr(node["value"])
+                if node.get("_slice_fixed"):
+                    self.emit(f"mov rdx, {node['_slice_count']}")
             elif op == "*":
                 typ = self.expr_type(node)
                 self.gen_addr(node)
@@ -5170,9 +5201,29 @@ class FunctionCompiler:
                 self.emit(f"lea rax, [rel {label}]")
                 self.emit(f"mov rdx, {byte_len}")
                 return
+            if name in ("as_slice", "as_mut_slice"):
+                # The argument is a reference to a dynamic-array handle. Load
+                # the handle, then expose its data pointer and live length.
+                self.gen_expr(args[0])
+                empty = self.label("slice_null")
+                done = self.label("slice_done")
+                self.emit("mov rax, qword [rax]")
+                self.emit("test rax, rax")
+                self.emit(f"jz {empty}")
+                self.emit("mov rdx, qword [rax]")
+                self.emit("mov rax, qword [rax + 16]")
+                self.emit(f"jmp {done}")
+                self.emit(empty + ":")
+                self.emit("xor eax, eax")
+                self.emit("xor edx, edx")
+                self.emit(done + ":")
+                return
             if name == "len":
                 array_type = node["_len_type"]
-                if isinstance(array_type, ArrayType):
+                if isinstance(array_type, SliceType):
+                    self.gen_expr(args[0])
+                    self.emit("mov rax, rdx")
+                elif isinstance(array_type, ArrayType):
                     self.emit(f"mov rax, {array_type.count}")
                 else:
                     self.gen_expr(args[0])
@@ -5202,6 +5253,18 @@ class FunctionCompiler:
                 self.assert_fail_used = True
                 self.emit(ok + ":")
                 self.emit("xor eax, eax")
+                return
+            if name in FLOAT_INTRINSICS:
+                self.gen_float_intrinsic(name, args)
+                return
+            if name in ("size_of", "align_of", "offset_of"):
+                self.emit(f"mov rax, {node['_layout_value']}")
+                return
+            if name == "unreachable":
+                self.emit("mov edi, 105")
+                self.emit("mov eax, 60")
+                self.emit("syscall")
+                self.emit("ud2")
                 return
             if name in INTRINSICS:
                 self.gen_intrinsic(name, args)
@@ -5813,6 +5876,26 @@ class FunctionCompiler:
         self.emit("xor eax, eax")
         self.emit(done + ":")
         self.release_temp(previous_ref)
+
+    def gen_float_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
+        """Lower the floating-point bit intrinsics.
+
+        Protea keeps f32/f64 values in GPRs as their raw IEEE-754 bits, so the
+        to_bits/from_bits operations are representation-preserving identities.
+        sqrt uses SSE2, which is mandatory on x86-64.
+        """
+        if len(args) != 1:
+            raise ProteaError(f"intrinsic {name} expects exactly one argument")
+        self.gen_expr(args[0])
+        if name == "sqrt_f64":
+            self.emit("movq xmm0, rax")
+            self.emit("sqrtsd xmm0, xmm0")
+            self.emit("movq rax, xmm0")
+        elif name == "sqrt_f32":
+            self.emit("movd xmm0, eax")
+            self.emit("sqrtss xmm0, xmm0")
+            self.emit("movd eax, xmm0")
+        # to_bits/from_bits are identities over the bit representation.
 
     def gen_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         if len(args) != 1:
@@ -7955,6 +8038,18 @@ class FunctionCompiler:
                 else:
                     self.emit(f"mov rax, qword [rbp - {index_info['offset']}]")
                     self.emit("cmp rax, qword [r11]")
+            elif isinstance(array_type, SliceType):
+                if array_info.get("arg_reg"):
+                    self.emit(f"mov r11, {array_info['arg_reg']}")
+                    self.emit(f"mov r10, {array_info['arg_len_reg']}")
+                else:
+                    self.emit(f"mov r11, qword [rbp - {array_info['offset']}]")
+                    self.emit(f"mov r10, qword {self.mem_at('rbp', array_info['offset'], 8)}")
+                if index_reg:
+                    self.emit(f"cmp {index_reg}, r10")
+                else:
+                    self.emit(f"mov rax, qword [rbp - {index_info['offset']}]")
+                    self.emit("cmp rax, r10")
             elif index_reg:
                 self.emit(f"cmp {index_reg}, {array_type.count}")
             else:
@@ -7976,6 +8071,19 @@ class FunctionCompiler:
                     self.emit("mov rax, qword [r11]")
                     self.emit("mov rdx, qword [r11 + 8]")
                 elif width == 1:
+                    self.emit(f"{'movsx rax, byte' if is_signed_integer(array_type.element) else 'movzx eax, byte'} [r11 + rax]")
+                elif width == 2:
+                    self.emit(f"{'movsx rax, word' if is_signed_integer(array_type.element) else 'movzx eax, word'} [r11 + rax*2]")
+                elif width == 4:
+                    self.emit(f"{'movsxd rax, dword' if is_signed_integer(array_type.element) else 'mov eax, dword'} [r11 + rax*4]")
+                else:
+                    self.emit("mov rax, qword [r11 + rax*8]")
+            elif isinstance(array_type, SliceType):
+                if index_reg:
+                    self.emit(f"mov rax, {index_reg}")
+                else:
+                    self.emit(f"mov rax, qword [rbp - {index_info['offset']}]")
+                if width == 1:
                     self.emit(f"{'movsx rax, byte' if is_signed_integer(array_type.element) else 'movzx eax, byte'} [r11 + rax]")
                 elif width == 2:
                     self.emit(f"{'movsx rax, word' if is_signed_integer(array_type.element) else 'movzx eax, word'} [r11 + rax*2]")
@@ -8190,7 +8298,8 @@ class FunctionCompiler:
             if info["param"]:
                 continue
             typ = info["type"]
-            if isinstance(typ, ArrayType) and not info["init"]:
+            if (isinstance(typ, ArrayType) and not info["init"]
+                    and not info.get("uninit")):
                 # An uninitialized fixed array is defined to start zero-filled.
                 # Recurse through nested dimensions so multidimensional arrays
                 # are initialized without treating a row as a scalar.
@@ -8993,8 +9102,7 @@ class Compiler:
         other_non_display_call = any(
             node.get("kind") == "call"
             and node.get("_native_lowering") != "display"
-            and node.get("name") not in INTRINSICS
-            and node.get("name") not in ("assert", "error", "type", "len")
+            and node.get("name") not in BUILTIN_NAMES
             for node in nodes
         )
         # Be deliberately conservative: direct syscalls are only selected when

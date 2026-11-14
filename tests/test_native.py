@@ -476,8 +476,8 @@ class NativeProteaTests(unittest.TestCase):
                 var total: i64 = 0;
                 var i: i64 = 0;
                 while i < span {
-                    total = total + ((base + i * 17) ^ (i << 3));
-                    i = i + 1;
+                    total += ((base + i * 17) ^ (i << 3));
+                    i += 1;
                 }
                 total
             }
@@ -532,7 +532,7 @@ class NativeProteaTests(unittest.TestCase):
                 var round: i64 = 0;
                 while round < 20000 {{
                     for value in values {{ total = total + value; }}
-                    round = round + 1;
+                    round += 1;
                 }}
                 io::print_i64(total);
                 ret;
@@ -703,7 +703,7 @@ class NativeProteaTests(unittest.TestCase):
             fn invalidate(a: i64, b: i64, c: i64) -> i64 {
                 var input: i64 = a;
                 let first: i64 = input * b + c;
-                input = input + 1;
+                input += 1;
                 let second: i64 = input * b + c;
                 first + second
             }

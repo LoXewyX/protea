@@ -7,10 +7,10 @@ fn workload(outer_bound: i64, inner_bound: i64) -> i64 {
     while outer < outer_bound {
         var inner: i64 = 0;
         while inner < inner_bound {
-            total = total + ((outer * 31 + inner * 17) ^ (inner << 3));
-            inner = inner + 1;
+            total += ((outer * 31 + inner * 17) ^ (inner << 3));
+            inner += 1;
         }
-        outer = outer + 1;
+        outer += 1;
     }
     total
 }

@@ -22,5 +22,4 @@ fn main() -> error {
     }
 
     io::println(finished - started);
-    ret null;
 }

@@ -6,11 +6,11 @@ fn workload(span: i64) -> i64 {
     var total: i64 = 0;
     var i: i64 = 0;
     while i < span {
-        state = state ^ (state >> 12);
-        state = state ^ (state << 25);
-        state = state ^ (state >> 27);
-        total = total + state * 2685821657736338717;
-        i = i + 1;
+        state ^= (state >> 12);
+        state ^= (state << 25);
+        state ^= (state >> 27);
+        total += state * 2685821657736338717;
+        i += 1;
     }
     total
 }

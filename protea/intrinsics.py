@@ -72,6 +72,35 @@ SIMD_INTRINSICS = {
     },
 }
 
+# Floating-point intrinsics use the same integer-bit representation as the rest
+# of the backend: f32 values live in EAX and f64 values in RAX. SSE2 sqrt is
+# part of the x86-64 baseline, so these need no CPU feature probe.
+FLOAT_INTRINSICS = {
+    "sqrt_f64": ("f64", "f64"),
+    "sqrt_f32": ("f32", "f32"),
+    "to_bits_f64": ("f64", "u64"),
+    "from_bits_f64": ("u64", "f64"),
+    "to_bits_f32": ("f32", "u32"),
+    "from_bits_f32": ("u32", "f32"),
+}
+
+BUILTIN_NAMES = frozenset(INTRINSICS) | frozenset(SIMD_INTRINSICS) | frozenset(
+    FLOAT_INTRINSICS
+) | frozenset(
+    {
+        "assert",
+        "error",
+        "type",
+        "len",
+        "size_of",
+        "align_of",
+        "offset_of",
+        "unreachable",
+        "as_slice",
+        "as_mut_slice",
+    }
+)
+
 FEATURE_FLAGS = {
     "popcnt": "__protea_has_popcnt",
     "lzcnt": "__protea_has_lzcnt",

@@ -76,6 +76,7 @@ functions:
     return: bool
   spsc_send_batch:
     symbol: protea_channel_spsc_send_batch
+    unsafe: true
     params:
     - - channel
       - '*u8'
@@ -94,6 +95,7 @@ functions:
     return: bool
   send_batch:
     symbol: protea_channel_send_batch
+    unsafe: true
     params:
     - - channel
       - '*u8'
@@ -101,6 +103,38 @@ functions:
       - '*i64'
     - - count
       - i64
+    return: i64
+  send_batch_slice:
+    symbol: protea_channel_send_batch
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '&[i64]'
+    return: i64
+  recv_batch_slice:
+    symbol: protea_channel_recv_batch
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '&mut [i64]'
+    return: i64
+  spsc_send_batch_slice:
+    symbol: protea_channel_spsc_send_batch
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '&[i64]'
+    return: i64
+  spsc_recv_batch_slice:
+    symbol: protea_channel_spsc_recv_batch
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '&mut [i64]'
     return: i64
   recv:
     symbol: protea_channel_recv
@@ -134,6 +168,7 @@ functions:
     return: (i64, bool)
   spsc_recv_batch:
     symbol: protea_channel_spsc_recv_batch
+    unsafe: true
     params:
     - - channel
       - '*u8'
@@ -144,6 +179,7 @@ functions:
     return: i64
   recv_batch:
     symbol: protea_channel_recv_batch
+    unsafe: true
     params:
     - - channel
       - '*u8'

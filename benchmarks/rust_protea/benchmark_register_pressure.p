@@ -8,11 +8,11 @@ fn workload(span: i64) -> i64 {
     var d: i64 = 7;
     var i: i64 = 0;
     while i < span {
-        a = a + (i ^ b);
+        a += (i ^ b);
         b = b * 3 + (i >> 2);
-        c = c ^ (a + i * 5);
+        c ^= (a + i * 5);
         d = d + c * 11 - a;
-        i = i + 1;
+        i += 1;
     }
     a ^ b ^ c ^ d
 }

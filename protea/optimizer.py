@@ -3424,15 +3424,25 @@ def eliminate_dead_loop_accumulators(
             return {str(value.get("name", ""))}
         if kind == "assign":
             target = value.get("target", {})
+            self_update = bool(value.get("_self_update"))
             if target.get("kind") == "var":
-                if include_compound_targets and value.get("op", "=") != "=":
+                if include_compound_targets and (
+                    value.get("op", "=") != "=" or self_update
+                ):
                     names.add(str(target.get("name", "")))
             else:
                 names |= read_names(target, include_compound_targets=include_compound_targets)
-            names |= read_names(
-                value.get("value"),
-                include_compound_targets=include_compound_targets,
-            )
+            rhs = value.get("value")
+            if self_update and rhs.get("kind") == "binary":
+                names |= read_names(
+                    rhs.get("right"),
+                    include_compound_targets=include_compound_targets,
+                )
+            else:
+                names |= read_names(
+                    rhs,
+                    include_compound_targets=include_compound_targets,
+                )
             return names
         if kind == "assign_multi":
             names |= read_names(
@@ -3486,7 +3496,10 @@ def eliminate_dead_loop_accumulators(
                     "=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>="
                 }
                 and _pure_expr(value.get("value"))
-                and target.get("name") not in _expr_names(value.get("value"))
+                and (
+                    value.get("_self_update")
+                    or target.get("name") not in _expr_names(value.get("value"))
+                )
             ):
                 return None
         if kind in ("while", "for", "for_in"):
@@ -3559,7 +3572,10 @@ def eliminate_dead_loop_accumulators(
                             "=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>="
                         }
                         or not _pure_expr(write.get("value"))
-                        or name in _expr_names(write.get("value"))
+                        or (
+                            not write.get("_self_update")
+                            and name in _expr_names(write.get("value"))
+                        )
                         for write in writes
                     )
                 ):
@@ -3574,32 +3590,54 @@ def eliminate_dead_loop_accumulators(
     return processed
 
 
-def eliminate_dead_stores(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def eliminate_dead_stores(
+    statements: list[dict[str, Any]], live_out: set[str] | None = None
+) -> list[dict[str, Any]]:
     """Backward dead-store elimination within basic blocks.
 
     A local write is removable when no later read observes it. Side-effecting
     initializers and expressions that may trap are retained as expression statements.
     Control-flow nodes form conservative barriers; their nested blocks are optimized
-    recursively, while all names touched by the node remain live at its boundary.
+    recursively with the names read by later statements as their live-out set, so a
+    write that is observed after the branch is never dropped from the branch body.
     """
+    if live_out is None:
+        live_out = set()
     current = statements
     for _ in range(8):
+        # Names read after each statement, including the caller's live-out set.
+        # Branch bodies inherit their statement's suffix: an assignment inside an
+        # `if` is only dead when neither the following statement nor the rest of
+        # the function observes it.
+        suffix_reads: list[set[str]] = []
+        running: set[str] = set(live_out)
+        for statement in reversed(current):
+            suffix_reads.append(set(running))
+            running |= _statement_reads(statement)
+        suffix_reads.reverse()
+
         processed: list[dict[str, Any]] = []
-        for original in current:
+        for index, original in enumerate(current):
             st = original
             kind = st.get("kind")
             if kind == "if":
-                st["yes"] = eliminate_dead_stores(st["yes"])
-                st["no"] = eliminate_dead_stores(st["no"])
+                st["yes"] = eliminate_dead_stores(
+                    st["yes"], set(suffix_reads[index])
+                )
+                st["no"] = eliminate_dead_stores(
+                    st["no"], set(suffix_reads[index])
+                )
             elif kind == "block":
-                st["body"] = eliminate_dead_stores(st["body"])
+                st["body"] = eliminate_dead_stores(
+                    st["body"], set(suffix_reads[index])
+                )
             # Do not run block-local DSE inside loops. Writes in one iteration
             # can be read by a later iteration (including the loop condition or
             # post clause), so a single backwards pass over the body cannot
             # prove them dead. Keep loop-carried stores conservatively.
             processed.append(st)
 
-        live: set[str] = set()
+        live: set[str] = set(live_out)
         storage_needed: set[str] = set()
         reversed_result: list[dict[str, Any]] = []
         for st in reversed(processed):

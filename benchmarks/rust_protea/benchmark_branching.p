@@ -10,9 +10,9 @@ fn workload(span: i64) -> i64 {
         } else if ((i & 7) < 4) {
             total = total - i + (i & 7);
         } else {
-            total = total ^ (i * 11 + (i & 7));
+            total ^= (i * 11 + (i & 7));
         }
-        i = i + 1;
+        i += 1;
     }
     total
 }

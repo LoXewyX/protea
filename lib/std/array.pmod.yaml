@@ -81,6 +81,7 @@ functions:
     return: error[]
   append_bytes:
     symbol: array_append_bytes
+    unsafe: true
     params:
     - - values
       - i8[]
@@ -88,6 +89,15 @@ functions:
       - '*u8'
     - - count
       - i64
+    return: bool
+    mutates_first_arg: true
+  append_slice:
+    symbol: array_append_bytes
+    params:
+    - - values
+      - i8[]
+    - - source
+      - '&[u8]'
     return: bool
     mutates_first_arg: true
 traits:

@@ -7,16 +7,16 @@ fn workload(rounds: i64) -> i64 {
     var i: i64 = 0;
     while i < 64 {
         values.push((i * 17) ^ 91);
-        i = i + 1;
+        i += 1;
     }
 
     var total: i64 = 0;
     var round: i64 = 0;
     while round < rounds {
         for value in values {
-            total = total + (value ^ round);
+            total += (value ^ round);
         }
-        round = round + 1;
+        round += 1;
     }
     total
 }

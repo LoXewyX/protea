@@ -53,8 +53,8 @@ pub fn pow(base: i64, exp: i64) -> i64 {
     var e: i64 = exp;
     while e > 0 {
         if e % 2 == 1 { result = result * b; }
-        b = b * b;
-        e = e / 2;
+        b *= b;
+        e /= 2;
     }
     result
 }
@@ -80,8 +80,8 @@ pub fn factorial(n: i64) -> i64 {
     var result: i64 = 1;
     var i: i64 = 2;
     while i <= n {
-        result = result * i;
-        i = i + 1;
+        result *= i;
+        i += 1;
     }
     result
 }
@@ -96,7 +96,7 @@ pub fn fibonacci(n: i64) -> i64 {
         let next: i64 = a + b;
         a = b;
         b = next;
-        i = i + 1;
+        i += 1;
     }
     b
 }
@@ -200,13 +200,7 @@ pub fn round(value: f64) -> f64 {
 
 pub fn sqrt(value: f64) -> f64 {
     if value <= 0.0 { ret 0.0; }
-    var x: f64 = value;
-    var i: i64 = 0;
-    while i < 40 {
-        x = (x + value / x) / 2.0;
-        i += 1;
-    }
-    x
+    ret sqrt_f64(value);
 }
 
 pub fn fsqrt(value: f64) -> f64 {
@@ -234,35 +228,35 @@ pub fn exp(value: f64) -> f64 {
     var k: i64 = 0;
     var x: f64 = value;
     while x > 1.0 {
-        x = x / 2.0;
-        k = k + 1;
+        x /= 2.0;
+        k += 1;
     }
     while x < -1.0 {
-        x = x / 2.0;
-        k = k - 1;
+        x /= 2.0;
+        k -= 1;
     }
     // Taylor for e^x
     var term: f64 = 1.0;
     var sum: f64 = 1.0;
     var n: i64 = 1;
     while n < 40 {
-        term = term * x / (n as f64);
-        sum = sum + term;
-        n = n + 1;
+        term *= x / (n as f64);
+        sum += term;
+        n += 1;
     }
     // 2^k
     var pow2: f64 = 1.0;
     if k >= 0 {
         var j: i64 = 0;
         while j < k {
-            pow2 = pow2 * 2.0;
+            pow2 *= 2.0;
             j += 1;
         }
     } else {
         var m: i64 = 0;
         while m < -k {
-            pow2 = pow2 / 2.0;
-            m = m + 1;
+            pow2 /= 2.0;
+            m += 1;
         }
     }
     sum * pow2
@@ -322,8 +316,8 @@ pub fn pow_f64(base: f64, exp: f64) -> f64 {
         }
         while e > 0 {
             if e % 2 == 1 { result = result * b; }
-            b = b * b;
-            e = e / 2;
+            b *= b;
+            e /= 2;
         }
         ret result;
     }
@@ -344,8 +338,8 @@ pub fn sin(value: f64) -> f64 {
     var k: i64 = 1;
     while k < 16 {
         term = -term * x * x / ((2 * k) * (2 * k + 1)) as f64;
-        sum = sum + term;
-        k = k + 1;
+        sum += term;
+        k += 1;
     }
     sum
 }
@@ -359,8 +353,8 @@ pub fn cos(value: f64) -> f64 {
     var k: i64 = 1;
     while k < 16 {
         term = -term * x * x / ((2 * k - 1) * (2 * k)) as f64;
-        sum = sum + term;
-        k = k + 1;
+        sum += term;
+        k += 1;
     }
     sum
 }

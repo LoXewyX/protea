@@ -23,7 +23,7 @@ fn main() -> error {
         if second != null { if thread::join(second) { completed = completed + 1; } }
         if third != null { if thread::join(third) { completed = completed + 1; } }
         if fourth != null { if thread::join(fourth) { completed = completed + 1; } }
-        round = round + 1;
+        round += 1;
     }
 
     finished, err = time::now_ns();

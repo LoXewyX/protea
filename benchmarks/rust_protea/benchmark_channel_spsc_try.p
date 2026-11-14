@@ -14,7 +14,7 @@ fn producer(queue: *u8) {
             thread::spin_loop();
             ok = channel::spsc_try_send(queue, value);
         }
-        i = i + 1;
+        i += 1;
     }
     channel::close(queue);
 }
@@ -42,8 +42,8 @@ fn main() -> error {
             thread::spin_loop();
             value, ok = channel::spsc_try_recv(queue);
         }
-        total = total + value;
-        i = i + 1;
+        total += value;
+        i += 1;
     }
     thread::join(producer_thread);
     finished, err = time::now_ns();

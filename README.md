@@ -1,4 +1,4 @@
-# Protea 0.0.1 — a small systems language
+# Protea 0.12.0 — a small systems language
 
 Protea is a deliberately small, statically typed teaching language that compiles to Linux x86-64 assembly in NASM Intel syntax. It is designed for learning how variables, fixed arrays, pointers, references, function calls, and assembly modules map to machine code.
 
@@ -6,7 +6,7 @@ Scalar locals and fixed-size arrays live in function stack frames; string litera
 
 > Protea is an experimental teaching compiler, not a production-safe language. Its safe-reference checker intentionally implements a limited subset of Rust's borrowing rules. Raw pointers and imported assembly remain unsafe escape hatches.
 
-## Performance and memory-safety improvements through 0.0.1
+## Performance and memory-safety improvements through 0.12.0
 
 - Ownership now covers heap-backed dynamic arrays and named-field types with user-defined `Drop`. Drop-managed values can move between local bindings and be reassigned; the source drop flag is cleared, the destination flag is activated, and an old destination is destroyed before replacement. Partial moves from fields are rejected.
 - `Drop` runs deterministically in reverse local declaration order at function and nested lexical-scope exits, including loop-body exits caused by `break` and `continue`. Nested Drop-managed fields are also destroyed. Dead-store elimination preserves locals with observable destructors, and tail-call lowering is disabled when it would skip resource cleanup.
@@ -91,11 +91,12 @@ Then declare its exported symbols:
 use "helper.s" {
     extern "C" fn c_add(left: i32, right: i32) -> i32;
     const MAX_ITEMS: i64;
-    let shared_counter: i64;
+    var shared_counter: i64;
+    let read_only_counter: i64;
 }
 ```
 
-`const` imported data is read-only and `let` imported data is mutable. The
+`var` imported data is mutable; `let` and `const` imported data are read-only. The
 `extern "C"` declaration uses the Linux x86-64 System V ABI: integer/pointer
 arguments use GP registers and floating-point arguments use XMM registers.
 Scalar and pointer return values are supported. `#[repr(C)]` types may be
@@ -132,6 +133,17 @@ Import with `use std::string;`. Strings are owned `i8[]` UTF-8 byte arrays, so t
 
 `string::format("name={} ready={}", name, ready)` accepts a string literal with `{}` placeholders and escaped braces `{{` and `}}`. Placeholder counts and types are checked at compile time; supported values are `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`. Borrow an owned string with `&value` to include it without moving it. The formatter returns an owned `i8[]`. When used directly as an argument to `io::print` or `io::println`, the compiler streams its literal and formatted pieces into the existing output buffer without allocating an intermediate string.
 
+### `std::display`
+
+Import with `use std::display;` and call `value.to_string()`. The `ToString`
+trait is implemented for every signed and unsigned integer width, `f32`,
+`f64`, `bool`, `char`, `error`, and `&str`; owning `String` values reach the
+`&str` implementation through `Deref`, without moving the buffer. Each call
+returns an owned `String`. Floats use fixed notation for magnitudes in
+`[1e-15, 1e16)`, scientific notation outside that range, trim trailing
+fractional zeros, and render `NaN`, `inf`, and `-inf`. See
+`examples/display.p`.
+
 ### `std::fmt`
 
 Use `use std::fmt;` and write `fmt::format("value={}", value)` for the shorter Rust-like spelling. It shares the same compile-time checks and direct-to-output optimization as `string::format`; `string::format` remains available.
@@ -156,6 +168,84 @@ The direct `std::thread` and `std::async` APIs use one Linux thread per spawned 
 ### `std::time`
 
 Import with `use std::time;`. `time::now_ns()` returns monotonic nanoseconds, `time::unix_ns()` returns wall-clock Unix nanoseconds, and `time::thread_ns()` returns calling-thread CPU nanoseconds. These functions return `(value, error)`. `time::print_utc()` writes the current UTC time as `HH:MM:SS UTC`. The time runtime automatically links the buffered I/O runtime because `print_utc()` flushes pending `std::io` output first, preserving output order.
+
+### `std::os`
+
+Import with `use std::os;`. The module wraps Linux x86-64 syscalls in
+`std::os_native` and requires no libc. `os::getpid()` and `os::getppid()`
+return process IDs; `os::getcwd()` returns the working directory as an owned
+`String` (empty on failure); `os::chdir(path)` returns an error on failure.
+`os::sysname()`, `os::hostname()`, `os::kernel_release()`,
+`os::kernel_version()`, `os::machine()`, and `os::domainname()` read the
+corresponding `uname` fields. `os::getenv(name)` reads `/proc/self/environ` and
+returns an empty string when the variable is unset or unreadable;
+`os::home_dir()` and `os::temp_dir()` are conveniences over it, with `/tmp` as
+the `TMPDIR` fallback. `os::platform()` returns `"linux"`, `os::arch()`
+returns `"x86_64"`, and `os::exit(status)` terminates immediately. Paths are
+limited to 4095 bytes and the environment snapshot to 32768 bytes. See
+`examples/os.p`.
+
+### `std::net`
+
+Import with `use std::net;`. `net::listen(port)` creates an IPv4 TCP listener on
+`0.0.0.0` with `SO_REUSEADDR` and `SO_REUSEPORT`, so several processes can share
+one port. `net::accept`, `net::recv` (raw `*u8` buffer plus length), `net::send`
+(a `&str` slice), `net::send_bytes` (a raw buffer plus length), `net::poll_fds`,
+`net::set_nodelay`, `net::close`, and `net::shutdown` cover a blocking
+connection-per-slot server. Fallible calls
+return `(value, error)`; `net::recv` returns 0 at end of stream. Sockets are raw
+file descriptors (`i64`) and are not owned by the compiler, so every descriptor
+must be closed exactly once.
+
+### `std::http`
+
+Import with `use std::http;`. `http::serve(port, body)` listens and answers every
+complete request header with `HTTP/1.1 200 OK`, a `Content-Length` header, and
+`body`; up to 62 keep-alive connections are multiplexed with `poll(2)` in one
+thread. Start one process per CPU to use more cores, since `std::net` listeners
+set `SO_REUSEPORT`. `http::serve_routes(port, routes)` serves several responses
+from a newline-separated table of `METHOD /path body` lines: it parses the
+request line, matches method and path (query strings are ignored), and answers
+unmatched requests with `404 Not Found`. `http::serve_handler(port, handler)`
+parses each request line, collects the body, and calls
+`handler(method, path, query, body)`, where `query` is the still-encoded query
+string and `body` is the collected body; the four arguments are owned `String`
+values, since four `&str` arguments would exceed the six argument registers. `http::query_value` splits parameters before
+decoding, so encoded `&` and `=` inside a value round-trip, and
+`http::decode_query` decodes a whole string; `http::query_value(body, name)`
+reads `application/x-www-form-urlencoded` form fields from a collected body. The
+handler returns the complete response, so routes can compute per-request bodies
+and statuses. `http::response(body)` and
+`http::response_status(status, body)` build response bytes, and
+`http::serve_connection(connection, response_text)` serves a single
+already-accepted connection. Method tokens are matched verbatim, so `GET`, `HEAD`, `POST`, `PUT`, `PATCH`,
+`DELETE`, `OPTIONS`, and other methods all work (matching is case-sensitive).
+Header fields are not interpreted. `serve_handler` reads `Content-Length`
+bodies and decodes `Transfer-Encoding: chunked` bodies (chunk sizes,
+extensions, trailers, and the final empty chunk are validated) up to 8192
+bytes; larger bodies get `413 Payload Too Large` and the connection is closed,
+and malformed chunk framing also closes it. `serve` and `serve_routes` still do
+not expose bodies: a `Content-Length` body closes the connection after the
+response, while a chunked body is discarded incrementally so the connection
+stays usable. Pipelined requests in one read are not split. See
+`examples/http_server.p`, `examples/http_handler_server.p`, and
+`benchmarks/http/` for runnable servers and the actix-web comparison.
+
+### `std::json`
+
+Import with `use std::json;`. `json::valid(text)` accepts any JSON value and
+rejects trailing content. `json::has_key`, `json::string_value`,
+`json::i64_value`, `json::f64_value`, `json::bool_value`, and
+`json::raw_value` read a field from a top-level object; the typed accessors
+return `(value, error)` and validate the whole document first.
+`json::has_path`, `json::raw_at`, `json::string_at`, `json::i64_at`,
+`json::f64_at`, and `json::bool_at` accept dotted paths such as `user.name`
+or `items.0` to reach nested objects and arrays; `json::array_length` counts
+the elements of an array. Integers that do not fit `i64` return an error. `json::escape` and `json::quote` build string
+literals for responses. Strings decode `\n`, `\t`, `\"`, `\\`, `\/`, `\b`,
+`\f`, `\r`, and `\uXXXX` (including surrogate pairs); `i64_value` accepts only
+integer syntax, `f64_value` also accepts fractions and exponents, and nesting
+is limited to 64 levels. See `examples/json.p`.
 
 ## Requirements on Arch Linux
 
@@ -313,6 +403,8 @@ lib/std/                standard-library YAML manifests and NASM sources
 lib/std/io.asm          Buffered Linux x86-64 I/O runtime
 lib/std/array.asm       Width-aware scalar dynamic-array runtime
 lib/std/time.asm        Linux x86-64 wall-clock and monotonic time functions
+lib/std/net.asm         Linux x86-64 TCP socket and poll runtime
+lib/std/http.p          HTTP/1.1 server helpers (Protea source module)
 examples/               language examples
 tests/                  compiler regression and optional native tests
 ```
@@ -427,7 +519,7 @@ Named-field types can be declared as local values, initialized with `Point { x: 
 
 Function values have an explicit `fn(ParamTypes...) -> ReturnType` type. Top-level functions can be used as values, and lambdas use `|name: Type| -> ReturnType { ... }` (or `|| -> ReturnType { ... }` for zero parameters). Lambdas are currently captureless: references to outer local variables are rejected. Function values use indirect calls and are not closures.
 
-Rust-style function attributes include `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, and `#[noinline]`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `#[inline]` opts a larger bounded leaf function into call-site expansion; `#[inline(never)]` and `#[noinline]` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps.
+Rust-style function attributes include `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, and `#[noinline]`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `#[inline]` opts a larger bounded leaf function into call-site expansion; `#[inline(never)]` and `#[noinline]` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `#[uninit]` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `lib/std/http.p` uses it for its connection buffers.
 
 ### Variables and initialization
 
@@ -445,7 +537,7 @@ io::println(pending);    // appends a newline
 io::println(type(pending)); // "i64"
 ```
 
-`let` bindings cannot be reassigned. `var` bindings can. For arrays, `let` also prevents element mutation and calls to mutating dynamic-array utilities; `var` permits them. Scalar locals must be initialized before they are read; the compiler performs definite-initialization analysis across branches and loops. Fixed-size arrays without an initializer are zero-filled; arrays with an initializer do not receive redundant pre-zeroing stores.
+`let` bindings cannot be reassigned. `var` bindings can. For arrays, `let` also prevents element mutation and calls to mutating dynamic-array utilities; `var` permits them. `mut` is not a declaration keyword: it only marks exclusive references and borrowed parameters, as in `&mut T`. Module and Assembly globals follow the same rule: `var` is writable, while `let` and `const` are read-only; `const` additionally needs a literal initializer. Scalar locals must be initialized before they are read; the compiler performs definite-initialization analysis across branches and loops. Fixed-size arrays without an initializer are zero-filled; arrays with an initializer do not receive redundant pre-zeroing stores.
 
 `io::print(...)` writes values without a trailing newline, while `io::println(...)` appends one. Their formatters are selected statically. Scalar values support `i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `bool`, `char`, `&str`, and `error`. Integer and character ranges also print directly in source notation, for example `1..=3` or `'a'..'z'`. Fixed-size arrays can be printed directly, including nested fixed-size arrays and arrays of `&str`, when their leaf element type has a scalar formatter; output uses nested list notation such as `[[1, 2], [3, 4]]` or `[a, e, o]`. The current I/O manifest does not provide `f32` or `f64` print formatters. Dynamic-array output remains limited to the manifest array formatters (`i8[]`, `i64[]`, and `&str[]`). `type(value)` returns a compile-time-known `&str` containing the Protea type name, such as `i64`, `bool`, `&str[3]`, `i64[]`, `i64[2][3]`, or `Range<i64>`. `len(array)` returns the element count for a fixed-size or dynamic array; fixed-size array lengths are folded to constants.
 
@@ -462,13 +554,13 @@ Protea uses explicit error values rather than exceptions. A fallible function re
 ```protea
 fn divide(numerator: i64, denominator: i64) -> (i64, error) {
     if denominator == 0 {
-        ret 0, error("division by zero");
+        return 0, error("division by zero");
     }
-    ret numerator / denominator, null;
+    return numerator / denominator, null;
 }
 
 fn divide_forwarded(numerator: i64, denominator: i64) -> (i64, error) {
-    ret divide(numerator, denominator); // forward both return registers
+    return divide(numerator, denominator); // forward both return registers
 }
 
 fn double_if_valid(value: i64) -> (i64, error) {
@@ -476,9 +568,9 @@ fn double_if_valid(value: i64) -> (i64, error) {
     var err: error;
     result, err = divide_forwarded(value, 1);
     if err != null {
-        ret 0, err;                    // explicit error propagation
+        return 0, err;                    // explicit error propagation
     }
-    ret result * 2, null;
+    return result * 2, null;
 }
 ```
 
@@ -491,7 +583,7 @@ var err: error;
 value, err = double_if_valid(21);
 if err != null {
     io::eprintln(err);
-    ret err;
+    return err;
 }
 ```
 
@@ -719,9 +811,9 @@ let greeting: &str = "Hello, Protea!";
 var written: i64;
 var err: error;
 written, err = io::write_str(greeting);
-if err != null { ret err; }
+if err != null { return err; }
 written, err = io::write_char('λ');
-if err != null { ret err; }
+if err != null { return err; }
 ```
 
 `char` is a Unicode scalar value, not a UTF-8 byte. `&str` is a pointer-plus-byte-length pair over UTF-8 data. String literals live in `.rodata`; passing or returning the pair does not allocate or copy string bytes. `String` is currently an alias for the owned `i8[]` byte-buffer representation exposed by `std::string`; it is not yet a distinct nominal type with its own destructor or Rust-style `&String`-to-`&str` coercion. Use `&str` for borrowed UTF-8 slices.
@@ -812,7 +904,7 @@ Match arms return the same type. Guards use Rust-like `pattern if condition => e
 
 ```protea
 fn add(a: i64, b: i64) -> i64 {
-    ret a + b;
+    a + b // implicit return of the final expression
 }
 
 fn double(value: i64) {
@@ -820,7 +912,7 @@ fn double(value: i64) {
 }
 ```
 
-A final expression without a semicolon is returned implicitly. `return expression;` and `return;` are available for early exits. A function that falls through without a tail expression returns zero in the current backend. A function with no value-returning expression is inferred as `void`.
+A final expression without a semicolon is returned implicitly, so a trailing `ret` is not required. `ret expression;` and `ret;` are available for early exits. A function that falls through without a tail expression returns zero in the current backend. A function with no value-returning expression is inferred as `void`. An `fn main() -> error` that reaches the end returns a null error implicitly.
 
 `main` normally takes no parameters and does not return an integer process status. A normal entry point is `fn main()`: it exits with status 0, and any final expression is evaluated for side effects but its value is discarded. Integer-returning entry points such as `fn main() -> i64` are rejected.
 
@@ -865,7 +957,7 @@ fn main() -> error {
     var err: error;
     written, err = io::write_str("hello\n");
     if err != null {
-        ret err;
+        return err;
     }
     null
 }
@@ -975,7 +1067,7 @@ Assembly files can also use a namespace-first alias while declaring their extern
 Bundled standard-library modules use YAML 1.2 manifests (`lib/std/*.pmod.yaml`). Install compiler dependencies with `python -m pip install -r requirements.txt`. YAML manifests are loaded with `yaml.safe_load`; JSON and TOML manifest fallbacks have been removed; use `.pmod.yaml` exclusively.
 
 
-Current release: **0.0.1**. Ownership covers move-only dynamic arrays and local named-field types with custom `Drop`, deterministic cleanup at nested lexical-scope exits, whole-value moves, and last-use-based shared/exclusive local borrowing. Named-field type parameters and return values remain reference-only. The checker is conservative and intentionally does not claim Rust-equivalent path-sensitive lifetime or alias analysis.
+Current release: **0.12.0**. Ownership covers move-only dynamic arrays and local named-field types with custom `Drop`, deterministic cleanup at nested lexical-scope exits, whole-value moves, and last-use-based shared/exclusive local borrowing. Named-field type parameters and return values remain reference-only. The checker is conservative and intentionally does not claim Rust-equivalent path-sensitive lifetime or alias analysis.
 
 ### Call-overhead optimization
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from copy import deepcopy
 from typing import Any
 
 from .errors import ProteaError
@@ -12,7 +13,9 @@ from .typesys import (
     MultiReturnType,
     ReferenceType,
     RangeType,
+    SliceType,
     is_integer_type,
+    is_numeric,
     type_name,
 )
 
@@ -66,6 +69,9 @@ class Parser:
         self.i = 0
         self.loop_id = 0
         self.lambda_id = 0
+        # AtomicI64 is a compiler-provided cell type. It is recognized only
+        # through its canonical `std::atomic::AtomicI64` spelling; the parser
+        # canonicalizes that path to the internal name below.
         self.struct_names: set[str] = set()
         self.generated_functions: list[dict[str, Any]] = []
 
@@ -157,6 +163,18 @@ class Parser:
                 mutable = True
             elif self.tok().kind == "LIFETIME":
                 lifetime = self.take().value[1:]
+            if self.at("["):
+                self.take()
+                element = self.parse_type()
+                self.expect("]")
+                if (
+                    not isinstance(element, str)
+                    or not (is_numeric(element) or element in ("bool", "char", "error"))
+                ):
+                    raise ProteaError(
+                        "slices require a supported scalar element type"
+                    )
+                return SliceType(element, mutable)
             token = self.tok()
             if token.kind != "ID":
                 raise ProteaError(
@@ -229,6 +247,24 @@ class Parser:
             base = self.take().value
         else:
             base = self.take().value
+        qualified_atomic = False
+        if self.at("::") and self.peek().kind == "ID":
+            parts = [base]
+            while self.at("::") and self.peek().kind == "ID":
+                self.take()
+                parts.append(self.take().value)
+            qualified = "::".join(parts)
+            if qualified in ("std::atomic::AtomicI64", "atomic::AtomicI64"):
+                # Keep the compiler-provided cell ABI, but expose the type
+                # through the module that documents and implements it.
+                base = "AtomicI64"
+                qualified_atomic = True
+            else:
+                raise ProteaError(f"unknown qualified type {qualified!r}")
+        if base == "AtomicI64" and not qualified_atomic:
+            raise ProteaError(
+                "AtomicI64 is not a global type; use std::atomic::AtomicI64"
+            )
         if base == "Range" and self.at("<"):
             self.take()
             element = self.parse_type()
@@ -318,10 +354,10 @@ class Parser:
             self.expect(")")
             for typ in items:
                 if isinstance(
-                    typ, (ArrayType, DynamicArrayType, MultiReturnType)
+                    typ, (ArrayType, DynamicArrayType, MultiReturnType, SliceType)
                 ) or typ in ("void", "&str"):
                     raise ProteaError(
-                        "multiple ret values must be scalar values; &str and arrays are not supported in a multi-ret signature"
+                        "multiple ret values must be scalar values; &str, slices, and arrays are not supported in a multi-ret signature"
                     )
             if "error" in items and items[1] != "error":
                 raise ProteaError(
@@ -467,6 +503,8 @@ class Parser:
                 attribute = "inline" if argument is None else f"inline({argument})"
             elif name == "noinline" and argument is None:
                 attribute = "noinline"
+            elif name == "unsafe" and argument is None:
+                attribute = "unsafe"
             else:
                 suffix = f"({argument})" if argument is not None else ""
                 raise ProteaError(
@@ -668,8 +706,8 @@ class Parser:
                     "params": params, "ret": ret, "abi": abi, "external": True,
                 })
                 continue
-            mutable = self.at("let")
-            if mutable or self.at("const"):
+            mutable = self.at("var")
+            if mutable or self.at("let") or self.at("const"):
                 self.take()
                 name = self.ident()
                 self.expect(":")
@@ -689,7 +727,7 @@ class Parser:
                 continue
             token = self.tok()
             raise ProteaError(
-                f"{token.line}:{token.col}: expected `fn`, `extern \"C\" fn`, `let`, or `const` in Assembly import declarations"
+                f"{token.line}:{token.col}: expected `fn`, `extern \"C\" fn`, `var`, `let`, or `const` in Assembly import declarations"
             )
         self.expect("}")
         return declarations
@@ -1075,12 +1113,34 @@ class Parser:
                 no = self.parse_block(allow_tail=True)
         return {"kind": "if", "cond": cond, "yes": yes, "no": no}
 
+    def _make_assignment(
+        self, target: dict[str, Any], op: str, value: dict[str, Any]
+    ) -> dict[str, Any]:
+        if op != "=" and target.get("kind") == "var" and op not in ("<<=", ">>=", ">>>="):
+            # Keep the compact source spelling while feeding the existing
+            # optimizer and code generator the canonical read/modify/write
+            # shape they already recognize. Shift assignments retain their
+            # native lowering because x86 shift counts live in CL.
+            return {
+                "kind": "assign",
+                "target": target,
+                "value": {
+                    "kind": "binary",
+                    "op": op[:-1],
+                    "left": deepcopy(target),
+                    "right": value,
+                },
+                "op": "=",
+                "_self_update": True,
+            }
+        return {"kind": "assign", "target": target, "value": value, "op": op}
+
     def parse_header_action(self) -> dict[str, Any]:
         expr = self.parse_expr()
         if self.tok().value in self.ASSIGN_OPS:
             op = self.take().value
             value = self.parse_expr()
-            return {"kind": "assign", "target": expr, "value": value, "op": op}
+            return self._make_assignment(expr, op, value)
         return {"kind": "expr", "value": expr}
 
     def parse_for_init_item(self) -> dict[str, Any]:
@@ -1172,7 +1232,39 @@ class Parser:
             "body": self.parse_block(),
         }
 
+    def _parse_statement_attributes(self) -> list[str]:
+        attributes: list[str] = []
+        while self.tok().kind == "ATTRIBUTE_START":
+            self.take()
+            name = self.ident()
+            argument = None
+            if self.at("("):
+                self.take()
+                argument = self.ident()
+                self.expect(")")
+            self.expect("]")
+
+            if name != "uninit" or argument is not None:
+                suffix = f"({argument})" if argument is not None else ""
+                raise ProteaError(
+                    f"unsupported statement attribute #[{name}{suffix}]"
+                )
+            if name in attributes:
+                raise ProteaError(f"duplicate statement attribute #[{name}]")
+            attributes.append(name)
+        return attributes
+
     def parse_stmt(self) -> dict[str, Any]:
+        attributes = self._parse_statement_attributes()
+        if attributes:
+            if not (self.at("var") or self.at("let")):
+                token = self.tok()
+                raise ProteaError(
+                    f"{token.line}:{token.col}: #[uninit] is only valid on a var or let declaration"
+                )
+            statement = self.parse_var_decl()
+            statement["attributes"] = attributes
+            return statement
         if self.at("var") or self.at("let"):
             return self.parse_var_decl()
         if self.at("ret"):
@@ -1223,7 +1315,7 @@ class Parser:
             op = self.take().value
             value = self.parse_expr()
             self.optional_semicolon()
-            return {"kind": "assign", "target": expr, "value": value, "op": op}
+            return self._make_assignment(expr, op, value)
         if self.at(";"):
             self.take()
             return {"kind": "expr", "value": expr}
@@ -1368,6 +1460,12 @@ class Parser:
             while self.at("::") and self.peek().kind == "ID":
                 self.take()
                 name += "::" + self.take().value
+            qualified_atomic = name in (
+                "std::atomic::AtomicI64",
+                "atomic::AtomicI64",
+            )
+            if qualified_atomic:
+                name = "AtomicI64"
             if name in ("true", "false"):
                 left = {"kind": "bool", "value": name == "true"}
             elif name == "null":
@@ -1378,7 +1476,7 @@ class Parser:
             elif name == "if":
                 self.i -= 1
                 left = self.parse_if_expr()
-            elif name in self.struct_names and self.at("{"):
+            elif (name in self.struct_names or qualified_atomic) and self.at("{"):
                 self.take()
                 fields: list[tuple[str, dict[str, Any]]] = []
                 while not self.at("}"):

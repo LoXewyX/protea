@@ -12,7 +12,7 @@ fn producer(queue: *u8) {
         while not channel::spsc_try_send_unchecked(queue, value) {
             thread::spin_loop();
         }
-        i = i + 1;
+        i += 1;
     }
 }
 
@@ -39,8 +39,8 @@ fn main() -> error {
             if ok { break; }
             thread::spin_loop();
         }
-        total = total + value;
-        i = i + 1;
+        total += value;
+        i += 1;
     }
     thread::join(producer_thread);
     finished, err = time::now_ns();

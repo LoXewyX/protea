@@ -29,7 +29,7 @@ fn main() -> error {
         if third != null { if thread::join(third) { completed = completed + 1; } }
         if fourth != null { if thread::join(fourth) { completed = completed + 1; } }
         sync::waitgroup_free(group);
-        round = round + 1;
+        round += 1;
     }
     finished, err = time::now_ns();
     if err != null { ret err; }

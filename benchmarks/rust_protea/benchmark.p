@@ -7,7 +7,7 @@ fn workload(iterations: i64) -> i64 {
 
     while i < iterations {
         state = state * 6364136223846793005 + 1442695040888963407;
-        i = i + 1;
+        i += 1;
     }
 
     ret state;
@@ -29,8 +29,8 @@ fn main() -> error {
     // for a stable per-thread CPU-clock measurement. The varying argument
     // prevents the call from becoming a compile-time constant result.
     while repetition < 4096 {
-        checksum = checksum + workload(100000000 + repetition);
-        repetition = repetition + 1;
+        checksum += workload(100000000 + repetition);
+        repetition += 1;
     }
 
     finished, err = time::thread_ns();

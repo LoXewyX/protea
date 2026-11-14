@@ -8,7 +8,7 @@ fn producer(queue: *u8) {
     var i: i64 = 0;
     while i < 200000 {
         channel::spsc_spin_send_unchecked(queue, (i * 17) ^ 91);
-        i = i + 1;
+        i += 1;
     }
 }
 
@@ -31,8 +31,8 @@ fn main() -> error {
     if err != null { ret err; }
     while i < 200000 {
         value, _ = channel::spsc_spin_recv_unchecked(queue);
-        total = total + value;
-        i = i + 1;
+        total += value;
+        i += 1;
     }
     thread::join(producer_thread);
     channel::close(queue);

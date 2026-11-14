@@ -7,7 +7,7 @@ fn producer(queue: *u8) {
     var i: i64 = 0;
     while i < 100000 {
         channel::send(queue, (i * 17) ^ 91);
-        i = i + 1;
+        i += 1;
     }
 }
 
@@ -28,8 +28,8 @@ fn main() -> error {
     while i < 200000 {
         value, ok = channel::recv(queue);
         if not ok { ret null; }
-        total = total + value;
-        i = i + 1;
+        total += value;
+        i += 1;
     }
     if first != null { thread::join(first); }
     if second != null { thread::join(second); }

@@ -95,6 +95,23 @@ class DynamicArrayType:
 
 
 @dataclass(frozen=True)
+class SliceType:
+    """A borrowed view of contiguous elements: pointer + element count.
+
+    Slices use the same two-word ABI as ``&str``: the data pointer in the
+    first register/word and the element count in the second. The pointee is
+    borrowed, so the compiler does not own or free it.
+    """
+
+    element: Any
+    mutable: bool = False
+
+    def __str__(self) -> str:
+        prefix = "&mut " if self.mutable else "&"
+        return f"{prefix}[{type_name(self.element)}]"
+
+
+@dataclass(frozen=True)
 class RangeType:
     """A first-class integer range value (start, end, inclusive)."""
 
@@ -132,6 +149,8 @@ def type_name(typ: Any) -> str:
         return _array_type_name(typ)
     if isinstance(typ, DynamicArrayType):
         return f"{type_name(typ.element)}[]"
+    if isinstance(typ, SliceType):
+        return str(typ)
     if isinstance(typ, RangeType):
         return str(typ)
     return str(typ)
@@ -164,7 +183,12 @@ def integer_bits(typ: Any) -> int:
 
 
 def is_str_type(typ: Any) -> bool:
-    return typ == "&str"
+    """Types represented by a two-word (pointer, length) value.
+
+    ``&[T]`` deliberately shares the existing ``&str`` ABI and storage rules;
+    it is a distinct source type, but the backend treats both as fat values.
+    """
+    return typ == "&str" or isinstance(typ, SliceType)
 
 
 def is_error_type(typ: Any) -> bool:
@@ -206,7 +230,7 @@ def scalar_size(typ: Any) -> int:
         return 2
     if typ in ("char", "i32", "u32", "f32"):
         return 4
-    if typ == "&str":
+    if typ == "&str" or isinstance(typ, SliceType):
         return 16
     if (
         is_address_type(typ)
@@ -224,8 +248,8 @@ def type_size(typ: Any) -> int:
         return 24
     if isinstance(typ, StructType):
         return typ.size
-    if isinstance(typ, DynamicArrayType):
-        return 8
+    if isinstance(typ, (DynamicArrayType, SliceType)):
+        return 16 if isinstance(typ, SliceType) else 8
     return scalar_size(typ)
 
 
@@ -236,7 +260,7 @@ def type_align(typ: Any) -> int:
         return 8
     if isinstance(typ, StructType):
         return typ.alignment
-    if isinstance(typ, DynamicArrayType):
+    if isinstance(typ, (DynamicArrayType, SliceType)):
         return 8
     return min(scalar_size(typ), 8)
 

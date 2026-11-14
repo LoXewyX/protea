@@ -33,6 +33,7 @@ The default library root is the bundled `lib/` directory, which contains the `st
 A manifest is a YAML 1.2 document with these optional and required fields:
 
 ```yaml
+internal: false
 assembly:
   - math.asm
 dependencies:
@@ -51,6 +52,8 @@ functions:
     return: i64
 ```
 
+- `internal` (optional, default `false`) marks a module as callable only from the standard-library source tree or from another standard-module dependency. User imports and fully-qualified `std::...` calls receive a compile-time error. Use it for raw-pointer or syscall helpers that trust a caller-supplied buffer extent, such as `std::os_native`; expose a checked public wrapper instead.
+- `unsafe` (optional, default `false`) on a function declaration requires the caller to be marked `#[unsafe]`. Standard-library sources are trusted and may call these functions directly. Use it for pointer + length entry points such as `net::recv` and `channel::send_batch`; prefer the slice-taking wrapper when one exists.
 - `assembly` lists NASM files relative to the manifest. They are linked only when the module is imported.
 - `dependencies` lists other standard modules whose assembly sources and process-exit hooks are needed by this module. Dependencies are not implicitly re-exported.
 - `process_exit` lists generic finalizer calls made after `main` returns. Each entry names an assembly `symbol`; optional `error_register` (`rax` or `rdx`) makes a nonzero result set the process exit status to `error_exit_status` (default `1`). Dependencies are loaded before their dependants, and hooks are de-duplicated by symbol.
@@ -132,7 +135,7 @@ impls:
         mutates_first_arg: true
 ```
 
-Interface method signatures use `return` as the return-type key and may use `Self` in parameters or return types. Interfaces may declare `associated_types`; each native implementation binds them through an `associated_types` mapping. Native implementation methods use the same ordinary native-function signature fields (`symbol`, `params`, and `return`), plus optional `mutates_first_arg`. Mutating native methods therefore retain Protea's regular dynamic-array `var` check. A method call such as `values.push(10)` is type-checked against the selected `(target type, method name)` implementation and lowered to the assembly symbol. Manifest targets currently support named-field types and supported scalar dynamic-array types.
+Interface method signatures use `return` as the return-type key and may use `Self` in parameters or return types. Interfaces may declare `associated_types`; each native implementation binds them through an `associated_types` mapping. Native implementation methods use the same ordinary native-function signature fields (`symbol`, `params`, and `return`), plus optional `mutates_first_arg`. Mutating native methods therefore retain Protea's regular dynamic-array `var` check. A method call such as `values.push(10)` is type-checked against the selected `(target type, method name)` implementation and lowered to the assembly symbol. Manifest targets currently support named-field types and supported scalar dynamic-array types. Protea-source trait implementations additionally support built-in integer and floating-point scalar types, `bool`, `char`, `error`, dynamic arrays, and `&str`.
 
 The standard `std::array` module declares an `Array` interface with associated type `Item` and implements it for supported scalar dynamic arrays (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `bool`, `char`, and `error`). It supplies unsuffixed receiver methods `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, and `free`. Constructors remain type-specific (`array::new_i64`, `array::new_f32`, etc.). Internal native symbols may retain type suffixes where the result ABI needs type-specific sign extension; those symbols are not public namespace utilities.
 
@@ -141,6 +144,8 @@ The standard `std::string` module builds on `i8[]` dynamic arrays. It provides e
 The `std::fmt` manifest depends on `std::string` and exposes the same lowering as `fmt::format(...)`, a shorter namespace spelling for callers.
 
 The standard `std::arena` module provides a low-level bump allocator. `arena::new` reserves one mapping, `arena::alloc` serves aligned raw-pointer storage, and `mark`/`rewind` support nested temporary regions. `reset`, `used`, `remaining`, `contains`, and `free` manage the mapping. Arena allocations are intentionally outside compiler ownership tracking; callers must free the arena exactly once.
+
+The standard `std::mem` module provides scalar `swap_*`, `replace_*`, and `take_*` helpers plus dynamic-array `fill_u8`/`copy_u8` and slice-view `fill_slice`/`copy_slice`. The byte helpers derive their bounds from the dynamic-array length. `std::buffer` provides `recv`, `send`, and `write_file` wrappers that do the same for the raw pointer/length APIs in `std::net` and `std::io`; use it instead of passing a separate count. `std::atomic` exposes sequentially consistent `i64` `load`, `store`, `compare_exchange`, `fetch_add`, `fetch_sub`, and `swap` operations over a caller-owned aligned `i64`. The language also has `&[T]`/`&mut [T]` slice views: `&array`/`&mut array` borrow fixed arrays, `as_slice`/`as_mut_slice` borrow a `u8[]`, `len` returns the element count, and slice indexing/assignment is bounds-checked. `array::append_slice`, `net::recv_slice`, `net::send_slice`, `io::write_file_slice`, and the `channel::*_batch_slice` functions accept views directly. `std::atomic::AtomicI64` is a built-in one-field cell with `atomic::*_cell` wrappers and native methods (`cell.load()`, `cell.store(...)`, `cell.compare_exchange(...)`, `cell.fetch_add(...)`, `cell.fetch_sub(...)`, `cell.swap(...)`).
 
 ## Concurrency modules
 
@@ -154,6 +159,74 @@ The bundled concurrency modules use Linux x86-64 syscalls and require no libc:
 
 Direct `std::thread`/`std::async` spawning uses a 1:1 OS-thread model, not an M:N task scheduler. Each direct spawn allocates a 1 MiB stack and has no automatic queue. `std::task` adds an explicit bounded queue and reuses a fixed set of 1:1 worker threads; it does not implement work stealing or task-level suspension. `maxprocs` is a cap on simultaneously active Protea child threads, including pool workers, not a count of runtime scheduler workers. CPU affinity is explicit and applies to the calling OS thread; CPU IDs are logical Linux CPU IDs, not ordinal positions within the allowed mask. Join every successful handle exactly once. Channel and wait-group storage must outlive all concurrent users.
 
+
+## Networking modules
+
+`std::net` is an assembly-backed TCP runtime that uses Linux syscalls directly.
+It exposes `listen`, `accept`, `recv`, `send`, `send_bytes`, `poll_fds`,
+`set_nodelay`, `close`, and `shutdown` over raw `i64` descriptors, with Go-style
+`(value, error)` returns. Listeners enable `SO_REUSEADDR` and `SO_REUSEPORT`, so independent
+processes can share one port.
+
+`std::http` is a Protea source module built on `std::net`.
+`http::serve(port, body)` answers every complete request header with a fixed
+`200 OK` response, and `http::serve_routes(port, routes)` serves a
+newline-separated `METHOD /path body` table: it parses the request line, matches
+method and path (query strings are ignored), and returns `404 Not Found` for
+unmatched requests. `http::serve_handler(port, handler)` parses each request
+line, collects the body, and calls `handler(method, path, query, body)` with
+four owned `String` values (four `&str` arguments would exceed the six argument
+registers), which returns the complete response and so can compute per-request
+bodies and statuses; `http::query_value(body, name)` reads form fields from a
+collected `application/x-www-form-urlencoded` body;
+`http::query_value` splits parameters before decoding so encoded separators
+round-trip, and `http::decode_query` decodes a whole string. Any method token
+(`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, ...) is matched;
+matching is case-sensitive. `serve_handler` reads `Content-Length` bodies and
+decodes chunked bodies up to 8192 bytes; larger bodies get `413 Payload Too
+Large` and are closed, and malformed chunk framing closes the connection.
+`serve` and `serve_routes` still do not expose bodies: a `Content-Length` body
+is not read, so that connection is closed after the response, while a chunked
+body is discarded incrementally, keeping the connection usable for the next
+request. All three multiplex up
+to 62 keep-alive connections with `poll(2)` in one thread. Header fields are not interpreted, and pipelined requests in one read are not
+split. Add one process per CPU for
+multi-core throughput. See `examples/http_server.p`; `benchmarks/http/` compares
+the server against actix-web on requests per second.
+
+## Data modules
+
+`std::json` is a Protea source module built on `std::string`. `json::valid`
+validates any JSON value and rejects trailing content. `json::has_key`,
+`json::string_value`, `json::i64_value`, `json::f64_value`, `json::bool_value`,
+and `json::raw_value` read a field from a top-level object; the typed accessors
+return `(value, error)` and validate the whole document first. `json::has_path`,
+`json::raw_at`, `json::string_at`, `json::i64_at`, `json::f64_at`, and
+`json::bool_at` accept dotted paths such as `user.name` or `items.0` to reach
+nested objects and arrays; `json::array_length` counts array elements and
+integers outside the `i64` range return an error.
+`json::escape` and `json::quote` produce JSON string literals for responses. String decoding
+handles the standard escapes and `\uXXXX` surrogate pairs, and nesting is
+limited to 64 levels. The module does not build a value tree because the
+language has no sum types or dynamic arrays of structs yet.
+
+## Operating-system and display modules
+
+`std::os` is a Protea source module backed by `std::os_native`, an assembly
+module that calls Linux x86-64 syscalls directly and needs no libc. It exposes
+process IDs (`getpid`, `getppid`), `getcwd`/`chdir`, the six `uname` fields,
+`getenv` from `/proc/self/environ`, `home_dir`, `temp_dir`, `platform`, `arch`,
+and `exit`. String queries return an empty `String` when the value is
+unavailable; `chdir` returns an `error`. The environment snapshot is limited to
+32768 bytes and paths to 4095 bytes. See `examples/os.p`.
+
+`std::display` is a Protea source module that declares the `ToString` trait
+and implements it for every integer width, `f32`/`f64`, `bool`, `char`,
+`error`, and `&str`; owning `String` values reach the `&str` implementation
+through `Deref`. Floats use fixed notation for magnitudes in `[1e-15, 1e16)`
+and scientific notation outside it, with trailing fractional zeros trimmed.
+Source-level trait implementations can now target built-in scalar types as
+well as declared types, dynamic arrays, and `&str`. See `examples/display.p`.
 
 ## Rust-style imports
 

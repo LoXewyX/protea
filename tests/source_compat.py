@@ -1,6 +1,4 @@
-"""Temporary adapter for pre-0.11.14 main signatures in compiler unit tests.
-
-Production Protea rejects integer-returning `main`. Many compiler tests use a
+"""Production Protea rejects integer-returning `main`. Many compiler tests use a
 legacy main only as a convenient expression context, so normalize those test
 fixtures to the new void entry-point spelling without changing tested helpers.
 """

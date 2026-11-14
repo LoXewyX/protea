@@ -141,8 +141,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: i64 = 0;
                 var i: i64 = 0;
                 while i < span {
-                    total = total + combine(i, i * 3 + 7);
-                    i = i + 1;
+                    total += combine(i, i * 3 + 7);
+                    i += 1;
                 }
                 total
             }
@@ -1113,6 +1113,20 @@ class ProteaCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "cannot dereference non-pointer type null"):
             self.compile_text("fn main() -> i64 { *null }")
 
+    def test_let_binding_cannot_be_reassigned(self):
+        with self.assertRaisesRegex(
+            ProteaError,
+            r"cannot assign to immutable binding 'x'; declare it with var",
+        ):
+            self.compile_text("""
+                fn update() -> i64 {
+                    let x: i64 = 1;
+                    x = 2;
+                    x
+                }
+                fn main() { update(); }
+            """)
+
     def test_division_by_zero_compound_assignment_is_rejected(self):
         with self.assertRaisesRegex(ProteaError, "division or remainder by zero"):
             self.compile_text("fn main() -> i64 { var n: i64 = 4; n /= 0; n }")
@@ -1355,7 +1369,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: f32 = 0.0;
                 var index: i64 = 0;
                 while index < count {
-                    total = total + step;
+                    total += step;
                     index++;
                 }
                 total
@@ -1666,6 +1680,49 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("#[inline(always)] fn larger", ir)
         self.assertIn("#[inline(never)] fn preserve_again", ir)
 
+    def test_uninit_statement_attribute_skips_fixed_array_zero_fill(self):
+        plain, _imports, _ir = self.compile_text("""
+            fn main() -> i64 {
+                var buffer: u8[256];
+                buffer[0] = 1;
+                ret buffer[0] as i64;
+            }
+        """)
+        skipped, _imports, _ir = self.compile_text("""
+            #[unsafe]
+            fn main() -> i64 {
+                #[uninit]
+                var buffer: u8[256];
+                buffer[0] = 1;
+                ret buffer[0] as i64;
+            }
+        """)
+        self.assertLess(len(skipped), len(plain))
+        self.assertIn("mov byte [rbp - ", skipped)
+
+    def test_statement_attributes_reject_invalid_placements(self):
+        cases = (
+            ("fn main() { #[uninit] var count: i64; }",
+             "only valid on fixed-size array"),
+            ("fn main() { #[uninit] var buffer: u8[4] = [0, 0, 0, 0]; }",
+             "cannot be combined with an initializer"),
+            ("fn main() { #[uninit] #[uninit] var buffer: u8[4]; }",
+             "duplicate statement attribute"),
+            ("fn main() { #[cold] var buffer: u8[4]; }",
+             "unsupported statement attribute"),
+            ("fn main() { #[uninit] if true {} }",
+             "only valid on a var or let"),
+            ("fn main() { #[uninit] var buffer: u8[4]; }",
+             "mark the function #\\[unsafe\\]"),
+        )
+        for source, message in cases:
+            with self.subTest(source=source), self.assertRaisesRegex(ProteaError, message):
+                self.compile_text(source)
+
+    def test_uninit_requires_explicit_unsafe_function_attribute(self):
+        with self.assertRaisesRegex(ProteaError, "mark the function #\\[unsafe\\]"):
+            self.compile_text("fn main() { #[uninit] var buffer: u8[4]; }")
+
     def test_function_attributes_reject_unknown_and_conflicting_hints(self):
         for source, message in (
             ("#[cold] fn main() {}", "unsupported function attribute"),
@@ -1859,7 +1916,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 while i < span {
                     total = total + state * (i + 1) + (state ^ (i + 2));
                     state = state * 7 + i + 3;
-                    i = i + 1;
+                    i += 1;
                 }
                 total
             }
@@ -2105,6 +2162,18 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertRegex(asm, r"inc (?:rbx|r12|r13|r14|r15)")
         self.assertRegex(asm, r"add (?:rbx|r12|r13|r14|r15), (?:rbx|r12|r13|r14|r15)")
 
+    def test_all_compound_assignment_operators_compile(self):
+        asm, _, _ = self.compile_text("""
+            fn main() -> i64 {
+                var x: i64 = 100;
+                x += 5; x -= 3; x *= 2; x /= 4; x %= 7;
+                x &= 3; x |= 8; x ^= 1;
+                x <<= 1; x >>= 1; x >>>= 1;
+                x
+            }
+        """)
+        self.assertIn("ret", asm)
+
     def test_simple_loop_comparison_branches_without_boolean_materialization(self):
         asm, _, _ = self.compile_text("""
             fn workload(limit: i64) -> i64 {
@@ -2127,7 +2196,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < iterations {
                     state = state * 6364136223846793005 + 1442695040888963407;
-                    i = i + 1;
+                    i += 1;
                 }
                 state
             }
@@ -2174,7 +2243,7 @@ class ProteaCompilerTests(unittest.TestCase):
             fn calculate(a: i64, b: i64, c: i64) -> i64 {
                 var input: i64 = a;
                 let first: i64 = input * b + c;
-                input = input + 1;
+                input += 1;
                 let second: i64 = input * b + c;
                 first + second
             }
@@ -2287,7 +2356,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 while i < span {
                     total = total + state * (i + 1) + (state ^ (i + 2));
                     state = state * 7 + i + 3;
-                    i = i + 1;
+                    i += 1;
                 }
                 total + *state_ptr
             }
@@ -2401,7 +2470,7 @@ class ProteaCompilerTests(unittest.TestCase):
         # `first`, `second`, and `third` have disjoint within-iteration
         # lifetimes. They all reuse R13; the old conservative loop-wide
         # interval pinned them to three separate preserved registers.
-        self.assertEqual(body.count("mov r13, rbx"), 3)
+        self.assertEqual(len(re.findall(r"mov r13, r(?:bx|12)", body)), 3)
         self.assertEqual(body.count("push r13"), 1)
         self.assertEqual(body.count("pop r13"), 1)
         self.assertNotIn("push r14", body)
@@ -2474,7 +2543,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < iterations {
                     state = state * 6364136223846793005 + 1442695040888963407;
-                    i = i + 1;
+                    i += 1;
                 }
                 state
             }
@@ -2503,8 +2572,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: i64 = 0;
                 var i: i64 = 0;
                 while i < span {
-                    total = total + ((base * factor) ^ i);
-                    i = i + 1;
+                    total += ((base * factor) ^ i);
+                    i += 1;
                 }
                 total
             }
@@ -2525,8 +2594,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: i64 = 0;
                 var i: i64 = 0;
                 while i < span {
-                    total = total + i;
-                    i = i + 1;
+                    total += i;
+                    i += 1;
                 }
                 total
             }
@@ -2544,8 +2613,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < span {
                     if i == 3 { continue; }
-                    total = total + i;
-                    i = i + 1;
+                    total += i;
+                    i += 1;
                 }
                 total
             }
@@ -2562,8 +2631,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: i64 = 0;
                 var i: i64 = 0;
                 while i < span {
-                    total = total + combine(i, i * 3 + 7);
-                    i = i + 1;
+                    total += combine(i, i * 3 + 7);
+                    i += 1;
                 }
                 total
             }
@@ -2581,8 +2650,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: i64 = 1;
                 var i: i64 = 0;
                 while i < span {
-                    total = total + (total * 2);
-                    i = i + 1;
+                    total += (total * 2);
+                    i += 1;
                 }
                 total
             }
@@ -2617,7 +2686,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < iterations {
                     state = state * 6364136223846793005 + 1442695040888963407;
-                    i = i + 1;
+                    i += 1;
                 }
                 state
             }
@@ -2641,7 +2710,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < iterations {
                     state = state * 6364136223846793005 + 1442695040888963407;
-                    i = i + 1;
+                    i += 1;
                 }
                 state
             }
@@ -2673,7 +2742,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < iterations {
                     state = state * 6364136223846793005 + 1442695040888963407;
-                    i = i + 1;
+                    i += 1;
                 }
                 state + i
             }
@@ -2728,7 +2797,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 let counter_ptr: *i64 = &raw i;
                 while i < iterations {
                     state = state * 6364136223846793005 + 1442695040888963407;
-                    i = i + 1;
+                    i += 1;
                 }
                 *counter_ptr + state
             }
@@ -2745,7 +2814,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 let state_ptr: *i64 = &raw state;
                 while i < iterations {
                     state = state * 6364136223846793005 + 1442695040888963407;
-                    i = i + 1;
+                    i += 1;
                 }
                 *state_ptr
             }
@@ -2759,7 +2828,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 let bound_ptr: *i64 = &raw limit;
                 while i < limit {
                     state = state * 6364136223846793005 + 1442695040888963407;
-                    i = i + 1;
+                    i += 1;
                 }
                 *bound_ptr + state
             }
@@ -2800,7 +2869,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 while i < 3 {
                     let ptr: *i64 = &raw value;
                     *ptr = *ptr + 1;
-                    i = i + 1;
+                    i += 1;
                 }
                 value
             }
@@ -2907,7 +2976,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < 64 {
                     values.push((i * 17) ^ 91);
-                    i = i + 1;
+                    i += 1;
                 }
                 var total: i64 = 0;
                 for value in values { total = total + (value ^ round); }
@@ -2926,8 +2995,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var index: i64 = 0;
                 var total: i64 = 0;
                 while index < count {
-                    total = total + values[index];
-                    index = index + 1;
+                    total += values[index];
+                    index += 1;
                 }
                 total
             }
@@ -2959,8 +3028,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var index: i64 = 0;
                 var total: i64 = 0;
                 while index < count {
-                    total = total + values[index];
-                    index = index + 1;
+                    total += values[index];
+                    index += 1;
                 }
                 total
             }
@@ -3019,8 +3088,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var index: i64 = 0;
                 var total: i64 = 0;
                 while index < count {
-                    total = total + values[index];
-                    index = index + 1;
+                    total += values[index];
+                    index += 1;
                 }
                 total
             }
@@ -3036,8 +3105,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var index: i64 = 0;
                 var total: i64 = 0;
                 while index < count {
-                    total = total + values[index];
-                    index = index + 1;
+                    total += values[index];
+                    index += 1;
                     tick();
                 }
                 total
@@ -3055,8 +3124,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: i64 = 0;
                 var i: i64 = 0;
                 while i < span {
-                    total = total + ((base + i * 17) ^ (i << 3));
-                    i = i + 1;
+                    total += ((base + i * 17) ^ (i << 3));
+                    i += 1;
                 }
                 total
             }
@@ -3113,8 +3182,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: i64 = 0;
                 var count: i64 = 0;
                 for value in values {{
-                    total = total + value;
-                    count = count + 1;
+                    total += value;
+                    count += 1;
                 }}
                 total + count
             }}
@@ -3132,7 +3201,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var round: i64 = 0;
                 while round < 2 {
                     for value in values { total = total + value; }
-                    round = round + 1;
+                    round += 1;
                 }
                 total
             }
@@ -3605,7 +3674,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < iterations {
                     state = state * 6364136223846793005 + 1442695040888963407;
-                    i = i + 1;
+                    i += 1;
                 }
                 state
             }
@@ -3753,7 +3822,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < count {
                     total = total + (base * factor + 7) + i;
-                    i = i + 1;
+                    i += 1;
                 }
                 total
             }
@@ -3813,9 +3882,9 @@ class ProteaCompilerTests(unittest.TestCase):
                 var factor: i64 = 1;
                 var i: i64 = 0;
                 while i < count {
-                    factor = factor + 1;
-                    total = total + base * factor;
-                    i = i + 1;
+                    factor += 1;
+                    total += base * factor;
+                    i += 1;
                 }
                 total
             }
@@ -3832,8 +3901,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: i64 = 0;
                 var i: i64 = 0;
                 while i < count {
-                    total = total + base / divisor;
-                    i = i + 1;
+                    total += base / divisor;
+                    i += 1;
                 }
                 total
             }
@@ -3850,7 +3919,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 var total: i64 = 0;
                 var i: i64 = 0;
                 for factor = 3; i < count; i++ {
-                    total = total + factor * 7;
+                    total += factor * 7;
                 }
                 total
             }
@@ -3868,8 +3937,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < count {
                     *ptr = *ptr + 1;
-                    total = total + base * factor;
-                    i = i + 1;
+                    total += base * factor;
+                    i += 1;
                 }
                 total
             }
@@ -5037,8 +5106,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 var i: i64 = 0;
                 var total: i64 = 0;
                 while i < span {
-                    total = total + increment(i);
-                    i = i + 1;
+                    total += increment(i);
+                    i += 1;
                 }
                 total
             }
@@ -5082,9 +5151,9 @@ class ProteaCompilerTests(unittest.TestCase):
                     } else if ((i & 7) < 4) {
                         total = total - i + (i & 7);
                     } else {
-                        total = total ^ (i * 11 + (i & 7));
+                        total ^= (i * 11 + (i & 7));
                     }
-                    i = i + 1;
+                    i += 1;
                 }
                 total
             }

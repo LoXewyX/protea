@@ -61,5 +61,4 @@ fn main() -> error {
     if clock_error != null {
         ret clock_error;
     }
-    ret null;
 }

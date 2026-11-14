@@ -404,7 +404,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while i < 8 {
                     ok = channel::spsc_spin_send(queue, start + i * stride);
                     if not ok { ret; }
-                    i = i + 1;
+                    i += 1;
                 }
                 channel::close(queue);
             }
@@ -438,7 +438,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while i < 8 {
                     ok = channel::spsc_spin_send(queue, i + 4294967296);
                     if not ok { ret; }
-                    i = i + 1;
+                    i += 1;
                 }
                 channel::close(queue);
                 channel::free(queue);
@@ -504,7 +504,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while i < 8 {
                     println(i);
                     ok = channel::spsc_spin_send(queue, i);
-                    i = i + 1;
+                    i += 1;
                 }
                 channel::close(queue);
                 channel::free(queue);
@@ -527,7 +527,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var ok: bool;
                 while i < 10 {
                     ok = channel::spsc_spin_send(queue, i);
-                    i = i + 1;
+                    i += 1;
                 }
                 queue = second;
                 channel::close(queue);
@@ -558,7 +558,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var ok: bool;
                 while i < 10 {
                     ok = channel::spsc_spin_send(queue, i);
-                    i = i + 1;
+                    i += 1;
                 }
                 channel::close(queue);
                 channel::free(alias);
@@ -1577,6 +1577,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::task;
             fn work(_pointer: *u8) {}
             fn work_i64(_value: i64) {}
+            #[unsafe]
             fn main() {
                 var pool: *u8 = task::pool_new(2, 8);
                 task::pool_submit(pool, work_i64, 7);
@@ -1669,6 +1670,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 sync::waitgroup_done(group);
             }
 
+            #[unsafe]
             fn main() {
                 runtime::set_parallelism(2);
                 var pool: *u8 = task::pool_new(2, 64);
@@ -1680,9 +1682,9 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var accepted: i64 = 0;
                 while index < 64 {
                     if task::pool_submit_ptr(pool, complete, group) {
-                        accepted = accepted + 1;
+                        accepted += 1;
                     }
-                    index = index + 1;
+                    index += 1;
                 }
                 let idle: bool = task::pool_wait(pool);
                 let completed: bool = sync::waitgroup_wait(group);
@@ -1724,6 +1726,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 sync::waitgroup_done(group);
             }
 
+            #[unsafe]
             fn main() {
                 runtime::set_parallelism(2);
                 var pool: *u8 = task::pool_new(2, 64);
@@ -1807,7 +1810,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < 1000 {
                     if not channel::mpsc_send(queue, i) { ret; }
-                    i = i + 1;
+                    i += 1;
                 }
             }
 
@@ -1822,8 +1825,8 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while received < 2000 {
                     value, ok = channel::mpsc_recv(queue);
                     if not ok { ret; }
-                    total = total + value;
-                    received = received + 1;
+                    total += value;
+                    received += 1;
                 }
                 if first != null { thread::join(first); }
                 if second != null { thread::join(second); }
@@ -1864,7 +1867,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var i: i64 = 0;
                 while i < 10000 {
                     if not channel::mpsc_send(queue, i) { ret; }
-                    i = i + 1;
+                    i += 1;
                 }
             }
 
@@ -1882,7 +1885,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while true {
                     value, ok = channel::mpsc_recv(queue);
                     if not ok { break; }
-                    received = received + 1;
+                    received += 1;
                 }
                 io::println(received);
                 channel::free(queue);
@@ -1919,7 +1922,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var value: i64 = 0;
                 while value < 1000 {
                     if not channel::mpsc_send(queue, value) { ret; }
-                    value = value + 1;
+                    value += 1;
                 }
             }
 
@@ -1934,8 +1937,8 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while received < 2000 {
                     value, ok = channel::mpsc_recv(queue);
                     if not ok { ret; }
-                    total = total + value;
-                    received = received + 1;
+                    total += value;
+                    received += 1;
                 }
                 if first != null { thread::join(first); }
                 if second != null { thread::join(second); }
@@ -1978,7 +1981,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var value: i64 = 0;
                 while value < 1000 {
                     channel::send(queue, value);
-                    value = value + 1;
+                    value += 1;
                 }
             }
 
@@ -1995,8 +1998,8 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while received < 4000 {
                     value, ok = channel::recv(queue);
                     if not ok { ret; }
-                    total = total + value;
-                    received = received + 1;
+                    total += value;
+                    received += 1;
                 }
                 channel::close(queue);
                 if first != null { thread::join(first); }
@@ -2040,7 +2043,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var value: i64 = 0;
                 while value < 1000 {
                     channel::send(queue, value);
-                    value = value + 1;
+                    value += 1;
                 }
             }
 
@@ -2051,7 +2054,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while received < 1000 {
                     value, ok = channel::recv(queue);
                     if not ok { ret; }
-                    received = received + 1;
+                    received += 1;
                 }
             }
 
@@ -2105,7 +2108,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var value: i64 = 0;
                 while value < 10 {
                     channel::send(queue, value);
-                    value = value + 1;
+                    value += 1;
                 }
                 channel::close(queue);
             }
@@ -2121,7 +2124,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                     value, ok = channel::recv(queue);
                     if not ok { ret; }
                     total = total * 10 + value;
-                    received = received + 1;
+                    received += 1;
                 }
                 if worker != null { thread::join(worker); }
                 io::println(received);
@@ -2156,7 +2159,7 @@ class StandardConcurrencyTests(unittest.TestCase):
 
             fn producer(queue: *u8) {
                 var input: i64[10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-                channel::send_batch(queue, &raw input[0], 10);
+                channel::send_batch_slice(queue, &input);
                 channel::close(queue);
             }
 
@@ -2169,14 +2172,14 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var count: i64;
                 var index: i64;
                 while received < 10 {
-                    count = channel::recv_batch(queue, &raw output[0], 4);
+                    count = channel::recv_batch_slice(queue, &mut output);
                     if count <= 0 { ret; }
                     index = 0;
                     while index < count {
-                        total = total + output[index];
-                        index = index + 1;
+                        total += output[index];
+                        index += 1;
                     }
-                    received = received + count;
+                    received += count;
                 }
                 if worker != null { thread::join(worker); }
                 io::println(received);
@@ -2217,7 +2220,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while value < 1000 {
                     ok = channel::spsc_send(queue, value);
                     if not ok { ret; }
-                    value = value + 1;
+                    value += 1;
                 }
                 channel::close(queue);
             }
@@ -2232,8 +2235,8 @@ class StandardConcurrencyTests(unittest.TestCase):
                 while received < 1000 {
                     value, ok = channel::spsc_recv(queue);
                     if not ok { ret; }
-                    total = total + value;
-                    received = received + 1;
+                    total += value;
+                    received += 1;
                 }
                 if worker != null { thread::join(worker); }
                 io::println(received);
@@ -2326,7 +2329,7 @@ class StandardConcurrencyTests(unittest.TestCase):
 
             fn producer(queue: *u8) {
                 var input: i64[10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-                channel::spsc_send_batch(queue, &raw input[0], 10);
+                channel::spsc_send_batch_slice(queue, &input);
                 channel::close(queue);
             }
 
@@ -2339,14 +2342,14 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var count: i64;
                 var index: i64;
                 while received < 10 {
-                    count = channel::spsc_recv_batch(queue, &raw output[0], 4);
+                    count = channel::spsc_recv_batch_slice(queue, &mut output);
                     if count <= 0 { ret; }
                     index = 0;
                     while index < count {
-                        total = total + output[index];
-                        index = index + 1;
+                        total += output[index];
+                        index += 1;
                     }
-                    received = received + count;
+                    received += count;
                 }
                 if worker != null { thread::join(worker); }
                 io::println(received);

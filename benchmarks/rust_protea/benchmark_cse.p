@@ -12,7 +12,7 @@ fn workload(span: i64, multiplier: i64, increment: i64) -> i64 {
             + ((state * multiplier + increment) * (i + 1))
             + ((state * multiplier + increment) ^ (i + 2));
         state = state * 7 + i + 3;
-        i = i + 1;
+        i += 1;
     }
     total
 }

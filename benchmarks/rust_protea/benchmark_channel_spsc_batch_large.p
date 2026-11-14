@@ -7,8 +7,8 @@ noinline fn sum_batch(values: *i64, count: i64) -> i64 {
     var index: i64 = 0;
     var total: i64 = 0;
     while index < count {
-        total = total + values[index];
-        index = index + 1;
+        total += values[index];
+        index += 1;
     }
     ret total;
 }
@@ -25,9 +25,9 @@ fn producer(queue: *u8) {
     var batches: i64 = 0;
     var sent: i64;
     while batches < 312500 {
-        sent = channel::spsc_send_batch(queue, &raw values[0], 64);
+        sent = channel::spsc_send_batch_slice(queue, &values);
         if sent < 64 { ret; }
-        batches = batches + 1;
+        batches += 1;
     }
     channel::close(queue);
 }
@@ -54,10 +54,10 @@ fn main() -> error {
     started, err = time::now_ns();
     if err != null { ret err; }
     while received < 20000000 {
-        count = channel::spsc_recv_batch(queue, &raw values[0], 64);
+        count = channel::spsc_recv_batch_slice(queue, &mut values);
         if count <= 0 { ret null; }
-        total = total + sum_batch(&raw values[0], count);
-        received = received + count;
+        total += sum_batch(&raw values[0], count);
+        received += count;
     }
     thread::join(producer_thread);
     finished, err = time::now_ns();

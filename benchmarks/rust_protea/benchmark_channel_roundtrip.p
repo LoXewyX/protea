@@ -18,8 +18,8 @@ fn main() -> error {
         channel::send(queue, (i * 17) ^ 91);
         value, ok = channel::recv(queue);
         if not ok { ret null; }
-        total = total + value;
-        i = i + 1;
+        total += value;
+        i += 1;
     }
     finished, err = time::thread_ns();
     if err != null { ret err; }

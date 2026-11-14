@@ -177,11 +177,31 @@ functions:
     return: (i64, error)
   write_file_bytes:
     symbol: io_write_file_bytes
+    unsafe: true
     params:
     - - path
       - '&str'
     - - data
       - '*i8'
+    - - count
+      - i64
+    return: (i64, error)
+  write_file_slice:
+    symbol: io_write_file_bytes
+    params:
+    - - path
+      - '&str'
+    - - data
+      - '&[u8]'
+    return: (i64, error)
+  write_file_bytes_u8:
+    symbol: io_write_file_bytes
+    unsafe: true
+    params:
+    - - path
+      - '&str'
+    - - data
+      - '*u8'
     - - count
       - i64
     return: (i64, error)

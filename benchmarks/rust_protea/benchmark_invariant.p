@@ -4,8 +4,8 @@ fn workload(base: i64, factor: i64, offset: i64, span: i64) -> i64 {
     var total: i64 = 0;
     var i: i64 = 0;
     while i < span {
-        total = total + ((base * factor + offset) ^ i);
-        i = i + 1;
+        total += ((base * factor + offset) ^ i);
+        i += 1;
     }
     total
 }

@@ -20,5 +20,4 @@ fn main() -> error {
         ret err;
     }
     io::println(value);
-    ret null;
 }

@@ -17,8 +17,8 @@ fn main() -> error {
     if err != null { ret err; }
     checksum = 0;
     while repetition < 1000000 {
-        checksum = checksum + accumulate(50000000 + repetition, 0);
-        repetition = repetition + 1;
+        checksum += accumulate(50000000 + repetition, 0);
+        repetition += 1;
     }
     finished, err = time::thread_ns();
     if err != null { ret err; }

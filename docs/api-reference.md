@@ -65,6 +65,8 @@ A standard module is resolved from the configured library root at `std/<module>.
 | `*T` | Nullable raw pointer to `T` |
 | `&T` | Non-null shared immutable reference to `T` |
 | `&mut T` | Exclusive mutable reference to `T` |
+| `&[T]` / `&mut [T]` | Borrowed contiguous slice: data pointer plus element count |
+| `std::atomic::AtomicI64` | Compiler-provided atomic cell with one `value: i64` field |
 | `T[N]` | Fixed-size inline array of `N` elements |
 | `T[N][M]` | Fixed-size inline array of `N` rows with `M` elements each; row-major |
 | `T[]` | Heap-backed dynamic array handle for supported scalar element types |
@@ -72,6 +74,8 @@ A standard module is resolved from the configured library root at `std/<module>.
 | `fn(A, B) -> R` | Function-value type |
 
 Protea does not provide numeric aliases such as `int`, `float`, or `double`. Numeric values are not implicitly converted between different numeric types (except the legacy `u8`-to-`i64` widening conversion); representable literals can be contextually typed. Explicit scalar conversions use `value as Type` and support integer widths, `char`, `bool`, `f32`, and `f64`. Named-field types, enums, pointers, references, ranges, and function values are not castable.
+
+`var` declares a mutable binding, `let` an immutable runtime binding, and `const` a module-level compile-time constant. `mut` is not a declaration keyword: it only appears in exclusive references and borrowed parameters, such as `&mut T`. Imported globals follow the same rule: `var` is writable, while `let` and `const` are read-only.
 
 ### Explicit casts
 
@@ -89,6 +93,56 @@ Integer-to-integer casts keep the low destination-width bits, then sign-extend s
 Array literals have their own type-directed construction form. An unannotated integer literal such as `[1, 2, 3]` infers `i64[3]`; `let values: u32[3] = [1, 2, 3]` or `[1, 2, 3] as u32[3]` constructs the elements directly as `u32`. For an array-literal operand, `as T[N]` is therefore a constructor/type annotation, not a runtime array cast. It also works recursively for nested shapes, such as `[[1, 2.5], [3, 4.5]] as f32[2][2]`. Non-literal numeric variables still require explicit scalar conversions when their types differ.
 
 Fixed arrays may use repeated dimensions, for example `i64[2][3]` for two rows of three values. They support nested literal initialization, chained checked indexing, row-major storage, `for-in` iteration by row, and recursive list-format output when the leaf type has an `std::io` scalar formatter. Fixed arrays remain local values and cannot currently be function parameters or return values. Dynamic arrays remain one-dimensional. Floating-point values can be stored in fixed arrays, but `std::io` does not yet provide `f32`/`f64` formatters; dynamic-array formatters are currently limited to `i8[]`, `i64[]`, and `&str[]`.
+
+### Slices
+
+`&[T]` and `&mut [T]` are first-class borrowed views. They use two words,
+`(data pointer, element count)`, and share the `&str` ABI. `&array` and
+`&mut array` borrow a fixed-size array with a compile-time count;
+`as_slice(&array)` and `as_mut_slice(&array)` borrow a `u8[]` and read its
+runtime length. `len(slice)` returns the element count.
+
+```protea
+use std::array;
+use std::io;
+
+fn view_len(bytes: &[u8]) -> i64 { ret len(bytes); }
+
+fn main() {
+    var fixed: u8[4] = [1, 2, 3, 4];
+    io::println(view_len(&fixed));
+
+    var dynamic: u8[] = array::new_u8(2);
+    dynamic.push(7);
+    dynamic.push(8);
+    io::println(view_len(as_slice(&dynamic)));
+    dynamic.free();
+}
+```
+
+Indexing and assignment on a slice are bounds-checked against the runtime
+count:
+
+```protea
+fn sum(values: &[u8]) -> i64 {
+    var total: i64 = 0;
+    var i: i64 = 0;
+    while i < len(values) {
+        total = total + (values[i] as i64);
+        i = i + 1;
+    }
+    ret total;
+}
+```
+
+A write requires `&mut [T]`; a shared `&[T]` rejects element assignment at
+compile time. An out-of-range index traps through the normal bounds-failure
+path. `for item in slice` iterates over the view using its runtime count. A
+function returning a slice may return one of its slice parameters, but not a
+view of a local array or a local dynamic-array handle. Slice-taking manifest entry points include `array::append_slice`,
+`net::recv_slice`, `net::send_slice`, `io::write_file_slice`, and the
+`channel::*_batch_slice` variants. They pass the data pointer and count in two
+registers, so the callee cannot receive a count larger than the view.
 
 ### Named-field types and interfaces
 
@@ -126,8 +180,18 @@ These names are compiler intrinsics; they do not need a `use` declaration.
 | `popcount(value)` | `i64` | Number of set bits in an `i64` value |
 | `leading_zeros(value)` | `i64` | Number of leading zero bits in an `i64` value |
 | `trailing_zeros(value)` | `i64` | Number of trailing zero bits in an `i64` value |
+| `size_of(value)` | `i64` | Compile-time byte size of the value's type |
+| `align_of(value)` | `i64` | Compile-time alignment of the value's type |
+| `offset_of(value, "field")` | `i64` | Compile-time byte offset of a field |
+| `sqrt_f64(value)` | `f64` | IEEE-754 square root; SSE2 `sqrtsd` |
+| `sqrt_f32(value)` | `f32` | IEEE-754 square root; SSE2 `sqrtss` |
+| `to_bits_f64(value)` | `u64` | Reinterpret an `f64` as its bit pattern |
+| `from_bits_f64(value)` | `f64` | Reinterpret a `u64` bit pattern as `f64` |
+| `to_bits_f32(value)` | `u32` | Reinterpret an `f32` as its bit pattern |
+| `from_bits_f32(value)` | `f32` | Reinterpret a `u32` bit pattern as `f32` |
+| `unreachable()` | `void` | Terminates with status 105; marks an impossible path |
 
-`len` accepts only fixed-size and dynamic arrays. For a fixed-size array, the compiler folds the result to its known element count. It does not report the array's byte size. There is no `sizeof`, `size_of`, or `align_of` intrinsic in this release.
+`len` accepts only fixed-size and dynamic arrays. For a fixed-size array, the compiler folds the result to its known element count. It does not report the array's byte size; use `size_of` for that. Layout builtins are folded during semantic analysis and emit a single constant load, so they are safe in hot code. `offset_of` takes a field name as a string literal and currently supports named-field types and `Range<T>`. `sqrt_f64`/`sqrt_f32` use the x86-64 baseline SSE2 instructions and return the hardware IEEE-754 result; `std::math::sqrt` keeps its previous behavior of returning `0.0` for non-positive inputs. `to_bits` and `from_bits` are zero-cost reinterpretations, not general `transmute`. `unreachable()` does not return; the optimizer may still emit dead code after it until it proves the call is a terminator.
 
 `error` accepts exactly one string literal. Error messages are static and heap-free; dynamically formatted error messages are not supported. `null` is the no-error value and can be compared with an `error` using `==` or `!=`.
 
@@ -249,6 +313,25 @@ Builder capacity grows geometrically. `string::format` accepts `&str`, `&i8[]`, 
 
 `use std::fmt;` provides the shorter `fmt::format(template, values...)` spelling. It uses the same compile-time parser and output fusion as `string::format`.
 
+## 5.3. `std::display`
+
+Import with `use std::display;` and call `value.to_string()`. Source-level
+trait implementations may target built-in scalar types in addition to declared
+types, dynamic arrays, and `&str`.
+
+| API | Behavior |
+|---|---|
+| `value.to_string()` | `Self -> String`; returns an owned representation |
+
+`ToString` is implemented for `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`,
+`u64`, `f32`, `f64`, `bool`, `char`, `error`, and `&str`. Owning `String`
+values use the `&str` implementation through `Deref`, so the call borrows the
+existing buffer and returns a copy. `error` renders its static message (empty
+for `null`). Floats use fixed notation for magnitudes in `[1e-15, 1e16)` and
+scientific notation outside it, keep at most 15 fractional digits, and trim
+trailing fractional zeros; `NaN`, `inf`, and `-inf` have dedicated spellings.
+The conversion allocates one owned `String`.
+
 ## 6. `std::array`
 
 Import with `use std::array;`.
@@ -302,19 +385,19 @@ use std::io;
 
 fn main() -> error {
     var values: i64[] = array::new_i64(2);
-    if values == null { return error("allocation failed"); }
+    if values == null { ret error("allocation failed"); }
 
-    if !values.push(10) { values.free(); return error("push failed"); }
-    if !values.push(20) { values.free(); return error("push failed"); }
+    if !values.push(10) { values.free(); ret error("push failed"); }
+    if !values.push(20) { values.free(); ret error("push failed"); }
 
     var first: i64;
     var err: error;
     first, err = values.get(0);
-    if err != null { values.free(); return err; }
+    if err != null { values.free(); ret err; }
 
     io::println("first = ", first, ", length = ", values.len());
     values.free();
-    return null;
+    // A trailing null error return is implicit.
 }
 ```
 
@@ -361,6 +444,23 @@ Multiple shared borrows may coexist. A mutable borrow is exclusive. The checker 
 
 **Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; passing and returning structs by value, full Rust-style reborrowing, and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees. There is no garbage collector.
 
+### `#[unsafe]` and `#[uninit]`
+
+`#[uninit]` skips the zero-fill of a fixed-size array local. The program must write every element before reading it; the compiler cannot prove that a native call filled the whole buffer. A function must therefore be marked `#[unsafe]` to use `#[uninit]`:
+
+```protea
+#[unsafe]
+fn receive(buffer: *u8) {
+    #[uninit]
+    var scratch: u8[4096];
+    // A native call fills scratch before it is read.
+}
+```
+
+The attribute is a promise, not a run-time check. Standard-library source modules are trusted and may use `#[uninit]` without the attribute; user code cannot. Safe code should use a zero-initialized array when the write-before-read invariant is not obvious. `#[unsafe]` emits no code.
+
+Standard-library manifest functions that combine a raw pointer with a caller-supplied length are marked `unsafe`; calling them requires the current function to be marked `#[unsafe]`. Raw pointer dereferences and raw indexing are still not gated globally and remain unchecked after the null guard described in section 13. Treat every raw dereference, raw index, and imported assembly call as an unsafe boundary.
+
 ### Loop call minimization
 
 At `-O3`, Protea hoists the read-only dynamic-array methods `len()` and `capacity()` out of a loop when their receiver is not modified or address-taken in the loop. Mutating Array methods (`push`, `set`, `pop`, `insert`, `remove`, `clear`, and `free`) invalidate this optimization for that owner. Range and fixed-array iteration are lowered without per-iteration runtime helper calls; dynamic-array `for-in` caches its length before entering the loop. Assembly regression tests inspect backward branches and count static `CALL` sites so that a newly introduced helper call in a hot loop is detected.
@@ -405,13 +505,218 @@ fn main() -> error {
     var finish: i64;
     var err: error;
     start, err = time::now_ns();
-    if err != null { return err; }
+    if err != null { ret err; }
     finish, err = time::now_ns();
-    if err != null { return err; }
+    if err != null { ret err; }
     io::println("elapsed ns: ", finish - start);
-    return null;
+    // A trailing null error return is implicit.
 }
 ```
+
+## 7.1. `std::net`
+
+Import with `use std::net;`. Sockets are raw Linux file descriptors of type
+`i64`; they are not owned by the compiler, so each successful `listen`/`accept`
+must be released with `close` exactly once.
+
+| Function | Signature / behavior |
+|---|---|
+| `net::listen(port)` | `i64 -> (fd, error)`; IPv4 listener on `0.0.0.0:port`, backlog 1024, `SO_REUSEADDR` + `SO_REUSEPORT` |
+| `net::accept(listener)` | `i64 -> (fd, error)`; blocks, retries `EINTR` |
+| `net::recv(connection, buffer, length)` | `(i64, *u8, i64) -> (bytes_read, error)`; 0 at end of stream |
+| `net::recv_slice(connection, buffer)` | `(i64, &mut [u8]) -> (bytes_read, error)`; receives at most the slice length |
+| `net::send(connection, text)` | `(i64, &str) -> (bytes_written, error)`; writes the whole slice |
+| `net::send_bytes(connection, buffer, length)` | `(i64, *u8, i64) -> (bytes_written, error)`; writes `length` bytes from a raw buffer |
+| `net::send_slice(connection, buffer)` | `(i64, &[u8]) -> (bytes_written, error)`; writes the whole view |
+| `net::poll_fds(fds, count, timeout_ms, ready)` | `(*i64, i64, i64, *u8) -> (ready_count, error)`; writes ready indices as `u8`; a negative timeout blocks |
+| `net::set_nodelay(connection)` | `i64 -> bool`; disables Nagle's algorithm |
+| `net::close(connection)` | `i64 -> void` |
+| `net::shutdown(connection)` | `i64 -> void`; `SHUT_RDWR` |
+
+`poll_fds` watches 1 to 256 descriptors. Indices with pending input or hangup
+are written to `ready` in descriptor order. Negative descriptors are ignored by
+`poll`, so an unused array slot can be marked `-1`.
+
+## 7.2. `std::http`
+
+Import with `use std::http;`.
+
+| Function | Signature / behavior |
+|---|---|
+| `http::serve(port, body)` | `(i64, &str) -> (i64, error)`; serves until the listener fails |
+| `http::serve_routes(port, routes)` | `(i64, &str) -> (i64, error)`; serves a routing table, `404` for unmatched requests |
+| `http::serve_handler(port, handler)` | `(i64, fn(String, String, String, String) -> String) -> (i64, error)`; calls `handler(method, path, query, body)` per request |
+| `http::query_value(query, name)` | `(&str, &str) -> String`; decoded value of `name` in a raw query string, empty when absent |
+| `http::decode_query(query)` | `(&str) -> String`; percent- and `+`-decode a whole query string |
+| `http::serve_connection(connection, response_text)` | `(i64, &str) -> void`; serves one accepted connection to EOF |
+| `http::response(body)` | `(&str) -> String`; complete HTTP/1.1 200 response with `Content-Length` |
+| `http::response_status(status, body)` | `(i64, &str) -> String`; complete response with the given status code |
+
+`serve` builds the response once, then multiplexes up to 62 keep-alive
+connections with `poll(2)` in the calling thread. It answers each complete
+request header with the fixed response and ignores the request body; methods,
+paths, and headers are not parsed, and pipelined requests in one read are not
+split.
+
+`serve_routes` parses a newline-separated routing table once and prebuilds one
+response per route. Each line is `METHOD SP /path SP body`, where the body runs
+to the end of the line; blank lines and lines starting with `#` are ignored.
+Per request it parses the request line and compares the method and path, cutting
+the target at `?` so query strings do not affect matching. Unmatched requests
+get `404 Not Found`. At most 16 routes are kept, with 16 method bytes, 128 path
+bytes, and 1024 response bytes per route; larger routes are skipped. Request
+header fields and bodies are not interpreted, and pipelined requests in one read
+are not split.
+
+`serve_handler` parses the request line, collects the body, and calls
+`handler(method, path, query, body)`. The four arguments are owned `String`
+values, so the handler inspects them with `.as_str()`; four `&str` arguments
+are not possible because they would need eight argument registers. `path` is
+the target cut at `?`, `query` is the still-encoded query string (empty when
+the target has none), and `body` is the collected request body (empty when the
+request has none). The handler returns the complete response text, so it can
+inspect the request and compute any body or status with `response` /
+`response_status`; returning an empty string closes the connection.
+`query_value(body, name)` reads an `application/x-www-form-urlencoded` form
+field from the collected body.
+
+`query_value(query, name)` splits the raw query on `&` and then at the first
+`=` before decoding, so `%26` and `%3D` inside a value stay part of the value;
+it returns that decoded value, or an empty string when the name is absent.
+`decode_query(query)` decodes a whole string (`+` to space, `%XX` to bytes,
+invalid escapes literal, UTF-8 preserved); because it decodes separators too,
+the result cannot be split reliably, so use `query_value` for individual
+parameters. The handler runs in the server thread and shares the same
+62-connection poll loop and request-size limit.
+
+Both `serve_routes` and `serve_handler` accept any method token: `GET`, `HEAD`,
+`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, and others are matched verbatim
+against the route or passed to the handler, so matching is case-sensitive.
+`serve_handler` collects bodies: a `Content-Length` body is read into the body
+buffer, and a `Transfer-Encoding: chunked` body is decoded with validation of
+chunk sizes, extensions, trailers, and the final empty chunk. Bodies up to 8192
+bytes are passed to the handler; a larger declared or decoded body gets
+`413 Payload Too Large` and the connection is closed, and malformed chunk
+framing also closes it. Requests without a body, and requests whose body was
+fully read, keep the connection alive. `serve` and `serve_routes` still do not
+expose bodies: a `Content-Length` body is not read, so that connection is
+closed after the response because the unread body would otherwise be parsed as
+the next request, while a chunked body is discarded incrementally so that
+connection stays usable for the next request.
+
+Because listeners set `SO_REUSEPORT`, running one process per CPU scales a
+deployment across cores.
+
+## 7.3. `std::json`
+
+Import with `use std::json;`. The module validates JSON documents and reads
+fields from a top-level object; it does not build a generic value tree, because
+the language has no sum types or dynamic arrays of structs yet.
+
+| Function | Signature / behavior |
+|---|---|
+| `json::valid(text)` | `(&str) -> bool`; exactly one JSON value, surrounding whitespace allowed, trailing content rejected |
+| `json::has_key(document, key)` | `(&str, &str) -> bool`; key present in the top-level object |
+| `json::string_value(document, key)` | `(&str, &str) -> String`; decoded string, empty when absent or not a string |
+| `json::i64_value(document, key)` | `(&str, &str) -> (i64, error)`; integer syntax only |
+| `json::f64_value(document, key)` | `(&str, &str) -> (f64, error)`; integer, fraction, and exponent syntax |
+| `json::bool_value(document, key)` | `(&str, &str) -> (bool, error)`; only `true` and `false` |
+| `json::raw_value(document, key)` | `(&str, &str) -> String`; raw JSON text of the field, empty when absent |
+| `json::has_path(document, path)` | `(&str, &str) -> bool`; dotted path into nested objects and arrays |
+| `json::string_at(document, path)` | `(&str, &str) -> String`; decoded string at a dotted path |
+| `json::i64_at(document, path)` | `(&str, &str) -> (i64, error)`; integer at a dotted path |
+| `json::f64_at(document, path)` | `(&str, &str) -> (f64, error)`; floating-point value at a dotted path |
+| `json::bool_at(document, path)` | `(&str, &str) -> (bool, error)`; boolean at a dotted path |
+| `json::raw_at(document, path)` | `(&str, &str) -> String`; raw JSON text at a dotted path |
+| `json::array_length(document, path)` | `(&str, &str) -> (i64, error)`; number of elements in the array at a path |
+| `json::escape(text)` | `(&str) -> String`; escape for a JSON string body, without quotes |
+| `json::quote(text)` | `(&str) -> String`; complete quoted JSON string literal |
+
+`valid` accepts objects, arrays, strings, numbers, `true`, `false`, and `null`,
+checks the JSON number grammar (including the leading-zero rule) and escape
+sequences, and limits object/array nesting to 64 levels. Every accessor
+validates the whole document first, so malformed input never produces partial
+values. Field accessors read the top-level object; the `*_at` variants take a
+dot-separated path such as `user.name` or `items.0`, where numeric segments
+index arrays and other segments index object members. An empty path addresses
+the whole document. `i64` conversion reports an error when the number does not
+fit. `array_length` counts the elements of an array reached by a path. Strings
+decode
+`\n`, `\t`, `\"`, `\\`, `\/`, `\b`, `\f`, `\r`, and `\uXXXX`; surrogate pairs
+are combined into one code point and a lone surrogate becomes U+FFFD. The
+module is implemented in Protea source (`lib/std/json.p`) and has no runtime
+dependencies beyond `std::string`.
+
+## 7.4. `std::os`
+
+Import with `use std::os;`. The public module is written in Protea and wraps
+the Linux x86-64 syscalls in `std::os_native`; no libc is required. Functions
+that read a string return an empty `String` when the value is unavailable, so
+check `.byte_len()` when empty is meaningful.
+
+| Function | Signature / behavior |
+|---|---|
+| `os::getpid()` | `() -> i64`; process ID |
+| `os::getppid()` | `() -> i64`; parent process ID |
+| `os::getcwd()` | `() -> String`; current working directory, empty on failure |
+| `os::chdir(path)` | `(&str) -> error`; changes the working directory |
+| `os::sysname()` | `() -> String`; `uname` system name (for example `Linux`) |
+| `os::hostname()` | `() -> String`; `uname` node name |
+| `os::kernel_release()` | `() -> String`; kernel release |
+| `os::kernel_version()` | `() -> String`; kernel build version |
+| `os::machine()` | `() -> String`; hardware architecture (for example `x86_64`) |
+| `os::domainname()` | `() -> String`; NIS/domain name, often empty |
+| `os::getenv(name)` | `(&str) -> String`; environment value, empty when unset or unreadable |
+| `os::home_dir()` | `() -> String`; `HOME` |
+| `os::temp_dir()` | `() -> String`; `TMPDIR`, or `/tmp` when unset |
+| `os::platform()` | `() -> &str`; `"linux"` |
+| `os::arch()` | `() -> &str`; `"x86_64"` |
+| `os::exit(status)` | `(i64) -> void`; terminates the process immediately |
+
+`getenv` reads a snapshot of `/proc/self/environ` into a 32768-byte buffer and
+matches NUL-separated `NAME=VALUE` entries. If the environment does not fit,
+the call returns an empty string rather than a partial value. Paths passed to
+`chdir` are limited to 4095 bytes so they can be NUL-terminated in the fixed
+buffer. The uname fields are read with one `uname(2)` call per query.
+
+## 7.5. `std::mem`
+
+Import with `use std::mem;`. These helpers operate on borrowed values or
+dynamic arrays and do not allocate:
+
+| Function | Signature | Description |
+|---|---|---|
+| `mem::swap_i64` / `swap_u64` / `swap_f64` / `swap_bool` | `(&mut T, &mut T) -> void` | Exchange two scalar values |
+| `mem::replace_i64` / `replace_u64` / `replace_f64` | `(&mut T, T) -> T` | Store a new value and return the previous one |
+| `mem::take_i64` / `take_u64` / `take_f64` | `(&mut T) -> T` | Replace with zero and return the previous value |
+| `mem::fill_u8(values, value)` | `(&mut u8[], u8) -> void` | Fill every live element |
+| `mem::copy_u8(destination, source)` | `(&mut u8[], &u8[]) -> bool` | Copy `source` into a destination with enough live length |
+| `mem::fill_slice(values, value)` | `(&mut [u8], u8) -> void` | Fill a slice view |
+| `mem::copy_slice(destination, source)` | `(&mut [u8], &[u8]) -> bool` | Copy between views with a destination-length check |
+
+The `u8` helpers derive their count from `len(*values)`, not from a
+caller-supplied pointer/count pair. `copy_u8` returns false instead of writing
+past the destination length.
+
+## 7.6. `std::buffer`
+
+Import with `use std::buffer;`. This module provides both dynamic-array and
+slice wrappers over the raw pointer/length APIs in `std::net` and `std::io`.
+A dynamic array and a slice already carry their length, so the wrapper cannot
+be given a count larger than the allocation.
+
+| Function | Signature | Description |
+|---|---|---|
+| `buffer::recv(connection, bytes)` | `(i64, &mut u8[]) -> (i64, error)` | Receive at most the array's live length |
+| `buffer::send(connection, bytes)` | `(i64, &u8[]) -> (i64, error)` | Send the array's live bytes |
+| `buffer::write_file(path, bytes)` | `(&str, &u8[]) -> (i64, error)` | Write the array's live bytes to a file |
+| `buffer::recv_slice(connection, bytes)` | `(i64, &mut [u8]) -> (i64, error)` | Receive at most the view's count |
+| `buffer::send_slice(connection, bytes)` | `(i64, &[u8]) -> (i64, error)` | Send the view's bytes |
+| `buffer::write_file_slice(path, bytes)` | `(&str, &[u8]) -> (i64, error)` | Write the view's bytes to a file |
+| `buffer::poll_fds(fds, ready, timeout_ms)` | `(&mut i64[], &mut u8[], i64) -> (i64, error)` | Validate lengths, then poll descriptors |
+
+An empty receive buffer returns an error instead of passing a zero length to
+`net::recv`; an empty send/write is a successful zero-byte operation.
 
 ## 8. Concurrency APIs
 
@@ -494,6 +799,43 @@ Import with `use std::channel;`. Channels are bounded, blocking queues of `i64` 
 | `channel::free(channel)` | `(*u8) -> void` | Release channel storage after all users have stopped |
 
 Closing a channel does not discard values already queued: receivers can drain them, after which `recv` returns `available == false`. MPSC producers reserve bounded ring positions with CAS and publish per-slot sequence numbers; no global producer lock is held during ordinary publication. A producer preempted between reservation and publication can temporarily stall the single FIFO consumer. MPSC close blocks new reservations and waits for all pre-close reservations to publish before exposing the closed state. Do not free a channel while another thread can still access it.
+
+### `std::atomic`
+
+Import with `use std::atomic;`. These are sequentially consistent `i64`
+operations over a caller-owned, naturally aligned `i64`:
+
+| Function | Signature | Description |
+|---|---|---|
+| `atomic::load(pointer)` | `(*i64) -> i64` | Atomic load |
+| `atomic::store(pointer, value)` | `(*i64, i64) -> void` | Atomic exchange-store |
+| `atomic::compare_exchange(pointer, expected, desired)` | `(*i64, i64, i64) -> (bool, i64)` | CAS; returns success and the observed value |
+| `atomic::fetch_add(pointer, value)` | `(*i64, i64) -> i64` | Add and return the previous value |
+| `atomic::fetch_sub(pointer, value)` | `(*i64, i64) -> i64` | Subtract and return the previous value |
+| `atomic::swap(pointer, value)` | `(*i64, i64) -> i64` | Exchange and return the previous value |
+
+`std::atomic::AtomicI64` is a compiler-provided cell type with one field, `value: i64`. It
+is layout-compatible with an `i64` and supports checked wrappers that take a
+cell reference instead of a raw pointer:
+
+| Function | Signature | Description |
+|---|---|---|
+| `atomic::load_cell(cell)` | `(&std::atomic::AtomicI64) -> i64` | Atomic load |
+| `atomic::store_cell(cell, value)` | `(&mut std::atomic::AtomicI64, i64) -> void` | Atomic exchange-store |
+| `atomic::compare_exchange_cell(cell, expected, desired)` | `(&mut std::atomic::AtomicI64, i64, i64) -> (bool, i64)` | CAS |
+| `atomic::fetch_add_cell(cell, value)` | `(&mut std::atomic::AtomicI64, i64) -> i64` | Add and return previous |
+| `atomic::fetch_sub_cell(cell, value)` | `(&mut std::atomic::AtomicI64, i64) -> i64` | Subtract and return previous |
+| `atomic::swap_cell(cell, value)` | `(&mut std::atomic::AtomicI64, i64) -> i64` | Exchange and return previous |
+
+`std::atomic::AtomicI64` also exposes the same operations as methods: `cell.load()`,
+`cell.store(value)`, `cell.compare_exchange(expected, desired)`,
+`cell.fetch_add(value)`, `cell.fetch_sub(value)`, and `cell.swap(value)`.
+Methods borrow the cell automatically and use the same native symbols.
+
+The underlying pointer functions remain available for foreign buffers. The
+pointer must address valid storage that remains live while any thread can
+access it. The implementation uses `lock xadd`, `lock cmpxchg`, and `xchg`; it
+has no libc dependency and adds no runtime lock.
 
 ### `std::sync`
 
@@ -580,7 +922,7 @@ At `-O3`, Protea recognizes a narrow zero-based `i64` loop of the form `state = 
 
 ## 13. Current API boundaries
 
-The following are not part of the 0.12.0 API: returning `Range<T>` values by value, using `Range<T>` as a named-field type field, or using `Range<T>` in an `extern` signature, `sizeof`/`size_of`/`align_of`; general-purpose generics; dynamic arrays of named-field types, enums, or strings; a dedicated `String` type or automatic UTF-8 validation; closures that capture local variables; allocator injection into language-owned containers; and an M:N async executor. The low-level `std::arena` bump allocator is available, but its raw-pointer allocations are outside automatic ownership and lifetime tracking. Move/drop semantics for arrays and Drop-managed local named-field types, dynamic-array fields inside types, nested lexical-scope cleanup, whole-value moves, field-sensitive direct-place loans, basic reborrowing, explicit lifetime annotations, and last-use borrowing are implemented. Full Rust-style reborrowing and a fully path-sensitive CFG borrow checker are not. The safe-reference checker is intentionally limited and should not be treated as a complete Rust-equivalent memory-safety proof. Raw pointers and imported assembly require particular care.
+The following are not part of the 0.12.0 API: returning `Range<T>` values by value, using `Range<T>` as a named-field type field, or using `Range<T>` in an `extern` signature; general-purpose generics; dynamic arrays of named-field types, enums, or strings; a dedicated `String` type or automatic UTF-8 validation; closures that capture local variables; allocator injection into language-owned containers; and an M:N async executor. The low-level `std::arena` bump allocator is available, but its raw-pointer allocations are outside automatic ownership and lifetime tracking. Move/drop semantics for arrays and Drop-managed local named-field types, dynamic-array fields inside types, nested lexical-scope cleanup, whole-value moves, field-sensitive direct-place loans, basic reborrowing, explicit lifetime annotations, and last-use borrowing are implemented. Full Rust-style reborrowing and a fully path-sensitive CFG borrow checker are not. The safe-reference checker is intentionally limited and should not be treated as a complete Rust-equivalent memory-safety proof. Raw pointers and imported assembly require particular care.
 
 ### Call optimization
 
@@ -617,7 +959,8 @@ cc -S -O2 -fno-pie -fno-stack-protector helper.c -o helper.s
 use "helper.s" {
     extern "C" fn helper(value: i32) -> i32;
     const MAX_ITEMS: i64;
-    let shared_counter: i64;
+    var shared_counter: i64;
+    let read_only_counter: i64;
 }
 
 fn main() {
@@ -632,9 +975,9 @@ sequence. Scalar and pointer results are supported. `&str`, Protea arrays,
 by-value aggregates, variadic functions, callbacks, and C ownership transfer
 are not supported by this ABI boundary.
 
-An imported global declared with `let` is mutable. An imported global declared
-with `const` is read-only; the compiler rejects writes both in the root source
-and when the import is re-exported through another Protea source module. Data
+An imported global declared with `var` is mutable. An imported global declared
+with `let` or `const` is read-only; the compiler rejects writes both in the root
+source and when the import is re-exported through another Protea source module. Data
 imports support `bool` and integer scalar types up to 64 bits. The assembly
 source must export the named symbol (`global` in NASM or `.globl` in GNU AS).
 

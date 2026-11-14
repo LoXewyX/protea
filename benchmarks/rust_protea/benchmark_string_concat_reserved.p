@@ -14,7 +14,7 @@ fn main() -> error {
     if err != null { ret err; }
     while index < 200000 {
         value.append_str("Protea!!");
-        index = index + 1;
+        index += 1;
     }
     finished, err = time::thread_ns();
     if err != null { ret err; }

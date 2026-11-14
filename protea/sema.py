@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from .errors import ProteaError
-from .intrinsics import INTRINSICS, SIMD_INTRINSICS
+from .intrinsics import BUILTIN_NAMES, FLOAT_INTRINSICS, INTRINSICS, SIMD_INTRINSICS
 from .typesys import (
     ArrayType,
     DynamicArrayType,
@@ -11,8 +11,10 @@ from .typesys import (
     FunctionType,
     MultiReturnType,
     RangeType,
+    SliceType,
     StructType,
     can_coerce,
+    INTEGER_TYPES,
     integer_bits,
     is_address_type,
     is_error_type,
@@ -27,9 +29,19 @@ from .typesys import (
     is_str_type,
     pointee_type,
     scalar_size,
+    type_align,
     type_name,
     type_size,
 )
+
+
+SCALAR_TRAIT_TARGETS = frozenset(INTEGER_TYPES) | {
+    "f32",
+    "f64",
+    "bool",
+    "char",
+    "error",
+}
 
 
 def _has_unsupported_range_return(typ: Any) -> bool:
@@ -73,7 +85,11 @@ class SemanticAnalyzer:
             "_native_call_specs", {}
         )
         self.asm_globals: dict[str, dict[str, Any]] = program.get("_asm_globals", {})
-        self.struct_types: dict[str, StructType] = {}
+        self.struct_types: dict[str, StructType] = {
+            # Compiler-provided atomic cell. Its single field is at offset 0,
+            # so a pointer to the cell is ABI-compatible with *i64.
+            "AtomicI64": StructType("AtomicI64", (("value", "i64", 0),), 8, 8),
+        }
         self.enum_types: dict[str, EnumType] = {}
         self.traits: dict[str, dict[str, Any]] = {
             item["name"]: item for item in program.get("traits", [])
@@ -96,11 +112,7 @@ class SemanticAnalyzer:
         self.functions: dict[str, dict[str, Any]] = {}
         self.externs: dict[str, dict[str, Any]] = {}
         for fn in program["funcs"]:
-            if (
-                fn["name"] in INTRINSICS
-                or fn["name"] in SIMD_INTRINSICS
-                or fn["name"] in ("assert", "error", "type", "len")
-            ):
+            if fn["name"] in BUILTIN_NAMES:
                 raise ProteaError(f"{fn['name']} is a reserved compiler intrinsic")
             if fn["name"] in self.functions:
                 raise ProteaError(f"duplicate function {fn['name']}")
@@ -114,11 +126,7 @@ class SemanticAnalyzer:
                     raise ProteaError(f"duplicate method {key[0]}.{key[1]}")
                 self.method_signatures[key] = fn
         for fn in program["externs"]:
-            if (
-                fn["name"] in INTRINSICS
-                or fn["name"] in SIMD_INTRINSICS
-                or fn["name"] in ("assert", "error", "type", "len")
-            ):
+            if fn["name"] in BUILTIN_NAMES:
                 raise ProteaError(f"{fn['name']} is a reserved compiler intrinsic")
             if fn["name"] in self.functions or fn["name"] in self.externs:
                 raise ProteaError(f"duplicate function declaration {fn['name']}")
@@ -192,6 +200,13 @@ class SemanticAnalyzer:
             return ArrayType(self._resolve_type(typ.element, self_type), typ.count)
         if isinstance(typ, DynamicArrayType):
             return DynamicArrayType(self._resolve_type(typ.element, self_type))
+        if isinstance(typ, SliceType):
+            element = self._resolve_type(typ.element, self_type)
+            if not isinstance(element, str) or not (
+                is_numeric(element) or element in ("bool", "char", "error")
+            ):
+                raise ProteaError("slices require a supported scalar element type")
+            return SliceType(element, typ.mutable)
         if isinstance(typ, MultiReturnType):
             items = tuple(self._resolve_type(item, self_type) for item in typ.items)
             if any(_has_unsupported_range_return(item) for item in items):
@@ -204,6 +219,8 @@ class SemanticAnalyzer:
             return RangeType(element)
         if not isinstance(typ, str):
             return typ
+        if typ in ("std::atomic::AtomicI64", "atomic::AtomicI64"):
+            typ = "AtomicI64"
         # `&str` is the builtin immutable UTF-8 slice (pointer + byte length).
         # `String` is currently the owning UTF-8 byte-buffer representation used
         # by std::string: the existing heap-backed i8[] handle. Keeping this
@@ -401,9 +418,13 @@ class SemanticAnalyzer:
         for implementation in self.program.get("impls", []):
             target = implementation["target"]
             resolved_target = self._resolve_type(target)
-            if not isinstance(resolved_target, (StructType, DynamicArrayType)) and resolved_target != "&str":
+            if (
+                not isinstance(resolved_target, (StructType, DynamicArrayType))
+                and resolved_target != "&str"
+                and resolved_target not in SCALAR_TRAIT_TARGETS
+            ):
                 raise ProteaError(
-                    f"trait target {type_name(resolved_target)!r} must be a declared type, supported dynamic array, or built-in string slice"
+                    f"trait target {type_name(resolved_target)!r} must be a declared type, supported dynamic array, built-in scalar, or built-in string slice"
                 )
             implementation["_target_type"] = resolved_target
             if (
@@ -657,7 +678,7 @@ class FunctionSemantics:
                     self.symbols[name] = {
                         "type": st["type"],
                         "mutable": st.get("mutable", True),
-                        "reassignable": True,
+                        "reassignable": st.get("mutable", True),
                         "param": False,
                         "loop_header": st.get("loop_header", False),
                     }
@@ -748,6 +769,21 @@ class FunctionSemantics:
 
         return walk(self.fn["body"])
 
+    def _check_unsafe_signature(
+        self, signature: dict[str, Any], verb: str = "call to"
+    ) -> None:
+        if not signature.get("unsafe"):
+            return
+        if self.fn.get("_trusted_uninit") or "unsafe" in (
+            self.fn.get("attributes") or []
+        ):
+            return
+        source_name = signature.get("source_name", signature["name"])
+        raise ProteaError(
+            f"function {self.name}: {verb} unsafe function "
+            f"{source_name!r} requires the caller to be marked #[unsafe]"
+        )
+
     def expr_type(self, node: dict[str, Any]) -> Any:
         kind = node["kind"]
         if kind == "fn_ref":
@@ -756,6 +792,7 @@ class FunctionSemantics:
                 raise ProteaError(
                     f"function {self.name}: unknown function reference {node['name']!r}"
                 )
+            self._check_unsafe_signature(signature, "reference to")
             typ = FunctionType(
                 tuple(param_type for _param_name, param_type in signature["params"]),
                 signature["ret"],
@@ -1087,6 +1124,7 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: unknown variable {node['name']!r}"
                         )
+                    self._check_unsafe_signature(signature, "reference to")
                     node["kind"] = "fn_ref"
                     typ = FunctionType(
                         tuple(
@@ -1130,6 +1168,9 @@ class FunctionSemantics:
                 typ = base_type.element
                 if isinstance(base_type, DynamicArrayType):
                     node["_dynamic_array"] = True
+            elif isinstance(base_type, SliceType):
+                typ = base_type.element
+                node["_slice_index"] = True
             elif is_raw_pointer_type(base_type):
                 typ = pointee_type(base_type)
             else:
@@ -1175,11 +1216,26 @@ class FunctionSemantics:
                         f"function {self.name}: cannot create a safe reference from a raw-pointer dereference; "
                         "keep it as a raw pointer"
                     )
-                if isinstance(inner, ArrayType) or inner == "void" or inner == "&str":
+                if isinstance(inner, ArrayType):
+                    if op == "&raw":
+                        raise ProteaError(
+                            f"function {self.name}: use a slice view for a fixed-size array"
+                        )
+                    element = inner.element
+                    if not isinstance(element, str) or not (
+                        is_numeric(element) or element in ("bool", "char", "error")
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: slice element type {type_name(element)} is not a supported scalar"
+                        )
+                    node["_slice_fixed"] = True
+                    node["_slice_count"] = inner.count
+                    typ = SliceType(element, op == "&mut")
+                elif inner == "void" or inner == "&str":
                     raise ProteaError(
                         f"function {self.name}: cannot take a reference to {type_name(inner)}"
                     )
-                if op == "&":
+                elif op == "&":
                     typ = "&" + type_name(inner)
                 elif op == "&mut":
                     typ = "&mut " + type_name(inner)
@@ -1372,12 +1428,24 @@ class FunctionSemantics:
                         f"function {self.name}: len expects exactly one array argument"
                     )
                 array_type = self.expr_type(node["args"][0])
-                if not isinstance(array_type, (ArrayType, DynamicArrayType)):
+                if not isinstance(array_type, (ArrayType, DynamicArrayType, SliceType)):
                     raise ProteaError(
-                        f"function {self.name}: len expects a fixed-size or dynamic array, got {type_name(array_type)}"
+                        f"function {self.name}: len expects a fixed-size or dynamic array or slice, got {type_name(array_type)}"
                     )
                 node["_len_type"] = array_type
                 typ = "i64"
+            elif node["name"] in ("as_slice", "as_mut_slice"):
+                if len(node["args"]) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: {node['name']} expects exactly one dynamic-array reference"
+                    )
+                source_type = self.expr_type(node["args"][0])
+                if source_type not in ("&u8[]", "&mut u8[]"):
+                    raise ProteaError(
+                        f"function {self.name}: {node['name']} expects a &u8[] or &mut u8[], got {type_name(source_type)}"
+                    )
+                node["_slice_from_array"] = True
+                typ = SliceType("u8", node["name"] == "as_mut_slice")
             elif node["name"] == "assert":
                 if len(node["args"]) != 1:
                     raise ProteaError(
@@ -1388,6 +1456,61 @@ class FunctionSemantics:
                         f"function {self.name}: assert expects bool, got {type_name(self.expr_type(node['args'][0]))}"
                     )
                 node["_assert_intrinsic"] = True
+                typ = "void"
+            elif node["name"] in FLOAT_INTRINSICS:
+                param_type, ret_type = FLOAT_INTRINSICS[node["name"]]
+                if len(node["args"]) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: intrinsic {node['name']} expects exactly one argument"
+                    )
+                self.check_expected(
+                    self.expr_type(node["args"][0]),
+                    param_type,
+                    f"argument to {node['name']}",
+                    node["args"][0],
+                )
+                typ = ret_type
+            elif node["name"] in ("size_of", "align_of"):
+                if len(node["args"]) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: {node['name']} expects exactly one value argument"
+                    )
+                layout_type = self.expr_type(node["args"][0])
+                node["_layout_value"] = (
+                    type_size(layout_type)
+                    if node["name"] == "size_of"
+                    else type_align(layout_type)
+                )
+                typ = "i64"
+            elif node["name"] == "offset_of":
+                if len(node["args"]) != 2:
+                    raise ProteaError(
+                        f"function {self.name}: offset_of expects a value and a field-name string"
+                    )
+                layout_type = self.expr_type(node["args"][0])
+                if not isinstance(layout_type, (StructType, RangeType)):
+                    raise ProteaError(
+                        f"function {self.name}: offset_of expects a declared type or Range<T>, got {type_name(layout_type)}"
+                    )
+                field_node = node["args"][1]
+                if field_node.get("kind") != "string":
+                    raise ProteaError(
+                        f"function {self.name}: offset_of field name must be a string literal"
+                    )
+                self.expr_type(field_node)
+                field_info = layout_type.field(field_node["value"])
+                if field_info is None:
+                    raise ProteaError(
+                        f"function {self.name}: type {type_name(layout_type)} has no field {field_node['value']!r}"
+                    )
+                node["_layout_value"] = field_info[1]
+                typ = "i64"
+            elif node["name"] == "unreachable":
+                if node["args"]:
+                    raise ProteaError(
+                        f"function {self.name}: unreachable expects no arguments"
+                    )
+                node["_unreachable"] = True
                 typ = "void"
             elif node["name"] in INTRINSICS:
                 param_types, typ, _feature = INTRINSICS[node["name"]]
@@ -1435,6 +1558,7 @@ class FunctionSemantics:
                     self.check_expected(
                         got, param_type, f"argument to {node['name']}", arg
                     )
+                self._check_unsafe_signature(sig)
                 native_spec = self.owner.native_call_specs.get(node["name"], {})
                 external_sig = self.owner.externs.get(node["name"], {})
                 external_link = external_sig.get("link_name", node["name"])
@@ -2033,6 +2157,23 @@ class FunctionSemantics:
                     )
                 st["type"] = typ
                 self.symbols[st["name"]]["type"] = typ
+            if "uninit" in (st.get("attributes") or []):
+                if not isinstance(typ, ArrayType):
+                    raise ProteaError(
+                        f"function {self.name}: attribute #[uninit] is only valid on fixed-size array variables"
+                    )
+                if init is not None:
+                    raise ProteaError(
+                        f"function {self.name}: attribute #[uninit] cannot be combined with an initializer"
+                    )
+                if not self.fn.get("_trusted_uninit") and "unsafe" not in (
+                    self.fn.get("attributes") or []
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: #[uninit] is unsafe because reading an "
+                        "element before writing it exposes uninitialized memory; mark the "
+                        "function #[unsafe] or use a zero-initialized array"
+                    )
             if isinstance(typ, ArrayType):
                 if init is not None:
                     if init.get("kind") == "arraylit":
@@ -2129,6 +2270,14 @@ class FunctionSemantics:
                 if is_ref_type(ref_type) and not is_mut_ref_type(ref_type):
                     raise ProteaError(
                         f"function {self.name}: cannot write through an immutable reference"
+                    )
+            elif (
+                st["target"]["kind"] == "index"
+                and isinstance(self.expr_type(st["target"]["base"]), SliceType)
+            ):
+                if not self.expr_type(st["target"]["base"]).mutable:
+                    raise ProteaError(
+                        f"function {self.name}: cannot modify elements of an immutable slice"
                     )
             elif (
                 st["target"]["kind"] == "index"
@@ -2333,16 +2482,16 @@ class FunctionSemantics:
                 st["_range_type"] = iterable_type
                 st["_element_type"] = iterable_type.element
                 self.symbols[st["name"]]["type"] = iterable_type.element
-            elif isinstance(iterable_type, (ArrayType, DynamicArrayType)):
+            elif isinstance(iterable_type, (ArrayType, DynamicArrayType, SliceType)):
                 if st["iterable"].get("kind") != "var":
                     raise ProteaError(
-                        f"function {self.name}: array for-in currently requires a named array"
+                        f"function {self.name}: array/slice for-in currently requires a named value"
                     )
                 st["_element_type"] = iterable_type.element
                 self.symbols[st["name"]]["type"] = iterable_type.element
             else:
                 raise ProteaError(
-                    f"function {self.name}: for-in requires an array or integer range"
+                    f"function {self.name}: for-in requires an array, slice, or integer range"
                 )
             self.loop_depth += 1
             for child in st["body"]:
@@ -2553,6 +2702,19 @@ class FunctionSemantics:
         return state, reachable
 
     def _check_reference_escape(self, value: dict[str, Any]) -> None:
+        if isinstance(self.fn["ret"], SliceType):
+            if value.get("kind") == "var":
+                info = self.symbols.get(value["name"])
+                if (
+                    info is not None
+                    and info.get("param")
+                    and isinstance(info["type"], SliceType)
+                ):
+                    return
+            raise ProteaError(
+                f"function {self.name}: a returned slice must come from a slice parameter; "
+                "a view of a local array would outlive its storage"
+            )
         if not is_ref_type(self.fn["ret"]):
             return
         # Returning `&local` (including an address of a parameter's stack slot) is
@@ -4202,6 +4364,13 @@ def _rough_expr_type(
             return "i64"
         if node["name"] == "error":
             return "error"
+        if node["name"] in ("size_of", "align_of", "offset_of"):
+            return "i64"
+        if node["name"] == "unreachable":
+            return "void"
+        float_intrinsic = FLOAT_INTRINSICS.get(node["name"])
+        if float_intrinsic is not None:
+            return float_intrinsic[1]
         intrinsic = INTRINSICS.get(node["name"])
         if intrinsic is not None:
             return intrinsic[1]

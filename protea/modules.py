@@ -140,6 +140,7 @@ def expand_protea_modules(
     loaded_protea_constants: dict[tuple[Path, tuple[str, ...]], dict[str, dict[str, Any]]] = {}
     loaded_protea_globals: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
     loaded_std: dict[Path, dict[str, str]] = {}
+    internal_std_manifests: set[Path] = set()
     active_std: list[Path] = []
     imported_namespace_sources: dict[str, str] = {}
 
@@ -150,6 +151,16 @@ def expand_protea_modules(
                 f"module name {name!r} is already imported in {where} ({previous}); "
                 "choose a different import alias"
             )
+
+    def requester_is_std(requester: Path | None) -> bool:
+        """Whether an import originates in the trusted standard-library tree."""
+        if requester is None:
+            return False
+        try:
+            requester.resolve().relative_to((std_root / "std").resolve())
+        except ValueError:
+            return False
+        return True
 
     def resolve_protea_path(import_item: dict[str, Any], base_dir: Path) -> Path:
         raw = import_item["path"]
@@ -295,7 +306,13 @@ def expand_protea_modules(
         merge_externs(declarations)
         return asm_path, module_name, exports
 
-    def add_std_module(raw: str) -> dict[str, str]:
+    def add_std_module(
+        raw: str,
+        *,
+        requester: Path | None = None,
+        internal_dependency: bool = False,
+    ) -> dict[str, str]:
+        allow_internal = internal_dependency or requester_is_std(requester)
         manifest_path = resolve_std_manifest(raw)
         if manifest_path.suffix == ".p":
             return load_module(
@@ -303,6 +320,10 @@ def expand_protea_modules(
             )
         cached = loaded_std.get(manifest_path)
         if cached is not None:
+            if manifest_path in internal_std_manifests and not allow_internal:
+                raise ProteaError(
+                    f"standard module {raw!r} is internal to the standard library"
+                )
             if manifest_path in active_std:
                 cycle = " -> ".join(str(item) for item in active_std + [manifest_path])
                 raise ProteaError(f"cyclic standard-module dependency: {cycle}")
@@ -321,6 +342,17 @@ def expand_protea_modules(
             raise ProteaError(
                 f"invalid standard module manifest {manifest_path}: expected an object with a functions object"
             )
+        internal = manifest.get("internal", False)
+        if not isinstance(internal, bool):
+            raise ProteaError(
+                f"invalid internal flag in standard module manifest {manifest_path}"
+            )
+        if internal:
+            internal_std_manifests.add(manifest_path)
+            if not allow_internal:
+                raise ProteaError(
+                    f"standard module {raw!r} is internal to the standard library"
+                )
 
         namespace = ["std", *raw.split("::")[1:]]
         exports: dict[str, str] = {}
@@ -341,7 +373,7 @@ def expand_protea_modules(
                     raise ProteaError(
                         f"invalid standard-module dependency {dependency!r} in {manifest_path}"
                     )
-                add_std_module(dependency)
+                add_std_module(dependency, internal_dependency=True)
 
             assembly = manifest.get("assembly", [])
             if not isinstance(assembly, list):
@@ -500,9 +532,14 @@ def expand_protea_modules(
                     signature["name"] = internal_name
                     signature["link_name"] = symbol
                     signature["external"] = True
-                    signature["method_owner"] = target
+                    signature["method_owner"] = (
+                        "AtomicI64"
+                        if target in ("std::atomic::AtomicI64", "atomic::AtomicI64")
+                        else target
+                    )
                     signature["source_name"] = method_name
                     signature["trait_name"] = trait_name
+                    signature["unsafe"] = bool(raw_method.get("unsafe", False))
                     merge_externs([signature])
                     native_specs[internal_name] = deepcopy(raw_method)
                     impl_record["methods"].append(
@@ -575,12 +612,14 @@ def expand_protea_modules(
                     for function_name, _, spec in signature_functions
                 ]
             )
-            for (_, internal_name, spec), signature in zip(
+            for (function_name, internal_name, spec), signature in zip(
                 signature_functions, parsed_signatures
             ):
                 signature["name"] = internal_name
                 signature["link_name"] = spec["symbol"]
                 signature["external"] = True
+                signature["source_name"] = function_name
+                signature["unsafe"] = bool(spec.get("unsafe", False))
                 merge_externs([signature])
                 native_specs[internal_name] = spec
 
@@ -599,7 +638,9 @@ def expand_protea_modules(
                 if key not in ("manifest", "symbol", "params", "return")
             }
 
-    def resolve_fully_qualified_std_call(name: str) -> str:
+    def resolve_fully_qualified_std_call(
+        name: str, requester: Path | None = None
+    ) -> str:
         parts = name.split("::")
         if len(parts) < 3 or parts[0] != "std":
             raise ProteaError(f"invalid standard-module function path {name!r}")
@@ -610,7 +651,7 @@ def expand_protea_modules(
                 resolve_std_manifest(module_name)
             except ProteaError:
                 continue
-            exports = add_std_module(module_name)
+            exports = add_std_module(module_name, requester=requester)
             if function_name not in exports:
                 raise ProteaError(
                     f"module function {name!r} is not public or does not exist"
@@ -626,6 +667,7 @@ def expand_protea_modules(
         namespace_constants: dict[str, dict[str, Any]],
         local_globals: dict[str, str] | None = None,
         namespace_globals: dict[str, str] | None = None,
+        requester: Path | None = None,
     ) -> None:
         def visit(node: dict[str, Any]) -> bool:
             if node.get("kind") == "unary" and node.get("op") in ("&", "&mut"):
@@ -663,7 +705,7 @@ def expand_protea_modules(
                 elif name in namespace_names:
                     node["name"] = namespace_names[name]
                 elif name.startswith("std::"):
-                    node["name"] = resolve_fully_qualified_std_call(name)
+                    node["name"] = resolve_fully_qualified_std_call(name, requester)
                 attach_native_metadata(node)
             return False
 
@@ -679,6 +721,7 @@ def expand_protea_modules(
         if cached_exports is not None:
             return cached_exports
         active_paths.append(resolved)
+        trusted_uninit = requester_is_std(resolved)
         try:
             parsed = Parser(tokenize(resolved.read_text(encoding="utf-8"))).parse()
             if any(fn["name"] == "main" for fn in parsed.get("funcs", [])):
@@ -735,7 +778,7 @@ def expand_protea_modules(
                 kind = item["kind"]
                 if kind == "module" and item["path"].startswith("std::"):
                     child_name = item.get("alias") or _module_name(item["path"])
-                    exports = add_std_module(item["path"])
+                    exports = add_std_module(item["path"], requester=resolved)
                     manifest_path = resolve_std_manifest(item["path"])
                     child_globals: dict[str, str] = {}
                     if manifest_path.suffix == ".p":
@@ -839,10 +882,12 @@ def expand_protea_modules(
                 original_name = fn["name"]
                 fn["name"] = local_names[original_name]
                 fn["public"] = False
+                fn["_trusted_uninit"] = trusted_uninit
                 rewrite_calls(
                     fn["body"], local_names, namespace_names,
                     local_constants, namespace_constants,
-                    local_globals, namespace_globals
+                    local_globals, namespace_globals,
+                    requester=resolved,
                 )
                 all_funcs.append(fn)
 
@@ -867,7 +912,7 @@ def expand_protea_modules(
         kind = item["kind"]
         if kind == "module" and item["path"].startswith("std::"):
             module_name = item.get("alias") or _module_name(item["path"])
-            exports = add_std_module(item["path"])
+            exports = add_std_module(item["path"], requester=source_path)
             manifest_path = resolve_std_manifest(item["path"])
             module_constants: dict[str, Any] = {}
             module_globals: dict[str, str] = {}
@@ -1000,7 +1045,7 @@ def expand_protea_modules(
                     except ProteaError:
                         manifest_path = None
                     if manifest_path is not None and manifest_path.suffix == ".p":
-                        add_std_module(module_path)
+                        add_std_module(module_path, requester=source_path)
                         namespace = ["std", *module_path.split("::")[1:]]
                         module_key = (manifest_path.resolve(), tuple(namespace))
                         constants = loaded_protea_constants.get(module_key, {})
@@ -1029,7 +1074,7 @@ def expand_protea_modules(
                 if name in root_qualified:
                     node["name"] = root_qualified[name]
                 elif name.startswith("std::"):
-                    node["name"] = resolve_fully_qualified_std_call(name)
+                    node["name"] = resolve_fully_qualified_std_call(name, source_path)
                 elif "::" in name:
                     head, tail = name.split("::", 1)
                     if head in root_modules:

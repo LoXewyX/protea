@@ -9,7 +9,7 @@ fn fib(pos: i64) {
         let next: i64 = a + b;
         a = b;
         b = next;
-        i = i + 1;
+        i += 1;
     }
 
     // The final expression is returned automatically.

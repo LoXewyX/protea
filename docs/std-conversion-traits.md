@@ -134,3 +134,13 @@ view is ASCII). `contains_ascii_whitespace()` returns true when the view
 contains at least one ASCII whitespace byte: horizontal tab, line feed,
 vertical tab, form feed, carriage return, or space. Both inspect bytes
 without allocating; non-ASCII UTF-8 bytes are not treated as whitespace.
+
+## Scalar and display traits
+
+Protea-source trait implementations may target built-in scalar types in
+addition to declared types, dynamic arrays, and `&str`. `std::display` uses
+this to implement `ToString` for every integer width, `f32`/`f64`, `bool`,
+`char`, `error`, and `&str`; owning `String` values reach the `&str`
+implementation through the existing `Deref` method lookup. Floats use fixed
+notation for magnitudes in `[1e-15, 1e16)` and scientific notation outside it,
+with at most 15 fractional digits and trailing zeros removed.

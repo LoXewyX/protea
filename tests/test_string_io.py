@@ -386,7 +386,7 @@ class NativeStringIoTests(unittest.TestCase):
                 var index: i64 = 0;
                 while index < 20000 {
                     value.append_str("abcde");
-                    index = index + 1;
+                    index += 1;
                 }
                 var suffix: &str = "dynamic";
                 value.append_str(suffix);
@@ -443,12 +443,13 @@ class NativeStringIoTests(unittest.TestCase):
             result = self.compile_and_run(f"""
                 use std::io;
                 use std::string;
+                #[unsafe]
                 fn main() {{
                     var contents: i8[] = string::new(0);
                     var index: i64 = 0;
                     while index < 1500 {{
                         contents.append_str("12345678");
-                        index = index + 1;
+                        index += 1;
                     }}
                     var count: i64;
                     var err: error;
@@ -487,6 +488,7 @@ class NativeStringIoTests(unittest.TestCase):
             result = self.compile_and_run(f"""
                 use std::io;
                 use std::string;
+                #[unsafe]
                 fn main() {{
                     var contents: i8[] = string::format("file={{}}", 42);
                     var count: i64;
