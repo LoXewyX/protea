@@ -49,6 +49,12 @@ functions:
     - - capacity
       - i64
     return: u64[]
+  new_f16:
+    symbol: array_new_f16
+    params:
+    - - capacity
+      - i64
+    return: f16[]
   new_f32:
     symbol: array_new_f32
     params:
@@ -975,6 +981,105 @@ impls:
         - u64[]
       return: void
 - trait: Array
+  target: f16[]
+  associated_types:
+    Item: f16
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - f16[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - f16[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - f16[]
+      - - value
+        - f16
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_f16
+      params:
+      - - self
+        - f16[]
+      - - index
+        - i64
+      return: (f16, error)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - f16[]
+      - - index
+        - i64
+      - - value
+        - f16
+      return: error
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_f16
+      params:
+      - - self
+        - f16[]
+      return: (f16, error)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - f16[]
+      - - index
+        - i64
+      - - value
+        - f16
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_f16
+      params:
+      - - self
+        - f16[]
+      - - index
+        - i64
+      return: (f16, error)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - f16[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_f16
+      params:
+      - - self
+        - f16[]
+      - - value
+        - f16
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - f16[]
+      return: f16[]
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - f16[]
+      return: void
+- trait: Array
   target: f32[]
   associated_types:
     Item: f32
@@ -1557,6 +1662,17 @@ impls:
       - - self
         - u64[]
       return: '*u64'
+- trait: AsPtr
+  target: f16[]
+  associated_types:
+    Target: f16
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - f16[]
+      return: '*f16'
 - trait: AsPtr
   target: f32[]
   associated_types:

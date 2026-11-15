@@ -1,5 +1,7 @@
 ## [Unreleased]
 
+- Add `f16`, a 2-byte IEEE-754 binary16 primitive. Literals support the `_f16` suffix, values can be stored in variables, fixed and dynamic arrays, parameters, returns, and globals, and casts cover integers and `f32`/`f64`. Because baseline x86-64 has no scalar binary16 arithmetic, each operation widens to `f32` and rounds once back to binary16 through software helpers; `f16` is intended for compact low-precision storage, not as a faster `f32`. Add `f16` to `Display`/`printf`, `array::new_f16` and the array methods. See `tests/test_builtins.py`.
+
 - Add prefix `++value`/`--value` updates alongside the existing postfix forms. Both spellings require a mutable integer local; prefix evaluates to the updated value, while postfix evaluates to the previous value. The two forms share the same side-effect and CSE handling. `f128` now fails with an explicit diagnostic instead of a generic unknown-type error: binary128 would require 16-byte values and a software-float ABI. See `tests/test_builtins.py`.
 
 - Make `std::io::printf` a real formatted-output function: it now requires a string-literal `{}`/`{N}` template, validates placeholder indices and argument counts at compile time, streams through the existing display formatters without allocating, and appends no newline. Add constant-folding and native coverage. See `tests/test_string_io.py`.

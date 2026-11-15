@@ -1366,6 +1366,69 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("div r11", asm)
         self.assertIn("idiv r11", asm)
 
+    def test_f16_helpers_are_emitted_only_when_needed(self):
+        plain, _imports, _ir = self.compile_text("fn main() { }")
+        self.assertNotIn("__protea_f16_to_f32", plain)
+        self.assertNotIn("__protea_f32_to_f16", plain)
+
+        printed, _imports, _ir = self.compile_text("""
+            use std::io;
+            fn main() {
+                let value: f16 = 1.5_f16;
+                io::println(value);
+            }
+        """)
+        self.assertIn("call __protea_io_print_f16", printed)
+        self.assertIn("__protea_f16_to_f32", printed)
+        self.assertNotIn("__protea_f32_to_f16", printed)
+
+        stored, _imports, _ir = self.compile_text("""
+            use std::array;
+            fn main() {
+                var values: f16[] = array::new_f16(2);
+                values.push(1.5_f16);
+                values.free();
+            }
+        """)
+        self.assertNotIn("__protea_f16_to_f32", stored)
+        self.assertNotIn("__protea_f32_to_f16", stored)
+
+        contains, _imports, _ir = self.compile_text("""
+            use std::array;
+            use std::io;
+            fn main() {
+                var values: f64[] = array::new_f64(2);
+                values.push(1.5);
+                io::println(values.contains(1.5));
+                values.free();
+            }
+        """)
+        self.assertIn("call array_contains_f64", contains)
+        self.assertNotIn("__protea_f16_to_f32", contains)
+        self.assertNotIn("__protea_f32_to_f16", contains)
+
+        contains_f16, _imports, _ir = self.compile_text("""
+            use std::array;
+            use std::io;
+            fn main() {
+                var values: f16[] = array::new_f16(2);
+                values.push(1.5_f16);
+                io::println(values.contains(1.5_f16));
+                values.free();
+            }
+        """)
+        self.assertIn("call array_contains_f16", contains_f16)
+        self.assertIn("__protea_f16_to_f32", contains_f16)
+        self.assertNotIn("__protea_f32_to_f16", contains_f16)
+
+        narrowed, _imports, _ir = self.compile_text("""
+            fn main() {
+                let value: f16 = 1.0_f32 as f16;
+            }
+        """)
+        self.assertNotIn("__protea_f16_to_f32", narrowed)
+        self.assertIn("__protea_f32_to_f16", narrowed)
+
     def test_float32_float64_arithmetic_comparisons_and_literal_conversion(self):
         asm, _imports, _ir = self.compile_text("""
             fn add32(a: f32, b: f32) -> f32 { a + b }

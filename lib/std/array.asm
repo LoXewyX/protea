@@ -21,6 +21,8 @@
 bits 64
 default rel
 
+extern __protea_f16_to_f32
+
 section .rodata
 array_null_error:   db "array: null handle", 0
 array_bounds_error: db "array: index out of bounds", 0
@@ -40,6 +42,7 @@ global array_insert
 global array_remove
 global array_clear
 global array_contains
+global array_contains_f16
 global array_clone
 global array_free
 
@@ -676,7 +679,7 @@ array_clear:
 
 ; RDI=handle, RSI=needle bits, RDX=mode:
 ;   0 unsigned/bitwise, 1 signed integer, 2 f32 numeric, 3 f64 numeric.
-; EAX=bool.
+;   EAX=bool.
 array_contains:
     push r12
     push r13
@@ -768,6 +771,48 @@ array_contains:
     pop r12
     ret
 
+; RDI=handle, RSI=f16 needle bits. EAX=bool.
+; Kept separate from array_contains so non-f16 arrays do not pull in the
+; binary16 conversion helper through the generic comparison loop.
+array_contains_f16:
+    push r12
+    push r13
+    push r14
+    test rdi, rdi
+    jz .contains_f16_no
+    mov r8, qword [rdi]
+    mov r14, qword [rdi + 16]
+    mov r13, rsi
+    xor r12d, r12d
+.contains_f16_loop:
+    cmp r12, r8
+    jae .contains_f16_no
+    mov r11, r12
+    shl r11, 1
+    add r11, r14
+    movzx eax, word [r11]
+    call __protea_f16_to_f32
+    movd xmm0, eax
+    mov eax, r13d
+    call __protea_f16_to_f32
+    movd xmm1, eax
+    ucomiss xmm0, xmm1
+    jp .contains_f16_next
+    je .contains_f16_yes
+.contains_f16_next:
+    inc r12
+    jmp .contains_f16_loop
+.contains_f16_yes:
+    mov eax, 1
+    jmp .contains_f16_done
+.contains_f16_no:
+    xor eax, eax
+.contains_f16_done:
+    pop r14
+    pop r13
+    pop r12
+    ret
+
 ; RDI=source handle. Return an independent copy with capacity==length.
 array_clone:
     push rbx
@@ -848,6 +893,7 @@ ARRAY_NEW i16, 2
 ARRAY_NEW u16, 2
 ARRAY_NEW i32, 4
 ARRAY_NEW u32, 4
+ARRAY_NEW f16, 2
 ARRAY_NEW f32, 4
 ARRAY_NEW char, 4
 ARRAY_NEW i64, 8
@@ -908,6 +954,7 @@ ARRAY_UNSIGNED_RESULT u8
 ARRAY_UNSIGNED_RESULT bool
 ARRAY_UNSIGNED_RESULT u16
 ARRAY_UNSIGNED_RESULT u32
+ARRAY_UNSIGNED_RESULT f16
 ARRAY_UNSIGNED_RESULT f32
 ARRAY_UNSIGNED_RESULT char
 ARRAY_UNSIGNED_RESULT i64

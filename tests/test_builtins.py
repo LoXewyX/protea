@@ -145,6 +145,18 @@ class BuiltinCompileTests(unittest.TestCase):
                 )
             )
 
+    def test_f16_literal_rejects_out_of_range_values(self):
+        with self.assertRaisesRegex(ProteaError, "does not fit in f16"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        let value: f16 = 65505.0_f16;
+                    }
+                    """
+                )
+            )
+
     def test_suffixed_literals_reject_out_of_range_values(self):
         with self.assertRaisesRegex(ProteaError, "does not fit in i8"):
             compile_source(
@@ -360,6 +372,102 @@ class NativeBuiltinTests(unittest.TestCase):
             extra_args=["--cfg", 'feature="extra"'],
         )
         self.assertEqual(extra.stdout.splitlines(), ["7"])
+
+    def test_f16_arithmetic_casts_arrays_and_output(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn add(a: f16, b: f16) -> f16 { a + b }
+
+            fn main() {
+                let half: f16 = 0.5_f16;
+                let one: f16 = half + half;
+                let two: f16 = 2.5;
+                io::println(size_of(half));
+                io::println(align_of(half));
+                io::println(one);
+                io::println(one == 1.0_f16);
+                io::println((one as f32) == 1.0);
+                io::println(two as i64);
+                io::println(add(half, half));
+
+                var values: f16[3] = [0.5_f16, 1.5_f16, 2.5_f16];
+                io::println(values[1]);
+                io::println(add(values[0], values[1]));
+
+                let huge: f16 = 65504.0_f16;
+                io::println(huge + huge);
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["2", "2", "1", "true", "true", "2", "1", "1.5", "2", "inf"],
+        )
+
+    def test_f16_dynamic_array_and_printf(self):
+        result = self.compile_and_run(
+            """
+            use std::array;
+            use std::io;
+
+            fn main() {
+                var values: f16[] = array::new_f16(2);
+                values.push(0.5_f16);
+                values.push(1.5_f16);
+                io::println(values.len());
+                io::println(values[1]);
+                io::println(values.contains(1.5_f16));
+                io::println(1.5_f16 in values);
+                io::printf("{} {}!", values[0], values[1]);
+                io::println("");
+                values.free();
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["2", "1.5", "true", "true", "0.5 1.5!"],
+        )
+
+    def test_f16_conversion_edge_cases(self):
+        cases = [
+            (0x00000000, 0x00000000),
+            (0x80000000, 0x80000000),
+            (0x3F800000, 0x3F800000),
+            (0x3F000000, 0x3F000000),
+            (0x7F800000, 0x7F800000),
+            (0xFF800000, 0xFF800000),
+            (0x7FC00000, 0x7FC00000),
+            (0x477FE000, 0x477FE000),
+            (0x47800000, 0x7F800000),
+            (0x477FF000, 0x7F800000),
+            (0x33800000, 0x33800000),
+            (0x33000000, 0x00000000),
+            (0x33000001, 0x33800000),
+            (0x00000001, 0x00000000),
+            (0x3F801000, 0x3F800000),
+            (0x3F803000, 0x3F804000),
+        ]
+        lines = [
+            "use std::io;",
+            "fn roundtrip(bits: u32) -> u32 {",
+            "    let value: f32 = from_bits_f32(bits);",
+            "    let half: f16 = value as f16;",
+            "    let back: f32 = half as f32;",
+            "    ret to_bits_f32(back);",
+            "}",
+            "fn main() {",
+        ]
+        for source_bits, _expected in cases:
+            lines.append(f"    io::println(roundtrip(0x{source_bits:08X}_u32));")
+        lines.append("}")
+        result = self.compile_and_run("\n".join(lines))
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [str(expected) for _source, expected in cases],
+        )
 
     def test_layout_float_bits_and_sqrt(self):
         result = self.compile_and_run(

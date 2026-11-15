@@ -23,7 +23,7 @@ from .typesys import (
 _INTEGER_LITERAL_SUFFIXES = (
     "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"
 )
-_FLOAT_LITERAL_SUFFIXES = ("f32", "f64")
+_FLOAT_LITERAL_SUFFIXES = ("f16", "f32", "f64")
 
 
 def _split_numeric_literal(text: str) -> tuple[str, str | None]:
@@ -254,6 +254,7 @@ class Parser:
             "u16",
             "u32",
             "u64",
+            "f16",
             "f32",
             "f64",
             "char",
@@ -311,7 +312,7 @@ class Parser:
                     if base not in (
                         "i8", "i16", "i32", "i64",
                         "u8", "u16", "u32", "u64",
-                        "f32", "f64", "bool", "char", "error",
+                        "f16", "f32", "f64", "bool", "char", "error",
                     ):
                         raise ProteaError(
                             f"dynamic arrays do not support elements of type {base!r}; "

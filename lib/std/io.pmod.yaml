@@ -25,6 +25,7 @@ functions:
       char: __protea_io_print_char
       '&str': __protea_io_print_str
       error: __protea_io_print_error
+      f16: __protea_io_print_f16
       f32: __protea_io_print_f32
       f64: __protea_io_print_f64
     array_formatters:
@@ -53,6 +54,7 @@ functions:
       char: __protea_io_print_char
       '&str': __protea_io_print_str
       error: __protea_io_print_error
+      f16: __protea_io_print_f16
       f32: __protea_io_print_f32
       f64: __protea_io_print_f64
     array_formatters:
@@ -81,6 +83,7 @@ functions:
       char: __protea_io_print_char
       '&str': __protea_io_print_str
       error: __protea_io_print_error
+      f16: __protea_io_print_f16
       f32: __protea_io_print_f32
       f64: __protea_io_print_f64
     array_formatters:
@@ -109,6 +112,7 @@ functions:
       char: __protea_io_print_char
       '&str': __protea_io_print_str
       error: __protea_io_print_error
+      f16: __protea_io_print_f16
       f32: __protea_io_print_f32
       f64: __protea_io_print_f64
     array_formatters:

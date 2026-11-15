@@ -56,6 +56,7 @@ A standard module is resolved from the configured library root at `std/<module>.
 |---|---|
 | `i8`, `i16`, `i32`, `i64` | Signed fixed-width integers |
 | `u8`, `u16`, `u32`, `u64` | Unsigned fixed-width integers |
+| `f16` | IEEE-754 binary16 value; stored in 2 bytes, arithmetic widens to `f32` and rounds back |
 | `f32`, `f64` | IEEE-754 floating-point values |
 | `bool` | Boolean value |
 | `char` | Unicode scalar value |
@@ -75,7 +76,9 @@ A standard module is resolved from the configured library root at `std/<module>.
 | `Range<T>` | First-class integer or character range value |
 | `fn(A, B) -> R` | Function-value type |
 
-Protea does not provide numeric aliases such as `int`, `float`, or `double`. Numeric literals may use `_` digit separators and an optional `_type` suffix (`0_u64`, `255_u8`, `1.5_f32`) that sets the literal's type directly; suffixed values are range-checked against that type. Numeric values are not implicitly converted between different numeric types (except the legacy `u8`-to-`i64` widening conversion); representable literals can be contextually typed. Explicit scalar conversions use `value as Type` and support integer widths, `char`, `bool`, `f32`, and `f64`. Named-field types, enums, pointers, references, ranges, and function values are not castable.
+Protea does not provide numeric aliases such as `int`, `float`, or `double`. Numeric literals may use `_` digit separators and an optional `_type` suffix (`0_u64`, `255_u8`, `1.5_f32`) that sets the literal's type directly; suffixed values are range-checked against that type. Numeric values are not implicitly converted between different numeric types (except the legacy `u8`-to-`i64` widening conversion); representable literals can be contextually typed. Explicit scalar conversions use `value as Type` and support integer widths, `char`, `bool`, `f16`, `f32`, and `f64`. Named-field types, enums, pointers, references, ranges, and function values are not castable.
+
+`f16` is a real 2-byte binary16 type, but x86-64 has no scalar binary16 arithmetic in the baseline ISA. Protea widens both operands to `f32`, performs one SSE operation, and rounds the result back to binary16. This is portable and keeps the storage width at 16 bits, but it is not a promise of native half-precision throughput and it may differ from a direct correctly-rounded binary16 operation in rare double-rounding cases. The type is useful for compact storage and low-precision data, not for replacing `f32` in hot arithmetic loops.
 
 `f128` is not implemented, and it is not an alias for `f64`. A real binary128 primitive needs 16-byte values with 16-byte alignment, a second register/stack representation beyond the existing one-GPR `f32`/`f64` path, and software arithmetic from libgcc (`__addtf3`, `__multf3`, `__divtf3`, conversion and comparison helpers). `std::io` formatting and literal parsing would need additional quad-precision code. Use `f64` for the ordinary case, or an external quad-precision library through the assembly/C ABI when 113-bit precision is required.
 
@@ -96,7 +99,7 @@ Integer-to-integer casts keep the low destination-width bits, then sign-extend s
 
 Array literals have their own type-directed construction form. An unannotated integer literal such as `[1, 2, 3]` infers `i64[3]`; `let values: u32[3] = [1, 2, 3]` or `[1, 2, 3] as u32[3]` constructs the elements directly as `u32`. For an array-literal operand, `as T[N]` is therefore a constructor/type annotation, not a runtime array cast. It also works recursively for nested shapes, such as `[[1, 2.5], [3, 4.5]] as f32[2][2]`. Non-literal numeric variables still require explicit scalar conversions when their types differ.
 
-Fixed arrays may use repeated dimensions, for example `i64[2][3]` for two rows of three values. They support nested literal initialization, chained checked indexing, row-major storage, `for-in` iteration by row, and recursive list-format output when the leaf type has an `std::io` scalar formatter. Fixed arrays remain local values and cannot currently be function parameters or return values. Dynamic arrays remain one-dimensional. Floating-point values can be stored in fixed arrays, and `std::io` provides `f32`/`f64` formatters; dynamic-array formatters are currently limited to `i8[]`, `i64[]`, and `&str[]`.
+Fixed arrays may use repeated dimensions, for example `i64[2][3]` for two rows of three values. They support nested literal initialization, chained checked indexing, row-major storage, `for-in` iteration by row, and recursive list-format output when the leaf type has an `std::io` scalar formatter. Fixed arrays remain local values and cannot currently be function parameters or return values. Dynamic arrays remain one-dimensional. Floating-point values can be stored in fixed arrays, and `std::io` provides `f16`/`f32`/`f64` formatters; dynamic-array formatters are currently limited to `i8[]`, `i64[]`, and `&str[]`.
 
 ### Slices
 
@@ -313,7 +316,7 @@ Import with `use std::io;`.
 | `io::write_newline()` | `() -> (i64, error)` |
 | `io::flush()` | `() -> (i64, error)` |
 
-`print` and `println` select formatters using compile-time types and write arguments consecutively without automatic separators. `println` appends exactly one newline. `printf` requires a string literal as its first argument and uses the same `{}`/`{N}` placeholder grammar as `string::format`, including `{{`/`}}` escapes; it validates placeholder indices, argument counts, and formatter types at compile time and appends no newline. Scalar formatters cover signed and unsigned integer widths, `f32`, `f64`, `bool`, `char`, `&str`, and `error`. `Range<T>` values for integer and character endpoints are printed in source notation (`start..end` or `start..=end`). Fixed-size arrays, including arrays of `&str`, are formatted recursively as nested lists when their leaf scalar type has a formatter. Dynamic-array formatting is currently provided for `i8[]`, `i64[]`, and the immutable `&str[]` command-line argument slice.
+`print` and `println` select formatters using compile-time types and write arguments consecutively without automatic separators. `println` appends exactly one newline. `printf` requires a string literal as its first argument and uses the same `{}`/`{N}` placeholder grammar as `string::format`, including `{{`/`}}` escapes; it validates placeholder indices, argument counts, and formatter types at compile time and appends no newline. Scalar formatters cover signed and unsigned integer widths, `f16`, `f32`, `f64`, `bool`, `char`, `&str`, and `error`. `Range<T>` values for integer and character endpoints are printed in source notation (`start..end` or `start..=end`). Fixed-size arrays, including arrays of `&str`, are formatted recursively as nested lists when their leaf scalar type has a formatter. Dynamic-array formatting is currently provided for `i8[]`, `i64[]`, and the immutable `&str[]` command-line argument slice.
 
 The convenience formatting functions do not return I/O errors. Use the fallible `write_*` functions or `flush` when the caller must handle write failures. The output buffer is flushed automatically before process exit and when it fills.
 
@@ -362,7 +365,7 @@ types, dynamic arrays, and `&str`.
 | `value.to_string()` | `Self -> String`; returns an owned representation |
 
 `ToString` is implemented for `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`,
-`u64`, `f32`, `f64`, `bool`, `char`, `error`, and `&str`. Owning `String`
+`u64`, `f16`, `f32`, `f64`, `bool`, `char`, `error`, and `&str`. Owning `String`
 values use the `&str` implementation through `Deref`, so the call borrows the
 existing buffer and returns a copy. `error` renders its static message (empty
 for `null`). Floats use fixed notation for magnitudes in `[1e-15, 1e16)` and
@@ -388,6 +391,7 @@ Each constructor takes an initial capacity and returns a typed dynamic array han
 | `array::new_u32(capacity)` | `u32[]` |
 | `array::new_i64(capacity)` | `i64[]` |
 | `array::new_u64(capacity)` | `u64[]` |
+| `array::new_f16(capacity)` | `f16[]` |
 | `array::new_f32(capacity)` | `f32[]` |
 | `array::new_f64(capacity)` | `f64[]` |
 | `array::new_bool(capacity)` | `bool[]` |

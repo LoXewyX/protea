@@ -5,6 +5,8 @@
 
 default rel
 
+extern __protea_f16_to_f32
+
 section .rodata
 newline_byte: db 10
 __protea_true_text: db "true"
@@ -36,6 +38,7 @@ global __protea_io_print_u64
 global __protea_io_print_bool
 global __protea_io_print_char
 global __protea_io_print_str
+global __protea_io_print_f16
 global __protea_io_print_f32
 global __protea_io_print_f64
 global __protea_io_print_error
@@ -99,7 +102,15 @@ __protea_io_print_bool:
 __protea_io_print_char:
     jmp io_write_char
 
-; Float formatters. Protea passes f32/f64 as raw bit patterns in RDI.
+; Float formatters. Protea passes f16/f32/f64 as raw bit patterns in RDI.
+__protea_io_print_f16:
+    sub rsp, 8
+    mov eax, edi
+    call __protea_f16_to_f32
+    add rsp, 8
+    mov edi, eax
+    jmp __protea_io_print_f32
+
 __protea_io_print_f32:
     mov edi, edi
     movd xmm0, edi

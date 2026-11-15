@@ -21,7 +21,7 @@ class ReferenceType(str):
 
 SIGNED_INTEGERS = {"i8": 8, "i16": 16, "i32": 32, "i64": 64}
 UNSIGNED_INTEGERS = {"u8": 8, "u16": 16, "u32": 32, "u64": 64}
-FLOAT_TYPES = {"f32": 32, "f64": 64}
+FLOAT_TYPES = {"f16": 16, "f32": 32, "f64": 64}
 INTEGER_TYPES = frozenset((*SIGNED_INTEGERS, *UNSIGNED_INTEGERS))
 NUMERIC_TYPES = INTEGER_TYPES | frozenset(FLOAT_TYPES)
 
@@ -226,7 +226,7 @@ def pointee_type(typ: str) -> str:
 def scalar_size(typ: Any) -> int:
     if typ in ("bool", "i8", "u8"):
         return 1
-    if typ in ("i16", "u16"):
+    if typ in ("i16", "u16", "f16"):
         return 2
     if typ in ("char", "i32", "u32", "f32"):
         return 4
@@ -324,14 +324,23 @@ def can_coerce(got: Any, expected: Any, node: dict[str, Any] | None = None) -> b
         return True
     # Integer literals are contextually representable in any fixed-width integer
     # type. Non-literal integer expressions remain strictly typed.
-    if got == "f64" and expected == "f32" and is_numeric_literal_expression(node):
+    if (
+        got == "f64"
+        and expected in ("f32", "f16")
+        and is_numeric_literal_expression(node)
+    ):
         value = _constant_float(node)
-        return value is not None and abs(value) <= 3.4028234663852886e38
+        limit = 65504.0 if expected == "f16" else 3.4028234663852886e38
+        return value is not None and abs(value) <= limit
     # Unsuffixed integer literals can be contextually converted to a floating
     # type. This is a literal-only rule; numeric variables never convert
     # implicitly, so mixed-width arithmetic remains predictable.
     if got == "i64" and expected in FLOAT_TYPES and node is not None:
-        return _constant_integer(node) is not None
+        value = _constant_integer(node)
+        if value is None:
+            return False
+        limit = 65504.0 if expected == "f16" else None
+        return limit is None or abs(value) <= limit
     if got == "i64" and expected in INTEGER_TYPES and node is not None:
         value = _constant_integer(node)
         if value is not None:

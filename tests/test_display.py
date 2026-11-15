@@ -60,6 +60,7 @@ class NativeDisplayTests(unittest.TestCase):
                 let signed: i64 = -42;
                 let unsigned: u64 = 0 as u64 - 1;
                 let byte: u8 = 200;
+                let half: f16 = 1.5_f16;
                 let float_value: f64 = 1.5;
                 let negative_float: f64 = -2.25;
                 let tiny: f64 = 0.0001;
@@ -71,6 +72,7 @@ class NativeDisplayTests(unittest.TestCase):
                 let signed_text: String = signed.to_string();
                 let unsigned_text: String = unsigned.to_string();
                 let byte_text: String = byte.to_string();
+                let half_text: String = half.to_string();
                 let float_text: String = float_value.to_string();
                 let negative_text: String = negative_float.to_string();
                 let tiny_text: String = tiny.to_string();
@@ -83,6 +85,7 @@ class NativeDisplayTests(unittest.TestCase):
                 io::println(signed_text.as_str());
                 io::println(unsigned_text.as_str());
                 io::println(byte_text.as_str());
+                io::println(half_text.as_str());
                 io::println(float_text.as_str());
                 io::println(negative_text.as_str());
                 io::println(tiny_text.as_str());
@@ -99,6 +102,7 @@ class NativeDisplayTests(unittest.TestCase):
             "-42\n"
             "18446744073709551615\n"
             "200\n"
+            "1.5\n"
             "1.5\n"
             "-2.25\n"
             "0.0001\n"

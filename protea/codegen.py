@@ -3241,16 +3241,30 @@ class FunctionCompiler:
 
     def _emit_float_bits(self, node: dict[str, Any], typ: Any) -> None:
         value = float(node["value"])
-        if typ == "f32":
+        if typ == "f16":
+            bits = struct.unpack("<H", struct.pack("<e", value))[0]
+            self.emit(f"mov eax, {bits}")
+        elif typ == "f32":
             bits = struct.unpack("<I", struct.pack("<f", value))[0]
             self.emit(f"mov eax, {bits}")
         else:
             bits = struct.unpack("<Q", struct.pack("<d", value))[0]
             self.emit(f"mov rax, {bits}")
 
+    def _emit_f16_to_f32(self) -> None:
+        """Convert the binary16 bits in EAX to binary32 bits in EAX."""
+        self.call("__protea_f16_to_f32")
+
+    def _emit_f32_to_f16(self) -> None:
+        """Convert the binary32 bits in EAX to binary16 bits in EAX."""
+        self.call("__protea_f32_to_f16")
+
     def _emit_integer_to_float(self, typ: Any) -> None:
         """Convert the signed i64 bit pattern in RAX to an IEEE scalar in RAX."""
-        if typ == "f32":
+        if typ == "f16":
+            self._emit_integer_to_float("f32")
+            self._emit_f32_to_f16()
+        elif typ == "f32":
             self.emit("cvtsi2ss xmm0, rax")
             self.emit("movd eax, xmm0")
         else:
@@ -3258,7 +3272,12 @@ class FunctionCompiler:
             self.emit("movq rax, xmm0")
 
     def _emit_float_constant(self, value: float, float_type: Any, xmm: str = "xmm1") -> None:
-        if float_type == "f32":
+        if float_type == "f16":
+            bits = struct.unpack("<H", struct.pack("<e", value))[0]
+            self.emit(f"mov eax, {bits}")
+            self._emit_f16_to_f32()
+            self.emit(f"movd {xmm}, eax")
+        elif float_type == "f32":
             bits = struct.unpack("<I", struct.pack("<f", value))[0]
             self.emit(f"mov r11d, {bits}")
             self.emit(f"movd {xmm}, r11d")
@@ -3271,6 +3290,10 @@ class FunctionCompiler:
 
     def _emit_float_to_integer_cast(self, source_type: Any, target_type: Any) -> None:
         """Truncate float-to-int casts, saturating at bounds; NaN converts to zero."""
+        if source_type == "f16":
+            self._emit_f16_to_f32()
+            self._emit_float_to_integer_cast("f32", target_type)
+            return
         suffix = "ss" if source_type == "f32" else "sd"
         compare = "ucomiss" if source_type == "f32" else "ucomisd"
         convert = "cvttss2si" if source_type == "f32" else "cvttsd2si"
@@ -3386,6 +3409,49 @@ class FunctionCompiler:
 
         source_float = is_float_type(source_type)
         target_float = is_float_type(target_type)
+        if source_type == "f16":
+            self._emit_f16_to_f32()
+            if target_type == "f32":
+                return
+            if target_type == "f64":
+                self.emit("movd xmm0, eax")
+                self.emit("cvtss2sd xmm0, xmm0")
+                self.emit("movq rax, xmm0")
+                return
+            self._emit_float_to_integer_cast("f32", target_type)
+            return
+        if target_type == "f16":
+            if source_type == "f32":
+                self._emit_f32_to_f16()
+                return
+            if source_type == "f64":
+                self.emit("movq xmm0, rax")
+                self.emit("cvtsd2ss xmm0, xmm0")
+                self.emit("movd eax, xmm0")
+                self._emit_f32_to_f16()
+                return
+            # Integer and bool sources go through f32 before narrowing.
+            if source_type == "u64":
+                signed = self.label("cast_u64_signed_f16")
+                converted = self.label("cast_u64_done_f16")
+                self.emit("test rax, rax")
+                self.emit(f"jns {signed}")
+                self.emit("mov r10, rax")
+                self.emit("shr r10, 1")
+                self.emit("and eax, 1")
+                self.emit("or r10, rax")
+                self.emit("cvtsi2ss xmm0, r10")
+                self.emit("addss xmm0, xmm0")
+                self.emit(f"jmp {converted}")
+                self.emit(f"{signed}:")
+                self.emit("cvtsi2ss xmm0, rax")
+                self.emit(f"{converted}:")
+            else:
+                self._normalize_register("rax", source_type)
+                self.emit("cvtsi2ss xmm0, rax")
+            self.emit("movd eax, xmm0")
+            self._emit_f32_to_f16()
+            return
         if source_float:
             if target_float:
                 if source_type == "f32":
@@ -3456,6 +3522,21 @@ class FunctionCompiler:
 
     def _emit_typed_numeric_op(self, op: str, left_reg: str, typ: Any) -> None:
         """Emit an arithmetic operation with the declared scalar width/sign."""
+        if typ == "f16":
+            # Binary16 has no scalar arithmetic instruction here. Widen both
+            # operands to binary32, operate, then round the result back once.
+            self._emit_f16_to_f32()  # right operand in RAX
+            self.emit("movd xmm1, eax")
+            self.emit(f"mov eax, {self.REG_PARTS[left_reg][2]}")
+            self._emit_f16_to_f32()
+            self.emit("movd xmm0, eax")
+            mnemonic = {"+": "add", "-": "sub", "*": "mul", "/": "div"}.get(op)
+            if mnemonic is None:
+                raise ProteaError(f"operator {op} is not supported for {typ}")
+            self.emit(f"{mnemonic}ss xmm0, xmm1")
+            self.emit("movd eax, xmm0")
+            self._emit_f32_to_f16()
+            return
         if is_float_type(typ):
             suffix = "ss" if typ == "f32" else "sd"
             move = "movd" if typ == "f32" else "movq"
@@ -3518,10 +3599,18 @@ class FunctionCompiler:
         self._normalize_register("rax", typ)
 
     def _emit_float_comparison(self, op: str, left_reg: str, typ: Any) -> None:
-        move = "movd" if typ == "f32" else "movq"
-        self.emit(f"{move} xmm0, {self.REG_PARTS[left_reg][2] if typ == 'f32' else left_reg}")
-        self.emit(f"{move} xmm1, {self.REG_PARTS['rax'][2] if typ == 'f32' else 'rax'}")
-        self.emit(f"ucomi{'ss' if typ == 'f32' else 'sd'} xmm0, xmm1")
+        if typ == "f16":
+            self._emit_f16_to_f32()  # right operand in RAX
+            self.emit("movd xmm1, eax")
+            self.emit(f"mov eax, {self.REG_PARTS[left_reg][2]}")
+            self._emit_f16_to_f32()
+            self.emit("movd xmm0, eax")
+            self.emit("ucomiss xmm0, xmm1")
+        else:
+            move = "movd" if typ == "f32" else "movq"
+            self.emit(f"{move} xmm0, {self.REG_PARTS[left_reg][2] if typ == 'f32' else left_reg}")
+            self.emit(f"{move} xmm1, {self.REG_PARTS['rax'][2] if typ == 'f32' else 'rax'}")
+            self.emit(f"ucomi{'ss' if typ == 'f32' else 'sd'} xmm0, xmm1")
         if op == "!=":
             self.emit("setne al")
             self.emit("setp dl")
@@ -3623,7 +3712,10 @@ class FunctionCompiler:
                 if integer_value is not None:
                     value = float(integer_value)
             if value is not None:
-                if typ == "f32":
+                if typ == "f16":
+                    bits = struct.unpack("<H", struct.pack("<e", value))[0]
+                    self.emit(f"mov word {addr}, {bits}")
+                elif typ == "f32":
                     bits = struct.unpack("<I", struct.pack("<f", value))[0]
                     self.emit(f"mov dword {addr}, {bits}")
                 else:
@@ -4843,6 +4935,7 @@ class FunctionCompiler:
                     "bool": "__protea_io_print_bool",
                     "char": "io_write_char",
                     "error": "__protea_io_print_error",
+                    "f16": "__protea_io_print_f16",
                 }[typ]
             self.call(formatter)
 
@@ -5211,7 +5304,11 @@ class FunctionCompiler:
                 self._emit_integer_to_float(typ)
             if op == "-":
                 if is_float_type(typ):
-                    bits = 0x80000000 if typ == "f32" else 0x8000000000000000
+                    bits = (
+                        0x8000 if typ == "f16"
+                        else 0x80000000 if typ == "f32"
+                        else 0x8000000000000000
+                    )
                     self.emit(f"mov r10, {bits}")
                     self.emit("xor rax, r10")
                 else:
@@ -6081,12 +6178,22 @@ class FunctionCompiler:
         for op, operand in zip(operators, operands[1:]):
             self.gen_expr(operand)
             if is_float_type(value_type):
-                move = "movd" if value_type == "f32" else "movq"
-                prev_part = self.REG_PARTS[previous_reg][2] if value_type == "f32" else previous_reg
-                current_part = "eax" if value_type == "f32" else "rax"
-                self.emit(f"{move} xmm0, {prev_part}")
-                self.emit(f"{move} xmm1, {current_part}")
-                self.emit(f"ucomi{'ss' if value_type == 'f32' else 'sd'} xmm0, xmm1")
+                if value_type == "f16":
+                    self.emit("mov r11, rax")
+                    self._emit_f16_to_f32()
+                    self.emit("movd xmm1, eax")
+                    self.emit(f"mov eax, {self.REG_PARTS[previous_reg][2]}")
+                    self._emit_f16_to_f32()
+                    self.emit("movd xmm0, eax")
+                    self.emit("ucomiss xmm0, xmm1")
+                    self.emit("mov rax, r11")
+                else:
+                    move = "movd" if value_type == "f32" else "movq"
+                    prev_part = self.REG_PARTS[previous_reg][2] if value_type == "f32" else previous_reg
+                    current_part = "eax" if value_type == "f32" else "rax"
+                    self.emit(f"{move} xmm0, {prev_part}")
+                    self.emit(f"{move} xmm1, {current_part}")
+                    self.emit(f"ucomi{'ss' if value_type == 'f32' else 'sd'} xmm0, xmm1")
                 unordered = self.label("chain_unordered")
                 if op == "<":
                     self.emit(f"jae {failed}")
@@ -6366,7 +6473,16 @@ class FunctionCompiler:
         if is_float_type(element_type):
             # IEEE equality: +0.0 equals -0.0 and NaN never matches, unlike
             # comparing the raw integer bit patterns.
-            if element_type == "f32":
+            if element_type == "f16":
+                self.emit("movzx eax, word [r11 + r9*2]")
+                self._emit_f16_to_f32()
+                self.emit("movd xmm1, eax")
+                needle_part = self.REG_PARTS[reg][2] if needle[0] == "reg" else "r10d"
+                self.emit(f"mov eax, {needle_part}")
+                self._emit_f16_to_f32()
+                self.emit("movd xmm0, eax")
+                self.emit("ucomiss xmm0, xmm1")
+            elif element_type == "f32":
                 needle_part = self.REG_PARTS[reg][2] if needle[0] == "reg" else "r10d"
                 self.emit(f"movd xmm0, {needle_part}")
                 self.emit("movd xmm1, dword [r11 + r9*4]")
@@ -9618,6 +9734,194 @@ class Compiler:
         lines += ["    pop rbx", "    ret", ""]
         return lines
 
+    def f16_helpers_lines(
+        self, *, to_f32: bool = True, to_f16: bool = True
+    ) -> list[str]:
+        """Software binary16<->binary32 conversion helpers.
+
+        f16 values travel in the low 16 bits of a GPR, like f32/f64 raw bits.
+        These helpers use only GPRs and preserve every register except RAX, so
+        expression temporaries in R12-R15 and spilled temporaries in RCX stay
+        valid across a conversion call. Emit only the direction the generated
+        code actually references.
+        """
+        lines = [
+            "global __protea_f16_to_f32",
+            "__protea_f16_to_f32:",
+            "    push rcx",
+            "    push rdx",
+            "    push r8",
+            "    push r9",
+            "    push r10",
+            "    push r11",
+            "    movzx eax, ax",
+            "    mov edx, eax",
+            "    and edx, 0x8000",
+            "    shl edx, 16",
+            "    and eax, 0x7fff",
+            "    mov ecx, eax",
+            "    shr ecx, 10",
+            "    and eax, 0x3ff",
+            "    cmp ecx, 31",
+            "    je .L_f16_to_f32_inf_nan",
+            "    test ecx, ecx",
+            "    jz .L_f16_to_f32_subnormal",
+            "    add ecx, 112",
+            "    shl ecx, 23",
+            "    shl eax, 13",
+            "    or eax, ecx",
+            "    or eax, edx",
+            "    jmp .L_f16_to_f32_done",
+            ".L_f16_to_f32_inf_nan:",
+            "    mov ecx, 0xff",
+            "    shl ecx, 23",
+            "    shl eax, 13",
+            "    or eax, ecx",
+            "    or eax, edx",
+            "    jmp .L_f16_to_f32_done",
+            ".L_f16_to_f32_subnormal:",
+            "    test eax, eax",
+            "    jz .L_f16_to_f32_zero",
+            "    bsr r10d, eax",
+            "    mov r8d, eax",
+            "    mov ecx, 23",
+            "    sub ecx, r10d",
+            "    shl r8d, cl",
+            "    and r8d, 0x7fffff",
+            "    mov ecx, r10d",
+            "    add ecx, 103",
+            "    shl ecx, 23",
+            "    mov eax, r8d",
+            "    or eax, ecx",
+            "    or eax, edx",
+            "    jmp .L_f16_to_f32_done",
+            ".L_f16_to_f32_zero:",
+            "    mov eax, edx",
+            ".L_f16_to_f32_done:",
+            "    pop r11",
+            "    pop r10",
+            "    pop r9",
+            "    pop r8",
+            "    pop rdx",
+            "    pop rcx",
+            "    ret",
+            "",
+            "global __protea_f32_to_f16",
+            "__protea_f32_to_f16:",
+            "    push rcx",
+            "    push rdx",
+            "    push r8",
+            "    push r9",
+            "    push r10",
+            "    push r11",
+            "    mov edx, eax",
+            "    shr edx, 16",
+            "    and edx, 0x8000",
+            "    mov r8d, eax",
+            "    shr r8d, 23",
+            "    and r8d, 0xff",
+            "    mov r9d, eax",
+            "    and r9d, 0x7fffff",
+            "    cmp r8d, 0xff",
+            "    je .L_f32_to_f16_inf_nan",
+            "    test r8d, r8d",
+            "    jz .L_f32_to_f16_zero",
+            "    mov r10d, r8d",
+            "    sub r10d, 127",
+            "    cmp r10d, 16",
+            "    jge .L_f32_to_f16_inf",
+            "    cmp r10d, -14",
+            "    jl .L_f32_to_f16_subnormal",
+            "    mov ecx, r9d",
+            "    shr ecx, 13",
+            "    and ecx, 0x3ff",
+            "    mov r11d, r9d",
+            "    and r11d, 0x1fff",
+            "    cmp r11d, 0x1000",
+            "    ja .L_f32_to_f16_round_normal",
+            "    jb .L_f32_to_f16_normal_done",
+            "    test ecx, 1",
+            "    jz .L_f32_to_f16_normal_done",
+            ".L_f32_to_f16_round_normal:",
+            "    inc ecx",
+            "    cmp ecx, 0x400",
+            "    jb .L_f32_to_f16_normal_done",
+            "    xor ecx, ecx",
+            "    inc r10d",
+            "    cmp r10d, 16",
+            "    jge .L_f32_to_f16_inf",
+            ".L_f32_to_f16_normal_done:",
+            "    add r10d, 15",
+            "    shl r10d, 10",
+            "    or ecx, r10d",
+            "    or ecx, edx",
+            "    mov eax, ecx",
+            "    jmp .L_f32_to_f16_done",
+            ".L_f32_to_f16_subnormal:",
+            "    mov ecx, r10d",
+            "    neg ecx",
+            "    dec ecx",
+            "    cmp ecx, 24",
+            "    jg .L_f32_to_f16_zero",
+            "    mov r11d, 1",
+            "    shl r11d, cl",
+            "    dec r11d",
+            "    mov eax, r9d",
+            "    or eax, 0x800000",
+            "    mov r8d, eax",
+            "    shr eax, cl",
+            "    and r8d, r11d",
+            "    dec ecx",
+            "    mov r11d, 1",
+            "    shl r11d, cl",
+            "    cmp r8d, r11d",
+            "    ja .L_f32_to_f16_sub_round",
+            "    jb .L_f32_to_f16_sub_no_round",
+            "    test eax, 1",
+            "    jz .L_f32_to_f16_sub_no_round",
+            ".L_f32_to_f16_sub_round:",
+            "    inc eax",
+            ".L_f32_to_f16_sub_no_round:",
+            "    cmp eax, 0x400",
+            "    jb .L_f32_to_f16_sub_sign",
+            "    mov eax, 0x400",
+            ".L_f32_to_f16_sub_sign:",
+            "    or eax, edx",
+            "    jmp .L_f32_to_f16_done",
+            ".L_f32_to_f16_inf_nan:",
+            "    test r9d, r9d",
+            "    jz .L_f32_to_f16_inf",
+            "    mov eax, r9d",
+            "    shr eax, 13",
+            "    test eax, eax",
+            "    jnz .L_f32_to_f16_nan_ready",
+            "    mov eax, 1",
+            ".L_f32_to_f16_nan_ready:",
+            "    or eax, 0x7c00",
+            "    or eax, edx",
+            "    jmp .L_f32_to_f16_done",
+            ".L_f32_to_f16_inf:",
+            "    mov eax, 0x7c00",
+            "    or eax, edx",
+            "    jmp .L_f32_to_f16_done",
+            ".L_f32_to_f16_zero:",
+            "    mov eax, edx",
+            ".L_f32_to_f16_done:",
+            "    pop r11",
+            "    pop r10",
+            "    pop r9",
+            "    pop r8",
+            "    pop rdx",
+            "    pop rcx",
+            "    ret",
+            "",
+        ]
+        split = lines.index("global __protea_f32_to_f16")
+        return (
+            (lines[:split] if to_f32 else [])
+            + (lines[split:] if to_f16 else [])
+        )
+
     def collect_strings(self) -> None:
         def walk(value: Any) -> None:
             if isinstance(value, dict):
@@ -9705,7 +10009,11 @@ class Compiler:
                 if size == 1:
                     lines.append(f"{link}: db {int(initial) if not isinstance(initial, bool) else (1 if initial else 0)}")
                 elif size == 2:
-                    lines.append(f"{link}: dw {int(initial)}")
+                    if info["type"] == "f16":
+                        bits = struct.unpack("<H", struct.pack("<e", float(initial)))[0]
+                        lines.append(f"{link}: dw {bits}")
+                    else:
+                        lines.append(f"{link}: dw {int(initial)}")
                 elif size == 4:
                     if info["type"] == "f32":
                         lines.append(f"{link}: dd {float(initial)}")
@@ -9757,6 +10065,7 @@ class Compiler:
                         "bool": "__protea_io_print_bool",
                         "char": "io_write_char",
                         "error": "__protea_io_print_error",
+                        "f16": "__protea_io_print_f16",
                     }
                     native_symbols.update(
                         format_symbols[typ]
@@ -10001,6 +10310,24 @@ class Compiler:
             lines.append("align 16")
             lines.append(FunctionCompiler(self, fn).compile())
             lines.append("")
+        generated_code = "\n".join(
+            line for line in lines
+            if not line.lstrip().startswith("extern ")
+        )
+        needs_f16_to_f32 = (
+            "__protea_f16_to_f32" in generated_code
+            or "__protea_io_print_f16" in generated_code
+            or "array_contains_f16" in generated_code
+        )
+        needs_f32_to_f16 = "__protea_f32_to_f16" in generated_code
+        if needs_f16_to_f32 or needs_f32_to_f16:
+            lines += [
+                "align 16",
+                *self.f16_helpers_lines(
+                    to_f32=needs_f16_to_f32,
+                    to_f16=needs_f32_to_f16,
+                ),
+            ]
         lines += ["section .note.GNU-stack noalloc noexec nowrite progbits", ""]
         assembly = peephole_assembly("\n".join(lines))
         # Manifests intentionally expose whole modules, but the generated

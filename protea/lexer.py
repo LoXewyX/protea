@@ -15,8 +15,8 @@ class Token:
 
 
 _INT_SUFFIX = r"(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64))?"
-_NUMERIC_SUFFIX = r"(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64|f32|f64))?"
-_FLOAT_SUFFIX = r"(?:_(?:f32|f64))?"
+_NUMERIC_SUFFIX = r"(?:_(?:u8|u16|u32|u64|i8|i16|i32|i64|f16|f32|f64))?"
+_FLOAT_SUFFIX = r"(?:_(?:f16|f32|f64))?"
 
 _TOKEN_RE = re.compile(
     r"(?P<SPACE>[ \t\r]+)|"

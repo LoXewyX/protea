@@ -38,6 +38,7 @@ from .typesys import (
 )
 
 SCALAR_TRAIT_TARGETS = frozenset(INTEGER_TYPES) | {
+    "f16",
     "f32",
     "f64",
     "bool",
@@ -314,6 +315,7 @@ class SemanticAnalyzer:
             "u16",
             "u32",
             "u64",
+            "f16",
             "f32",
             "f64",
             "char",
@@ -518,7 +520,7 @@ class SemanticAnalyzer:
                     c_field_ok = (
                         field_type in (
                             "bool", "i8", "u8", "i16", "u16", "i32", "u32",
-                            "i64", "u64", "f32", "f64", "char",
+                            "i64", "u64", "f16", "f32", "f64", "char",
                         )
                         or (isinstance(field_type, StructType) and field_type.repr_c)
                         or (isinstance(field_type, str) and field_type.startswith("*"))
@@ -4798,6 +4800,8 @@ def _check_suffixed_literal(
     if suffix in FLOAT_TYPES:
         numeric = float(value)
         if not math.isfinite(numeric) or (
+            suffix == "f16" and abs(numeric) > 65504.0
+        ) or (
             suffix == "f32" and abs(numeric) > 3.4028234663852886e38
         ):
             raise ProteaError(
