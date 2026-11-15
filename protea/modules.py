@@ -2,17 +2,18 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import yaml
 
+from .cfg import CfgContext
 from .errors import ProteaError
 from .lexer import tokenize
 from .parser import Parser
-
 
 ASSEMBLY_SUFFIXES = frozenset({".asm", ".s", ".S"})
 YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
@@ -100,6 +101,7 @@ def expand_protea_modules(
     source_path: Path,
     *,
     std_path: Path | None = None,
+    cfg: CfgContext | None = None,
 ) -> dict[str, Any]:
     """Expand source imports and discover standard modules from manifest files.
 
@@ -165,16 +167,19 @@ def expand_protea_modules(
     def resolve_protea_path(import_item: dict[str, Any], base_dir: Path) -> Path:
         raw = import_item["path"]
         if import_item["kind"] == "protea":
-            relative = Path(raw)
+            relatives = [Path(raw)]
         else:
             relative = Path(*raw.split("::"))
             if relative.suffix == "":
                 relative = relative.with_suffix(".p")
-        candidates = (
-            [relative]
-            if relative.is_absolute()
-            else [base_dir / relative, project_root / relative]
-        )
+            package = relative.with_suffix("") / "mod.p"
+            relatives = [relative, package]
+        candidates: list[Path] = []
+        for relative in relatives:
+            if relative.is_absolute():
+                candidates.append(relative)
+            else:
+                candidates.extend((base_dir / relative, project_root / relative))
         for candidate in candidates:
             if candidate.is_file() and candidate.suffix == ".p":
                 return candidate.resolve()
@@ -723,7 +728,9 @@ def expand_protea_modules(
         active_paths.append(resolved)
         trusted_uninit = requester_is_std(resolved)
         try:
-            parsed = Parser(tokenize(resolved.read_text(encoding="utf-8"))).parse()
+            parsed = Parser(
+                tokenize(resolved.read_text(encoding="utf-8")), cfg=cfg
+            ).parse()
             if any(fn["name"] == "main" for fn in parsed.get("funcs", [])):
                 raise ProteaError(
                     f"module {resolved} cannot define an entry-point function named main"
@@ -746,13 +753,7 @@ def expand_protea_modules(
                 init = global_decl.get("value")
                 initial = None
                 if init is not None:
-                    if init.get("kind") == "int":
-                        initial = init.get("value")
-                    elif init.get("kind") == "float":
-                        initial = init.get("value")
-                    elif init.get("kind") == "bool":
-                        initial = init.get("value")
-                    elif init.get("kind") == "char":
+                    if init.get("kind") == "int" or init.get("kind") == "float" or init.get("kind") == "bool" or init.get("kind") == "char":
                         initial = init.get("value")
                     elif init.get("kind") == "unary" and init.get("op") in ("-", "+"):
                         operand = init.get("value", {})
@@ -811,7 +812,8 @@ def expand_protea_modules(
                 elif kind in ("module", "protea"):
                     child_path = resolve_protea_path(item, resolved.parent)
                     child_name = item.get("alias") or _module_name(child_path)
-                    exports = load_module(child_path, namespace + [child_name])
+                    child_namespace = child_name if item.get("mod") else _module_name(child_path)
+                    exports = load_module(child_path, namespace + [child_namespace])
                     child_key = (child_path.resolve(), tuple(namespace + [child_name]))
                     child_constants = loaded_protea_constants.get(child_key, {})
                     child_globals = loaded_protea_globals.get(child_key, {})
@@ -838,6 +840,16 @@ def expand_protea_modules(
                             raise ProteaError(
                                 f"module symbol {original!r} is not public or does not exist in {child_path}"
                             )
+                elif kind == "inline":
+                    inline_name = item.get("alias") or item["path"]
+                    check_name_available(
+                        inline_name, imported_namespaces, str(resolved)
+                    )
+                    imported_namespaces[inline_name] = "inline module"
+                    for relative, symbol in item.get("exports", {}).items():
+                        namespace_names[f"{inline_name}::{relative}"] = local_names.get(
+                            symbol, symbol
+                        )
                 elif kind == "asm":
                     asm_path, asm_name, asm_exports = add_asm_import(
                         item, resolved.parent, namespace
@@ -950,7 +962,7 @@ def expand_protea_modules(
         elif kind in ("module", "protea"):
             module_path = resolve_protea_path(item, source_path.parent)
             module_name = item.get("alias") or _module_name(module_path)
-            module_namespace = [_module_name(module_path)]
+            module_namespace = [module_name if item.get("mod") else _module_name(module_path)]
             exports = load_module(module_path, module_namespace)
             module_key = (module_path.resolve(), tuple(module_namespace))
             module_constants = loaded_protea_constants.get(module_key, {})
@@ -976,6 +988,13 @@ def expand_protea_modules(
                     raise ProteaError(
                         f"module symbol {original!r} is not public or does not exist"
                     )
+        elif kind == "inline":
+            module_name = item.get("alias") or item["path"]
+            check_name_available(
+                module_name, root_modules | root_asm_modules, str(source_path)
+            )
+            root_modules[module_name] = dict(item.get("exports", {}))
+            imported_namespace_sources[module_name] = f"inline module {module_name}"
         elif kind == "asm":
             asm_path, module_name, exports = add_asm_import(
                 item, source_path.parent, []
@@ -995,13 +1014,7 @@ def expand_protea_modules(
         init = global_decl.get("value")
         initial = None
         if init is not None:
-            if init.get("kind") == "int":
-                initial = init.get("value")
-            elif init.get("kind") == "float":
-                initial = init.get("value")
-            elif init.get("kind") == "bool":
-                initial = init.get("value")
-            elif init.get("kind") == "char":
+            if init.get("kind") == "int" or init.get("kind") == "float" or init.get("kind") == "bool" or init.get("kind") == "char":
                 initial = init.get("value")
             elif init.get("kind") == "unary" and init.get("op") in ("-", "+"):
                 operand = init.get("value", {})

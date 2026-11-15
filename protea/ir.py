@@ -119,6 +119,7 @@ def _expressions(statements: list[dict[str, Any]]):
                 "binary",
                 "compare_chain",
                 "postfix",
+                "try",
                 "match",
                 "if_expr",
                 "range",
@@ -162,6 +163,13 @@ def _format_stmts(
             lines.append(f"{pad}{mut} {st['name']}: {st['type']}")
             if st["init"] is not None:
                 lines.append(f"{pad}  = {_format_expr(st['init'])}")
+        elif kind == "discard":
+            annotation = (
+                f": {type_name(st['type'])}"
+                if st.get("type") not in (None, "infer")
+                else ""
+            )
+            lines.append(f"{pad}let _{annotation} = {_format_expr(st['init'])}")
         elif kind == "assign":
             lines.append(
                 f"{pad}{_format_expr(st['target'])} = {_format_expr(st['value'])}"
@@ -186,20 +194,29 @@ def _format_stmts(
                 lines.append(f"{pad}else")
                 _format_stmts(st["no"], lines, depth + 1)
         elif kind == "while":
-            lines.append(f"{pad}while {_format_expr(st['cond'])}")
+            prefix = f"'{st['label']}: " if st.get("label") else ""
+            lines.append(f"{pad}{prefix}while {_format_expr(st['cond'])}")
             _format_stmts(st["body"], lines, depth + 1)
         elif kind == "for":
+            prefix = f"'{st['label']}: " if st.get("label") else ""
             lines.append(
-                f"{pad}for (init: {len(st.get('init', []))} actions; {_format_expr(st['cond'])}; post: {len(st.get('post', []))} actions)"
+                f"{pad}{prefix}for (init: {len(st.get('init', []))} actions; {_format_expr(st['cond'])}; post: {len(st.get('post', []))} actions)"
             )
             _format_stmts(st.get("init", []), lines, depth + 1)
             _format_stmts(st["body"], lines, depth + 1)
             _format_stmts(st.get("post", []), lines, depth + 1)
         elif kind == "for_in":
-            lines.append(f"{pad}for {st['name']} in {_format_expr(st['iterable'])}")
+            bindings = (
+                f"{st['index_name']}, {st['name']}"
+                if st.get("user_index")
+                else ("_" if st.get("discard") else st["name"])
+            )
+            prefix = f"'{st['label']}: " if st.get("label") else ""
+            lines.append(f"{pad}{prefix}for {bindings} in {_format_expr(st['iterable'])}")
             _format_stmts(st["body"], lines, depth + 1)
         elif kind in ("break", "continue"):
-            lines.append(f"{pad}{kind}")
+            label = f" '{st['label']}" if st.get("label") else ""
+            lines.append(f"{pad}{kind}{label}")
         elif kind == "block":
             lines.append(f"{pad}block")
             _format_stmts(st["body"], lines, depth + 1)
@@ -219,7 +236,11 @@ def _format_expr(node: dict[str, Any]) -> str:
     if kind == "unary":
         return f"({node['op']}{_format_expr(node['value'])}):{type_name(node.get('_type', '?'))}"
     if kind == "postfix":
+        if node.get("prefix"):
+            return f"({node['op']}{_format_expr(node['target'])}):{type_name(node.get('_type', '?'))}"
         return f"({_format_expr(node['target'])}{node['op']}):{type_name(node.get('_type', '?'))}"
+    if kind == "try":
+        return f"({_format_expr(node['value'])}?):{type_name(node.get('_type', '?'))}"
     if kind == "if_expr":
         return f"if {_format_expr(node['cond'])} {{...}} else {{...}}:{type_name(node.get('_type', '?'))}"
     if kind == "match":

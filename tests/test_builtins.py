@@ -108,11 +108,163 @@ class BuiltinCompileTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, directory, True)
         return path
 
+    def test_repeat_array_literal_rejects_wrong_count(self):
+        with self.assertRaisesRegex(ProteaError, "repeats 3 elements"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        var values: i64[2] = [0; 3];
+                    }
+                    """
+                )
+            )
+
+    def test_indexed_for_in_rejects_ranges(self):
+        with self.assertRaisesRegex(ProteaError, "requires an array or slice"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        for index, value in 0..3 { }
+                    }
+                    """
+                )
+            )
+
+    def test_indexed_for_in_rejects_duplicate_names(self):
+        with self.assertRaisesRegex(ProteaError, "two distinct binding names"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        var values: i64[1] = [0];
+                        for index, index in values { }
+                    }
+                    """
+                )
+            )
+
+    def test_suffixed_literals_reject_out_of_range_values(self):
+        with self.assertRaisesRegex(ProteaError, "does not fit in i8"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        let value: i8 = 128_i8;
+                    }
+                    """
+                )
+            )
+        with self.assertRaisesRegex(ProteaError, "does not fit in u8"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        let value: u8 = -1_u8;
+                    }
+                    """
+                )
+            )
+
+    def test_suffixed_literal_keeps_its_declared_type(self):
+        with self.assertRaisesRegex(ProteaError, "expects u64, got u32"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        let value: u64 = 7_u32;
+                    }
+                    """
+                )
+            )
+
+    def test_f128_reports_the_missing_soft_float_abi(self):
+        with self.assertRaisesRegex(
+            ProteaError, "binary128 requires 16-byte values"
+        ):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        var value: f128;
+                    }
+                    """
+                )
+            )
+
+    def test_prefix_update_rejects_immutable_binding(self):
+        with self.assertRaisesRegex(
+            ProteaError, "cannot modify immutable binding 'value'"
+        ):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        let value: i64 = 0;
+                        ++value;
+                    }
+                    """
+                )
+            )
+
+    def test_discard_declaration_rejects_invalid_forms(self):
+        with self.assertRaisesRegex(ProteaError, "requires an initializer"):
+            compile_source(self._write("fn main() { let _; }"))
+        with self.assertRaisesRegex(ProteaError, "cannot be declared with var"):
+            compile_source(self._write("fn main() { var _ = 1; }"))
+        with self.assertRaisesRegex(ProteaError, "does not fit in u8"):
+            compile_source(self._write("fn main() { let _: u8 = 256_u8; }"))
+
+    def test_numeric_separators_must_join_digits(self):
+        for literal in ("1__0", "1_000_", "0x_FF", "0b_10", "0o_7"):
+            with self.subTest(literal=literal):
+                source = (
+                    "use std::io;\n"
+                    "fn main() {\n"
+                    f"    io::println({literal});\n"
+                    "}\n"
+                )
+                with self.assertRaises(ProteaError):
+                    compile_source(self._write(source))
+
+    def test_destructuring_requires_two_result_call(self):
+        with self.assertRaisesRegex(ProteaError, "returning two values"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        let (a, b) = 1;
+                    }
+                    """
+                )
+            )
+
+    def test_pair_try_requires_error_returning_enclosing_function(self):
+        with self.assertRaisesRegex(
+            ProteaError, "requires the enclosing function to return"
+        ):
+            compile_source(
+                self._write(
+                    """
+                    use std::io;
+                    fn pair(value: i64) -> (i64, error) {
+                        ret value, null;
+                    }
+                    fn main() {
+                        let value = pair(1)?;
+                        io::println(value);
+                    }
+                    """
+                )
+            )
+
 
 @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
 class NativeBuiltinTests(unittest.TestCase):
     def compile_and_run(
-        self, source_text: str, *, check: bool = True
+        self, source_text: str, *, check: bool = True,
+        extra_args: list[str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory(prefix="protea-builtins-run-") as temp:
             directory = Path(temp)
@@ -120,7 +272,10 @@ class NativeBuiltinTests(unittest.TestCase):
             executable = directory / "main"
             source.write_text(source_text, encoding="utf-8")
             built = subprocess.run(
-                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                [
+                    str(ROOT / "proteac.py"), str(source),
+                    *(extra_args or []), "-O2", "-o", str(executable),
+                ],
                 cwd=ROOT,
                 check=False,
                 capture_output=True,
@@ -135,6 +290,76 @@ class NativeBuiltinTests(unittest.TestCase):
                 check=check,
                 timeout=10,
             )
+
+    def test_cfg_and_labeled_destructuring_execute(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            #[cfg(feature = "extra")]
+            fn mode() -> i64 { 7 }
+            #[cfg(not(feature = "extra"))]
+            fn mode() -> i64 { 3 }
+
+            #[cfg(windows)]
+            use "missing_module.p";
+
+            fn pair() -> (i64, error) { ret 41, null; }
+
+            fn main() {
+                let (value, _) = pair();
+                var (moved, _) = pair();
+                moved += 1;
+                let (_, missing) = pair();
+                let (_, _) = pair();
+
+                var total: i64 = 0;
+                'outer: for i in 0..5 {
+                    for j in 0..5 {
+                        if i == 2 && j == 3 { break 'outer; }
+                        total += 1;
+                    }
+                    total += 10;
+                }
+
+                var skipped: i64 = 0;
+                'outer: for k in 0..3 {
+                    for m in 0..3 {
+                        if m == 1 { continue 'outer; }
+                        skipped += 1;
+                    }
+                }
+
+                io::println(mode());
+                io::println(value);
+                io::println(moved);
+                io::println(missing == null);
+                io::println(total);
+                io::println(skipped);
+                #[cfg(linux)]
+                io::println("linux");
+                #[cfg(not(linux))]
+                io::println("wrong");
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["3", "41", "42", "true", "33", "3", "linux"],
+        )
+
+        extra = self.compile_and_run(
+            """
+            use std::io;
+            #[cfg(feature = "extra")]
+            fn mode() -> i64 { 7 }
+            #[cfg(not(feature = "extra"))]
+            fn mode() -> i64 { 3 }
+            fn main() { io::println(mode()); }
+            """,
+            extra_args=["--cfg", 'feature="extra"'],
+        )
+        self.assertEqual(extra.stdout.splitlines(), ["7"])
 
     def test_layout_float_bits_and_sqrt(self):
         result = self.compile_and_run(
@@ -495,6 +720,204 @@ class NativeBuiltinTests(unittest.TestCase):
             """
         )
         self.assertEqual(result.stdout.splitlines(), ["9", "9", "true", "1", "3"])
+
+    def test_repeat_literals_destructuring_and_pair_try(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn twice(value: i64) -> (i64, error) {
+                ret value * 2, null;
+            }
+
+            fn forwarded(value: i64) -> (i64, error) {
+                let doubled = twice(value)?;
+                ret doubled + 1, null;
+            }
+
+            fn main() -> error {
+                var zeros: i64[4] = [0; 4];
+                var flags: bool[3] = [false; 3];
+                zeros[2] = 7;
+
+                let (a, a_error) = forwarded(20);
+                if a_error != null { ret a_error; }
+                let b = twice(3)?;
+
+                var (c, c_error) = twice(10);
+                if c_error != null { ret c_error; }
+                c += 1;
+
+                io::println(a);
+                io::println(b);
+                io::println(c);
+                io::println(zeros[2]);
+                io::println(zeros[0]);
+                io::println(flags[1]);
+                ret null;
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["41", "6", "21", "7", "0", "false"],
+        )
+
+    def test_typed_literals_and_wildcard_for_in(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn main() {
+                var values: u64[3] = [0_u64; 3];
+                values[1] = 18_446_744_073_709_551_615_u64;
+                io::println(values[0]);
+                io::println(values[1]);
+                io::println(100_000_i64 + 2_i64);
+                var ratio: f32 = 1.5_f32;
+                io::println(ratio);
+                io::println(0xFF_u8 == 255_u8);
+
+                var count: i64 = 0;
+                for _ in values {
+                    count += 1;
+                }
+                for _ in 0..3 {
+                    count += 1;
+                }
+                io::println(count);
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["0", "18446744073709551615", "100002", "1.5", "true", "6"],
+        )
+
+    def test_let_discard_declaration(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn main() {
+                let _ = io::println(9_9);
+                let _: u64 = 0xFF_FF_u64;
+                let _: f32 = 1.5_f32;
+                let _ = 0b1010_1010_u8;
+                let _ = 0o7_7_u8;
+                let _ = 1_000;
+                io::println(7);
+            }
+            """
+        )
+        self.assertEqual(result.stdout.splitlines(), ["99", "7"])
+
+    def test_numeric_separators_in_all_contexts(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn main() {
+                io::println(100_000);
+                io::println(0xFF_FF_u64);
+                io::println(0b1010_1010_u8 == 170_u8);
+                io::println(0o7_7_u8 == 63_u8);
+                var ratio: f64 = 1_234.5_6;
+                io::println(ratio == 1_234.5_6);
+                io::println(1_0e1_0_f64 == 100_000_000_000.0);
+
+                var values: u8[1_0] = [0_u8; 1_0];
+                values[9] = 4_2_u8;
+                var total: i64 = 0;
+                for index in 0..1_0 {
+                    total += index;
+                }
+                for _ in values {
+                    total += 1;
+                }
+                io::println(total);
+                io::println(values[9]);
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["100000", "65535", "true", "true", "true", "true", "55", "42"],
+        )
+
+    def test_indexed_for_in_yields_position_and_value(self):
+        result = self.compile_and_run(
+            """
+            use std::array;
+            use std::io;
+
+            fn main() {
+                var fixed: i64[4] = [10, 20, 30, 40];
+                var weighted: i64 = 0;
+                for index, value in fixed {
+                    weighted += index * value;
+                }
+                io::println(weighted);
+
+                var dynamic: i64[] = array::new_i64(0);
+                dynamic.push(5);
+                dynamic.push(7);
+                for slot, item in dynamic {
+                    io::println(slot);
+                    io::println(item);
+                }
+                dynamic.free();
+
+                var bytes: u8[3] = [2, 3, 5];
+                var view: &[u8] = &bytes;
+                for position, byte in view {
+                    io::println(position + (byte as i64));
+                }
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["200", "0", "5", "1", "7", "2", "4", "7"],
+        )
+
+    def test_prefix_and_postfix_updates_execute(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn main() {
+                var value: i64 = 10;
+                let prefix_increment: i64 = ++value;
+                let postfix_increment: i64 = value++;
+                let prefix_decrement: i64 = --value;
+                let postfix_decrement: i64 = value--;
+                io::println(prefix_increment);
+                io::println(postfix_increment);
+                io::println(prefix_decrement);
+                io::println(postfix_decrement);
+                io::println(value);
+
+                var byte: u8 = 255;
+                ++byte;
+                io::println(byte);
+
+                var signed: i8 = -128;
+                --signed;
+                io::println(signed);
+
+                var total: i64 = 0;
+                for i = 0; i < 3; ++i {
+                    total += i;
+                }
+                io::println(total);
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["11", "11", "11", "11", "10", "0", "127", "3"],
+        )
 
     def test_unreachable_exits_with_status_105(self):
         result = self.compile_and_run(

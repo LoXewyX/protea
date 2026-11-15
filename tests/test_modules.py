@@ -136,6 +136,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         """)
         asm, imports, _ir = self.compile('''
             use "native.asm" { fn fast_add(a: i64, b: i64) -> i64; }
+            #[unsafe]
             fn main() { var result: i64 = native::fast_add(2, 3); }
         ''')
         self.assertIn("extern fast_add", asm)
@@ -247,6 +248,7 @@ class ProteaModuleImportTests(unittest.TestCase):
             use "math.asm" { fn math_parse(value: i64) -> i64; }
             use "json.asm" { fn json_parse(value: i64) -> i64; }
             noinline fn parse(value: i64) -> i64 { value - 1 }
+            #[unsafe]
             fn main() {
                 var first: i64 = math::math_parse(5);
                 var second: i64 = json::json_parse(5);
@@ -264,6 +266,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.write("platform.asm", "default rel\nsection .text\nglobal platform_tag\nplatform_tag: mov rax, 7\nret\n")
         asm, _imports, _ir = self.compile('''
             use "platform.asm" { fn platform_tag() -> i64; }
+            #[unsafe]
             fn main() { var value: i64 = platform::platform_tag(); }
         ''')
         self.assertIn("extern platform_tag", asm)
@@ -659,7 +662,7 @@ functions:
     def test_c_abi_supports_float_register_arguments_and_returns(self):
         assembly, _imports, _ir = self.compile(
             'extern "C" fn c_mix(count: i32, scale: f64, ratio: f32) -> f64; '
-            'fn main() { let result: f64 = c_mix(3, 1.5, 0.25); }'
+            '#[unsafe] fn main() { let result: f64 = c_mix(3, 1.5, 0.25); }'
         )
         self.assertIn("movq xmm0, rax", assembly)
         self.assertIn("movq xmm1, rax", assembly)
@@ -711,6 +714,7 @@ functions:
         """)
         asm, imports, _ir = self.compile("""
             use "c_library.s" { extern "C" fn c_add(left: i32, right: i32) -> i32; }
+            #[unsafe]
             fn main() { let result: i32 = c_library::c_add(20, 22); }
         """)
         self.assertIn("extern c_add", asm)
@@ -719,6 +723,52 @@ functions:
         # C ABI uses the System V integer argument registers.
         self.assertIn("mov rdi,", asm)
         self.assertIn("mov rsi,", asm)
+
+    def test_imported_extern_call_requires_unsafe_caller(self):
+        with self.assertRaisesRegex(
+            ProteaError, "call to unsafe function 'c_add' .* #\\[unsafe\\]"
+        ):
+            self.compile(
+                'extern "C" fn c_add(left: i32, right: i32) -> i32; '
+                'fn main() { let result: i32 = c_add(20, 22); }'
+            )
+
+    def test_imported_assembly_call_requires_unsafe_caller(self):
+        self.write("native.asm", """
+            default rel
+            section .text
+            global native_add
+            native_add:
+                mov rax, rdi
+                add rax, rsi
+                ret
+        """)
+        with self.assertRaisesRegex(
+            ProteaError, "call to unsafe function '.*native_add' .* #\\[unsafe\\]"
+        ):
+            self.compile("""
+                use "native.asm" { fn native_add(a: i64, b: i64) -> i64; }
+                fn main() { let value: i64 = native::native_add(2, 3); }
+            """)
+
+    def test_unsafe_caller_can_call_imported_assembly(self):
+        asm_path = self.write("native.asm", """
+            default rel
+            section .text
+            global native_add
+            native_add:
+                mov rax, rdi
+                add rax, rsi
+                ret
+        """)
+        asm, imports, _ir = self.compile("""
+            use "native.asm" { fn native_add(a: i64, b: i64) -> i64; }
+            #[unsafe]
+            fn add(a: i64, b: i64) -> i64 { native::native_add(a, b) }
+            fn main() { let value: i64 = add(2, 3); }
+        """)
+        self.assertRegex(asm, r"(?:call|jmp) native_add")
+        self.assertEqual(imports, [asm_path.resolve()])
 
     def test_preprocessed_gnu_assembly_import_accepts_uppercase_S(self):
         asm_path = self.write("generated.S", """
@@ -895,6 +945,63 @@ functions:
         ''')
         self.assertNotIn("call __protea_mod_math__double", asm)
 
+    def test_mod_keyword_imports_a_file_module(self):
+        self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
+        asm, _imports, _ir = self.compile('''
+            mod math;
+            fn main() { let value: i64 = math::double(21); }
+        ''')
+        self.assertIn("__protea_mod_math__double", asm)
+
+    def test_mod_keyword_falls_back_to_directory_mod_file(self):
+        self.write("math/mod.p", "pub fn triple(value: i64) -> i64 { value * 3 }")
+        asm, _imports, _ir = self.compile('''
+            mod math;
+            fn main() { let value: i64 = math::triple(14); }
+        ''')
+        self.assertIn("__protea_mod_math__triple", asm)
+
+    def test_nested_selected_import_groups(self):
+        self.write("dir1.p", "pub fn fn2() -> i64 { 20 }")
+        self.write("dir1/mod1.p", """
+            pub fn fn1() -> i64 { 10 }
+            pub const var1: i64 = 5;
+        """)
+        asm, _imports, _ir = self.compile('''
+            use dir1::{mod1::{fn1, var1}, fn2};
+            fn main() {
+                let first: i64 = fn1();
+                let second: i64 = var1;
+                let third: i64 = fn2();
+            }
+        ''')
+        self.assertIn("__protea_mod_mod1__fn1", asm)
+        self.assertIn("mov rax, 5", asm)
+
+    def test_nested_inline_modules_expose_namespaced_functions(self):
+        asm, _imports, _ir = self.compile('''
+            mod foo {
+                mod bar {
+                    fn baz() {}
+                }
+            }
+            fn main() { foo::bar::baz(); }
+        ''')
+        self.assertIn("__protea_inline_foo__bar__baz:", asm)
+        self.assertIn("call __protea_inline_foo__bar__baz", asm)
+
+    def test_inline_module_type_alias_accepts_tuple_target(self):
+        asm, _imports, _ir = self.compile('''
+            mod foo {
+                mod bar {
+                    type MyType = (u8, u8);
+                    fn baz() {}
+                }
+            }
+            fn main() {}
+        ''')
+        self.assertIn("__protea_inline_foo__bar__baz:", asm)
+
     def test_small_pure_module_function_is_inlined_before_side_effecting_call(self):
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
         asm, _imports, _ir = self.compile('''
@@ -915,6 +1022,7 @@ functions:
         asm_path = self.write("native.asm", "default rel\nsection .text\nglobal native_add\nnative_add: mov rax, rdi\nadd rax, rsi\nret\n")
         asm, imports, _ir = self.compile('''
             use "native.asm" as native { fn native_add(a: i64, b: i64) -> i64; };
+            #[unsafe]
             fn main() { let value: i64 = native::native_add(2, 3); }
         ''')
         self.assertIn("call native_add", asm)

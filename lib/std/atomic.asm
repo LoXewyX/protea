@@ -55,3 +55,62 @@ atomic_swap_i64:
     ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits
+
+; Byte-sized atomics (u8 and bool) for Linux x86-64.
+
+global atomic_load_u8
+global atomic_store_u8
+global atomic_compare_exchange_u8
+global atomic_fetch_add_u8
+global atomic_fetch_sub_u8
+global atomic_swap_u8
+
+global atomic_load_bool
+global atomic_store_bool
+global atomic_compare_exchange_bool
+global atomic_swap_bool
+
+atomic_load_u8:
+    movzx rax, byte [rdi]
+    ret
+
+atomic_store_u8:
+    mov al, sil
+    xchg byte [rdi], al
+    ret
+
+atomic_compare_exchange_u8:
+    mov al, sil
+    lock cmpxchg byte [rdi], dl
+    sete cl
+    movzx rdx, al
+    movzx eax, cl
+    ret
+
+atomic_fetch_add_u8:
+    mov al, sil
+    lock xadd byte [rdi], al
+    movzx rax, al
+    ret
+
+atomic_fetch_sub_u8:
+    mov al, sil
+    neg al
+    lock xadd byte [rdi], al
+    movzx rax, al
+    ret
+
+atomic_swap_u8:
+    mov al, sil
+    xchg byte [rdi], al
+    movzx rax, al
+    ret
+
+atomic_load_bool:
+    jmp atomic_load_u8
+atomic_store_bool:
+    jmp atomic_store_u8
+atomic_compare_exchange_bool:
+    jmp atomic_compare_exchange_u8
+atomic_swap_bool:
+    jmp atomic_swap_u8

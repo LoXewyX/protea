@@ -11,6 +11,7 @@ functions:
     newline: false
     stream: stdout
     error_only: false
+    format: braces
     formatters:
       i8: __protea_io_print_i64
       i16: __protea_io_print_i64

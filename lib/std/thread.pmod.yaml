@@ -48,3 +48,35 @@ functions:
     - - cpu
       - i64
     return: bool
+  scope_new:
+    symbol: protea_thread_scope_new
+    params: []
+    return: '*u8'
+  scope_spawn:
+    symbol: protea_thread_scope_spawn
+    params:
+    - - scope
+      - '*u8'
+    - - task
+      - 'fn(*u8) -> void'
+    - - argument
+      - '*u8'
+    return: '*u8'
+  scope_join_all:
+    symbol: protea_thread_scope_join_all
+    params:
+    - - scope
+      - '*u8'
+    return: void
+  scope:
+    symbol: protea_thread_scope
+    params:
+    - - body
+      - 'fn(*u8) -> void'
+    return: void
+  scope_free:
+    symbol: protea_thread_scope_free
+    params:
+    - - scope
+      - '*u8'
+    return: void

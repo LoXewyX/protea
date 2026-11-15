@@ -109,3 +109,29 @@ class NativeDisplayTests(unittest.TestCase):
             "Protea\n"
             "view\n",
         )
+
+    def test_io_print_f64_covers_precision_boundaries(self):
+        # io's float formatter is fixed-notation: 15 fractional digits below
+        # 2^53, the integer part alone from 2^53, and the exact decimal
+        # expansion from 2^63 (where cvttsd2si would saturate).
+        output = self.compile_and_run("""
+            use std::io;
+
+            fn main() {
+                io::println(3.141592653589793);
+                io::println(1.05);
+                io::println(9007199254740992.0);
+                io::println(1e19);
+                io::println(9.3e18);
+                io::println(-1e30);
+            }
+        """)
+        self.assertEqual(
+            output,
+            "3.141592653589793\n"
+            "1.05\n"
+            "9007199254740992\n"
+            "10000000000000000000\n"
+            "9300000000000000000\n"
+            "-1000000000000000019884624838656\n",
+        )

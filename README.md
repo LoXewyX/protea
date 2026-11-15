@@ -64,7 +64,7 @@ A Protea source module exports functions with `pub fn`; unmarked functions are p
 
 `use std::path::module;` resolves to `<lib-root>/std/path/module.pmod.yaml`, or to `<lib-root>/std/path/module.p` when no manifest exists. Fully qualified calls such as `std::io::println(...)` load the module automatically, without an import declaration. By default, `<lib-root>` is the bundled `lib/` directory. Set `PROTEA_STD_PATH` or pass `--std-path <directory>` to use another library root containing a `std/` folder. Module names are discovered from files, so a standard module can be written as ordinary Protea source without compiler changes. See [Standard-library modules](docs/stdlib-modules.md).
 
-Quoted `.asm`, `.s`, and `.S` imports declare external Assembly functions and scalar globals; quoted `.p` imports expose another Protea module's `pub fn` definitions. Import syntax, ABI rules, and the C-to-Assembly workflow are described in [Process termination and Assembly interoperability](#process-termination-and-assembly-interoperability). Assembly and source paths resolve relative to the importing file first, then the project directory. Selected functions use path-first braces: `use std::io::{println, print as write};` or `use "math.p"::{count_digits as count};`. A short unquoted source import such as `use math;` resolves `math.p` relative to the importing file (then the project root). If two imported modules would use the same namespace, assign distinct aliases.
+Quoted `.asm`, `.s`, and `.S` imports declare external Assembly functions and scalar globals; quoted `.p` imports expose another Protea module's `pub fn` definitions. Import syntax, ABI rules, and the C-to-Assembly workflow are described in [Process termination and Assembly interoperability](#process-termination-and-assembly-interoperability). Assembly and source paths resolve relative to the importing file first, then the project directory. Selected functions use path-first braces: `use std::io::{println, print as write};` or `use "math.p"::{count_digits as count};`. Groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. A short unquoted source import such as `use math;` resolves `math.p` relative to the importing file (then the project root). `mod math;` is the Rust-style declaration form and also accepts `math/mod.p`; inline `mod math { ... }` bodies are not supported yet. If two imported modules would use the same namespace, assign distinct aliases.
 
 Protea source files and quoted source-module imports use `.p` exclusively. The retired `.protea` suffix is rejected.
 
@@ -99,6 +99,14 @@ use "helper.s" {
 `var` imported data is mutable; `let` and `const` imported data are read-only. The
 `extern "C"` declaration uses the Linux x86-64 System V ABI: integer/pointer
 arguments use GP registers and floating-point arguments use XMM registers.
+Every source-level external declaration is treated as `unsafe` automatically, so
+the function that calls it must be marked `#[unsafe]` (see `docs/unsafe.md`):
+
+```protea
+#[unsafe]
+fn add(left: i32, right: i32) -> i32 { helper::c_add(left, right) }
+```
+
 Scalar and pointer return values are supported. `#[repr(C)]` types may be
 passed through raw pointers using the supported scalar, pointer, and nested
 C-layout field subset; aggregates are not passed by value. Protea does not compile `.c` files itself. For native C interoperability, compile C
@@ -123,7 +131,7 @@ the C runtime or libc. For a standalone C program, use `gcc -O3 helper.c -o help
 
 ### `std::io`
 
-The old global `print` and `println` built-ins have been removed. Import `std::io` and call `io::print(...)`, `io::println(...)`, or `io::eprintln(error)`. Formatting is selected from each argument's static type using formatter declarations in `io.pmod.yaml`; `i8[]` values are written as raw UTF-8 bytes, while other supported arrays are formatted as lists. Output is accumulated in a shared 4 KiB buffer and flushed automatically before process exit or when full. When a program consists only of compile-time-known stdout displays, Protea instead folds the formatted bytes into `.rodata`, coalesces consecutive `print`/`println` calls, and emits a direct Linux `write` syscall without linking the I/O runtime; a trivial `main` is lowered directly into `_start`. String literals retain the `&str` pointer-plus-UTF-8-byte-length representation elsewhere and are not promoted to heap-owned `String` values.
+The old global `print` and `println` built-ins have been removed. Import `std::io` and call `io::print(...)`, `io::println(...)`, or `io::eprintln(error)`. `io::printf` accepts a string-literal template with `{}` and positional `{N}` placeholders, escaped `{{`/`}}`, and writes the formatted values without appending a newline. Formatting is selected from each argument's static type using formatter declarations in `io.pmod.yaml`; `i8[]` values are written as raw UTF-8 bytes, while other supported arrays are formatted as lists. Output is accumulated in a shared 4 KiB buffer and flushed automatically before process exit or when full. When a program consists only of compile-time-known stdout displays, Protea instead folds the formatted bytes into `.rodata`, coalesces consecutive `print`/`println` calls, and emits a direct Linux `write` syscall without linking the I/O runtime; a trivial `main` is lowered directly into `_start`. String literals retain the `&str` pointer-plus-UTF-8-byte-length representation elsewhere and are not promoted to heap-owned `String` values.
 
 `io::write_str`, `io::write_i64`, `io::write_char`, `io::write_newline`, and `io::flush` expose fallible operations returning `(bytes_written, error)`. `io::read_line()` (also `io::input()`) returns one owned line without its trailing newline; `io::read_all()` reads the remaining standard input. Both return owned `i8[]` byte arrays. `io::read_file(path)` reads a whole file into an owned byte array and returns `null` on failure. `io::write_file(path, text)` creates or truncates a file, and `io::append_file(path, text)` creates or appends; both return `(bytes_written, error)`. `io::write_file_bytes(path, pointer, count)` writes a raw byte slice, so a builder can be saved without making a second copy. File paths may contain at most 4095 bytes and cannot contain NUL. Call `io::flush()` when output must reach the file descriptor before continuing or when you need to handle a write error explicitly. `io::eprintln(error)` flushes pending stdout output before writing the error to stderr. `io::print`/`io::println` are convenience formatting functions and do not return I/O errors.
 
@@ -131,7 +139,7 @@ The old global `print` and `println` built-ins have been removed. Import `std::i
 
 Import with `use std::string;`. Strings are owned `i8[]` UTF-8 byte arrays, so they use the normal dynamic-array ownership and automatic cleanup rules. `String` is currently a source-level alias for this owned byte-buffer type; `&String` borrows the array handle, while `&str` is a pointer-plus-byte-length slice. `string::new(capacity)` creates a builder, and `string::concat(left, right)` joins two borrowed `&str` slices with one exact-size allocation. Builder methods `append_str`, `append_i64`, `append_bool`, `append_char`, and `append_error` append in place; capacity grows geometrically, and each slice is copied in a block rather than rebuilding the full string.
 
-`string::format("name={} ready={}", name, ready)` accepts a string literal with `{}` placeholders and escaped braces `{{` and `}}`. Placeholder counts and types are checked at compile time; supported values are `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`. Borrow an owned string with `&value` to include it without moving it. The formatter returns an owned `i8[]`. When used directly as an argument to `io::print` or `io::println`, the compiler streams its literal and formatted pieces into the existing output buffer without allocating an intermediate string.
+`string::format("name={} ready={}", name, ready)` accepts a string literal with `{}` placeholders and escaped braces `{{` and `}}`. Positional placeholders `{0}`, `{1}`, etc. can reorder or repeat arguments; every supplied value must be used. Placeholder indices and types are checked at compile time; supported values are `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`. Borrow an owned string with `&value` to include it without moving it. The formatter returns an owned `i8[]`. When used directly as an argument to `io::print` or `io::println`, the compiler streams its literal and formatted pieces into the existing output buffer without allocating an intermediate string.
 
 ### `std::display`
 
@@ -329,6 +337,7 @@ More examples:
 ./proteac.py examples/simd_avx.p -o simd_avx && ./simd_avx
 ./proteac.py examples/null_safety.p -o null_safety && ./null_safety
 ./proteac.py examples/error_handling.p -o error_handling && ./error_handling
+./proteac.py examples/concise_features.p -o concise_features && ./concise_features
 ./proteac.py examples/dynamic_arrays.p -o dynamic_arrays && ./dynamic_arrays
 ./proteac.py examples/standard_library.p -o standard_library && ./standard_library
 ./proteac.py examples/modules_demo.p -o modules_demo && ./modules_demo
@@ -515,11 +524,44 @@ trait Point {
 }
 ```
 
+Methods can declare type parameters with `fn name<T>(...)`; callers provide them explicitly with `value.name<i64>(...)`. Each distinct set of type arguments is monomorphized into a concrete function. Generic methods currently require an explicit return type and are limited to inherent method blocks (`trait Type { ... }`); generic free functions and generic interface implementations are not supported yet.
+
 Named-field types can be declared as local values, initialized with `Point { x: 1, y: 2 }`, and accessed or mutated through fields. These values are currently not accepted as by-value function parameters or return values; pass a reference instead. Dynamic-array fields are supported as move-only owned fields and are released recursively with their containing value; fixed-size array fields and recursive by-value fields are not supported. Enums currently have unit variants only (no tuple or record payloads); matching an enum must cover all variants or include an unguarded wildcard/binding arm.
 
 Function values have an explicit `fn(ParamTypes...) -> ReturnType` type. Top-level functions can be used as values, and lambdas use `|name: Type| -> ReturnType { ... }` (or `|| -> ReturnType { ... }` for zero parameters). Lambdas are currently captureless: references to outer local variables are rejected. Function values use indirect calls and are not closures.
 
 Rust-style function attributes include `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, and `#[noinline]`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `#[inline]` opts a larger bounded leaf function into call-site expansion; `#[inline(never)]` and `#[noinline]` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `#[uninit]` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `lib/std/http.p` uses it for its connection buffers.
+
+### Conditional compilation
+
+`#[cfg(...)]` removes items and statements before semantic analysis, so disabled code creates no functions, imports, locals, or runtime branches. Conditions support flags, `key = "value"`, and the combinators `all`, `any`, and `not`:
+
+```protea
+#[cfg(linux)]
+fn platform_value() -> i64 { 11 }
+
+#[cfg(not(linux))]
+fn platform_value() -> i64 { 99 }
+
+#[cfg(all(unix, target_arch = "x86_64"))]
+fn portable_value() -> i64 { 22 }
+
+fn main() {
+    #[cfg(feature = "extra")]
+    io::println("extra build");
+
+    #[cfg(not(feature = "extra"))]
+    io::println("standard build");
+}
+```
+
+The built-in flags are `linux`, `unix`, `protea`, and `x86_64`; built-in keys are `target_os`, `target_arch`, `target_family`, `target_pointer_width`, `target_endian`, and `endian`. Add custom flags and features from the command line:
+
+```bash
+./proteac.py app.p --cfg debug_assertions --cfg 'feature="extra"' -o app
+```
+
+A disabled import is not resolved, so platform-specific imports can be guarded without requiring the file on every target. `#[cfg]` applies to item declarations and statements; it is not an expression form.
 
 ### Variables and initialization
 
@@ -537,7 +579,35 @@ io::println(pending);    // appends a newline
 io::println(type(pending)); // "i64"
 ```
 
-`let` bindings cannot be reassigned. `var` bindings can. For arrays, `let` also prevents element mutation and calls to mutating dynamic-array utilities; `var` permits them. `mut` is not a declaration keyword: it only marks exclusive references and borrowed parameters, as in `&mut T`. Module and Assembly globals follow the same rule: `var` is writable, while `let` and `const` are read-only; `const` additionally needs a literal initializer. Scalar locals must be initialized before they are read; the compiler performs definite-initialization analysis across branches and loops. Fixed-size arrays without an initializer are zero-filled; arrays with an initializer do not receive redundant pre-zeroing stores.
+The `: Type` annotation is optional for both `let` and `var` when an initializer is present; the inferred type is the initializer's type. A bare integer literal defaults to `i64`, so annotate when a different width matters. Explicit types at function boundaries remain required. A `var` without an initializer still needs an explicit type, and an uninitialized `let` cannot be assigned later under the current immutability rules.
+
+`let` bindings cannot be reassigned. `var` bindings can. For arrays, `let` also prevents element mutation and calls to mutating dynamic-array utilities; `var` permits them. `mut` is not a declaration keyword: it only marks exclusive references and borrowed parameters, as in `&mut T`. Module and Assembly globals follow the same rule: `var` is writable, while `let` and `const` are read-only; `const` additionally needs a literal initializer. Scalar locals must be initialized before they are read; the compiler performs definite-initialization analysis across branches and loops. Fixed-size arrays without an initializer are zero-filled; arrays with an initializer do not receive redundant pre-zeroing stores. Large zero fills (including `[0; N]` and explicit all-zero literals) are emitted as compact `rep stos` loops instead of one store per element. See `examples/zeroed_arrays.p`.
+
+### Concise initialization and error propagation
+
+Three forms remove the boilerplate that dominates the benchmark sources:
+
+```protea
+var zeros: i64[64] = [0; 64];          // repeat literal: value evaluated once
+let (value, err) = time::now_ns();     // destructure a two-result call
+let ticks = time::now_ns()?;           // yield the value, return the error half
+```
+
+A repeat count must be a nonnegative compile-time integer, and repeated elements must be scalar values; nested rows are written explicitly. Destructuring declarations work with `let` and `var`, infer both result types, and support scalar, raw-pointer, and `error` results. Either half may be discarded with `_`, as in `let (value, _) = f();`, without creating a binding. The `?` operator accepts an `error` value as before, and now also a `(T, error)` result: in a function returning `error` it returns the error half directly, while in a function returning `(T, error)` it returns `(zero, error)`. The result type `T` must be a scalar, raw pointer, or `error`.
+
+An array or slice can also yield its position. The index is an immutable `i64` starting at zero:
+
+```protea
+for index, value in values {
+    total += index * value;
+}
+```
+
+Ranges already yield their value itself, so the indexed form is limited to arrays and slices. When the value is not needed, bind it to `_` instead: `for _ in 0..n { ... }` or `for _ in values { ... }`.
+
+A declaration can discard its value in the same way. `let _ = expr;` evaluates `expr` for its side effects, and `let _: Type = expr;` additionally checks the declared type. A discarded declaration creates no binding, so it can be repeated freely and cannot use `var`.
+
+Numeric literals accept `_` as a digit separator (`100_000`, `0xFFFF_FFFF`) and an optional `_type` suffix that fixes the literal's type: `[0_u64; 16]`, `255_u8`, `1.5_f32`. A suffixed literal must fit its type, so `128_i8` and `-1_u8` are compile-time errors. The suffix is usually clearer than an equivalent cast because it describes the value itself and keeps array element types explicit across a repeat literal.
 
 `io::print(...)` writes values without a trailing newline, while `io::println(...)` appends one. Their formatters are selected statically. Scalar values support `i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `bool`, `char`, `&str`, and `error`. Integer and character ranges also print directly in source notation, for example `1..=3` or `'a'..'z'`. Fixed-size arrays can be printed directly, including nested fixed-size arrays and arrays of `&str`, when their leaf element type has a scalar formatter; output uses nested list notation such as `[[1, 2], [3, 4]]` or `[a, e, o]`. The current I/O manifest does not provide `f32` or `f64` print formatters. Dynamic-array output remains limited to the manifest array formatters (`i8[]`, `i64[]`, and `&str[]`). `type(value)` returns a compile-time-known `&str` containing the Protea type name, such as `i64`, `bool`, `&str[3]`, `i64[]`, `i64[2][3]`, or `Range<i64>`. `len(array)` returns the element count for a fixed-size or dynamic array; fixed-size array lengths are folded to constants.
 
@@ -707,9 +777,16 @@ fn main() {
 Raw pointers intentionally use explicit address-of syntax:
 
 ```protea
-var value: i64 = 12;
-var pointer: *i64 = &raw value;
-*pointer = 99;
+#[unsafe]
+fn store_thirty_nine(pointer: *i64) {
+    *pointer = 39;
+}
+
+fn main() {
+    var value: i64 = 12;
+    var pointer: *i64 = &raw value;
+    store_thirty_nine(pointer);
+}
 ```
 
 `&raw` creates a nullable raw pointer. A raw pointer may be initialized or assigned from `null`, and raw pointers of the same pointee type can be compared with `==` and `!=`:
@@ -720,10 +797,12 @@ var pointer: *i64 = null;
 if pointer == null {
     pointer = &raw value;
 }
-if pointer != null {
-    *pointer = 99;
+if pointer != null {   // null checks stay safe
+    *pointer = 99;     // inside a #[unsafe] function
 }
 ```
+
+Dereferencing (`*pointer`) or indexing (`pointer[i]`) a raw pointer is allowed only inside a function marked `#[unsafe]`, so the unchecked access is visible at the declaration. Creating, storing, passing, comparing, and null-checking raw pointers remains safe code; standard-library sources are trusted and do not need the attribute. `#[unsafe]` emits no code and does not relax any other check.
 
 Protea inserts a run-time null guard before every raw-pointer dereference and raw-pointer index operation. SIMD intrinsics also check all three pointer arguments before reading or writing. A null dereference exits the process with status 102; it does not continue into a CPU page fault. Null can only coerce to a raw-pointer type when an explicit type provides context; `let p = null` is rejected. `null` cannot initialize `&T` or `&mut T`: safe references are non-null and must be created from a real place with `&` or `&mut`. Protea also rejects creating a safe reference from a raw-pointer dereference or raw-pointer index; keep such accesses raw rather than laundering an unchecked address into a safe reference.
 
@@ -841,11 +920,11 @@ Unary operators are `+`, `-`, `!` (also `not`), `~`, address-of, and dereference
 
 `^` is bitwise XOR; boolean XOR is not currently a separate operator. Comparisons produce `bool`. Signed integers use signed ordering, unsigned integers and `char` use unsigned ordering, and floats use IEEE-754 comparisons (including unordered/NaN behavior). `>>` sign-extends signed integers; `>>>` shifts in zero bits. Shift counts are masked to the low six bits for 64-bit operands and to the low five/four/three bits for 32-/16-/8-bit operands.
 
-Integer addition, subtraction, multiplication, and shifts retain the low bits of the destination width (two's-complement wrapping for signed types). Integer `/` truncates toward zero and `%` returns the corresponding signed or unsigned remainder. Division by zero and signed minimum-value divided by `-1` trigger a controlled arithmetic trap (status 103). `f32` and `f64` support `+`, `-`, `*`, and `/` with scalar SSE instructions. Remainder, bitwise operations, shifts, and exponentiation are integer-only. `**` currently remains an `i64` operation, accepts only non-negative exponents, and uses exponentiation by squaring.
+Integer addition, subtraction, multiplication, and shifts retain the low bits of the destination width (two's-complement wrapping for signed types). Integer `/` truncates toward zero and `%` returns the corresponding signed or unsigned remainder. Division by zero and signed minimum-value divided by `-1` trigger a controlled arithmetic trap (status 103). `f32` and `f64` support `+`, `-`, `*`, and `/` with scalar SSE instructions. Remainder, bitwise operations, shifts, and exponentiation are integer-only. `**` currently remains an `i64` operation, accepts only non-negative exponents, and uses exponentiation by squaring. `f128` is not provided: x86-64 has no binary128 hardware, and a real implementation would require 16-byte values plus a software-float ABI (libgcc's `__addtf3` family); use `f64` or an external quad-precision library when that precision is genuinely required.
 
 The backend uses immediate operands where possible. For signed `i64`, multiplication by a literal power of two is emitted as a shift (and optionally a negation); division and remainder by a literal power of two use a sign-bias plus arithmetic shift; other nontrivial signed integer constants use a precomputed magic multiplier and correction sequence to avoid `IDIV`, preserving truncation-toward-zero semantics. Constant expressions are folded in the PIR optimizer. These are local code-generation optimizations, not a promise that every arithmetic expression is optimal on every CPU.
 
-Compound assignment is supported for arithmetic/bitwise operators: `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, and `>>>=` where the underlying operator is valid for the operand type. Postfix `i++` and `i--` are supported on mutable integer local variables.
+Compound assignment is supported for arithmetic/bitwise operators: `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, and `>>>=` where the underlying operator is valid for the operand type. Prefix `++i`/`--i` and postfix `i++`/`i--` are supported on mutable integer local variables; prefix returns the updated value and postfix returns the previous value.
 
 ### Control flow, arrays and membership
 
@@ -877,7 +956,7 @@ for value in numbers {
 if 42 in numbers { io::println(1); } else { io::println(0); }
 ```
 
-A three-clause `for` accepts comma-separated initializer and post-action lists: `for n = 0, a = 0; condition; n++, b = 1 { ... }`. A bare `name = value` in the initializer declares a mutable inferred loop variable unless that name already exists, in which case it assigns to the existing variable. Header-declared variables are visible in the condition, post actions, and loop body, but not after the loop. `var name: type = value` and `let name = value` are also accepted in the initializer. The walrus operator `:=` is not part of Protea. `for item in array` iterates the elements of a named fixed-size or dynamic array. `for n in 1..6` iterates `1` through `5`; `for n in 1..=6` includes `6`. Ranges are values of type `Range<T>` (`T` is an integer type or `char`), with `.start`, `.end`, and `.inclusive` fields. They can be inferred or explicitly typed, copied, assigned, passed to Protea functions (including directly as `sum(1..=5)`), and iterated. Range loops snapshot their endpoints and inclusivity when iteration begins. The loop item is an immutable per-iteration scalar copy. `value in array` returns `bool` and performs a linear scan (O(n)); the right operand must be a named fixed-size or dynamic array. Neither construct allocates memory. `break` exits the innermost loop and `continue` advances it to the post-action list (or range increment).
+A three-clause `for` accepts comma-separated initializer and post-action lists: `for n = 0, a = 0; condition; n++, b = 1 { ... }`. A bare `name = value` in the initializer declares a mutable inferred loop variable unless that name already exists, in which case it assigns to the existing variable. Header-declared variables are visible in the condition, post actions, and loop body, but not after the loop. `var name: type = value` and `let name = value` are also accepted in the initializer. The walrus operator `:=` is not part of Protea. `for item in array` iterates the elements of a named fixed-size or dynamic array. `for n in 1..6` iterates `1` through `5`; `for n in 1..=6` includes `6`. Ranges are values of type `Range<T>` (`T` is an integer type or `char`), with `.start`, `.end`, and `.inclusive` fields. They can be inferred or explicitly typed, copied, assigned, passed to Protea functions (including directly as `sum(1..=5)`), and iterated. Range loops snapshot their endpoints and inclusivity when iteration begins. The loop item is an immutable per-iteration scalar copy. `value in array` returns `bool` and performs a linear scan (O(n)); the right operand must be a named fixed-size or dynamic array. Neither construct allocates memory. `break` exits the innermost loop and `continue` advances it to the post-action list (or range increment). Loops can be labeled (`'outer: for ...`) and `break 'outer` / `continue 'outer` target that loop; labeled jumps run cleanup for the scopes they leave, including nested loop locals.
 
 `if` supports `else if`, and it can also be used as a value-producing expression:
 
@@ -896,7 +975,19 @@ let class: i64 = match score {
     30 | 31 | 32 => 3, // alternative patterns
     _ => 4,            // wildcard / default
 };
+
+// `if let` / `while let` test a refutable pattern against a value
+if let Axis::Horizontal = axis {
+    io::println("horizontal");
+} else if let 1..=3 = attempts {
+    io::println("retrying");
+}
+while let 1..=3 = remaining {  // re-tested at the top of every iteration
+    remaining -= 1;
+}
 ```
+
+`if let` and `while let` accept the same patterns as `match` arms (literals, `|` alternatives, integer/`char` ranges, and enum variants) and compile to the same comparison dispatch. A plain binding pattern is rejected because it can never fail: use an ordinary `let` declaration for that, since bindings are immutable and are not unwrapped from enum payloads (Protea enum variants carry no data). `while let` also rejects a wildcard pattern, which would never end the loop.
 
 Match arms return the same type. Guards use Rust-like `pattern if condition => expression` syntax. An identifier pattern binds the matched scalar immutably within that arm, so `n if n > 10 => n * 2` is valid. Guards must have type `bool`; guarded arms do not count toward exhaustiveness because their conditions may be false. Boolean matches must cover both `true` and `false` or include an unguarded `_`/binding arm; other match types require an unguarded `_`/binding arm because full value-domain exhaustiveness is not inferred. Supported patterns are integer, `u8`, `char`, and boolean literals; identifier bindings; `|` alternatives for non-binding patterns; ranges for `i64` and `char`; and `_`.
 

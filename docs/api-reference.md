@@ -18,7 +18,7 @@ fn main() {
 }
 ```
 
-Module aliases can appear after the path (`use std::io as console;`) or before it (`use std::io as console;`). Selected functions use path-first braces. Fully qualified standard-library calls such as `std::io::println(...)` also load their module automatically:
+Module aliases can appear after the path (`use std::io as console;`) or before it (`use std::io as console;`). Selected functions use path-first braces. Groups may nest, so `use dir1::{mod1::{fn1, var1}, fn2};` selects `fn1` and `var1` from `dir1::mod1` and `fn2` from `dir1`. Fully qualified standard-library calls such as `std::io::println(...)` also load their module automatically:
 
 ```protea
 use std::io as console;
@@ -30,6 +30,8 @@ fn main() {
     console::println("!");
 }
 ```
+
+`mod math;` is the Rust-style file-module declaration. It resolves `math.p`, then `math/mod.p`, relative to the importing file and project root. Inline `mod math { ... }` bodies are not supported yet.
 
 The same forms work with Protea source files. A quoted `.p` path imports a module namespace, while braces select public functions directly:
 
@@ -73,7 +75,9 @@ A standard module is resolved from the configured library root at `std/<module>.
 | `Range<T>` | First-class integer or character range value |
 | `fn(A, B) -> R` | Function-value type |
 
-Protea does not provide numeric aliases such as `int`, `float`, or `double`. Numeric values are not implicitly converted between different numeric types (except the legacy `u8`-to-`i64` widening conversion); representable literals can be contextually typed. Explicit scalar conversions use `value as Type` and support integer widths, `char`, `bool`, `f32`, and `f64`. Named-field types, enums, pointers, references, ranges, and function values are not castable.
+Protea does not provide numeric aliases such as `int`, `float`, or `double`. Numeric literals may use `_` digit separators and an optional `_type` suffix (`0_u64`, `255_u8`, `1.5_f32`) that sets the literal's type directly; suffixed values are range-checked against that type. Numeric values are not implicitly converted between different numeric types (except the legacy `u8`-to-`i64` widening conversion); representable literals can be contextually typed. Explicit scalar conversions use `value as Type` and support integer widths, `char`, `bool`, `f32`, and `f64`. Named-field types, enums, pointers, references, ranges, and function values are not castable.
+
+`f128` is not implemented, and it is not an alias for `f64`. A real binary128 primitive needs 16-byte values with 16-byte alignment, a second register/stack representation beyond the existing one-GPR `f32`/`f64` path, and software arithmetic from libgcc (`__addtf3`, `__multf3`, `__divtf3`, conversion and comparison helpers). `std::io` formatting and literal parsing would need additional quad-precision code. Use `f64` for the ordinary case, or an external quad-precision library through the assembly/C ABI when 113-bit precision is required.
 
 `var` declares a mutable binding, `let` an immutable runtime binding, and `const` a module-level compile-time constant. `mut` is not a declaration keyword: it only appears in exclusive references and borrowed parameters, such as `&mut T`. Imported globals follow the same rule: `var` is writable, while `let` and `const` are read-only.
 
@@ -92,7 +96,7 @@ Integer-to-integer casts keep the low destination-width bits, then sign-extend s
 
 Array literals have their own type-directed construction form. An unannotated integer literal such as `[1, 2, 3]` infers `i64[3]`; `let values: u32[3] = [1, 2, 3]` or `[1, 2, 3] as u32[3]` constructs the elements directly as `u32`. For an array-literal operand, `as T[N]` is therefore a constructor/type annotation, not a runtime array cast. It also works recursively for nested shapes, such as `[[1, 2.5], [3, 4.5]] as f32[2][2]`. Non-literal numeric variables still require explicit scalar conversions when their types differ.
 
-Fixed arrays may use repeated dimensions, for example `i64[2][3]` for two rows of three values. They support nested literal initialization, chained checked indexing, row-major storage, `for-in` iteration by row, and recursive list-format output when the leaf type has an `std::io` scalar formatter. Fixed arrays remain local values and cannot currently be function parameters or return values. Dynamic arrays remain one-dimensional. Floating-point values can be stored in fixed arrays, but `std::io` does not yet provide `f32`/`f64` formatters; dynamic-array formatters are currently limited to `i8[]`, `i64[]`, and `&str[]`.
+Fixed arrays may use repeated dimensions, for example `i64[2][3]` for two rows of three values. They support nested literal initialization, chained checked indexing, row-major storage, `for-in` iteration by row, and recursive list-format output when the leaf type has an `std::io` scalar formatter. Fixed arrays remain local values and cannot currently be function parameters or return values. Dynamic arrays remain one-dimensional. Floating-point values can be stored in fixed arrays, and `std::io` provides `f32`/`f64` formatters; dynamic-array formatters are currently limited to `i8[]`, `i64[]`, and `&str[]`.
 
 ### Slices
 
@@ -163,6 +167,23 @@ trait Point {
     fn shift(self: &mut Point, dx: i64) { self.x = self.x + dx; }
 }
 ```
+
+Inherent methods can declare type parameters. The caller supplies concrete types explicitly, and the compiler emits one specialized function per distinct argument set:
+
+```protea
+trait Point {
+    fn identity<T>(self: &Point, value: T) -> T {
+        ret value;
+    }
+}
+
+fn main() {
+    var point: Point = Point { x: 1, y: 2 };
+    let value: i64 = point.identity<i64>(7);
+}
+```
+
+Generic methods currently require an explicit return type and are limited to inherent `trait Type { ... }` blocks. Generic free functions and generic interface implementations are not supported yet.
 
 The old `struct` declaration and `impl Iface for Type` form are not accepted. Interface declarations use `iface` with method signatures ending in `;`; `trait` introduces method bodies. Only interface implementations use `:`; loop syntax still uses `for`.
 
@@ -259,6 +280,22 @@ let category: i64 = match score {
 };
 ```
 
+`if let` and `while let` use the same pattern syntax to test one value without writing a `match` expression whose arms only produce booleans:
+
+```protea
+if let Axis::Horizontal = axis {
+    io::println("horizontal");
+} else if let 1..=3 = attempts {
+    io::println("retrying");
+}
+
+while let 1..=3 = remaining {
+    remaining -= 1;
+}
+```
+
+Both forms accept literals, `|` alternatives, integer/`char` ranges, and enum variants, and lower to the same comparison dispatch as `match`. A single binding pattern is rejected (`if let n = value` cannot fail and does not introduce a scoped alias; declare a `let` instead), and `while let` rejects a wildcard pattern because it would never end the loop. `while let` re-evaluates its scrutinee at the top of each iteration, so the loop ends as soon as the pattern stops matching.
+
 ## 5. `std::io`
 
 Import with `use std::io;`.
@@ -266,6 +303,7 @@ Import with `use std::io;`.
 | Function | Signature / behavior |
 |---|---|
 | `io::print(values...)` | Writes zero or more supported values to stdout without a newline |
+| `io::printf(template, values...)` | Writes a string-literal `{}`/`{N}` template to stdout without a newline |
 | `io::println(values...)` | Writes zero or more supported values to stdout, then one newline |
 | `io::eprintln(err)` | Writes one `error` value to stderr; flushes pending stdout first |
 | `io::write_str(value)` | `(&str) -> (i64, error)` |
@@ -275,7 +313,7 @@ Import with `use std::io;`.
 | `io::write_newline()` | `() -> (i64, error)` |
 | `io::flush()` | `() -> (i64, error)` |
 
-`print` and `println` select formatters using compile-time types and write arguments consecutively without automatic separators. `println` appends exactly one newline. Scalar formatters cover signed and unsigned integer widths, `bool`, `char`, `&str`, and `error`; `f32` and `f64` output are not currently implemented. `Range<T>` values for integer and character endpoints are printed in source notation (`start..end` or `start..=end`). Fixed-size arrays, including arrays of `&str`, are formatted recursively as nested lists when their leaf scalar type has a formatter. Dynamic-array formatting is currently provided for `i8[]`, `i64[]`, and the immutable `&str[]` command-line argument slice.
+`print` and `println` select formatters using compile-time types and write arguments consecutively without automatic separators. `println` appends exactly one newline. `printf` requires a string literal as its first argument and uses the same `{}`/`{N}` placeholder grammar as `string::format`, including `{{`/`}}` escapes; it validates placeholder indices, argument counts, and formatter types at compile time and appends no newline. Scalar formatters cover signed and unsigned integer widths, `f32`, `f64`, `bool`, `char`, `&str`, and `error`. `Range<T>` values for integer and character endpoints are printed in source notation (`start..end` or `start..=end`). Fixed-size arrays, including arrays of `&str`, are formatted recursively as nested lists when their leaf scalar type has a formatter. Dynamic-array formatting is currently provided for `i8[]`, `i64[]`, and the immutable `&str[]` command-line argument slice.
 
 The convenience formatting functions do not return I/O errors. Use the fallible `write_*` functions or `flush` when the caller must handle write failures. The output buffer is flushed automatically before process exit and when it fills.
 
@@ -305,9 +343,9 @@ Import with `use std::string;`. String builders are owned `i8[]` UTF-8 byte arra
 | `builder.append_bool(value)` | `(bool) -> bool` |
 | `builder.append_char(value)` | `(char) -> bool`; encodes UTF-8 |
 | `builder.append_error(value)` | `(error) -> bool` |
-| `string::format(template, values...)` | Returns an owned `i8[]`; template must be a literal with `{}` placeholders |
+| `string::format(template, values...)` | Returns an owned `i8[]`; template must be a literal with `{}` or positional `{N}` placeholders |
 
-Builder capacity grows geometrically. `string::format` accepts `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`, with `{{` and `}}` escaping literal braces. Pass `&builder` to format an owned string without moving it. When a format call is passed directly to `io::print` or `io::println`, its pieces are streamed to the existing output buffer without allocating a temporary `i8[]`.
+Builder capacity grows geometrically. `string::format` accepts `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`, with `{{` and `}}` escaping literal braces. Positional placeholders such as `{0}` and `{1}` may reorder or repeat arguments; all supplied arguments must be referenced. Pass `&builder` to format an owned string without moving it. When a format call is passed directly to `io::print` or `io::println`, its pieces are streamed to the existing output buffer without allocating a temporary `i8[]`.
 
 ## 5.2. `std::fmt`
 
@@ -442,7 +480,26 @@ fn main() {
 
 Multiple shared borrows may coexist. A mutable borrow is exclusive. The checker rejects mutation, movement, or freeing while conflicting local borrows remain live. Named-field type fields and constant array indices are tracked as separate places; dynamic indices and whole-root accesses remain conservative. Mutable reborrows such as `&mut *parent` suspend the parent loan until the child is no longer used. Local loans expire after their last statically observed use. References created in nested blocks cannot outlive the block. Moving a Drop-managed value through a borrowed reference, partially moving a field, or replacing an owning resource through an indirect place is rejected. The checker supports a conservative subset of borrowing; it is not yet a complete path-sensitive CFG or lifetime proof.
 
-**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; passing and returning structs by value, full Rust-style reborrowing, and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees. There is no garbage collector.
+**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; passing and returning structs by value, full Rust-style reborrowing, and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees; dereferencing or indexing a raw pointer requires an enclosing `#[unsafe]` function or an `unsafe { ... }` block. Protea supports a Rust-style `?` operator: `expr?` evaluates `expr` and, if it is non-null, returns it immediately from the enclosing function. On a `(T, error)` result it yields `T` and propagates the error half, so it works in functions returning `error` and in functions returning `(T, error)`. Fixed arrays can be initialized with a repeat literal `[value; count]`, and `let (value, err) = f();` binds both results of a two-result call in one declaration. Numeric literals accept `_` digit separators and optional type suffixes such as `0_u64`; `for _ in values` and `for _ in 0..n` discard the yielded value. A declaration can discard explicitly too: `let _ = expr;` or `let _: Type = expr;` evaluates the initializer, checks an explicit type, and creates no binding. See `examples/concise_features.p`. There is no garbage collector.
+
+### `#[cfg]`
+
+`#[cfg(...)]` is compile-time conditional inclusion. Disabled items and statements are removed before semantic analysis and code generation, so they cannot create symbols, imports, or runtime branches. Conditions support flags, `key = "value"`, and `all`, `any`, and `not`:
+
+```protea
+#[cfg(linux)]
+fn platform_value() -> i64 { 11 }
+
+#[cfg(not(linux))]
+fn platform_value() -> i64 { 99 }
+
+fn main() {
+    #[cfg(feature = "extra")]
+    io::println("extra");
+}
+```
+
+Built-in flags are `linux`, `unix`, `protea`, and `x86_64`; built-in keys are `target_os`, `target_arch`, `target_family`, `target_pointer_width`, `target_endian`, and `endian`. Add flags or features with `--cfg NAME` and `--cfg 'feature="name"'`. A disabled import is not resolved. `#[cfg]` applies to item declarations and statements, not to arbitrary expressions.
 
 ### `#[unsafe]` and `#[uninit]`
 
@@ -459,7 +516,16 @@ fn receive(buffer: *u8) {
 
 The attribute is a promise, not a run-time check. Standard-library source modules are trusted and may use `#[uninit]` without the attribute; user code cannot. Safe code should use a zero-initialized array when the write-before-read invariant is not obvious. `#[unsafe]` emits no code.
 
-Standard-library manifest functions that combine a raw pointer with a caller-supplied length are marked `unsafe`; calling them requires the current function to be marked `#[unsafe]`. Raw pointer dereferences and raw indexing are still not gated globally and remain unchecked after the null guard described in section 13. Treat every raw dereference, raw index, and imported assembly call as an unsafe boundary.
+Raw pointer *operations* are gated the same way. Dereferencing a raw pointer (`*pointer`) and indexing one (`pointer[i]`) are allowed only inside a function marked `#[unsafe]`; safe code can still create, store, pass, compare, and null-check raw pointers:
+
+```protea
+fn peek_safe(pointer: *i64) -> bool { pointer != null }  // fine: no dereference
+
+#[unsafe]
+fn load(pointer: *i64) -> i64 { *pointer }               // explicit boundary
+```
+
+Every `extern "C" fn` declaration and every function declared inside an `import "x.asm" { ... }` block is treated as `unsafe` automatically: the compiler cannot inspect a foreign body, so calling one requires the caller to be marked `#[unsafe]`. Standard-library manifest functions that combine a raw pointer with a caller-supplied length are marked `unsafe` explicitly; calling them also requires a `#[unsafe]` caller. Standard-library source modules are trusted and do not need the attribute. The raw operations are still unchecked after the null guard described in section 13: the attribute makes the boundary visible, it does not make the access safe. Treat every raw dereference, raw index, and imported assembly call as an unsafe boundary. See [`unsafe.md`](unsafe.md) for the complete boundary rules.
 
 ### Loop call minimization
 

@@ -34,7 +34,7 @@ only runs at scope exit.
 | SA-6 | `#[uninit]` HTTP buffers | Unwritten bytes are uninitialized; reading them would expose stack data | Mitigated by reviewed bounds and stdlib trust; fuzz malformed requests |
 | SA-7 | `std::process::exit` / `std::os::exit` | Skips `Drop`, buffered I/O flush, and exit hooks | Documented; return an error instead when cleanup matters |
 | SA-8 | `String` is an alias for `i8[]` | Arbitrary bytes can be appended, so a `&str` view can contain invalid UTF-8 | Open; validate once at the string boundary or make `String` nominal |
-| SA-9 | Raw pointers and `extern` assembly generally | Null checks only: no bounds, liveness, alignment, or aliasing proof | Open; make raw operations an explicit `#[unsafe]` context |
+| SA-9 | Raw pointers and `extern` assembly generally | Null checks only: no bounds, liveness, alignment, or aliasing proof | **Mitigated**: raw dereference/indexing and imported extern/assembly calls require a `#[unsafe]` function; no liveness, alignment, or aliasing proof yet |
 
 ## SA-1: public `std::os_native` (fixed)
 
@@ -265,7 +265,7 @@ validating constructors, or validate once when a `String` is converted to
 not on every byte access. The current alias should be documented as a byte
 buffer, not as a guaranteed UTF-8 string.
 
-## SA-9: raw pointers and imported assembly (open)
+## SA-9: raw pointers and imported assembly (mitigated)
 
 The compiler inserts a null guard before raw-pointer dereference and raw
 indexing, and rejects creating a safe reference from a raw dereference. It
@@ -284,13 +284,45 @@ The zero-cost direction is an explicit unsafe context, as Rust does:
 - Imported assembly declarations are marked `#[unsafe]` automatically.
 - No run-time check is added; the boundary becomes visible in source review.
 
-`#[unsafe]` is already parsed for functions and is used by `#[uninit]`. The
-next step is to extend it to raw operations and FFI calls.
+Implementado: la primera mitad de esa dirección. `protea/sema.py` rechaza
+ahora una desreferencia (`*pointer`) o una indexación (`pointer[i]`) de un
+puntero crudo cuando la función que la contiene no está marcada `#[unsafe]`.
+El chequeo es puramente semántico y no emite código: el IR y el ensamblado de
+los programas ya válidos no cambian.
+
+```protea
+fn peek(pointer: *i64) -> bool { pointer != null }  // permitido
+
+#[unsafe]
+fn load(pointer: *i64) -> i64 { *pointer }           // límite explícito
+```
+
+Crear, guardar, pasar, comparar y comprobar contra `null` sigue siendo seguro:
+la restricción alcanza solo a las operaciones que acceden a memoria. Las
+funciones de los módulos fuente de la biblioteca estándar se consideran
+trusted (`_trusted_uninit`) y no necesitan el atributo, igual que con
+`#[uninit]`. Además, toda declaración externa escrita en código Protea
+(`extern "C" fn ...;` o `import "x.asm" { fn ...; }`) se marca `unsafe`
+automáticamente: el compilador no puede comprobar su cuerpo, así que cada
+llamada exige un llamador `#[unsafe]`. Las funciones de los manifiestos
+`.pmod.yaml` conservan su flag `unsafe` explícito (por defecto `false`),
+porque son la superficie curada de la biblioteca estándar. El atributo no
+aporta ninguna prueba de vida, alineación o aliasing.
+
+Regression coverage:
+`tests/test_compiler.py::test_raw_pointer_dereference_requires_unsafe_function`,
+`test_raw_pointer_index_requires_unsafe_function`,
+`test_raw_pointer_construction_stays_safe`, y
+`tests/test_modules.py::test_imported_extern_call_requires_unsafe_caller`,
+`test_imported_assembly_call_requires_unsafe_caller`,
+`test_unsafe_caller_can_call_imported_assembly`. El resto de la suite usa
+`#[unsafe]` en los ejemplos y benchmarks que acceden a memoria cruda o
+llaman a ensamblado importado.
 
 ## Verification
 
-The two fixes are covered by the tests listed above. The full suite passes:
-**679 tests OK** (`PYTHONPATH=.:tests python3 -m unittest discover -s tests`).
+The fixes are covered by the tests listed above. The full suite passes:
+**708 tests OK** (`PYTHONPATH=.:tests python3 -m unittest discover -s tests`).
 Neither fix changes generated code for existing safe programs: the
 internal-module check runs during module expansion, and the `#[uninit]` check
 runs during semantic analysis.
@@ -305,3 +337,5 @@ checksum 4,460,000
 The `benchmarks/json/RESULTS.md` reference is 751 ms, so the change is within
 run-to-run noise. The HTTP benchmark was not rerun; its generated server code
 is not touched by either compile-time check.
+
+See [`unsafe.md`](unsafe.md) for the complete `#[unsafe]` boundary rules.

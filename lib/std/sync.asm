@@ -107,3 +107,913 @@ protea_waitgroup_free:
     syscall
 .free_done:
     ret
+
+; Futex-backed mutual exclusion lock. State: 0=unlocked, 1=locked, 2=locked+waiters.
+global protea_mutex_new
+global protea_mutex_lock
+global protea_mutex_try_lock
+global protea_mutex_unlock
+global protea_mutex_free
+
+protea_mutex_new:
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .mutex_new_fail
+    ret
+.mutex_new_fail:
+    xor eax, eax
+    ret
+
+; RDI=mutex. Blocks until acquired.
+protea_mutex_lock:
+    test rdi, rdi
+    jz .mutex_lock_done
+.mutex_lock_retry:
+    xor eax, eax
+    mov ecx, 1
+    lock cmpxchg dword [rdi], ecx
+    je .mutex_lock_acquired
+    ; slow path: upgrade to 2 if needed
+    cmp eax, 2
+    je .mutex_lock_wait
+    mov eax, 1
+    mov ecx, 2
+    lock cmpxchg dword [rdi], ecx
+    jne .mutex_lock_retry
+.mutex_lock_wait:
+    mov eax, dword [rdi]
+    cmp eax, 2
+    jne .mutex_lock_retry
+    mov esi, FUTEX_WAIT
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .mutex_lock_retry
+.mutex_lock_acquired:
+.mutex_lock_done:
+    ret
+
+; RDI=mutex. Returns 1 on success, 0 otherwise.
+protea_mutex_try_lock:
+    test rdi, rdi
+    jz .mutex_try_fail
+    xor eax, eax
+    mov ecx, 1
+    lock cmpxchg dword [rdi], ecx
+    je .mutex_try_ok
+.mutex_try_fail:
+    xor eax, eax
+    ret
+.mutex_try_ok:
+    mov eax, 1
+    ret
+
+; RDI=mutex.
+protea_mutex_unlock:
+    test rdi, rdi
+    jz .mutex_unlock_done
+    xor eax, eax
+    xchg dword [rdi], eax
+    cmp eax, 2
+    jne .mutex_unlock_done
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+.mutex_unlock_done:
+    ret
+
+protea_mutex_free:
+    test rdi, rdi
+    jz .mutex_free_done
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+.mutex_free_done:
+    ret
+
+; Spinlock: state 0=unlocked, 1=locked. Uses test-and-set with pause.
+global protea_spinlock_new
+global protea_spinlock_lock
+global protea_spinlock_try_lock
+global protea_spinlock_unlock
+global protea_spinlock_free
+
+protea_spinlock_new:
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .spin_new_fail
+    ret
+.spin_new_fail:
+    xor eax, eax
+    ret
+
+protea_spinlock_lock:
+    test rdi, rdi
+    jz .spin_lock_done
+.spin_lock_retry:
+    xor eax, eax
+    mov ecx, 1
+    lock cmpxchg dword [rdi], ecx
+    je .spin_lock_done
+    pause
+    jmp .spin_lock_retry
+.spin_lock_done:
+    ret
+
+protea_spinlock_try_lock:
+    test rdi, rdi
+    jz .spin_try_fail
+    xor eax, eax
+    mov ecx, 1
+    lock cmpxchg dword [rdi], ecx
+    je .spin_try_ok
+.spin_try_fail:
+    xor eax, eax
+    ret
+.spin_try_ok:
+    mov eax, 1
+    ret
+
+protea_spinlock_unlock:
+    test rdi, rdi
+    jz .spin_unlock_done
+    mov dword [rdi], 0
+.spin_unlock_done:
+    ret
+
+protea_spinlock_free:
+    test rdi, rdi
+    jz .spin_free_done
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+.spin_free_done:
+    ret
+
+; Arc: refcounted handle over an opaque *u8 data pointer.
+; Layout: [0] i64 refcount, [8] *u8 data.
+global protea_arc_new
+global protea_arc_clone
+global protea_arc_drop
+global protea_arc_count
+global protea_arc_get
+
+protea_arc_new:
+    ; RDI=data
+    push rdi
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    pop rdi
+    test rax, rax
+    js .arc_new_fail
+    mov qword [rax], 1
+    mov qword [rax + 8], rdi
+    ret
+.arc_new_fail:
+    xor eax, eax
+    ret
+
+protea_arc_clone:
+    test rdi, rdi
+    jz .arc_clone_null
+    ; atomic increment refcount
+    mov rax, 1
+    lock xadd qword [rdi], rax
+    ; rax old count; ignore
+.arc_clone_null:
+    mov rax, rdi
+    ret
+
+protea_arc_drop:
+    test rdi, rdi
+    jz .arc_drop_false
+    mov rax, -1
+    lock xadd qword [rdi], rax
+    ; rax was old count
+    cmp rax, 1
+    jne .arc_drop_notlast
+    ; last: munmap handle (data not freed)
+    push rdi
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+    pop rdi
+    mov eax, 1
+    ret
+.arc_drop_notlast:
+    xor eax, eax
+    ret
+.arc_drop_false:
+    xor eax, eax
+    ret
+
+protea_arc_count:
+    test rdi, rdi
+    jz .arc_count_zero
+    mov rax, qword [rdi]
+    ret
+.arc_count_zero:
+    xor eax, eax
+    ret
+
+protea_arc_get:
+    test rdi, rdi
+    jz .arc_get_null
+    mov rax, qword [rdi + 8]
+    ret
+.arc_get_null:
+    xor eax, eax
+    ret
+
+; Typed mutex protecting an i64 value. Layout: [0] i32 state, [8] i64 value.
+global protea_mutex_i64_new
+global protea_mutex_i64_lock
+global protea_mutex_i64_try_lock
+global protea_mutex_i64_unlock
+global protea_mutex_i64_get
+global protea_mutex_i64_set
+global protea_mutex_i64_free
+
+protea_mutex_i64_new:
+    ; RDI=initial value
+    push rdi
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    pop rdi
+    test rax, rax
+    js .mi64_new_fail
+    mov dword [rax], 0
+    mov qword [rax + 8], rdi
+    ret
+.mi64_new_fail:
+    xor eax, eax
+    ret
+
+protea_mutex_i64_lock:
+    ; delegate to raw mutex lock on same handle
+    jmp protea_mutex_lock
+
+protea_mutex_i64_try_lock:
+    jmp protea_mutex_try_lock
+
+protea_mutex_i64_unlock:
+    jmp protea_mutex_unlock
+
+protea_mutex_i64_get:
+    test rdi, rdi
+    jz .mi64_get_zero
+    mov rax, qword [rdi + 8]
+    ret
+.mi64_get_zero:
+    xor eax, eax
+    ret
+
+protea_mutex_i64_set:
+    test rdi, rdi
+    jz .mi64_set_done
+    mov qword [rdi + 8], rsi
+.mi64_set_done:
+    ret
+
+protea_mutex_i64_free:
+    jmp protea_mutex_free
+
+; Typed Arc holding an i64 value. Layout: [0] i64 refcount, [8] i64 value.
+global protea_arc_i64_new
+global protea_arc_i64_clone
+global protea_arc_i64_drop
+global protea_arc_i64_count
+global protea_arc_i64_get
+global protea_arc_i64_set
+
+protea_arc_i64_new:
+    ; RDI=value
+    push rdi
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    pop rdi
+    test rax, rax
+    js .ai64_new_fail
+    mov qword [rax], 1
+    mov qword [rax + 8], rdi
+    ret
+.ai64_new_fail:
+    xor eax, eax
+    ret
+
+protea_arc_i64_clone:
+    jmp protea_arc_clone
+
+protea_arc_i64_drop:
+    jmp protea_arc_drop
+
+protea_arc_i64_count:
+    jmp protea_arc_count
+
+protea_arc_i64_get:
+    test rdi, rdi
+    jz .ai64_get_zero
+    mov rax, qword [rdi + 8]
+    ret
+.ai64_get_zero:
+    xor eax, eax
+    ret
+
+protea_arc_i64_set:
+    test rdi, rdi
+    jz .ai64_set_done
+    mov qword [rdi + 8], rsi
+.ai64_set_done:
+    ret
+
+; RwLock: multiple readers, exclusive writer. State: 0=free, >0=readers, -1=writer.
+global protea_rwlock_new
+global protea_rwlock_read_lock
+global protea_rwlock_try_read_lock
+global protea_rwlock_read_unlock
+global protea_rwlock_write_lock
+global protea_rwlock_try_write_lock
+global protea_rwlock_write_unlock
+global protea_rwlock_free
+
+protea_rwlock_new:
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .rw_new_fail
+    ret
+.rw_new_fail:
+    xor eax, eax
+    ret
+
+protea_rwlock_read_lock:
+    test rdi, rdi
+    jz .rw_rl_done
+.rw_rl_retry:
+    mov eax, dword [rdi]
+    cmp eax, 0
+    jl .rw_rl_wait
+    mov ecx, eax
+    inc ecx
+    lock cmpxchg dword [rdi], ecx
+    jne .rw_rl_retry
+    ret
+.rw_rl_wait:
+    mov edx, eax
+    mov esi, FUTEX_WAIT
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .rw_rl_retry
+.rw_rl_done:
+    ret
+
+protea_rwlock_try_read_lock:
+    test rdi, rdi
+    jz .rw_trl_fail
+    mov eax, dword [rdi]
+    cmp eax, 0
+    jl .rw_trl_fail
+    mov ecx, eax
+    inc ecx
+    lock cmpxchg dword [rdi], ecx
+    jne .rw_trl_fail
+    mov eax, 1
+    ret
+.rw_trl_fail:
+    xor eax, eax
+    ret
+
+protea_rwlock_read_unlock:
+    test rdi, rdi
+    jz .rw_ru_done
+    mov eax, -1
+    lock xadd dword [rdi], eax
+    cmp eax, 1
+    jne .rw_ru_done
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    mov eax, SYS_FUTEX
+    syscall
+.rw_ru_done:
+    ret
+
+protea_rwlock_write_lock:
+    test rdi, rdi
+    jz .rw_wl_done
+.rw_wl_retry:
+    mov eax, dword [rdi]
+    test eax, eax
+    jnz .rw_wl_wait
+    mov ecx, -1
+    lock cmpxchg dword [rdi], ecx
+    jne .rw_wl_retry
+    ret
+.rw_wl_wait:
+    mov edx, eax
+    mov esi, FUTEX_WAIT
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .rw_wl_retry
+.rw_wl_done:
+    ret
+
+protea_rwlock_try_write_lock:
+    test rdi, rdi
+    jz .rw_twl_fail
+    xor eax, eax
+    mov ecx, -1
+    lock cmpxchg dword [rdi], ecx
+    jne .rw_twl_fail
+    mov eax, 1
+    ret
+.rw_twl_fail:
+    xor eax, eax
+    ret
+
+protea_rwlock_write_unlock:
+    test rdi, rdi
+    jz .rw_wu_done
+    xor eax, eax
+    xchg dword [rdi], eax
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    mov eax, SYS_FUTEX
+    syscall
+.rw_wu_done:
+    ret
+
+protea_rwlock_free:
+    test rdi, rdi
+    jz .rw_free_done
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+.rw_free_done:
+    ret
+
+; Barrier: releases all waiters once `count` threads have arrived.
+global protea_barrier_new
+global protea_barrier_wait
+global protea_barrier_free
+
+protea_barrier_new:
+    ; RDI=count
+    push rdi
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    pop rdi
+    test rax, rax
+    js .bar_new_fail
+    mov dword [rax], edi        ; total
+    mov dword [rax + 4], 0      ; arrived
+    mov dword [rax + 8], 0      ; generation
+    ret
+.bar_new_fail:
+    xor eax, eax
+    ret
+
+protea_barrier_wait:
+    ; RDI=barrier
+    test rdi, rdi
+    jz .bar_wait_null
+    push r12
+    push r13
+    push r14
+    mov r14, rdi               ; barrier pointer (callee-saved)
+    mov r12d, dword [r14]       ; total
+    mov r13d, dword [r14 + 8]  ; generation before increment
+    ; atomic increment arrived
+    mov eax, 1
+    lock xadd dword [r14 + 4], eax
+    inc eax
+    cmp eax, r12d
+    jne .bar_wait_spin
+    ; last arrival: reset and bump generation, wake all
+    mov dword [r14 + 4], 0
+    lock inc dword [r14 + 8]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    lea rdi, [r14 + 8]
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .bar_wait_done
+.bar_wait_spin:
+.bar_wait_loop:
+    mov eax, dword [r14 + 8]
+    cmp eax, r13d
+    jne .bar_wait_done
+    mov edx, r13d
+    mov esi, FUTEX_WAIT
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    lea rdi, [r14 + 8]
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .bar_wait_loop
+.bar_wait_null:
+    ret
+.bar_wait_done:
+    pop r14
+    pop r13
+    pop r12
+    ret
+
+protea_barrier_free:
+    test rdi, rdi
+    jz .bar_free_done
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+.bar_free_done:
+    ret
+
+; Once: run an init function at most once; blocks callers until done.
+global protea_once_new
+global protea_once_run
+global protea_once_free
+
+protea_once_new:
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .once_new_fail
+    mov dword [rax], 0
+    ret
+.once_new_fail:
+    xor eax, eax
+    ret
+
+protea_once_run:
+    ; RDI=once, RSI=init_fn (no args)
+    test rdi, rdi
+    jz .once_run_done
+    push r14
+    push r15
+    mov r14, rdi               ; once
+    mov r15, rsi               ; init_fn
+.once_run_retry:
+    mov eax, dword [r14]
+    test eax, eax
+    jnz .once_run_wait
+    xor eax, eax
+    mov ecx, 1
+    lock cmpxchg dword [r14], ecx
+    jne .once_run_retry
+    ; runner: call init_fn
+    call r15
+    mov dword [r14], 2
+    mov rdi, r14
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .once_run_done_pop
+.once_run_wait:
+    cmp eax, 2
+    je .once_run_done_pop
+    mov edx, eax
+    mov rdi, r14
+    mov esi, FUTEX_WAIT
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+    mov eax, dword [r14]
+    jmp .once_run_wait
+.once_run_done_pop:
+    pop r15
+    pop r14
+.once_run_done:
+    ret
+
+global protea_once_done
+protea_once_done:
+    test rdi, rdi
+    jz .once_done_null
+    cmp dword [rdi], 2
+    sete al
+    movzx rax, al
+    ret
+.once_done_null:
+    xor eax, eax
+    ret
+
+protea_once_free:
+    test rdi, rdi
+    jz .once_free_done
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+.once_free_done:
+    ret
+
+; Condition variable backed by a futex word (sequence counter).
+global protea_cond_new
+global protea_cond_wait
+global protea_cond_signal
+global protea_cond_broadcast
+global protea_cond_free
+
+protea_cond_new:
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .cond_new_fail
+    mov dword [rax], 0
+    ret
+.cond_new_fail:
+    xor eax, eax
+    ret
+
+; RDI=cond, RSI=mutex. Caller holds mutex; returns with mutex held.
+protea_cond_wait:
+    test rdi, rdi
+    jz .cond_wait_done
+    test rsi, rsi
+    jz .cond_wait_done
+    push r12
+    push r13
+    mov r12, rdi              ; cond
+    mov r13, rsi              ; mutex
+    mov eax, dword [r12]       ; seq
+    ; save expected on stack
+    sub rsp, 8
+    mov dword [rsp], eax
+    ; unlock mutex
+    mov rdi, r13
+    call protea_mutex_unlock
+    ; wait
+    mov edx, dword [rsp]
+    mov rdi, r12
+    mov esi, FUTEX_WAIT
+    xor r10d, r10d
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_FUTEX
+    syscall
+    add rsp, 8
+    ; relock mutex
+    mov rdi, r13
+    call protea_mutex_lock
+    pop r13
+    pop r12
+.cond_wait_done:
+    ret
+
+protea_cond_signal:
+    test rdi, rdi
+    jz .cond_sig_done
+    lock inc dword [rdi]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+.cond_sig_done:
+    ret
+
+protea_cond_broadcast:
+    test rdi, rdi
+    jz .cond_bc_done
+    lock inc dword [rdi]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    mov eax, SYS_FUTEX
+    syscall
+.cond_bc_done:
+    ret
+
+protea_cond_free:
+    test rdi, rdi
+    jz .cond_free_done
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+.cond_free_done:
+    ret
+
+; Typed mutex protecting a *u8 value. Layout: [0] i32 state, [8] *u8 value.
+global protea_mutex_ptr_new
+global protea_mutex_ptr_lock
+global protea_mutex_ptr_try_lock
+global protea_mutex_ptr_unlock
+global protea_mutex_ptr_get
+global protea_mutex_ptr_set
+global protea_mutex_ptr_free
+
+protea_mutex_ptr_new:
+    push rdi
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    pop rdi
+    test rax, rax
+    js .mp_new_fail
+    mov dword [rax], 0
+    mov qword [rax + 8], rdi
+    ret
+.mp_new_fail:
+    xor eax, eax
+    ret
+
+protea_mutex_ptr_lock:
+    jmp protea_mutex_lock
+protea_mutex_ptr_try_lock:
+    jmp protea_mutex_try_lock
+protea_mutex_ptr_unlock:
+    jmp protea_mutex_unlock
+protea_mutex_ptr_get:
+    test rdi, rdi
+    jz .mp_get_null
+    mov rax, qword [rdi + 8]
+    ret
+.mp_get_null:
+    xor eax, eax
+    ret
+protea_mutex_ptr_set:
+    test rdi, rdi
+    jz .mp_set_done
+    mov qword [rdi + 8], rsi
+.mp_set_done:
+    ret
+protea_mutex_ptr_free:
+    jmp protea_mutex_free
+
+; Typed Arc holding a *u8 value.
+global protea_arc_ptr_new
+global protea_arc_ptr_clone
+global protea_arc_ptr_drop
+global protea_arc_ptr_count
+global protea_arc_ptr_get
+global protea_arc_ptr_set
+
+protea_arc_ptr_new:
+    push rdi
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    pop rdi
+    test rax, rax
+    js .ap_new_fail
+    mov qword [rax], 1
+    mov qword [rax + 8], rdi
+    ret
+.ap_new_fail:
+    xor eax, eax
+    ret
+
+protea_arc_ptr_clone:
+    jmp protea_arc_clone
+protea_arc_ptr_drop:
+    jmp protea_arc_drop
+protea_arc_ptr_count:
+    jmp protea_arc_count
+protea_arc_ptr_get:
+    test rdi, rdi
+    jz .ap_get_null
+    mov rax, qword [rdi + 8]
+    ret
+.ap_get_null:
+    xor eax, eax
+    ret
+protea_arc_ptr_set:
+    test rdi, rdi
+    jz .ap_set_done
+    mov qword [rdi + 8], rsi
+.ap_set_done:
+    ret
+
+; OnceCell: [0] i64 state (0=uninit,1=init), [8] *u8 value.
+global protea_oncecell_new
+global protea_oncecell_get
+global protea_oncecell_set
+global protea_oncecell_free
+
+protea_oncecell_new:
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .oc_new_fail
+    mov qword [rax], 0
+    mov qword [rax + 8], 0
+    ret
+.oc_new_fail:
+    xor eax, eax
+    ret
+
+protea_oncecell_get:
+    test rdi, rdi
+    jz .oc_get_null
+    cmp qword [rdi], 1
+    jne .oc_get_null
+    mov rax, qword [rdi + 8]
+    ret
+.oc_get_null:
+    xor eax, eax
+    ret
+
+protea_oncecell_set:
+    test rdi, rdi
+    jz .oc_set_fail
+    mov rax, 0
+    mov rdx, 1
+    lock cmpxchg qword [rdi], rdx
+    jnz .oc_set_fail
+    mov qword [rdi + 8], rsi
+    mov rax, 1
+    ret
+.oc_set_fail:
+    mov rax, 0
+    ret
+
+protea_oncecell_free:
+    test rdi, rdi
+    jz .oc_free_done
+    mov eax, SYS_MUNMAP
+    mov rsi, 4096
+    syscall
+.oc_free_done:
+    ret

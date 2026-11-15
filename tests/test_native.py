@@ -96,6 +96,7 @@ class NativeProteaTests(unittest.TestCase):
             trait ArenaOwner: Drop {
                 fn drop(self: &mut Self) { arena::free(self.handle); }
             }
+            #[unsafe]
             fn main() {
                 var owner: ArenaOwner = ArenaOwner { handle: arena::new(4096) };
                 var first: *u8 = arena::alloc(owner.handle, 8, 8);
@@ -449,6 +450,7 @@ class NativeProteaTests(unittest.TestCase):
         values = ", ".join(str(value) for value in range(1, 66))
         source_text = f"""
             import "lib/std/io.asm" {{ fn print_i64(value: i64); }}
+            #[unsafe]
             fn main() {{
                 var values: i64[65] = [{values}];
                 var total: i64 = 0;
@@ -526,6 +528,7 @@ class NativeProteaTests(unittest.TestCase):
         values = ", ".join(str(1 + 3 * index) for index in range(256))
         source_text = f"""
             import "lib/std/io.asm" {{ fn print_i64(value: i64); }}
+            #[unsafe]
             fn main() {{
                 var values: i64[256] = [{values}];
                 var total: i64 = 0;
@@ -551,10 +554,55 @@ class NativeProteaTests(unittest.TestCase):
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, expected)
 
+    def test_if_let_and_while_let_select_patterns_at_runtime(self):
+        source_text = """
+            use std::io;
+            enum Axis { Horizontal, Vertical }
+            fn classify(axis: Axis, n: i64, c: char) -> i64 {
+                var total: i64 = 0;
+                if let Axis::Horizontal = axis {
+                    total += 1;
+                } else if let Axis::Vertical = axis {
+                    total += 2;
+                }
+                if let 0 | 1 = n { total += 10; }
+                if let 'a'..='z' = c { total += 100; }
+                if let 5 = n { total += 1000; } else { total += 7; }
+                total
+            }
+            fn drain(queue: i64) -> i64 {
+                var remaining: i64 = queue;
+                var seen: i64 = 0;
+                while let 1..=3 = remaining {
+                    seen += remaining;
+                    remaining -= 1;
+                }
+                seen * 100 + remaining
+            }
+            fn main() {
+                io::println(classify(Axis::Vertical, 1, 'q'));
+                io::println(classify(Axis::Horizontal, 9, 'Q'));
+                io::println(drain(3));
+                io::println(drain(5));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-if-let-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "if_let.p"
+            executable = tempdir / "if_let"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "119\n8\n600\n5\n")
+
     def test_array_range_registers_survive_calls_inside_the_loop(self):
         source_text = """
             import "lib/std/io.asm" { fn print_i64(value: i64); }
             fn increment(value: i64) -> i64 { value + 1 }
+            #[unsafe]
             fn main() {
                 var values: i64[4] = [1, 2, 3, 4];
                 var total: i64 = 0;
@@ -622,6 +670,7 @@ class NativeProteaTests(unittest.TestCase):
         for index, divisor in enumerate(divisors):
             source_lines.append(f"fn divide_{index}(value: i64) -> i64 {{ value / ({divisor}) }}")
             source_lines.append(f"fn remainder_{index}(value: i64) -> i64 {{ value % ({divisor}) }}")
+        source_lines.append("#[unsafe]")
         source_lines.append("fn main() {")
 
         def protea_literal(value: int) -> str:
@@ -666,6 +715,7 @@ class NativeProteaTests(unittest.TestCase):
             "    }",
             "    state",
             "}",
+            "#[unsafe]",
             "fn main() {",
         ]
         source_lines.extend(f"    io::print_i64(workload({count}));" for count in iterations)
@@ -707,6 +757,7 @@ class NativeProteaTests(unittest.TestCase):
                 let second: i64 = input * b + c;
                 first + second
             }
+            #[unsafe]
             fn main() {
                 io::print_i64(reuse(3, 4, 5));
                 io::print_i64(invalidate(3, 4, 5));

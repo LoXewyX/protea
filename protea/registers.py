@@ -136,6 +136,8 @@ def expression_pressure(
         )
     if kind == "postfix":
         return expression_pressure(node["target"], excluded_names)
+    if kind == "try":
+        return expression_pressure(node["value"], excluded_names)
     if kind == "index":
         base = node["base"]
         index = node["index"]
@@ -199,6 +201,10 @@ def statement_pressure(
                     expression_pressure(target, excluded_names),
                     1 + expression_pressure(value, excluded_names),
                 )
+        elif kind == "discard":
+            result = max(
+                result, expression_pressure(statement["init"], excluded_names)
+            )
         elif kind in ("expr", "tail", "ret"):
             value = statement.get("value")
             if value is not None:

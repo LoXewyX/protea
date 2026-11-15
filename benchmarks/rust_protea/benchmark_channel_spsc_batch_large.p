@@ -3,6 +3,7 @@ use std::io;
 use std::thread;
 use std::time;
 
+#[unsafe]
 noinline fn sum_batch(values: *i64, count: i64) -> i64 {
     var index: i64 = 0;
     var total: i64 = 0;
@@ -38,10 +39,7 @@ fn main() -> error {
     var total: i64 = 0;
     var received: i64 = 0;
     var count: i64;
-    var values: i64[64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                           0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var values: i64[64] = [0; 64];
     var err: error;
 
     var queue: *u8 = channel::spsc_new(256);

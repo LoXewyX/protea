@@ -54,6 +54,21 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
         self.assertEqual(assembly.count("mov eax, 1"), 1)  # one coalesced write syscall
         self.assertNotIn("__protea_io_print_", assembly)
 
+    def test_printf_formats_braced_template_without_appending_a_newline(self):
+        assembly, imports = self.compile_text("""
+            use std::io;
+            fn main() {
+                io::printf("answer={} ok={}", 42, true);
+                io::printf("\\n");
+            }
+        """)
+        self.assertEqual(imports, [])
+        expected = b"answer=42 ok=true\n"
+        byte_list = ", ".join(str(byte) for byte in expected)
+        self.assertIn(f"__protea_output_0: db {byte_list}", assembly)
+        self.assertNotIn("__protea_io_print_", assembly)
+        self.assertEqual(assembly.count("mov eax, 1"), 1)
+
     def test_unmodified_mutable_integer_local_is_constant_propagated_to_display(self):
         assembly, imports = self.compile_text("""
             use std::io;
@@ -328,11 +343,43 @@ class NativeStringIoTests(unittest.TestCase):
         """)
         self.assertEqual(result.stdout, "20 + 22 = 42\n")
 
+    def test_printf_formats_placeholders_and_preserves_runtime_values(self):
+        result = self.compile_and_run("""
+            use std::io;
+            fn emit(value: i64) {
+                io::printf("value={} ", value);
+            }
+            fn main() {
+                io::printf("{} {} {}\\n", -5, 1.5_f64, true);
+                io::printf("{1}-{0}-{1} {{ok}}\\n", "a", 'λ');
+                emit(9);
+                io::printf("end\\n");
+            }
+        """)
+        self.assertEqual(
+            result.stdout,
+            "-5 1.5 true\nλ-a-λ {ok}\nvalue=9 end\n",
+        )
+
+    def test_format_supports_positional_and_repeated_arguments(self):
+        result = self.compile_and_run("""
+            use std::io;
+            use std::string;
+            fn main() {
+                var value: i8[] = string::format("{1}-{0}-{1} {2}", 10, 20, 30);
+                io::println(value);
+                io::println(string::format("{0} {0} {1}", 7, 8));
+            }
+        """)
+        self.assertEqual(result.stdout, "20-10-20 30\n7 7 8\n")
+
     def test_format_rejects_bad_placeholder_counts_and_dynamic_templates(self):
         with tempfile.TemporaryDirectory(prefix="protea-format-errors-") as temp:
             source = Path(temp) / "main.p"
             for body, message in (
                 ('string::format("{} {}", 1)', "has 2 placeholders but received 1 values"),
+                ('string::format("{2}", 1)', "references argument 2"),
+                ('string::format("{0}", 1, 2)', "argument 1 is never used"),
                 ('string::format("{name}", 1)', r"supports only \{\} placeholders"),
                 ('string::format(template, 1)', "requires a string literal"),
             ):
@@ -340,6 +387,25 @@ class NativeStringIoTests(unittest.TestCase):
                     source.write_text(
                         'use std::string; fn main() { var template: &str = "{}"; '
                         'var out: i8[] = ' + body + '; }',
+                        encoding="utf-8",
+                    )
+                    with self.assertRaisesRegex(ProteaError, message):
+                        compile_source(source)
+
+    def test_printf_rejects_bad_placeholder_counts_and_dynamic_templates(self):
+        with tempfile.TemporaryDirectory(prefix="protea-printf-errors-") as temp:
+            source = Path(temp) / "main.p"
+            for body, message in (
+                ('io::printf("{} {}", 1)', "has 2 placeholders but received 1 values"),
+                ('io::printf("{2}", 1)', "references argument 2"),
+                ('io::printf("{0}", 1, 2)', "argument 1 is never used"),
+                ('io::printf("{name}", 1)', r"supports only \{\} placeholders"),
+                ('io::printf(template, 1)', "requires a string literal"),
+            ):
+                with self.subTest(body=body):
+                    source.write_text(
+                        'use std::io; fn main() { var template: &str = "{}"; '
+                        + body + '; }',
                         encoding="utf-8",
                     )
                     with self.assertRaisesRegex(ProteaError, message):

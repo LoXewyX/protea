@@ -110,7 +110,7 @@ __protea_io_print_f32:
 __protea_io_print_f64:
     push rbp
     mov rbp, rsp
-    sub rsp, 64
+    sub rsp, 384                  ; 64 bytes of scalars + 320 decimal digits
     mov r10, rdi                  ; raw bits
     mov r8, rdi
     shr r8, 63                    ; sign
@@ -158,9 +158,19 @@ __protea_io_print_f64:
     mov r9, 0x7FFFFFFFFFFFFFFF
     and rax, r9
     movq xmm1, rax
+    ; |x| >= 2^63 does not fit an i64; expand it into decimal digits instead.
+    mov rax, 0x43E0000000000000
+    movq xmm4, rax
+    comisd xmm1, xmm4
+    jae .f64_big
     ; integer part (truncated)
     cvttsd2si rcx, xmm1
     mov qword [rbp - 16], rcx     ; save integer part (io_write_char clobbers rcx)
+    ; if |x| >= 2^53, fractional precision is exhausted: print integer only
+    mov rax, 0x4340000000000000
+    movq xmm4, rax
+    comisd xmm1, xmm4
+    jae .f64_skip_frac
     ; fractional
     mov rax, rcx
     cvtsi2sd xmm2, rax
@@ -171,6 +181,10 @@ __protea_io_print_f64:
     mulsd xmm1, xmm3
     cvttsd2si rax, xmm1
     mov qword [rbp - 8], rax
+    jmp .f64_after_frac
+.f64_skip_frac:
+    mov qword [rbp - 8], 0
+.f64_after_frac:
     ; sign
     test r8, r8
     jz .f64_no_sign
@@ -220,6 +234,82 @@ __protea_io_print_f64:
 .f64_done:
     leave
     ret
+
+; Magnitudes at or above 2^63 are integers whose value is `M << shift` for a
+; 53-bit significand M. The digits are built on the stack in little-endian
+; order (320 bytes cover the 309 digits of the largest finite double) by
+; doubling them `shift` times, then printed most-significant first. This is
+; the same full expansion Rust's Display prints for large floats.
+.f64_big:
+    test r8, r8
+    jz .f64_big_init
+    mov rdi, '-'
+    call io_write_char
+.f64_big_init:
+    mov rax, r10
+    mov r9, 0xFFFFFFFFFFFFF
+    and rax, r9
+    mov rdx, 0x10000000000000
+    or rax, rdx                   ; significand M (53 bits)
+    mov rsi, rax
+    mov r11, r10
+    shr r11, 52
+    and r11, 0x7FF
+    sub r11, 1075                 ; shift = unbiased exponent - 52
+    lea rdi, [rbp - 384]
+    mov qword [rbp - 48], rdi     ; digit buffer base (io_write_char uses RDI)
+    xor ecx, ecx
+.f64_big_digits:
+    mov rax, rsi
+    xor edx, edx
+    mov r8, 10
+    div r8
+    mov byte [rdi + rcx], dl      ; numeric digit, '0' added when printing
+    inc rcx
+    mov rsi, rax
+    test rsi, rsi
+    jnz .f64_big_digits
+.f64_big_shift:
+    test r11, r11
+    jz .f64_big_print
+    xor r8, r8                    ; digit index
+    xor r9d, r9d                  ; carry
+.f64_big_mul:
+    cmp r8, rcx
+    jge .f64_big_carry
+    movzx eax, byte [rdi + r8]
+    shl eax, 1
+    add eax, r9d
+    xor r9d, r9d
+    cmp eax, 10
+    jb .f64_big_store
+    sub eax, 10
+    mov r9d, 1
+.f64_big_store:
+    mov byte [rdi + r8], al
+    inc r8
+    jmp .f64_big_mul
+.f64_big_carry:
+    test r9d, r9d
+    jz .f64_big_next
+    mov byte [rdi + rcx], 1
+    inc rcx
+.f64_big_next:
+    dec r11
+    jnz .f64_big_shift
+.f64_big_print:
+    sub rcx, 1
+    js .f64_done
+.f64_big_char:
+    mov qword [rbp - 40], rcx
+    mov rsi, qword [rbp - 48]
+    movzx edi, byte [rsi + rcx]
+    add edi, '0'
+    call io_write_char
+    mov rcx, qword [rbp - 40]
+    sub rcx, 1
+    jns .f64_big_char
+    jmp .f64_done
 
 __protea_io_print_str:
     jmp io_write_str

@@ -341,9 +341,7 @@ def mark_vectorizable_i64_xor_reductions(
                 walk(statement.get("init", []), nested)
                 walk(statement.get("body", []), nested)
                 walk(statement.get("post", []), nested)
-            elif kind == "for_in":
-                walk(statement.get("body", []), dict(visible))
-            elif kind == "block":
+            elif kind == "for_in" or kind == "block":
                 walk(statement.get("body", []), dict(visible))
 
             if kind == "var":
@@ -3042,9 +3040,7 @@ def loop_invariant_code_motion(
                 st["init"] = rewrite(st.get("init", []))
                 st["body"] = rewrite(st.get("body", []))
                 st["post"] = rewrite(st.get("post", []))
-            elif kind == "for_in":
-                st["body"] = rewrite(st.get("body", []))
-            elif kind == "block":
+            elif kind == "for_in" or kind == "block":
                 st["body"] = rewrite(st.get("body", []))
 
             if kind not in ("while", "for", "for_in"):
@@ -3155,9 +3151,7 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif kind == "assign":
             st["target"] = fold_expr(st["target"])
             st["value"] = fold_expr(st["value"])
-        elif kind == "assign_multi":
-            st["value"] = fold_expr(st["value"])
-        elif kind in ("expr", "tail"):
+        elif kind == "assign_multi" or kind in ("expr", "tail"):
             st["value"] = fold_expr(st["value"])
         elif kind == "ret":
             if st.get("values") is not None:
@@ -3194,23 +3188,17 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif kind == "block":
             st["body"] = optimize_block(st["body"])
         result.append(st)
-        if kind in ("tail", "ret", "break", "continue"):
-            terminated = True
-        elif (
+        if kind in ("tail", "ret", "break", "continue") or (
             kind == "if"
             and st["no"]
             and _block_terminates(st["yes"])
             and _block_terminates(st["no"])
-        ):
-            terminated = True
-        elif (
+        ) or (
             kind == "while"
             and st["cond"].get("kind") == "bool"
             and st["cond"].get("value")
             and not _loop_has_break(st["body"])
-        ):
-            terminated = True
-        elif (
+        ) or (
             kind == "for"
             and st["cond"].get("kind") == "bool"
             and st["cond"].get("value")
@@ -3515,9 +3503,7 @@ def eliminate_dead_loop_accumulators(
         if kind == "if":
             st["yes"] = eliminate_dead_loop_accumulators(st.get("yes", []))
             st["no"] = eliminate_dead_loop_accumulators(st.get("no", []))
-        elif kind == "block":
-            st["body"] = eliminate_dead_loop_accumulators(st.get("body", []))
-        elif kind == "while":
+        elif kind == "block" or kind == "while":
             st["body"] = eliminate_dead_loop_accumulators(st.get("body", []))
         elif kind == "for":
             st["init"] = eliminate_dead_loop_accumulators(st.get("init", []))
@@ -3855,6 +3841,8 @@ def common_subexpression_elimination(
         kind = st.get("kind")
         if kind == "var" and st.get("init") is not None:
             return "init", st["init"]
+        if kind == "discard" and st.get("init") is not None:
+            return "init", st["init"]
         if kind == "assign" and st.get("target", {}).get("kind") == "var":
             return "value", st["value"]
         if kind in ("expr", "tail") and st.get("value") is not None:
@@ -4052,9 +4040,7 @@ def common_subexpression_elimination(
                 st["init"] = process_block(st.get("init", []))
                 st["body"] = process_block(st.get("body", []))
                 st["post"] = process_block(st.get("post", []))
-            elif kind == "for_in":
-                st["body"] = process_block(st.get("body", []))
-            elif kind == "block":
+            elif kind == "for_in" or kind == "block":
                 st["body"] = process_block(st.get("body", []))
             result.append(st)
 
@@ -4472,6 +4458,9 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 }
         return node
     if kind == "postfix":
+        return node
+    if kind == "try":
+        node["value"] = fold_expr(node["value"])
         return node
     if kind == "if_expr":
         node["cond"] = fold_expr(node["cond"])

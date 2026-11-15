@@ -6,10 +6,11 @@ import argparse
 import re
 import subprocess
 import sys
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import tomllib
 
 from .driver import main as compiler_main
 from .errors import ProteaError

@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .cfg import CfgContext
 from .codegen import Compiler as AssemblyCompiler
 from .errors import ProteaError
 from .ir import format_ir, lower_to_ir
@@ -135,12 +136,19 @@ def compile_source(
     dump_ir: bool = False,
     cpu_mode: str = "auto",
     std_path: Path | None = None,
+    cfg: list[str] | None = None,
 ) -> tuple[str, list[Path], str | None]:
     if source_path.suffix != ".p":
         raise ProteaError("Protea source files must use the .p extension")
+    try:
+        cfg_context = CfgContext.from_specs(cfg)
+    except ValueError as exc:
+        raise ProteaError(str(exc)) from exc
     source = source_path.read_text(encoding="utf-8")
-    parsed = Parser(tokenize(source)).parse()
-    parsed = expand_protea_modules(parsed, source_path, std_path=std_path)
+    parsed = Parser(tokenize(source), cfg=cfg_context).parse()
+    parsed = expand_protea_modules(
+        parsed, source_path, std_path=std_path, cfg=cfg_context
+    )
     checked = SemanticAnalyzer(parsed).run()
     ir = lower_to_ir(checked, take_ownership=True)
     if optimize_ir is not None:
@@ -239,6 +247,13 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="library root containing std/ (defaults to bundled lib/ or PROTEA_STD_PATH)",
     )
+    ap.add_argument(
+        "--cfg",
+        action="append",
+        default=[],
+        metavar="NAME[=VALUE]",
+        help="define a compile-time cfg predicate (for example --cfg feature=\"http\")",
+    )
     args = ap.parse_args(argv)
 
     source_path = Path(args.source).resolve()
@@ -249,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
             dump_ir=args.dump_ir,
             cpu_mode=args.cpu,
             std_path=args.std_path,
+            cfg=args.cfg,
         )
         if ir_text is not None:
             print(ir_text)

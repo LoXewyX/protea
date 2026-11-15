@@ -884,3 +884,122 @@ protea_task_pool_worker:
     pop r13
     pop r12
     ret
+
+; Scoped threads: a scope owns a fixed set of spawned threads and joins them
+; all before returning. Layout: [0] i64 count, [8..] 64 *u8 handles.
+
+global protea_thread_scope_new
+global protea_thread_scope_spawn
+global protea_thread_scope_join_all
+global protea_thread_scope
+global protea_thread_scope_free
+
+protea_thread_scope_new:
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, 4096
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    js .scn_fail
+    mov qword [rax], 0
+    ret
+.scn_fail:
+    xor eax, eax
+    ret
+
+protea_thread_scope_spawn:
+    ; RDI=scope, RSI=task fn(*u8)->void, RDX=arg
+    test rdi, rdi
+    jz .scs_fail
+    push rbx
+    push r12
+    push r13
+    mov r12, rdi               ; scope
+    mov r13, rsi               ; task
+    mov rbx, rdx               ; arg
+    mov rax, qword [r12]
+    cmp rax, 64
+    jge .scs_full
+    ; spawn
+    mov rdi, r13
+    mov rsi, rbx
+    call protea_thread_spawn
+    test rax, rax
+    jz .scs_done_pop
+    ; store handle
+    mov rcx, qword [r12]
+    mov qword [r12 + 8 + rcx*8], rax
+    inc rcx
+    mov qword [r12], rcx
+.scs_done_pop:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.scs_full:
+    xor eax, eax
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.scs_fail:
+    xor eax, eax
+    ret
+
+protea_thread_scope_join_all:
+    test rdi, rdi
+    jz .scj_done
+    push rbx
+    push r12
+    mov r12, rdi
+    xor rbx, rbx
+.scj_loop:
+    cmp rbx, qword [r12]
+    jge .scj_reset
+    mov rdi, qword [r12 + 8 + rbx*8]
+    call protea_thread_join
+    inc rbx
+    jmp .scj_loop
+.scj_reset:
+    mov qword [r12], 0
+    pop r12
+    pop rbx
+.scj_done:
+    ret
+
+protea_thread_scope:
+    ; RDI=scope_fn fn(*u8)->void
+    test rdi, rdi
+    jz .sc_done
+    push r14
+    mov r14, rdi               ; scope_fn
+    ; allocate scope
+    call protea_thread_scope_new
+    test rax, rax
+    jz .sc_done_pop
+    push rax                   ; save scope ptr
+    mov rdi, rax
+    call r14                   ; scope_fn(scope)
+    pop rdi                    ; scope
+    call protea_thread_scope_join_all
+    ; free
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+.sc_done_pop:
+    pop r14
+.sc_done:
+    ret
+
+protea_thread_scope_free:
+    test rdi, rdi
+    jz .scf_done
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+.scf_done:
+    ret

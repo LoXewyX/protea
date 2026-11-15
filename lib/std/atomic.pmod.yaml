@@ -79,6 +79,66 @@ functions:
       - [cell, '&mut std::atomic::AtomicI64']
       - [value, i64]
     return: i64
+  load_u8:
+    symbol: atomic_load_u8
+    params:
+      - [pointer, '*u8']
+    return: u8
+  store_u8:
+    symbol: atomic_store_u8
+    params:
+      - [pointer, '*u8']
+      - [value, u8]
+    return: void
+  compare_exchange_u8:
+    symbol: atomic_compare_exchange_u8
+    params:
+      - [pointer, '*u8']
+      - [expected, u8]
+      - [desired, u8]
+    return: (bool, u8)
+  fetch_add_u8:
+    symbol: atomic_fetch_add_u8
+    params:
+      - [pointer, '*u8']
+      - [value, u8]
+    return: u8
+  fetch_sub_u8:
+    symbol: atomic_fetch_sub_u8
+    params:
+      - [pointer, '*u8']
+      - [value, u8]
+    return: u8
+  swap_u8:
+    symbol: atomic_swap_u8
+    params:
+      - [pointer, '*u8']
+      - [value, u8]
+    return: u8
+  load_bool:
+    symbol: atomic_load_bool
+    params:
+      - [pointer, '*bool']
+    return: bool
+  store_bool:
+    symbol: atomic_store_bool
+    params:
+      - [pointer, '*bool']
+      - [value, bool]
+    return: void
+  compare_exchange_bool:
+    symbol: atomic_compare_exchange_bool
+    params:
+      - [pointer, '*bool']
+      - [expected, bool]
+      - [desired, bool]
+    return: (bool, bool)
+  swap_bool:
+    symbol: atomic_swap_bool
+    params:
+      - [pointer, '*bool']
+      - [value, bool]
+    return: bool
 traits:
   - name: AtomicCell
     methods:

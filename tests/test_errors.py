@@ -111,6 +111,7 @@ class GoStyleErrorTests(unittest.TestCase):
             import "lib/std/io.asm" {
                 fn write_str(value: &str) -> (i64, error);
             }
+            #[unsafe]
             fn main() -> i64 {
                 var written: i64;
                 var err: error;
@@ -265,6 +266,7 @@ class GoStyleErrorTests(unittest.TestCase):
                 fn write_str(value: &str) -> (i64, error);
                 fn write_newline() -> (i64, error);
             }
+            #[unsafe]
             fn main() -> i64 {
                 var count: i64;
                 var err: error;
