@@ -1,6 +1,6 @@
 ## [Unreleased]
 
-- Add a generic array constructor spelling `array::new<T>(capacity)` (for example `array::new<i64>(2)`), which lowers to the existing per-element-type constructor. The suffixed `array::new_i64(capacity)` spellings remain available.
+- Add a generic array constructor spelling `array::new<T>(capacity)` (for example `array::new<i64>(2)`), which lowers to the existing per-element-type constructor. The suffixed `array::new_i64(capacity)` spellings are no longer public; use `array::new<T>(capacity)`.
 
 - Print named-field values with field labels. `io::println(point)` now writes `Point { x: 1, y: 2 }` instead of only the type name, formatting every scalar field (integers, `bool`, `char`, `f16`/`f32`/`f64`, `&str`) with its usual formatter and nested named-field fields recursively; a field whose type has no scalar formatter (enum, raw pointer, function value) prints as its type name. The value's address is spilled into a hidden frame slot first, so field reads survive the formatter calls, and the field formatters and label strings are registered before `.rodata` and the `extern` list are emitted.
 

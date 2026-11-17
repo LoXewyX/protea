@@ -104,7 +104,7 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
             use std::array;
             use std::io;
             fn main() {
-                var values: i64[] = array::new_i64(1);
+                var values: i64[] = array::new<i64>(1);
                 if values == null { ret; }
                 values.push(15);
 

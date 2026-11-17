@@ -562,8 +562,9 @@ def expand_protea_modules(
                         f"invalid function declaration in {manifest_path}: {function_name!r}"
                     )
                 internal_name = mangle(namespace, function_name)
-                exports[function_name] = internal_name
                 spec = deepcopy(raw_spec)
+                if spec.get("public", True) is not False:
+                    exports[function_name] = internal_name
                 spec["module"] = raw
                 spec["manifest"] = str(manifest_path)
 

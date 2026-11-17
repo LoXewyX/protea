@@ -15,7 +15,7 @@ fn append(values: &mut i64[]) {
 }
 
 fn main() {
-    var values: i64[] = array::new_i64(2);
+    var values: i64[] = array::new<i64>(2);
     values.push(7);
 
     let before = inspect(&values);

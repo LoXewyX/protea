@@ -29,7 +29,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         assembly, imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                var values: i64[] = array::new_i64(2);
+                var values: i64[] = array::new<i64>(2);
                 values.push(10);
                 let length: i64 = values.len();
                 let capacity: i64 = values.capacity();
@@ -55,7 +55,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             self.compile_text("""
                 use std::array;
                 fn main() {
-                    let values: i64[] = array::new_i64(1);
+                    let values: i64[] = array::new<i64>(1);
                     values.push(5);
                 }
             """)
@@ -68,7 +68,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 fn count(self: i64[]) -> i64 { len(self) }
             }
             fn main() {
-                var values: i64[] = array::new_i64(1);
+                var values: i64[] = array::new<i64>(1);
                 values.push(9);
                 let count: i64 = values.count();
                 values.free();

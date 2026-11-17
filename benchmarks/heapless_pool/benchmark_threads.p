@@ -12,7 +12,7 @@ use std::time;
 fn allocate(rounds: i64) -> void {
     var round: i64 = 0;
     while round < rounds {
-        var values: i64[] = array::new_i64(2);
+        var values: i64[] = array::new<i64>(2);
         values.push(round & 3);
         round += 1;
     }

@@ -9,84 +9,98 @@ functions:
     return: i64[]
   new_i8:
     symbol: array_new_i8
+    public: false
     params:
     - - capacity
       - i64
     return: i8[]
   new_u8:
     symbol: array_new_u8
+    public: false
     params:
     - - capacity
       - i64
     return: u8[]
   new_i16:
     symbol: array_new_i16
+    public: false
     params:
     - - capacity
       - i64
     return: i16[]
   new_u16:
     symbol: array_new_u16
+    public: false
     params:
     - - capacity
       - i64
     return: u16[]
   new_i32:
     symbol: array_new_i32
+    public: false
     params:
     - - capacity
       - i64
     return: i32[]
   new_u32:
     symbol: array_new_u32
+    public: false
     params:
     - - capacity
       - i64
     return: u32[]
   new_i64:
     symbol: array_new_i64
+    public: false
     params:
     - - capacity
       - i64
     return: i64[]
   new_u64:
     symbol: array_new_u64
+    public: false
     params:
     - - capacity
       - i64
     return: u64[]
   new_f16:
     symbol: array_new_f16
+    public: false
     params:
     - - capacity
       - i64
     return: f16[]
   new_f32:
     symbol: array_new_f32
+    public: false
     params:
     - - capacity
       - i64
     return: f32[]
   new_f64:
     symbol: array_new_f64
+    public: false
     params:
     - - capacity
       - i64
     return: f64[]
   new_bool:
     symbol: array_new_bool
+    public: false
     params:
     - - capacity
       - i64
     return: bool[]
   new_char:
     symbol: array_new_char
+    public: false
     params:
     - - capacity
       - i64
     return: char[]
   new_error:
     symbol: array_new_error
+    public: false
     params:
     - - capacity
       - i64

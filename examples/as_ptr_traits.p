@@ -2,10 +2,10 @@ use std::array;
 use std::string;
 
 fn main() {
-    let bytes: u8[] = array::new_u8(8);
+    let bytes: u8[] = array::new<u8>(8);
     let byte_ptr: *u8 = bytes.as_ptr();
 
-    let numbers: i64[] = array::new_i64(4);
+    let numbers: i64[] = array::new<i64>(4);
     let number_ptr: *i64 = numbers.as_ptr();
 
     let owned: String = string::from_str("Protea");

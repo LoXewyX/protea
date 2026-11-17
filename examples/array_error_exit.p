@@ -3,7 +3,7 @@ use std::array;
 // print `Error: ...` to stderr and exit with status 1.
 use std::io;
 fn main() -> error {
-    var values: i64[] = array::new_i64(1);
+    var values: i64[] = array::new<i64>(1);
     if values == null {
         ret error("array allocation failed");
     }

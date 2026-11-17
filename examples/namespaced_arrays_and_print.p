@@ -1,7 +1,7 @@
 use std::array;
 use std::io;
 fn main(args: &str[]) -> error {
-    var values: i64[] = array::new_i64(2);
+    var values: i64[] = array::new<i64>(2);
     if values == null { ret error("array allocation failed"); }
 
     if !values.push(10) { ret error("push failed"); }

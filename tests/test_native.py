@@ -65,7 +65,7 @@ class NativeProteaTests(unittest.TestCase):
             }
             #[unsafe]
             fn main() {
-                var values: i64[] = array::new_i64(1);
+                var values: i64[] = array::new<i64>(1);
                 values.push(10);
                 values.push(20);
                 var text: i8[] = string::new(4);
@@ -300,7 +300,7 @@ class NativeProteaTests(unittest.TestCase):
             fn worker(state: *u8) -> void {
                 var round: i64 = 0;
                 while round < 250 {
-                    var values: i64[] = array::new_i64(1);
+                    var values: i64[] = array::new<i64>(1);
                     values.push(round + 1);
                     note(state, values.len() == 1);
                     note(state, values[0] == round + 1);
@@ -440,7 +440,7 @@ class NativeProteaTests(unittest.TestCase):
             fn allocate(rounds: i64, state: *u8) -> void {
                 var round: i64 = 0;
                 while round < rounds {
-                    var values: i64[] = array::new_i64(2);
+                    var values: i64[] = array::new<i64>(2);
                     var pushed: bool = values.push(round);
                     if not pushed {
                         note(state, false);
@@ -481,7 +481,7 @@ class NativeProteaTests(unittest.TestCase):
                 thread::join(first);
                 thread::join(second);
                 io::println(sync::mutex_i64_get(state));
-                var extra: i64[] = array::new_i64(4);
+                var extra: i64[] = array::new<i64>(4);
                 var extra_pushed: bool = extra.push(7);
                 if extra_pushed {
                     io::println(extra.len());
@@ -541,7 +541,7 @@ class NativeProteaTests(unittest.TestCase):
             use std::io;
             type Bag { values: i64[] }
             fn main() {
-                var source: Bag = Bag { values: array::new_i64(1) };
+                var source: Bag = Bag { values: array::new<i64>(1) };
                 var moved: Bag = source;
                 moved.values.push(3);
                 io::println(moved.values.len());

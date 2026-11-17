@@ -164,10 +164,13 @@ class BuiltinCompileTests(unittest.TestCase):
             "f16 is experimental; mark the enclosing function #\\[experimental_f16\\]",
         ):
             compile_source(self._write("fn main() { let value: f16 = 1.0_f16; }"))
-        with self.assertRaisesRegex(ProteaError, "uses f16, which is experimental"):
+        with self.assertRaisesRegex(
+            ProteaError,
+            "f16 is experimental; mark the enclosing function #\\[experimental_f16\\]",
+        ):
             compile_source(
                 self._write(
-                    "use std::array;\nfn main() { var values = array::new_f16(2); }"
+                    "use std::array;\nfn main() { var values = array::new<f16>(2); }"
                 )
             )
 
@@ -430,7 +433,7 @@ class NativeBuiltinTests(unittest.TestCase):
 
             #[experimental_f16]
             fn main() {
-                var values: f16[] = array::new_f16(2);
+                var values: f16[] = array::new<f16>(2);
                 values.push(0.5_f16);
                 values.push(1.5_f16);
                 io::println(values.len());
@@ -546,11 +549,11 @@ class NativeBuiltinTests(unittest.TestCase):
                 io::println(mem::replace_i64(&mut left, 99));
                 io::println(mem::take_i64(&mut left));
 
-                var source: u8[] = array::new_u8(3);
+                var source: u8[] = array::new<u8>(3);
                 source.push(1);
                 source.push(2);
                 source.push(3);
-                var destination: u8[] = array::new_u8(3);
+                var destination: u8[] = array::new<u8>(3);
                 destination.push(0);
                 destination.push(0);
                 destination.push(0);
@@ -623,7 +626,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 io::println(view_len(&fixed));
                 io::println(mutable_len(&mut fixed));
 
-                var dynamic: u8[] = array::new_u8(2);
+                var dynamic: u8[] = array::new<u8>(2);
                 dynamic.push(7);
                 dynamic.push(8);
                 io::println(view_len(as_slice(&dynamic)));
@@ -808,7 +811,7 @@ class NativeBuiltinTests(unittest.TestCase):
 
             fn main() -> error {
                 var source: u8[3] = [65, 66, 67];
-                var destination: i8[] = array::new_i8(0);
+                var destination: i8[] = array::new<i8>(0);
                 io::println(array::append_slice(destination, &source));
                 io::println(destination[0]);
                 io::println(destination[2]);
@@ -987,7 +990,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 }
                 io::println(weighted);
 
-                var dynamic: i64[] = array::new_i64(0);
+                var dynamic: i64[] = array::new<i64>(0);
                 dynamic.push(5);
                 dynamic.push(7);
                 for slot, item in dynamic {

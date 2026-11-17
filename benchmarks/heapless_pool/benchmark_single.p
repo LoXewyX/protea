@@ -18,7 +18,7 @@ fn main() -> error {
     var total: i64 = 0;
     var round: i64 = 0;
     while round < 2000000 {
-        var values: i64[] = array::new_i64(2);
+        var values: i64[] = array::new<i64>(2);
         values.push(round & 3);
         total += values.len();
         round += 1;

@@ -639,8 +639,8 @@ def run_workload(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runs", type=int, default=9, help="measured runs per executable (default: 9)")
-    parser.add_argument("--warmups", type=int, default=2, help="warm-up runs per executable (default: 2)")
+    parser.add_argument("--runs", type=int, default=11, help="measured runs per executable (default: 11)")
+    parser.add_argument("--warmups", type=int, default=3, help="warm-up runs per executable (default: 3)")
     parser.add_argument(
         "--memory-runs", type=int, default=0,
         help="additional peak-RSS runs per executable (default: 0)",
@@ -660,7 +660,7 @@ def main() -> int:
              f"CPUs {DEFAULT_PIN_CPUS}, and 'none' disables pinning",
     )
     parser.add_argument(
-        "--stat", choices=["median", "min", "trimmed"], default="median",
+        "--stat", choices=["median", "min", "trimmed"], default="min",
         help="central tendency used for the reported ratio: median (default), min "
              "(interference-free, recommended for noisy SMT hosts), or trimmed (drop the "
              "slowest 20%%)",

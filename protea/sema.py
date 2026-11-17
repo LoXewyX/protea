@@ -2391,23 +2391,34 @@ class FunctionSemantics:
                     )
                 typ = "bool"
             elif op == "in":
-                if not isinstance(right, (ArrayType, DynamicArrayType)):
-                    raise ProteaError(
-                        f"function {self.name}: right operand of 'in' must be a fixed-size array or dynamic array"
+                if isinstance(right, RangeType):
+                    if node["right"].get("kind") != "var":
+                        raise ProteaError(
+                            f"function {self.name}: 'in' with a range currently requires a named Range value"
+                        )
+                    self.check_expected(
+                        left, right.element, "left operand of 'in'", node["left"]
                     )
-                if node["right"].get("kind") != "var":
+                    typ = "bool"
+                    node["_range_in"] = True
+                elif not isinstance(right, (ArrayType, DynamicArrayType)):
                     raise ProteaError(
-                        f"function {self.name}: 'in' currently requires a named array"
+                        f"function {self.name}: right operand of 'in' must be a fixed-size array, dynamic array, or Range"
                     )
-                if is_str_type(right.element):
-                    raise ProteaError(
-                        f"function {self.name}: string-slice array membership is not supported; use a for-in loop"
+                else:
+                    if node["right"].get("kind") != "var":
+                        raise ProteaError(
+                            f"function {self.name}: 'in' currently requires a named array"
+                        )
+                    if is_str_type(right.element):
+                        raise ProteaError(
+                            f"function {self.name}: string-slice array membership is not supported; use a for-in loop"
+                        )
+                    self.check_expected(
+                        left, right.element, "left operand of 'in'", node["left"]
                     )
-                self.check_expected(
-                    left, right.element, "left operand of 'in'", node["left"]
-                )
-                typ = "bool"
-                node["_array_type"] = right
+                    typ = "bool"
+                    node["_array_type"] = right
             elif op in (
                 "+",
                 "-",

@@ -20,7 +20,7 @@ fn main() -> error {
         ret write_error;
     }
 
-    var values: i64[] = array::new_i64(2);
+    var values: i64[] = array::new<i64>(2);
     if values == null {
         ret error("could not allocate values");
     }

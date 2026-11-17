@@ -386,20 +386,6 @@ Each constructor takes an initial capacity and returns a typed dynamic array han
 | Constructor | Result type |
 |---|---|
 | `array::new<T>(capacity)` | `T[]` (generic; `T` one of the supported scalar element types) |
-| `array::new_i8(capacity)` | `i8[]` |
-| `array::new_u8(capacity)` | `u8[]` |
-| `array::new_i16(capacity)` | `i16[]` |
-| `array::new_u16(capacity)` | `u16[]` |
-| `array::new_i32(capacity)` | `i32[]` |
-| `array::new_u32(capacity)` | `u32[]` |
-| `array::new_i64(capacity)` | `i64[]` |
-| `array::new_u64(capacity)` | `u64[]` |
-| `array::new_f16(capacity)` | `f16[]` |
-| `array::new_f32(capacity)` | `f32[]` |
-| `array::new_f64(capacity)` | `f64[]` |
-| `array::new_bool(capacity)` | `bool[]` |
-| `array::new_char(capacity)` | `char[]` |
-| `array::new_error(capacity)` | `error[]` |
 
 ### Array methods
 
@@ -429,7 +415,7 @@ use std::array;
 use std::io;
 
 fn main() -> error {
-    var values: i64[] = array::new_i64(2);
+    var values: i64[] = array::new<i64>(2);
     if values == null { ret error("allocation failed"); }
 
     if !values.push(10) { values.free(); ret error("push failed"); }
@@ -478,7 +464,7 @@ use std::array;
 fn inspect(values: &i64[]) -> i64 { len(*values) }
 fn append(values: &mut i64[]) { (*values).push(1); }
 fn main() {
-    var values: i64[] = array::new_i64(2);
+    var values: i64[] = array::new<i64>(2);
     let count = inspect(&values);
     append(&mut values);
     values.free();

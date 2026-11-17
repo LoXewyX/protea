@@ -6893,9 +6893,12 @@ class FunctionCompiler:
 
     def gen_membership(self, node: dict[str, Any]) -> None:
         array = node["right"]
+        array_type = self.expr_type(array)
+        if isinstance(array_type, RangeType):
+            self._gen_range_membership(node, array, array_type)
+            return
         if array.get("kind") != "var":
             raise ProteaError("internal codegen error: membership operand must be a named array")
-        array_type = self.expr_type(array)
         info = self.lookup(array["name"])
         element_type = array_type.element
         width = scalar_size(element_type)
@@ -6980,6 +6983,77 @@ class FunctionCompiler:
             self.emit("xor eax, eax")
             self.emit(f"jmp {done}")
         self.emit(done + ":")
+        self.release_temp(needle)
+
+    def _gen_range_membership(self, node: dict[str, Any], array: dict[str, Any], array_type: Any) -> None:
+        element_type = array_type.element
+        unsigned = is_unsigned_integer(element_type)
+        self.gen_expr(node["left"])
+        needle = self.save_rax_temp()
+        if needle[0] == "reg":
+            xreg = needle[1]
+        else:
+            xreg = "r10"
+            self.emit("mov r10, qword [rsp]")
+
+        # Determine start/end/inclusive, either from a named Range value or
+        # from a (possibly constant-folded) range literal.
+        if array.get("kind") == "var":
+            info = self.lookup(array["name"])
+            if info.get("arg_reg"):
+                self.emit(f"mov r11, {info['arg_reg']}")
+            elif info.get("reg"):
+                self.emit(f"mov r11, {info['reg']}")
+            else:
+                self.emit(f"mov r11, qword [rbp - {info['offset']}]")
+            self.emit("mov r8, qword [r11]")        # start
+            self.emit("mov r9, qword [r11 + 8]")   # end
+            self.emit("movzx ecx, byte [r11 + 16]")  # inclusive
+        else:
+            # Range literal: bounds must be compile-time integer constants.
+            start_node = array.get("start")
+            end_node = array.get("end")
+            if start_node.get("kind") not in ("int", "char") or end_node.get("kind") not in ("int", "char"):
+                raise ProteaError(
+                    f"function {self.name}: 'in' with a range requires constant integer/char bounds or a named Range value"
+                )
+            self.emit(f"mov r8, {int(start_node['value'])}")
+            self.emit(f"mov r9, {int(end_node['value'])}")
+            self.emit(f"mov ecx, {1 if array.get('inclusive') else 0}")
+
+        in_range = self.label("range_in")
+        not_in_range = self.label("range_not_in")
+        done = self.label("range_in_done")
+        # lower bound: x >= start
+        self.emit(f"cmp {xreg}, r8")
+        if unsigned:
+            self.emit(f"jb {not_in_range}")
+        else:
+            self.emit(f"jl {not_in_range}")
+        # upper bound
+        self.emit("test ecx, ecx")
+        self.emit(f"jnz {in_range}_incl")
+        # exclusive: x < end
+        self.emit(f"cmp {xreg}, r9")
+        if unsigned:
+            self.emit(f"jb {in_range}")
+        else:
+            self.emit(f"jl {in_range}")
+        self.emit(f"jmp {not_in_range}")
+        self.emit(f"{in_range}_incl:")
+        self.emit(f"cmp {xreg}, r9")
+        if unsigned:
+            self.emit(f"jbe {in_range}")
+        else:
+            self.emit(f"jle {in_range}")
+        self.emit(f"jmp {not_in_range}")
+        self.emit(f"{in_range}:")
+        self.emit("mov eax, 1")
+        self.emit(f"jmp {done}")
+        self.emit(f"{not_in_range}:")
+        self.emit("xor eax, eax")
+        self.emit(f"jmp {done}")
+        self.emit(f"{done}:")
         self.release_temp(needle)
 
     def gen_match_expr(self, node: dict[str, Any]) -> None:
@@ -7691,6 +7765,7 @@ class FunctionCompiler:
         target = update.get("target", {})
         value = update.get("value", {})
         unrolled_by2 = bool(statement.get("_unrolled_by2"))
+        unrolled_by4 = bool(statement.get("_unrolled_by4"))
         canonical_increment = (
             update.get("kind") == "assign"
             and update.get("op", "=") == "="
@@ -7701,7 +7776,9 @@ class FunctionCompiler:
             and value.get("left", {}).get("kind") == "var"
             and value["left"].get("name") == name
             and value.get("right", {}).get("kind") == "int"
-            and value["right"].get("value") in ((1, 2) if unrolled_by2 else (1,))
+            and value["right"].get("value") in (
+                (1, 2, 4) if (unrolled_by2 or unrolled_by4) else (1,)
+            )
         )
         if not canonical_increment:
             return None
@@ -8890,7 +8967,7 @@ class FunctionCompiler:
             if counted_update is not None:
                 latch = self.label("while_latch")
                 pair_bound_operand = None
-                if st.get("_unrolled_by2"):
+                if st.get("_unrolled_by2") or st.get("_unrolled_by4"):
                     condition = st.get("cond", {})
                     if condition.get("kind") == "compare_chain":
                         operands = condition.get("operands", [])
@@ -8926,7 +9003,8 @@ class FunctionCompiler:
                 self.gen_stmt(counted_update)
                 self.emit(latch + ":")
                 if pair_bound_operand is not None:
-                    self.emit(f"sub {pair_bound_operand}, 2")
+                    stride = 4 if st.get("_unrolled_by4") else 2
+                    self.emit(f"sub {pair_bound_operand}, {stride}")
                     self.emit(f"jne {start}")
                 elif not self._emit_counted_while_backedge(st["cond"], start, st):
                     self.gen_cond_jump(st["cond"], start, True)

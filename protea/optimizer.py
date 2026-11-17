@@ -957,6 +957,7 @@ def unroll_simple_counted_while_by2(
             if (
                 kind == "while"
                 and not st.get("_unrolled_by2")
+                and not st.get("_unrolled_by4")
                 and not st.get("_vector_i64_xor_sum")
                 and not st.get("_vector_i64_pointer_sum")
                 and not st.get("_vector_affine_i64_reduction")
@@ -1021,6 +1022,13 @@ def unroll_simple_counted_while_by2(
                         return False
 
                     pair_limit_safe = not contains_call(body[:-1])
+                    # A body whose non-counter statements do not read the
+                    # induction variable can be unrolled by four without
+                    # materializing per-iteration index expressions.
+                    non_affine_simple = not any(
+                        _expr_uses_name(statement, counter_name)
+                        for statement in body[:-1]
+                    )
                     init_is_zero = (
                         counter_info is not None
                         and counter_info.get("type") == "i64"
@@ -1046,6 +1054,7 @@ def unroll_simple_counted_while_by2(
                         and canonical_increment
                         and valid_body
                         and not st.get("_contains_break_or_continue")
+                        and not contains_call(body)
                     ):
                         original_condition = deepcopy(st["cond"])
                         used = set(visible)
@@ -1065,7 +1074,11 @@ def unroll_simple_counted_while_by2(
                                         "kind": "binary",
                                         "op": "&",
                                         "left": deepcopy(bound),
-                                        "right": {"kind": "int", "value": -2, "_type": "i64"},
+                                        "right": {
+                                            "kind": "int",
+                                            "value": -4 if non_affine_simple else -2,
+                                            "_type": "i64",
+                                        },
                                         "_type": "i64",
                                     },
                                     "mutable": False,
@@ -1104,15 +1117,23 @@ def unroll_simple_counted_while_by2(
                         # ``i + 1``. Keep a single ``i += 2`` at the end of
                         # the pair, reducing the latch dependency for kernels
                         # such as xorshift-style state updates.
-                        if not any(
-                            _expr_uses_name(statement, counter_name)
-                            for statement in body[:-1]
-                        ):
+                        if non_affine_simple:
+                            # Four-way unroll for bodies that do not observe
+                            # the induction variable: four identical halves
+                            # plus one counter update by four.
                             first_half = deepcopy(body[:-1])
                             second_half = deepcopy(body[:-1])
+                            third_half = deepcopy(body[:-1])
+                            fourth_half = deepcopy(body[:-1])
                             paired_counter = deepcopy(body[-1])
-                            paired_counter["value"]["right"]["value"] = 2
-                            second_half.append(paired_counter)
+                            paired_counter["value"]["right"]["value"] = 4
+                            fourth_half.append(paired_counter)
+                            st["body"] = (
+                                first_half
+                                + second_half
+                                + third_half
+                                + fourth_half
+                            )
                         pair_finalizers: list[dict[str, Any]] = []
 
                         # When the loop carries a scalar reduction and an affine
@@ -1509,18 +1530,32 @@ def unroll_simple_counted_while_by2(
                                         },
                                     }
                                 )
-                        st["body"] = first_half + second_half
-                        st["_unrolled_by2"] = True
+                        if not non_affine_simple:
+                            st["body"] = first_half + second_half
+                        if non_affine_simple:
+                            st["_unrolled_by4"] = True
+                        else:
+                            st["_unrolled_by2"] = True
+                        # Mark the tail loop so it is not re-unrolled.
+                        tail_while = {
+                            "kind": "while",
+                            "cond": deepcopy(original_condition),
+                            "body": deepcopy(single_body),
+                            "_unrolled_by2": True,
+                            "_unrolled_by4": True,
+                        }
+                        tail_if = {
+                            "kind": "if",
+                            "cond": original_condition,
+                            "yes": single_body,
+                            "no": [],
+                        }
                         output.extend(pair_declarations)
                         output.append(st)
-                        output.append(
-                            {
-                                "kind": "if",
-                                "cond": original_condition,
-                                "yes": single_body,
-                                "no": [],
-                            }
-                        )
+                        if non_affine_simple:
+                            output.append(tail_while)
+                        else:
+                            output.append(tail_if)
                         output.extend(pair_finalizers)
                         marked += 1
                         continue

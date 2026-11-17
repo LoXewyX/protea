@@ -278,7 +278,7 @@ class ProteaModuleImportTests(unittest.TestCase):
             use std::array;
             use std::time;
             fn main() {
-                var items: i64[] = array::new_i64(2);
+                var items: i64[] = array::new<i64>(2);
                 items.push(7);
                 io::println("items=", items);
                 var stamp: i64;
@@ -384,7 +384,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         source = self.write("main.p", """
             use std::array;
             fn main() {
-                var values: i64[] = array::new_i64(2);
+                var values: i64[] = array::new<i64>(2);
                 values.push(7);
                 values.free();
             }
@@ -532,7 +532,7 @@ functions:
         source = self.write("main.p", """
             use std::array;
             fn main() {
-                let values: i64[] = array::new_i64(2);
+                let values: i64[] = array::new<i64>(2);
                 values.push(3);
             }
         """)

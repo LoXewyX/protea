@@ -6,7 +6,7 @@ remove the serialization when several threads allocate at once.
 
 ## Method
 
-- `benchmark_single.p`: 2,000,000 rounds of `array::new_i64(2)` plus one
+- `benchmark_single.p`: 2,000,000 rounds of `array::new<i64>(2)` plus one
   in-capacity `push`. Each round performs two static-pool allocations (32-byte
   header, 16-byte element block), so the run performs 4,000,000 allocations and
   reserves 96 MiB of the shared 256 MiB pool.

@@ -74,7 +74,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::arena;
             use std::io;
             fn main() {
-                var values: i64[] = array::new_i64(2);
+                var values: i64[] = array::new<i64>(2);
                 values.push(1);
                 var text: i8[] = string::new(4);
                 text.append_str("ok");
@@ -391,7 +391,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_array_namespace_methods_lower_to_typed_runtime_and_auto_import(self):
         asm, imports, _ir = self.compile_text("""
             fn main() {
-                var values: i64[] = array::new_i64(2);
+                var values: i64[] = array::new<i64>(2);
                 values.push(7);
                 values.free();
             }
@@ -404,7 +404,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_array_namespace_uses_only_canonical_module_name(self):
         asm, _imports, _ir = self.compile_text("""
             fn main() {
-                var values: i64[] = array::new_i64(1);
+                var values: i64[] = array::new<i64>(1);
                 values.free();
             }
         """)
@@ -424,7 +424,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_print_dispatches_i64_array_formatter_from_static_type(self):
         asm, imports, _ir = self.compile_text("""
             fn main() {
-                var values: i64[] = array::new_i64(2);
+                var values: i64[] = array::new<i64>(2);
                 println(values);
                 values.free();
             }
@@ -944,7 +944,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 if condition { *borrowed } else { write(&mut value) }
             }
             fn move_branch(condition: bool) -> i64 {
-                var values: i64[] = array::new_i64(1);
+                var values: i64[] = array::new<i64>(1);
                 values.push(1);
                 let borrowed: &i64 = &values[0];
                 if condition { *borrowed } else { consume(values) }
@@ -1527,7 +1527,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::array;
             #[experimental_f16]
             fn main() {
-                var values: f16[] = array::new_f16(2);
+                var values: f16[] = array::new<f16>(2);
                 values.push(1.5_f16);
                 values.free();
             }
@@ -1539,7 +1539,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::array;
             use std::io;
             fn main() {
-                var values: f64[] = array::new_f64(2);
+                var values: f64[] = array::new<f64>(2);
                 values.push(1.5);
                 io::println(values.contains(1.5));
                 values.free();
@@ -1554,7 +1554,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::io;
             #[experimental_f16]
             fn main() {
-                var values: f16[] = array::new_f16(2);
+                var values: f16[] = array::new<f16>(2);
                 values.push(1.5_f16);
                 io::println(values.contains(1.5_f16));
                 values.free();
@@ -3471,7 +3471,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, ir = self.compile_text("""
             use std::array;
             fn sum(round: i64) -> i64 {
-                var values: i64[] = array::new_i64(64);
+                var values: i64[] = array::new<i64>(64);
                 var i: i64 = 0;
                 while i < 64 {
                     values.push((i * 17) ^ 91);
@@ -3727,7 +3727,7 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("xor eax, eax", asm)
 
     def test_membership_requires_array(self):
-        with self.assertRaisesRegex(ProteaError, "right operand of 'in' must be a fixed-size array"):
+        with self.assertRaisesRegex(ProteaError, "right operand of 'in' must be a fixed-size array, dynamic array, or Range"):
             self.compile_text("fn main() -> i64 { 2 in 5 }")
 
     def test_if_expression_returns_value(self):
@@ -4757,7 +4757,7 @@ class ProteaCompilerTests(unittest.TestCase):
             self.compile_text("""
                 use std::array;
                 fn main() {
-                    let values: i64[] = array::new_i64(2);
+                    let values: i64[] = array::new<i64>(2);
                     values[0] = 1;
                 }
             """)
@@ -4784,7 +4784,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::array;
                 #[unsafe]
                 fn main() {
-                    var values: i64[] = array::new_i64(2);
+                    var values: i64[] = array::new<i64>(2);
                     inspect_custom(values);
                 }
             """)
@@ -4794,7 +4794,7 @@ class ProteaCompilerTests(unittest.TestCase):
             self.compile_text("""
                 use std::array;
                 fn main() {
-                    let values: i64[] = array::new_i64(2);
+                    let values: i64[] = array::new<i64>(2);
                     values.push(1);
                 }
             """)
@@ -4803,7 +4803,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                var first: i64[] = array::new_i64(2);
+                var first: i64[] = array::new<i64>(2);
                 let second: i64[] = first;
                 second.free();
             }
@@ -4819,7 +4819,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::array;
                 use std::io;
                 fn main() {
-                    var first: i64[] = array::new_i64(2);
+                    var first: i64[] = array::new<i64>(2);
                     let second: i64[] = first;
                     io::println(first.len());
                     second.free();
@@ -4832,7 +4832,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::array;
                 use std::io;
                 fn main() {
-                    var values: i64[] = array::new_i64(2);
+                    var values: i64[] = array::new<i64>(2);
                     values.free();
                     io::println(values.len());
                 }
@@ -4843,7 +4843,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::array;
             fn relay(values: i64[]) -> i64[] { values }
             fn main() {
-                var values: i64[] = array::new_i64(2);
+                var values: i64[] = array::new<i64>(2);
                 let moved: i64[] = relay(values);
                 moved.free();
             }
@@ -4856,7 +4856,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::array;
             fn length(values: &i64[]) -> i64 { len(*values) }
             fn main() {
-                var values: i64[] = array::new_i64(2);
+                var values: i64[] = array::new<i64>(2);
                 let size = length(&values);
                 values.free();
             }
@@ -4867,7 +4867,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::array;
             fn append(values: &mut i64[]) { (*values).push(8); }
             fn main() {
-                var values: i64[] = array::new_i64(2);
+                var values: i64[] = array::new<i64>(2);
                 append(&mut values);
                 values.free();
             }
@@ -4879,7 +4879,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::array;
                 use std::io;
                 fn main() {
-                    var values: i64[] = array::new_i64(2);
+                    var values: i64[] = array::new<i64>(2);
                     let view: &i64[] = &values;
                     values.push(7);
                     io::println(len(*view));
@@ -4893,7 +4893,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::io;
                 fn consume(values: i64[]) { }
                 fn main() {
-                    var values: i64[] = array::new_i64(2);
+                    var values: i64[] = array::new<i64>(2);
                     let view: &i64[] = &values;
                     consume(values);
                     io::println(len(*view));
@@ -4906,7 +4906,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::array;
                 fn escape(values: &i64[]) -> i64[] { *values }
                 fn main() {
-                    var values: i64[] = array::new_i64(1);
+                    var values: i64[] = array::new<i64>(1);
                     let escaped: i64[] = escape(&values);
                     escaped.free();
                 }
@@ -4920,7 +4920,7 @@ class ProteaCompilerTests(unittest.TestCase):
                     (*view).free();
                 }
                 fn main() {
-                    var values: i64[] = array::new_i64(1);
+                    var values: i64[] = array::new<i64>(1);
                     destroy(&mut values);
                     values.free();
                 }
@@ -4932,7 +4932,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::array;
                 fn inspect_and_consume(view: &i64[], values: i64[]) { }
                 fn main() {
-                    var values: i64[] = array::new_i64(1);
+                    var values: i64[] = array::new<i64>(1);
                     inspect_and_consume(&values, values);
                 }
             """)
@@ -4943,7 +4943,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::array;
                 fn append(values: &mut i64[]) { (*values).push(99); }
                 fn main() {
-                    var values: i64[] = array::new_i64(2);
+                    var values: i64[] = array::new<i64>(2);
                     for item in values {
                         append(&mut values);
                     }
@@ -4959,8 +4959,8 @@ class ProteaCompilerTests(unittest.TestCase):
                     *target = next;
                 }
                 fn main() {
-                    var values: i64[] = array::new_i64(1);
-                    var next: i64[] = array::new_i64(1);
+                    var values: i64[] = array::new<i64>(1);
+                    var next: i64[] = array::new<i64>(1);
                     replace(&mut values, next);
                     values.free();
                 }
@@ -4971,8 +4971,8 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::array;
             fn main() {
                 let choose_left: bool = true;
-                var left: i64[] = array::new_i64(1);
-                var right: i64[] = array::new_i64(1);
+                var left: i64[] = array::new<i64>(1);
+                var right: i64[] = array::new<i64>(1);
                 let selected: i64[] = if choose_left { left } else { right };
                 selected.free();
             }
@@ -4986,8 +4986,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::io;
                 fn main() {
                     let choose_left: bool = true;
-                    var left: i64[] = array::new_i64(1);
-                    var right: i64[] = array::new_i64(1);
+                    var left: i64[] = array::new<i64>(1);
+                    var right: i64[] = array::new<i64>(1);
                     let selected: i64[] = if choose_left { left } else { right };
                     io::println(left.len());
                     selected.free();
@@ -4999,7 +4999,7 @@ class ProteaCompilerTests(unittest.TestCase):
             self.compile_text("""
                 use std::array;
                 fn main() {
-                    var values: i64[] = array::new_i64(2);
+                    var values: i64[] = array::new<i64>(2);
                     for item in values {
                         values.push(item);
                     }
@@ -5013,7 +5013,7 @@ class ProteaCompilerTests(unittest.TestCase):
             fn main() {
                 var i: i64 = 0;
                 while i < 3 {
-                    var values: i64[] = array::new_i64(1);
+                    var values: i64[] = array::new<i64>(1);
                     values.push(i);
                     i += 1;
                 }
@@ -5032,7 +5032,7 @@ class ProteaCompilerTests(unittest.TestCase):
         self.compile_text("""
             use std::array;
             fn main() {
-                var original: i64[] = array::new_i64(1);
+                var original: i64[] = array::new<i64>(1);
                 let snapshot: i64[] = original.clone();
                 snapshot.free();
                 original.free();
@@ -5044,7 +5044,7 @@ class ProteaCompilerTests(unittest.TestCase):
             self.compile_text("""
                 use std::array;
                 fn main() {
-                    var values: i64[] = array::new_i64(1);
+                    var values: i64[] = array::new<i64>(1);
                     array::clone_i64(values);
                     values.free();
                 }
@@ -5054,7 +5054,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                var first: i64[] = array::new_i64(2);
+                var first: i64[] = array::new<i64>(2);
                 let second: i64[] = first.clone();
                 println(type(second));
             }
@@ -5085,7 +5085,7 @@ class ProteaCompilerTests(unittest.TestCase):
             source = f"""
                 use std::array;
                 fn main() {{
-                    var values: {typ}[] = array::new_{typ}(2);
+                    var values: {typ}[] = array::new<{typ}>(2);
                     values.push({value});
                     values.insert(0, {value});
                     let copy: {typ}[] = values.clone();
@@ -5119,7 +5119,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm32, _imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                var values: f32[] = array::new_f32(2);
+                var values: f32[] = array::new<f32>(2);
                 values.push(1.5);
                 let found: bool = 1.5 in values;
                 values.free();
@@ -5130,7 +5130,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm64, _imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                var values: f64[] = array::new_f64(2);
+                var values: f64[] = array::new<f64>(2);
                 values.push(1.5);
                 let found: bool = 1.5 in values;
                 values.free();
@@ -5174,7 +5174,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::array;
             type Bag { values: i64[] }
             fn main() {
-                var bag: Bag = Bag { values: array::new_i64(2) };
+                var bag: Bag = Bag { values: array::new<i64>(2) };
                 bag.values.push(7);
             }
         """, optimize_level=3, cpu_mode="baseline")
@@ -5190,7 +5190,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::array;
             type Bag { values: i64[] }
             fn main() {
-                var source: Bag = Bag { values: array::new_i64(1) };
+                var source: Bag = Bag { values: array::new<i64>(1) };
                 var moved: Bag = source;
                 moved.values.push(3);
             }
@@ -5202,7 +5202,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 use std::array;
                 type Bag { values: i64[] }
                 fn main() {
-                    var source: Bag = Bag { values: array::new_i64(1) };
+                    var source: Bag = Bag { values: array::new<i64>(1) };
                     let moved: Bag = source;
                     source.values.push(3);
                 }
@@ -5299,7 +5299,7 @@ class ProteaCompilerTests(unittest.TestCase):
         for scalar in scalar_types:
             variable = f"values_{scalar}"
             pointer = f"pointer_{scalar}"
-            lines.append(f"    let {variable}: {scalar}[] = array::new_{scalar}(2);")
+            lines.append(f"    let {variable}: {scalar}[] = array::new<{scalar}>(2);")
             lines.append(f"    let {pointer}: *{scalar} = {variable}.as_ptr();")
             lines.append(f"    {variable}.free();")
         lines.append("}")
@@ -5311,7 +5311,7 @@ class ProteaCompilerTests(unittest.TestCase):
             use std::array;
             fn inspect(value: *i64) {}
             fn main() {
-                let values: i64[] = array::new_i64(4);
+                let values: i64[] = array::new<i64>(4);
                 let ptr: *i64 = values.as_ptr();
                 inspect(ptr);
             }
@@ -5324,7 +5324,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                let values: u8[] = array::new_u8(8);
+                let values: u8[] = array::new<u8>(8);
                 let ptr: *u8 = values.as_ptr();
             }
         """)
@@ -5733,7 +5733,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                var values: i64[] = array::new_i64(4);
+                var values: i64[] = array::new<i64>(4);
                 values.push(1);
                 values.push(2);
                 values.push(3);
@@ -5769,7 +5769,7 @@ class ProteaCompilerTests(unittest.TestCase):
         loops = self._backward_loop_spans(asm, "main")
         self.assertTrue(any(re.search(r"\bcall\s+increment\b", loop) for loop in loops))
 
-    def test_o3_unrolls_proven_pure_noinline_calls_by_two(self):
+    def test_o3_does_not_unroll_loops_containing_calls(self):
         asm, _imports, _ir = self.compile_text("""
             noinline fn increment(value: i64) -> i64 { value + 1 }
             fn workload(span: i64) -> i64 {
@@ -5788,7 +5788,7 @@ class ProteaCompilerTests(unittest.TestCase):
         loops = self._backward_loop_spans(asm, "workload")
         self.assertTrue(
             any(
-                len(re.findall(r"\bcall\s+increment\b", loop)) == 2
+                len(re.findall(r"\bcall\s+increment\b", loop)) == 1
                 for loop in loops
             )
         )
@@ -5842,7 +5842,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 fn main() {
                     var i: i64 = 0;
                     while i < 2 {
-                        var values: i64[] = array::new_i64(1);
+                        var values: i64[] = array::new<i64>(1);
                         i += 1;
                     }
                     values.len();
@@ -6020,7 +6020,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                var values: i64[] = array::new_i64(10);
+                var values: i64[] = array::new<i64>(10);
                 var index: i64 = 0;
                 while index < values.len() { index += 1; }
                 values.free();
@@ -6036,7 +6036,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                var values: i64[] = array::new_i64(2);
+                var values: i64[] = array::new<i64>(2);
                 var index: i64 = 0;
                 while index < values.len() {
                     values.push(index);
@@ -6054,7 +6054,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
-                var values: i64[] = array::new_i64(10);
+                var values: i64[] = array::new<i64>(10);
                 var index: i64 = 0;
                 while index < values.capacity() { index += 1; }
                 values.free();
@@ -6098,7 +6098,7 @@ class ProteaCompilerTests(unittest.TestCase):
             fn main() {
                 var i: i64 = 0;
                 while i < 3 {
-                    var values: i64[] = array::new_i64(1);
+                    var values: i64[] = array::new<i64>(1);
                     if i == 1 { i += 1; continue; }
                     i += 1;
                 }
@@ -6114,7 +6114,7 @@ class ProteaCompilerTests(unittest.TestCase):
             fn main() {
                 var i: i64 = 0;
                 while i < 3 {
-                    var values: i64[] = array::new_i64(1);
+                    var values: i64[] = array::new<i64>(1);
                     if i == 1 { break; }
                     i += 1;
                 }

@@ -3,7 +3,7 @@ use std::io;
 use std::time;
 
 fn workload(rounds: i64) -> i64 {
-    var values: i64[] = array::new_i64(64);
+    var values: i64[] = array::new<i64>(64);
     var i: i64 = 0;
     while i < 64 {
         values.push((i * 17) ^ 91);

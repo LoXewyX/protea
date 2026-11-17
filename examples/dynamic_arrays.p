@@ -2,7 +2,7 @@ use std::array;
 use std::io;
 fn main() -> error {
     // A dynamic array grows automatically when capacity is exhausted.
-    var numbers: i64[] = array::new_i64(1);
+    var numbers: i64[] = array::new<i64>(1);
     if numbers == null {
         ret error("array allocation failed");
     }
