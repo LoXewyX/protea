@@ -1,6 +1,14 @@
 assembly:
 - array.asm
 functions:
+  allocation_count:
+    symbol: array_allocation_count
+    params: []
+    return: i64
+  growth_count:
+    symbol: array_growth_count
+    params: []
+    return: i64
   new:
     generic: true
     params:

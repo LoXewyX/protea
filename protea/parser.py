@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from copy import deepcopy
 from typing import Any
 
@@ -517,6 +518,7 @@ class Parser:
         noinline: bool = False,
         inline: bool = False,
         attributes: list[str] | None = None,
+        route: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         self.expect("fn")
         previous_f16_allowed = self._f16_allowed
@@ -560,6 +562,7 @@ class Parser:
             "noinline": noinline,
             "inline": inline,
             "attributes": list(attributes or []),
+            "route": route,
         }
 
     def _parse_cfg_expression(self) -> bool:
@@ -626,8 +629,59 @@ class Parser:
             return "test"
         if name == "experimental_f16" and argument is None:
             return "experimental_f16"
+        if name == "unused" and argument is None:
+            return "unused"
         suffix = f"({argument})" if argument is not None else ""
         raise ProteaError(f"unsupported function attribute #[{name}{suffix}]")
+
+    def _parse_route_attribute(self) -> dict[str, str]:
+        self.expect("(")
+        fields: dict[str, str] = {}
+        while not self.at(")"):
+            key = self.ident()
+            if key not in ("method", "path"):
+                raise ProteaError(
+                    f"unknown #[route] key {key!r}; expected 'method' or 'path'"
+                )
+            if key in fields:
+                raise ProteaError(f"duplicate #[route] key {key!r}")
+            self.expect(":")
+            value_token = self.take()
+            if value_token.kind != "STRING":
+                raise ProteaError(
+                    f"{value_token.line}:{value_token.col}: #[route] {key} must be "
+                    "a string literal"
+                )
+            value = ast.literal_eval(value_token.value)
+            if not isinstance(value, str):
+                raise ProteaError(f"#[route] {key} must be a string literal")
+            fields[key] = value
+            if self.at(","):
+                self.take()
+                if self.at(")"):
+                    break
+            else:
+                break
+        self.expect(")")
+        missing = [key for key in ("method", "path") if key not in fields]
+        if missing:
+            raise ProteaError(
+                "#[route(...)] requires both method: \"...\" and path: \"...\""
+            )
+        method = fields["method"]
+        path = fields["path"]
+        for key, value in (("method", method), ("path", path)):
+            if not value or any(
+                ord(char) < 33 or ord(char) > 126 or char in ('"', "\\")
+                for char in value
+            ):
+                raise ProteaError(
+                    f"#[route] {key} must be non-empty printable ASCII without "
+                    "quotes or backslashes"
+                )
+        if not path.startswith("/"):
+            raise ProteaError('#[route] path must start with "/"')
+        return {"method": method, "path": path}
 
     def _parse_function_attributes(self) -> tuple[list[str], bool]:
         attributes: list[str] = []
@@ -649,15 +703,21 @@ class Parser:
             self.expect("]")
             attribute = self._parse_function_attribute(name, argument)
             if attribute in attributes:
+                # `#[unused]` is a no-op marker; repeating it is harmless.
+                if attribute == "unused":
+                    continue
                 raise ProteaError(f"duplicate function attribute #[{attribute}]")
             attributes.append(attribute)
         return attributes, enabled
 
-    def _parse_item_attributes(self) -> tuple[list[str], bool, bool, list[str]]:
+    def _parse_item_attributes(
+        self,
+    ) -> tuple[list[str], bool, bool, list[str], dict[str, str] | None]:
         attributes: list[str] = []
         enabled = True
         repr_c = False
         derives: list[str] = []
+        route: dict[str, str] | None = None
         while self.tok().kind == "ATTRIBUTE_START":
             self.take()
             name = self.ident()
@@ -665,6 +725,19 @@ class Parser:
                 self.expect("(")
                 enabled = self._parse_cfg_expression() and enabled
                 self.expect(")")
+                self.expect("]")
+                continue
+            if name == "route":
+                if route is not None:
+                    raise ProteaError("duplicate #[route(...)] attribute")
+                route = self._parse_route_attribute()
+                attributes.append(
+                    "route(method: "
+                    + json.dumps(route["method"])
+                    + ", path: "
+                    + json.dumps(route["path"])
+                    + ")"
+                )
                 self.expect("]")
                 continue
             if name == "derive":
@@ -699,9 +772,12 @@ class Parser:
             self.expect("]")
             attribute = self._parse_function_attribute(name, argument)
             if attribute in attributes:
+                # `#[unused]` is a no-op marker; repeating it is harmless.
+                if attribute == "unused":
+                    continue
                 raise ProteaError(f"duplicate function attribute #[{attribute}]")
             attributes.append(attribute)
-        return attributes, enabled, repr_c, derives
+        return attributes, enabled, repr_c, derives, route
 
     def _derive_impl(
         self, declaration: dict[str, Any], derives: list[str]
@@ -1300,7 +1376,18 @@ class Parser:
         constants: list[dict[str, Any]] = []
         type_aliases: list[dict[str, Any]] = []
         while not self.at("<eof>"):
-            attributes, enabled, repr_c, derives = self._parse_item_attributes()
+            attributes, enabled, repr_c, derives, route = self._parse_item_attributes()
+            if route is not None and not (
+                self.at("fn")
+                or self.at("pub")
+                or self.at("noinline")
+                or self.at("inline")
+            ):
+                token = self.tok()
+                raise ProteaError(
+                    f"{token.line}:{token.col}: #[route(...)] is only valid on a "
+                    "function declaration"
+                )
             lengths = (
                 (imports, len(imports)),
                 (externs, len(externs)),
@@ -1528,6 +1615,10 @@ class Parser:
                 )
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif self.at("pub") and self.peek().value in ("var", "let", "const"):
+                if route is not None:
+                    raise ProteaError(
+                        "#[route(...)] is only valid on a function declaration"
+                    )
                 is_const = self.peek().value == "const"
                 if is_const:
                     self.take()
@@ -1681,6 +1772,7 @@ class Parser:
                     noinline=noinline,
                     inline=inline,
                     attributes=attributes,
+                    route=route,
                 )
                 if test_attribute:
                     if declaration["params"]:
@@ -2110,12 +2202,16 @@ class Parser:
                 argument = self.ident()
                 self.expect(")")
             self.expect("]")
-            if name != "uninit" or argument is not None:
+            if name not in ("uninit", "unused") or argument is not None:
                 suffix = f"({argument})" if argument is not None else ""
                 raise ProteaError(
                     f"unsupported statement attribute #[{name}{suffix}]"
                 )
             if name in attributes:
+                # Repeating the no-op unused marker keeps generated or merged
+                # fixtures idempotent; other attributes still reject duplicates.
+                if name == "unused":
+                    continue
                 raise ProteaError(f"duplicate statement attribute #[{name}]")
             attributes.append(name)
         return attributes, enabled
@@ -2134,10 +2230,10 @@ class Parser:
             if not (self.at("var") or self.at("let")):
                 token = self.tok()
                 raise ProteaError(
-                    f"{token.line}:{token.col}: #[uninit] is only valid on a var or let declaration"
+                    f"{token.line}:{token.col}: #[uninit] and #[unused] are only valid on a var or let declaration"
                 )
             statement = self.parse_var_decl()
-            if statement["kind"] == "discard":
+            if statement["kind"] == "discard" and "uninit" in attributes:
                 token = self.tok()
                 raise ProteaError(
                     f"{token.line}:{token.col}: #[uninit] is not valid on a discarded declaration"
@@ -2429,6 +2525,16 @@ class Parser:
                 "_suffix": suffix or "f64",
                 "_type": suffix or "f64",
             }
+        elif token.kind == "BYTES":
+            self.take()
+            text = token.value[1:]
+            try:
+                data = ast.literal_eval("b" + text)
+            except (SyntaxError, ValueError):
+                # Python bytes literals reject non-ASCII source characters;
+                # Protea keeps the text and encodes it as UTF-8 bytes.
+                data = ast.literal_eval(text).encode("utf-8")
+            left = {"kind": "bytes", "value": data}
         elif token.kind == "STRING":
             self.take()
             left = {"kind": "string", "value": ast.literal_eval(token.value)}

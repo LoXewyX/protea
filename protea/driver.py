@@ -16,6 +16,7 @@ from .lexer import tokenize
 from .modules import expand_protea_modules, resolve_assembly_path
 from .optimizer import optimize
 from .parser import Parser
+from .routes import synthesize_http_routes
 from .sema import SemanticAnalyzer
 
 
@@ -169,6 +170,7 @@ def compile_source(
     parsed = expand_protea_modules(
         parsed, source_path, std_path=std_path, cfg=cfg_context
     )
+    parsed = synthesize_http_routes(parsed)
     checked = SemanticAnalyzer(parsed).run()
     ir = lower_to_ir(checked, take_ownership=True)
     if optimize_ir is not None:

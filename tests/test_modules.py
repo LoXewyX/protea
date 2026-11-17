@@ -39,9 +39,9 @@ class ProteaModuleImportTests(unittest.TestCase):
             use \"beta.p\";
             noinline fn parse(value: i64) -> i64 { value - 1 }
             fn main() {
-                var first: i64 = alpha::parse(3);
-                var second: i64 = beta::parse(4);
-                var local: i64 = parse(5);
+                #[unused] var first: i64 = alpha::parse(3);
+                #[unused] var second: i64 = beta::parse(4);
+                #[unused] var local: i64 = parse(5);
             }
         """)
         self.assertIn("__protea_mod_alpha__parse", asm)
@@ -52,17 +52,52 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertEqual(imports, [])
         self.assertIn("fn __protea_mod_alpha__private_helper", ir)
 
+    def test_module_functions_can_overload_by_arity(self):
+        self.write("shape.p", """
+            pub fn pick(label: &str) -> i64 { ret 1; }
+            pub fn pick(label: &str, weight: i64) -> i64 { ret weight; }
+        """)
+        asm, _imports, _ir = self.compile("""
+            use \"shape.p\";
+            fn main() {
+                #[unused] var one: i64 = shape::pick(\"a\");
+                #[unused] var two: i64 = shape::pick(\"a\", 7);
+            }
+        """)
+        self.assertIn("__protea_mod_shape__pick__a1", asm)
+        self.assertIn("__protea_mod_shape__pick__a2", asm)
+
+    def test_selected_import_of_overloaded_name_explains_arity(self):
+        self.write("shape.p", """
+            pub fn pick(label: &str) -> i64 { ret 1; }
+            pub fn pick(label: &str, weight: i64) -> i64 { ret weight; }
+        """)
+        with self.assertRaisesRegex(ProteaError, "overloaded by arity"):
+            self.compile(
+                'use "shape.p"::{pick}; fn main() { #[unused] var x: i64 = pick("a"); }'
+            )
+
+    def test_module_overloads_require_distinct_arities(self):
+        self.write("shape.p", """
+            pub fn pick(label: &str) -> i64 { ret 1; }
+            pub fn pick(other: &str) -> i64 { ret 2; }
+        """)
+        with self.assertRaisesRegex(ProteaError, "duplicate function"):
+            self.compile(
+                'use "shape.p"; fn main() { #[unused] var x: i64 = shape::pick("a"); }'
+            )
+
     def test_private_module_function_is_not_accessible_to_importer(self):
         self.write("math.p", "fn hidden(value: i64) -> i64 { value + 1 }")
         with self.assertRaisesRegex(ProteaError, "not public or does not exist"):
-            self.compile('use "math.p"; fn main() { var x: i64 = math::hidden(1); }')
+            self.compile('use "math.p"; fn main() { #[unused] var x: i64 = math::hidden(1); }')
 
     def test_public_function_can_call_private_helper(self):
         self.write("math.p", """
             fn hidden(value: i64) -> i64 { value + 1 }
             pub fn visible(value: i64) -> i64 { hidden(value) }
         """)
-        asm, _imports, _ir = self.compile('use "math.p"; fn main() { var x: i64 = math::visible(1); }')
+        asm, _imports, _ir = self.compile('use "math.p"; fn main() { #[unused] var x: i64 = math::visible(1); }')
         self.assertNotIn("call __protea_mod_math__visible", asm)
         self.assertNotIn("call __protea_mod_math__hidden", asm)
 
@@ -75,8 +110,8 @@ class ProteaModuleImportTests(unittest.TestCase):
         asm, _imports, _ir = self.compile("""
             use "settings.p";
             fn main() {
-                let value: i32 = settings::ANSWER;
-                let result: i32 = settings::answer_with_offset();
+                #[unused] let value: i32 = settings::ANSWER;
+                #[unused] let result: i32 = settings::answer_with_offset();
             }
         """)
         self.assertIn("mov rax, 42", asm)
@@ -86,7 +121,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.write("settings.p", "pub const OFFSET: i64 = -17;")
         asm, _imports, _ir = self.compile("""
             use "settings.p";
-            fn main() { let value: i64 = settings::OFFSET; }
+            fn main() { #[unused] let value: i64 = settings::OFFSET; }
         """)
         self.assertIn("mov rax, 17", asm)
         self.assertIn("neg rax", asm)
@@ -95,14 +130,14 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.write("settings.p", "pub const LIMIT: i64 = 900;")
         asm, _imports, _ir = self.compile("""
             use "settings.p"::{LIMIT as MAX_LIMIT};
-            fn main() { let value: i64 = MAX_LIMIT; }
+            fn main() { #[unused] let value: i64 = MAX_LIMIT; }
         """)
         self.assertIn("mov rax, 900", asm)
 
     def test_private_module_constant_is_not_accessible_to_importer(self):
         self.write("settings.p", "const SECRET: i64 = 123;")
         with self.assertRaisesRegex(ProteaError, "not public or does not exist"):
-            self.compile('use "settings.p"; fn main() { let value: i64 = settings::SECRET; }')
+            self.compile('use "settings.p"; fn main() { #[unused] let value: i64 = settings::SECRET; }')
 
     def test_imported_module_constant_cannot_be_borrowed_directly(self):
         self.write("settings.p", "pub const LIMIT: i64 = 100;")
@@ -120,7 +155,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         """)
         asm, _imports, _ir = self.compile("""
             use "settings.p";
-            fn main() { let value: i64 = settings::read_secret(); }
+            fn main() { #[unused] let value: i64 = settings::read_secret(); }
         """)
         self.assertIn("mov rax, 123", asm)
 
@@ -137,7 +172,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         asm, imports, _ir = self.compile('''
             use "native.asm" { fn fast_add(a: i64, b: i64) -> i64; }
             #[unsafe]
-            fn main() { var result: i64 = native::fast_add(2, 3); }
+            fn main() { #[unused] var result: i64 = native::fast_add(2, 3); }
         ''')
         self.assertIn("extern fast_add", asm)
         self.assertIn("call fast_add", asm)
@@ -175,8 +210,8 @@ class ProteaModuleImportTests(unittest.TestCase):
             fn read_counter() -> i64 { globals::counter }
             fn main() {
                 globals::counter = globals::counter + 1;
-                let value: i64 = add(20, 22);
-                let current: i64 = read_counter();
+                #[unused] let value: i64 = add(20, 22);
+                #[unused] let current: i64 = read_counter();
             }
         """)
         for level in (2, 3):
@@ -198,7 +233,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         """)
         asm, _imports, _ir = self.compile("""
             use "readonly.asm" { let counter: i64; }
-            fn main() { let value: i64 = readonly::counter; }
+            fn main() { #[unused] let value: i64 = readonly::counter; }
         """)
         self.assertIn("extern counter", asm)
         with self.assertRaisesRegex(ProteaError, "immutable"):
@@ -216,7 +251,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         """)
         asm, _imports, _ir = self.compile("""
             use "constants.asm" { const LIMIT: i64; }
-            fn main() { let value: i64 = constants::LIMIT; }
+            fn main() { #[unused] let value: i64 = constants::LIMIT; }
         """)
         self.assertIn("extern LIMIT", asm)
         with self.assertRaisesRegex(ProteaError, "immutable"):
@@ -250,9 +285,9 @@ class ProteaModuleImportTests(unittest.TestCase):
             noinline fn parse(value: i64) -> i64 { value - 1 }
             #[unsafe]
             fn main() {
-                var first: i64 = math::math_parse(5);
-                var second: i64 = json::json_parse(5);
-                var local: i64 = parse(5);
+                #[unused] var first: i64 = math::math_parse(5);
+                #[unused] var second: i64 = json::json_parse(5);
+                #[unused] var local: i64 = parse(5);
             }
         """)
         self.assertIn("extern math_parse", asm)
@@ -267,7 +302,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         asm, _imports, _ir = self.compile('''
             use "platform.asm" { fn platform_tag() -> i64; }
             #[unsafe]
-            fn main() { var value: i64 = platform::platform_tag(); }
+            fn main() { #[unused] var value: i64 = platform::platform_tag(); }
         ''')
         self.assertIn("extern platform_tag", asm)
         self.assertIn("call platform_tag", asm)
@@ -301,7 +336,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.write("numbers.p", "pub fn double(value: i64) -> i64 { value * 2 }")
         asm, _imports, _ir = self.compile("""
             use numbers;
-            fn main() { var result: i64 = numbers::double(21); }
+            fn main() { #[unused] var result: i64 = numbers::double(21); }
         """)
         self.assertNotIn("call __protea_mod_numbers__double", asm)
 
@@ -367,7 +402,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         }""", encoding="utf-8")
         source = self.write("main.p", """
             use std::math;
-            fn main() { let answer: i64 = math::twice(21); }
+            fn main() { #[unused] let answer: i64 = math::twice(21); }
         """)
 
         assembly, imports, _ir = compile_source(source, std_path=std_root)
@@ -440,7 +475,7 @@ class ProteaModuleImportTests(unittest.TestCase):
         source = self.write("main.p", """
             use std::math;
             fn main() {
-                let answer: i64 = math::twice(21);
+                #[unused] let answer: i64 = math::twice(21);
             }
         """)
         assembly, imports, _ir = compile_source(source, std_path=std_root)
@@ -488,7 +523,7 @@ functions:
 """, encoding="utf-8")
         source = self.write("main.p", """
             use std::math;
-            fn main() { let answer: i64 = math::twice(21); }
+            fn main() { #[unused] let answer: i64 = math::twice(21); }
         """)
         assembly, imports, _ir = compile_source(source, std_path=std_root)
         self.assertEqual(imports, [(std_modules / "math.asm").resolve()])
@@ -523,7 +558,7 @@ functions:
         }""", encoding="utf-8")
         source = self.write("main.p", """
             use std::math;
-            fn main() { let answer: bool = math::twice(21); }
+            fn main() { #[unused] let answer: bool = math::twice(21); }
         """)
         with self.assertRaisesRegex(ProteaError, "expects bool, got i64"):
             compile_source(source, std_path=std_root)
@@ -556,7 +591,7 @@ functions:
         """)
         source = self.write("main.p", """
             use "math_user.p";
-            fn main() { let answer: i64 = math_user::compute(21); }
+            fn main() { #[unused] let answer: i64 = math_user::compute(21); }
         """)
         # A source module imports and resolves the same manifest-driven std API.
         assembly, imports, _ir = compile_source(source, std_path=self.root / "stdroot")
@@ -609,7 +644,7 @@ functions:
         source = self.write("main.p", """
             use std::math;
             fn main() {
-                let answer: i64 = math::double(21);
+                #[unused] let answer: i64 = math::double(21);
             }
         """)
         assembly, imports, _ir = compile_source(source, std_path=std_root)
@@ -662,7 +697,7 @@ functions:
     def test_c_abi_supports_float_register_arguments_and_returns(self):
         assembly, _imports, _ir = self.compile(
             'extern "C" fn c_mix(count: i32, scale: f64, ratio: f32) -> f64; '
-            '#[unsafe] fn main() { let result: f64 = c_mix(3, 1.5, 0.25); }'
+            '#[unsafe] fn main() { #[unused] let result: f64 = c_mix(3, 1.5, 0.25); }'
         )
         self.assertIn("movq xmm0, rax", assembly)
         self.assertIn("movq xmm1, rax", assembly)
@@ -715,7 +750,7 @@ functions:
         asm, imports, _ir = self.compile("""
             use "c_library.s" { extern "C" fn c_add(left: i32, right: i32) -> i32; }
             #[unsafe]
-            fn main() { let result: i32 = c_library::c_add(20, 22); }
+            fn main() { #[unused] let result: i32 = c_library::c_add(20, 22); }
         """)
         self.assertIn("extern c_add", asm)
         self.assertIn("call c_add", asm)
@@ -730,7 +765,7 @@ functions:
         ):
             self.compile(
                 'extern "C" fn c_add(left: i32, right: i32) -> i32; '
-                'fn main() { let result: i32 = c_add(20, 22); }'
+                'fn main() { #[unused] let result: i32 = c_add(20, 22); }'
             )
 
     def test_imported_assembly_call_requires_unsafe_caller(self):
@@ -748,7 +783,7 @@ functions:
         ):
             self.compile("""
                 use "native.asm" { fn native_add(a: i64, b: i64) -> i64; }
-                fn main() { let value: i64 = native::native_add(2, 3); }
+                fn main() { #[unused] let value: i64 = native::native_add(2, 3); }
             """)
 
     def test_unsafe_caller_can_call_imported_assembly(self):
@@ -765,7 +800,7 @@ functions:
             use "native.asm" { fn native_add(a: i64, b: i64) -> i64; }
             #[unsafe]
             fn add(a: i64, b: i64) -> i64 { native::native_add(a, b) }
-            fn main() { let value: i64 = add(2, 3); }
+            fn main() { #[unused] let value: i64 = add(2, 3); }
         """)
         self.assertRegex(asm, r"(?:call|jmp) native_add")
         self.assertEqual(imports, [asm_path.resolve()])
@@ -780,7 +815,7 @@ functions:
         """)
         asm, imports, _ir = self.compile("""
             use "generated.S" { const generated_value: i64; }
-            fn main() { let value: i64 = generated::generated_value; }
+            fn main() { #[unused] let value: i64 = generated::generated_value; }
         """)
         self.assertIn("extern generated_value", asm)
         self.assertIn("qword [rel generated_value]", asm)
@@ -799,7 +834,7 @@ functions:
         """)
         asm, imports, _ir = self.compile("""
             use "settings.p";
-            fn main() { let value: i64 = settings::read_limit(); }
+            fn main() { #[unused] let value: i64 = settings::read_limit(); }
         """)
         self.assertIn("extern EXTERNAL_LIMIT", asm)
         self.assertIn("qword [rel EXTERNAL_LIMIT]", asm)
@@ -835,7 +870,7 @@ functions:
         """)
         asm, imports, _ir = self.compile("""
             use "state.p";
-            fn main() { let current: i64 = state::increment(); }
+            fn main() { #[unused] let current: i64 = state::increment(); }
         """)
         self.assertIn("qword [rel SHARED_COUNTER]", asm)
         self.assertIn("mov qword [rel SHARED_COUNTER], rax", asm)
@@ -864,7 +899,7 @@ functions:
 
     def test_custom_source_module_aliases_are_supported(self):
         self.write("math.p", "pub fn parse(value: i64) -> i64 { value }")
-        asm, _imports, _ir = self.compile('use "math.p" as m; fn main() { var x: i64 = m::parse(1); }')
+        asm, _imports, _ir = self.compile('use "math.p" as m; fn main() { #[unused] var x: i64 = m::parse(1); }')
         self.assertIn("__protea_mod_math__parse", asm)
 
     def test_uppercase_array_module_alias_is_not_available(self):
@@ -905,7 +940,7 @@ functions:
             fn main() {
                 var count: i64;
                 var err: error;
-                count, err = io::write_str("buffered");
+                count, err = io::write(b"buffered");
                 if err != null { ret; }
             }
         ''')
@@ -941,7 +976,7 @@ functions:
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }\npub fn triple(value: i64) -> i64 { value * 3 }")
         asm, _imports, _ir = self.compile('''
             use "math.p"::{double as twice};
-            fn main() { let value: i64 = twice(21); }
+            fn main() { #[unused] let value: i64 = twice(21); }
         ''')
         self.assertNotIn("call __protea_mod_math__double", asm)
 
@@ -949,7 +984,7 @@ functions:
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
         asm, _imports, _ir = self.compile('''
             mod math;
-            fn main() { let value: i64 = math::double(21); }
+            fn main() { #[unused] let value: i64 = math::double(21); }
         ''')
         self.assertIn("__protea_mod_math__double", asm)
 
@@ -957,7 +992,7 @@ functions:
         self.write("math/mod.p", "pub fn triple(value: i64) -> i64 { value * 3 }")
         asm, _imports, _ir = self.compile('''
             mod math;
-            fn main() { let value: i64 = math::triple(14); }
+            fn main() { #[unused] let value: i64 = math::triple(14); }
         ''')
         self.assertIn("__protea_mod_math__triple", asm)
 
@@ -970,8 +1005,9 @@ functions:
         asm, _imports, _ir = self.compile('''
             use dir1::{mod1::{fn1, var1}, fn2};
             fn main() {
-                let first: i64 = fn1();
-                let second: i64 = var1;
+                #[unused] let first: i64 = fn1();
+                #[unused] let second: i64 = var1;
+                #[unused]
                 let third: i64 = fn2();
             }
         ''')
@@ -1015,7 +1051,7 @@ functions:
 
     def test_path_first_protea_file_alias(self):
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
-        asm, _imports, _ir = self.compile('use "math.p" as math; fn main() { let value: i64 = math::double(21); }')
+        asm, _imports, _ir = self.compile('use "math.p" as math; fn main() { #[unused] let value: i64 = math::double(21); }')
         self.assertNotIn("call __protea_mod_math__double", asm)
 
     def test_path_first_assembly_file_alias(self):
@@ -1023,7 +1059,7 @@ functions:
         asm, imports, _ir = self.compile('''
             use "native.asm" as native { fn native_add(a: i64, b: i64) -> i64; };
             #[unsafe]
-            fn main() { let value: i64 = native::native_add(2, 3); }
+            fn main() { #[unused] let value: i64 = native::native_add(2, 3); }
         ''')
         self.assertIn("call native_add", asm)
         self.assertEqual(imports, [asm_path.resolve()])
@@ -1034,8 +1070,8 @@ functions:
             use "math.p" as math;
             use "math.p"::{double as twice};
             fn main() {
-                let a: i64 = math::double(10);
-                let b: i64 = twice(11);
+                #[unused] let a: i64 = math::double(10);
+                #[unused] let b: i64 = twice(11);
             }
         ''')
         self.assertEqual(asm.count("__protea_mod_math__double:"), 1)
@@ -1044,7 +1080,7 @@ functions:
     def test_selected_imports_inside_protea_module(self):
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
         self.write("wrapper.p", "use \"math.p\"::{double as twice}; pub fn run(value: i64) -> i64 { twice(value) }")
-        asm, _imports, _ir = self.compile('use "wrapper.p"; fn main() { let value: i64 = wrapper::run(21); }')
+        asm, _imports, _ir = self.compile('use "wrapper.p"; fn main() { #[unused] let value: i64 = wrapper::run(21); }')
         self.assertNotIn("call __protea_mod_wrapper__math__double", asm)
         self.assertNotIn("call __protea_mod_wrapper__run", asm)
 
@@ -1052,11 +1088,11 @@ functions:
         with self.assertRaisesRegex(ProteaError, "is internal to the standard library"):
             self.compile("use std::os_native; fn main() {}")
         with self.assertRaisesRegex(ProteaError, "is internal to the standard library"):
-            self.compile("fn main() { let pid: i64 = std::os_native::getpid(); }")
+            self.compile("fn main() { #[unused] let pid: i64 = std::os_native::getpid(); }")
 
     def test_public_standard_module_can_use_its_internal_helper(self):
         asm, _imports, _ir = self.compile(
-            "use std::os; fn main() { let pid: i64 = os::getpid(); }"
+            "use std::os; fn main() { #[unused] let pid: i64 = os::getpid(); }"
         )
         self.assertIn("jmp os_getpid", asm)
 

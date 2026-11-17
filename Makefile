@@ -1,9 +1,15 @@
-PYTHON ?= python3
+# Prefer the project virtualenv when it exists; CI installs into system python.
+PYTHON ?= $(shell if [ -x .venv/bin/python ]; then echo .venv/bin/python; else echo python3; fi)
 
-.PHONY: test check-examples bench-pools clean
+.PHONY: test test-unittest check-examples bench-pools clean
 
+# pytest-xdist runs independent tests concurrently; `make test-unittest` keeps
+# the serial stdlib-unittest path available.
 test:
-	python -m unittest discover -s tests -v
+	$(PYTHON) -m pytest tests -q
+
+test-unittest:
+	$(PYTHON) -m unittest discover -s tests -v
 
 check-examples:
 	@# The concurrency examples need the mmap-backed runtime, so check them all with --heap.

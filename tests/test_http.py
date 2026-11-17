@@ -9,8 +9,14 @@ import unittest
 from pathlib import Path
 
 from protea.driver import compile_source
+from protea.errors import ProteaError
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def string_bytes(text: str) -> str:
+    """Return the NASM .rodata byte sequence codegen emits for a string."""
+    return "db " + ", ".join(str(byte) for byte in text.encode("utf-8"))
 
 
 class HttpModuleCompileTests(unittest.TestCase):
@@ -21,7 +27,7 @@ class HttpModuleCompileTests(unittest.TestCase):
         names = {path.name for path in imports}
         self.assertIn("net.asm", names)
         self.assertIn("io.asm", names)
-        self.assertIn("__protea_mod_std__http__serve_handler", assembly)
+        self.assertIn("__protea_mod_std__http__serve", assembly)
 
     def test_routing_example_compiles_and_resolves_routes(self):
         assembly, imports, _ir = compile_source(
@@ -31,6 +37,219 @@ class HttpModuleCompileTests(unittest.TestCase):
         self.assertIn("net.asm", names)
         self.assertIn("io.asm", names)
         self.assertIn("__protea_mod_std__http__serve_routes", assembly)
+
+    def test_res_is_an_arity_overload(self):
+        with tempfile.TemporaryDirectory(prefix="protea-http-res-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                """
+                use std::http;
+                use std::io;
+
+                fn main() {
+                    var ok: String = http::res("hi");
+                    var missing: String = http::res(404, "gone");
+                    io::println(ok);
+                    io::println(missing);
+                }
+                """,
+                encoding="utf-8",
+            )
+            assembly, _imports, _ir = compile_source(source, optimize_level=2)
+        self.assertIn("__protea_mod_std__http__res__a1", assembly)
+        self.assertIn("__protea_mod_std__http__res__a2", assembly)
+
+
+class HttpRouteAttributeTests(unittest.TestCase):
+    def compile_text(self, source_text: str) -> str:
+        with tempfile.TemporaryDirectory(prefix="protea-http-route-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(source_text, encoding="utf-8")
+            assembly, _imports, _ir = compile_source(source, optimize_level=2)
+            return assembly
+
+    def test_route_attributes_generate_a_static_dispatcher(self):
+        assembly = self.compile_text("""
+            use std::http;
+
+            #[route(method: "GET", path: "/hello")]
+            fn hello() -> String {
+                ret http::res("hi");
+            }
+
+            #[route(method: "POST", path: "/items")]
+            fn create(query: &str, body: &str) -> String {
+                ret http::res(body);
+            }
+
+            fn main() -> error {
+                let (status, server_error) = http::serve(9000, routes);
+                if status < 0 { ret server_error; }
+                ret server_error;
+            }
+        """)
+        self.assertIn("routes:", assembly)
+        self.assertIn(string_bytes("/hello"), assembly)
+        self.assertIn(string_bytes("/items"), assembly)
+        self.assertIn("__protea_mod_std__http__response_status", assembly)
+
+    def test_route_attributes_from_imported_protea_modules_are_registered(self):
+        with tempfile.TemporaryDirectory(prefix="protea-http-route-import-") as temp:
+            directory = Path(temp)
+            (directory / "routes.p").write_text(
+                """
+                use std::http;
+
+                #[route(method: "GET", path: "/imported")]
+                pub fn imported() -> String {
+                    ret http::res("imported");
+                }
+                """,
+                encoding="utf-8",
+            )
+            source = directory / "main.p"
+            source.write_text(
+                """
+                use "routes.p";
+                use std::http;
+
+                fn main() -> error {
+                    let (status, server_error) = http::serve(9001, routes);
+                    if status < 0 { ret server_error; }
+                    ret server_error;
+                }
+                """,
+                encoding="utf-8",
+            )
+            assembly, _imports, _ir = compile_source(source, optimize_level=2)
+        self.assertIn(string_bytes("/imported"), assembly)
+
+    def test_duplicate_method_and_path_are_rejected(self):
+        with self.assertRaisesRegex(ProteaError, r"duplicate #\[route\]"):
+            self.compile_text("""
+                use std::http;
+
+                #[route(method: "GET", path: "/same")]
+                fn first() -> String { ret http::res("one"); }
+
+                #[route(method: "GET", path: "/same")]
+                fn second() -> String { ret http::res("two"); }
+
+                fn main() {
+                    let (status, server_error) = http::serve(9002, routes);
+                    if status < 0 { let _ = server_error; }
+                }
+            """)
+
+    def test_route_handlers_accept_at_most_two_parameters(self):
+        with self.assertRaisesRegex(ProteaError, "at most two parameters"):
+            self.compile_text("""
+                use std::http;
+
+                #[route(method: "GET", path: "/bad")]
+                fn bad(method: &str, query: &str, body: &str) -> String {
+                    ret http::res(method);
+                }
+
+                fn main() {
+                    let (status, server_error) = http::serve(9003, routes);
+                    if status < 0 { let _ = server_error; }
+                }
+            """)
+
+    def test_route_requires_std_http(self):
+        with self.assertRaisesRegex(ProteaError, "requires `use std::http;`"):
+            self.compile_text("""
+                #[route(method: "GET", path: "/plain")]
+                fn plain() -> String { ret "plain"; }
+
+                fn main() {}
+            """)
+
+    def test_route_capture_and_wildcard_paths_generate_matchers(self):
+        assembly = self.compile_text("""
+            use std::http;
+            use std::string;
+
+            #[route(method: "GET", path: "/users/:id")]
+            fn user(query: &str, id: &str) -> String {
+                ret http::res(string::fmt("{} {}", id, query));
+            }
+
+            #[route(method: "GET", path: "/files/*path")]
+            fn file(path: &str) -> String {
+                ret http::res(path);
+            }
+
+            fn main() -> error {
+                let (status, server_error) = http::serve(9004, routes);
+                if status < 0 { ret server_error; }
+                ret server_error;
+            }
+        """)
+        self.assertIn("__protea_mod_std__http__match_path", assembly)
+        self.assertIn("__protea_mod_std__http__path_param", assembly)
+        self.assertIn(string_bytes("/users/:id"), assembly)
+        self.assertIn(string_bytes("/files/*path"), assembly)
+
+    def test_capture_handler_arity_is_validated(self):
+        with self.assertRaisesRegex(ProteaError, "captures 1 path parameter"):
+            self.compile_text("""
+                use std::http;
+                use std::string;
+
+                #[route(method: "GET", path: "/users/:id")]
+                fn user(a: &str, b: &str, c: &str, d: &str) -> String {
+                    ret http::res(string::fmt("{} {} {} {}", a, b, c, d));
+                }
+
+                fn main() {}
+            """)
+
+    def test_wildcard_must_be_the_last_segment(self):
+        with self.assertRaisesRegex(ProteaError, "must be the last segment"):
+            self.compile_text("""
+                use std::http;
+
+                #[route(method: "GET", path: "/files/*rest/edit")]
+                fn bad(rest: &str) -> String { ret http::res(rest); }
+
+                fn main() {}
+            """)
+
+    def test_capture_names_must_be_identifiers(self):
+        with self.assertRaisesRegex(ProteaError, "invalid parameter name"):
+            self.compile_text("""
+                use std::http;
+
+                #[route(method: "GET", path: "/users/:1id")]
+                fn bad(id: &str) -> String { ret http::res(id); }
+
+                fn main() {}
+            """)
+
+    def test_same_shape_capture_patterns_are_duplicates(self):
+        with self.assertRaisesRegex(ProteaError, r"duplicate #\[route\]"):
+            self.compile_text("""
+                use std::http;
+
+                #[route(method: "GET", path: "/users/:id")]
+                fn by_id(id: &str) -> String { ret http::res(id); }
+
+                #[route(method: "GET", path: "/users/:name")]
+                fn by_name(name: &str) -> String { ret http::res(name); }
+
+                fn main() {}
+            """)
+
+    def test_route_keys_and_values_are_validated(self):
+        with self.assertRaisesRegex(ProteaError, "method must be a string literal"):
+            self.compile_text("""
+                #[route(method: GET, path: "/bad")]
+                fn bad() -> String { ret "bad"; }
+
+                fn main() {}
+            """)
 
 
 @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
@@ -58,6 +277,23 @@ class NativeHttpQueryTests(unittest.TestCase):
                 timeout=10,
             )
             return result.stdout
+
+    def test_res_overloads_build_200_and_explicit_status(self):
+        output = self.compile_and_run("""
+            use std::http;
+            use std::io;
+
+            fn main() {
+                var ok: String = http::res("hi");
+                io::println(ok);
+                var missing: String = http::res(404, "gone");
+                io::println(missing);
+            }
+        """)
+        self.assertIn("HTTP/1.1 200 OK", output)
+        self.assertIn("Content-Length: 2", output)
+        self.assertIn("HTTP/1.1 404 Not Found", output)
+        self.assertIn("gone", output)
 
     def test_query_value_splits_before_decoding(self):
         # Encoded '&' and '=' must stay inside the value instead of
@@ -118,6 +354,117 @@ class NativeHttpQueryTests(unittest.TestCase):
             }
         """)
         self.assertEqual(output, "\n\n\n\n")
+
+    def test_route_dispatcher_matches_method_path_and_argument_shapes(self):
+        output = self.compile_and_run("""
+            use std::http;
+            use std::io;
+            use std::string;
+
+            #[route(method: "GET", path: "/hello")]
+            fn hello() -> String {
+                ret http::res("hi");
+            }
+
+            #[route(method: "POST", path: "/echo")]
+            fn echo(query: &str, body: &str) -> String {
+                ret http::res(string::fmt("q={} b={}", query, body));
+            }
+
+            fn main() {
+                let get: String = routes(
+                    string::from_str("GET"),
+                    string::from_str("/hello"),
+                    string::new(0),
+                    string::new(0)
+                );
+                io::println(get);
+                let post: String = routes(
+                    string::from_str("POST"),
+                    string::from_str("/echo"),
+                    string::from_str("x=1"),
+                    string::from_str("body")
+                );
+                io::println(post);
+                let missing: String = routes(
+                    string::from_str("GET"),
+                    string::from_str("/missing"),
+                    string::new(0),
+                    string::new(0)
+                );
+                io::println(missing);
+            }
+        """)
+        self.assertIn("HTTP/1.1 200 OK", output)
+        self.assertIn("q=x=1 b=body", output)
+        self.assertIn("HTTP/1.1 404 Not Found", output)
+
+    def test_route_dispatcher_captures_segments_and_wildcards(self):
+        output = self.compile_and_run("""
+            use std::http;
+            use std::io;
+            use std::string;
+
+            #[route(method: "GET", path: "/users/me")]
+            fn me() -> String {
+                ret http::res("me");
+            }
+
+            #[route(method: "GET", path: "/users/:id")]
+            fn user(query: &str, id: &str) -> String {
+                ret http::res(string::fmt("user={} q={}", id, query));
+            }
+
+            #[route(method: "GET", path: "/files/*rest")]
+            fn files(rest: &str) -> String {
+                ret http::res(string::fmt("files={}", rest));
+            }
+
+            fn main() {
+                let exact: String = routes(
+                    string::from_str("GET"),
+                    string::from_str("/users/me"),
+                    string::new(0),
+                    string::new(0)
+                );
+                io::println(exact);
+                let captured: String = routes(
+                    string::from_str("GET"),
+                    string::from_str("/users/42"),
+                    string::from_str("page=2"),
+                    string::new(0)
+                );
+                io::println(captured);
+                let deep: String = routes(
+                    string::from_str("GET"),
+                    string::from_str("/files/a/b/c.txt"),
+                    string::new(0),
+                    string::new(0)
+                );
+                io::println(deep);
+                let empty: String = routes(
+                    string::from_str("GET"),
+                    string::from_str("/files/"),
+                    string::new(0),
+                    string::new(0)
+                );
+                io::println(empty);
+                let extra: String = routes(
+                    string::from_str("GET"),
+                    string::from_str("/users/42/extra"),
+                    string::new(0),
+                    string::new(0)
+                );
+                io::println(extra);
+            }
+        """)
+        self.assertIn("HTTP/1.1 200 OK", output)
+        self.assertIn("user=42 q=page=2", output)
+        self.assertIn("files=a/b/c.txt", output)
+        self.assertIn("files=", output)
+        self.assertIn("HTTP/1.1 404 Not Found", output)
+        # `/users/me` must win over the `/users/:id` pattern.
+        self.assertEqual(output.count("\nme"), 1)
 
     def test_decode_query_decodes_a_whole_string(self):
         output = self.compile_and_run("""

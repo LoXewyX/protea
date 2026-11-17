@@ -109,6 +109,7 @@ def _expressions(statements: list[dict[str, Any]]):
                 "char",
                 "null",
                 "string",
+                "bytes",
                 "arraylit",
                 "index",
                 "member",
@@ -230,6 +231,8 @@ def _format_expr(node: dict[str, Any]) -> str:
     if kind == "null":
         return "null"
     if kind == "string":
+        return repr(node["value"])
+    if kind == "bytes":
         return repr(node["value"])
     if kind == "var":
         return f"{node['name']}:{type_name(node.get('_type', '?'))}"

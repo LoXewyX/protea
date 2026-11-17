@@ -49,6 +49,11 @@ align 4
 array_static_lock:   resd 1
 %endif
 
+section .bss
+align 8
+array_allocations: resq 1
+array_grows: resq 1
+
 section .rodata
 array_null_error:   db "array: null handle", 0
 array_bounds_error: db "array: index out of bounds", 0
@@ -71,6 +76,8 @@ global array_contains
 global array_contains_f16
 global array_clone
 global array_free
+global array_allocation_count
+global array_growth_count
 
 %ifdef PROTEA_NO_HEAP
 ; RDI=byte count. Returns 16-byte-aligned storage from the static pool, or
@@ -184,6 +191,7 @@ array_new_sized:
     test rax, rax
     js .new_fail
 %endif
+    inc qword [rel array_allocations]
     mov r14, rax                    ; header
     mov qword [r14], 0
     mov qword [r14 + 8], r12
@@ -209,6 +217,7 @@ array_new_sized:
     test rax, rax
     js .new_free_header
 %endif
+    inc qword [rel array_allocations]
     mov qword [r14 + 16], rax
 .new_ok:
     mov rax, r14
@@ -228,6 +237,17 @@ array_new_sized:
     pop r13
     pop r12
     pop rbx
+    ret
+
+; Storage mappings created so far: array headers, data buffers, and fresh
+; growth mappings (an in-place mremap only bumps the growth counter).
+array_allocation_count:
+    mov rax, qword [rel array_allocations]
+    ret
+
+; Growth operations so far, whether in place or allocate-and-copy.
+array_growth_count:
+    mov rax, qword [rel array_grows]
     ret
 
 array_len:
@@ -290,6 +310,7 @@ array_push:
     call array_static_alloc
     test rax, rax
     jz .push_fail
+    inc qword [rel array_grows]
     mov rbx, rax
     mov rdi, rbx
     mov rsi, qword [r12 + 16]
@@ -310,6 +331,7 @@ array_push:
     syscall
     test rax, rax
     js .push_allocate_fresh
+    inc qword [rel array_grows]
     mov qword [r12 + 16], rax
     mov qword [r12 + 8], r15
     jmp .push_store
@@ -325,6 +347,8 @@ array_push:
     syscall
     test rax, rax
     js .push_fail
+    inc qword [rel array_grows]
+    inc qword [rel array_allocations]
     mov rbx, rax                    ; new mapping
     mov rdi, rbx
     mov rsi, qword [r12 + 16]
@@ -464,6 +488,7 @@ array_append_bytes:
     call array_static_alloc
     test rax, rax
     jz .append_bytes_fail
+    inc qword [rel array_grows]
     mov rbx, rax
     mov rdi, rbx
     mov rsi, qword [r12 + 16]
@@ -481,6 +506,7 @@ array_append_bytes:
     syscall
     test rax, rax
     js .append_bytes_fresh
+    inc qword [rel array_grows]
     mov qword [r12 + 16], rax
     mov qword [r12 + 8], r15
     jmp .append_bytes_copy
@@ -495,6 +521,8 @@ array_append_bytes:
     syscall
     test rax, rax
     js .append_bytes_fail
+    inc qword [rel array_grows]
+    inc qword [rel array_allocations]
     mov rbx, rax                    ; new allocation
     mov rdi, rbx
     mov rsi, qword [r12 + 16]

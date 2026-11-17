@@ -24,25 +24,25 @@ fn main() -> error {
         ret active_error;
     }
 
-    io::println(string::format(
+    io::println(string::fmt(
         "name={} age={} active={}",
         name.as_str(),
         age,
         active
     ));
-    io::println(string::format(
+    io::println(string::fmt(
         "has name={} has missing={}",
         json::has_key(document, "name"),
         json::has_key(document, "missing")
     ));
 
     let quoted: String = json::quote("line\n\"quoted\"");
-    io::println(string::format("quoted={}", quoted.as_str()));
+    io::println(string::fmt("quoted={}", quoted.as_str()));
 
     let nested: &str = "{\"user\":{\"name\":\"Grace\",\"roles\":[\"admin\",\"dev\"]}}";
     let nested_name: String = json::string_at(nested, "user.name");
     let second_role: String = json::string_at(nested, "user.roles.1");
-    io::println(string::format(
+    io::println(string::fmt(
         "nested name={} role={}",
         nested_name.as_str(),
         second_role.as_str()

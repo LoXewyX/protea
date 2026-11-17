@@ -89,7 +89,7 @@ flush_symbol: io_flush
 stderr_symbol: io_write_stderr_error
 ```
 
-A display descriptor may also set `format: braces` to expose a formatted-output function. `std::io::printf` uses this to require a string-literal `{}`/`{N}` template, validate its placeholders like `string::format`, and stream the resulting literal and value pieces through the same display formatters without allocating a temporary string; `newline` still controls the optional trailing newline.
+A display descriptor may also set `format: braces` to expose a formatted-output function. `std::io::printf` uses this to require a string-literal `{}`/`{N}` template, validate its placeholders like `string::fmt`, and stream the resulting literal and value pieces through the same display formatters without allocating a temporary string; `newline` still controls the optional trailing newline.
 
 The bundled `std::io` display formatters support signed `i8`, `i16`, `i32`, and `i64`, plus unsigned `u8`, `u16`, `u32`, and `u64`, as well as `bool`, `char`, `&str`, and `error`. Integer values are rendered in decimal. `u64` uses a dedicated unsigned conversion routine so values above `i64::MAX`, including `u64::MAX`, are printed correctly. `Range<T>` values with integer or character endpoints are rendered as `start..end` or `start..=end`, using the endpoint formatter. Floating-point formatters (`f32` and `f64`) are implemented: they print up to 15 fractional digits with trailing zeros trimmed, plus `NaN`/`inf`/`-inf`. They always use fixed notation (unlike `std::display`'s `ToString`, which switches to scientific notation outside `[1e-15, 1e16)`): from 2^53 up they print the integer part alone, because no fractional precision remains, and from 2^63 up they print the exact decimal expansion of the value, which can be hundreds of digits.
 
@@ -141,7 +141,7 @@ Interface method signatures use `return` as the return-type key and may use `Sel
 
 The standard `std::array` module declares an `Array` interface with associated type `Item` and implements it for supported scalar dynamic arrays (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `bool`, `char`, and `error`). It supplies unsuffixed receiver methods `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, and `free`. Constructors use the generic spelling `array::new<T>` (the suffixed `array::new_i64` forms are no longer public). Internal native symbols may retain type suffixes where the result ABI needs type-specific sign extension; those symbols are not public namespace utilities.
 
-The standard `std::string` module builds on `i8[]` dynamic arrays. It provides exact-size two-slice concatenation, UTF-8 append methods, and compile-time-checked `string::format` templates. Templates accept borrowed `&str` slices and shared `&i8[]` references to owned strings. The `format` lowering is a compiler-assisted operation declared by the manifest; when nested directly in the generic `std::io::print` or `println` lowering, it writes each piece to the shared output buffer without constructing a temporary array.
+The standard `std::string` module builds on `i8[]` dynamic arrays. It provides exact-size two-slice concatenation, UTF-8 append methods, and compile-time-checked `string::fmt` templates. Templates accept borrowed `&str` slices and shared `&i8[]` references to owned strings. The `format` lowering is a compiler-assisted operation declared by the manifest; when nested directly in the generic `std::io::print` or `println` lowering, it writes each piece to the shared output buffer without constructing a temporary array.
 
 The `std::fmt` manifest depends on `std::string` and exposes the same lowering as `fmt::format(...)`, a shorter namespace spelling for callers.
 
@@ -171,12 +171,8 @@ It exposes `listen`, `accept`, `recv`, `send`, `send_bytes`, `poll_fds`,
 processes can share one port.
 
 `std::http` is a Protea source module built on `std::net`.
-`http::serve(port, body)` answers every complete request header with a fixed
-`200 OK` response, and `http::serve_routes(port, routes)` serves a
-newline-separated `METHOD /path body` table: it parses the request line, matches
-method and path (query strings are ignored), and returns `404 Not Found` for
-unmatched requests. `http::serve_handler(port, handler)` parses each request
-line, collects the body, and calls `handler(method, path, query, body)` with
+`http::serve(port, handler)` parses each request line, collects the body, and
+calls `handler(method, path, query, body)` with
 four owned `String` values (four `&str` arguments would exceed the six argument
 registers), which returns the complete response and so can compute per-request
 bodies and statuses; `http::query_value(body, name)` reads form fields from a
@@ -184,10 +180,10 @@ collected `application/x-www-form-urlencoded` body;
 `http::query_value` splits parameters before decoding so encoded separators
 round-trip, and `http::decode_query` decodes a whole string. Any method token
 (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`, ...) is matched;
-matching is case-sensitive. `serve_handler` reads `Content-Length` bodies and
+matching is case-sensitive. `serve` reads `Content-Length` bodies and
 decodes chunked bodies up to 8192 bytes; larger bodies get `413 Payload Too
 Large` and are closed, and malformed chunk framing closes the connection.
-`serve` and `serve_routes` still do not expose bodies: a `Content-Length` body
+`serve_routes` still does not expose bodies: a `Content-Length` body
 is not read, so that connection is closed after the response, while a chunked
 body is discarded incrementally, keeping the connection usable for the next
 request. All three multiplex up

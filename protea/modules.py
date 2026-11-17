@@ -652,8 +652,21 @@ def expand_protea_modules(
                 if key not in ("manifest", "symbol", "params", "return")
             }
 
+    def overload_hint(exports: dict[str, str], name: str) -> str:
+        """Explain why naming an overloaded function without arity failed."""
+        arities = sorted(
+            key.split("#", 1)[1] for key in exports if key.startswith(f"{name}#")
+        )
+        if not arities:
+            return ""
+        return (
+            f"; {name!r} is overloaded by arity ("
+            + ", ".join(arities)
+            + " parameters), so call it through the module path instead"
+        )
+
     def resolve_fully_qualified_std_call(
-        name: str, requester: Path | None = None
+        name: str, requester: Path | None = None, arity: int | None = None
     ) -> str:
         parts = name.split("::")
         if len(parts) < 3 or parts[0] != "std":
@@ -666,11 +679,16 @@ def expand_protea_modules(
             except ProteaError:
                 continue
             exports = add_std_module(module_name, requester=requester)
-            if function_name not in exports:
+            symbol = None
+            if arity is not None:
+                symbol = exports.get(f"{function_name}#{arity}")
+            if symbol is None:
+                symbol = exports.get(function_name)
+            if symbol is None:
                 raise ProteaError(
                     f"module function {name!r} is not public or does not exist"
                 )
-            return exports[function_name]
+            return symbol
         raise ProteaError(f"cannot find standard module function {name!r}")
 
     def rewrite_calls(
@@ -718,12 +736,20 @@ def expand_protea_modules(
                     node["name"] = namespace_names[name]
             elif node.get("kind") == "call":
                 name = node.get("name", "")
-                if name in local_names:
+                arity = len(node.get("args") or [])
+                overloaded = local_names.get(
+                    f"{name}#{arity}"
+                ) or namespace_names.get(f"{name}#{arity}")
+                if overloaded is not None:
+                    node["name"] = overloaded
+                elif name in local_names:
                     node["name"] = local_names[name]
                 elif name in namespace_names:
                     node["name"] = namespace_names[name]
                 elif name.startswith("std::"):
-                    node["name"] = resolve_fully_qualified_std_call(name, requester)
+                    node["name"] = resolve_fully_qualified_std_call(
+                        name, requester, arity
+                    )
                 attach_native_metadata(node)
             elif node.get("kind") == "fn_ref":
                 name = node.get("name", "")
@@ -789,10 +815,28 @@ def expand_protea_modules(
                 }
                 local_globals[original] = internal
             local_asm_names: dict[str, str] = {}
-            local_names = {
-                fn["name"]: mangle(namespace, fn["name"])
-                for fn in parsed.get("funcs", [])
-            }
+            # A source module may declare arity overloads, such as
+            # `res(body)` and `res(status, body)`. Each overload gets its own
+            # symbol and its own `name#arity` entry, so calls are resolved at
+            # compile time by argument count and cost nothing at run time.
+            parsed_functions = parsed.get("funcs", [])
+            overload_arities: dict[str, set[int]] = {}
+            for fn in parsed_functions:
+                overload_arities.setdefault(fn["name"], set()).add(
+                    len(fn.get("params", []))
+                )
+            local_names: dict[str, str] = {}
+            symbols_by_function: dict[int, str] = {}
+            for fn in parsed_functions:
+                original = fn["name"]
+                arity = len(fn.get("params", []))
+                symbol = mangle(namespace, original)
+                if len(overload_arities[original]) > 1:
+                    symbol = f"{symbol}__a{arity}"
+                    local_names[f"{original}#{arity}"] = symbol
+                else:
+                    local_names[original] = symbol
+                symbols_by_function[id(fn)] = symbol
 
             for item in parsed.get("imports", []):
                 kind = item["kind"]
@@ -827,6 +871,7 @@ def expand_protea_modules(
                         else:
                             raise ProteaError(
                                 f"module symbol {item['path']}::{original} is not public or does not exist"
+                                + overload_hint(exports, original)
                             )
                 elif kind in ("module", "protea"):
                     child_path = resolve_protea_path(item, resolved.parent)
@@ -899,19 +944,22 @@ def expand_protea_modules(
             # Collect the public API before consuming the parsed function nodes.
             # Each source module is parsed for this namespace and never reused,
             # so the nodes can be rewritten and transferred directly to all_funcs.
-            parsed_functions = parsed.get("funcs", [])
-            exports = {
-                fn["name"]: local_names[fn["name"]]
-                for fn in parsed_functions
-                if fn.get("public")
-            }
+            exports: dict[str, str] = {}
+            for fn in parsed_functions:
+                if not fn.get("public"):
+                    continue
+                original = fn["name"]
+                symbol = symbols_by_function[id(fn)]
+                if len(overload_arities[original]) > 1:
+                    exports[f"{original}#{len(fn.get('params', []))}"] = symbol
+                else:
+                    exports[original] = symbol
             for global_decl in parsed.get("globals", []):
                 if global_decl.get("public"):
                     original = global_decl["name"]
                     exports[original] = local_globals[original]
             for fn in parsed_functions:
-                original_name = fn["name"]
-                fn["name"] = local_names[original_name]
+                fn["name"] = symbols_by_function[id(fn)]
                 fn["public"] = False
                 fn["_trusted_uninit"] = trusted_uninit
                 rewrite_calls(
@@ -977,6 +1025,7 @@ def expand_protea_modules(
                 else:
                     raise ProteaError(
                         f"module symbol {item['path']}::{original} is not public or does not exist"
+                        + overload_hint(exports, original)
                     )
         elif kind in ("module", "protea"):
             module_path = resolve_protea_path(item, source_path.parent)
@@ -1006,6 +1055,7 @@ def expand_protea_modules(
                 else:
                     raise ProteaError(
                         f"module symbol {original!r} is not public or does not exist"
+                        + overload_hint(exports, original)
                     )
         elif kind == "inline":
             module_name = item.get("alias") or item["path"]
@@ -1103,19 +1153,27 @@ def expand_protea_modules(
                         node["name"] = exports[tail]
             elif node.get("kind") == "call":
                 name = node.get("name", "")
-                if name in root_qualified:
+                arity = len(node.get("args") or [])
+                if f"{name}#{arity}" in root_qualified:
+                    node["name"] = root_qualified[f"{name}#{arity}"]
+                elif name in root_qualified:
                     node["name"] = root_qualified[name]
                 elif name.startswith("std::"):
-                    node["name"] = resolve_fully_qualified_std_call(name, source_path)
+                    node["name"] = resolve_fully_qualified_std_call(
+                        name, source_path, arity
+                    )
                 elif "::" in name:
                     head, tail = name.split("::", 1)
                     if head in root_modules:
                         exports = root_modules[head]
-                        if tail not in exports:
+                        symbol = exports.get(
+                            f"{tail}#{arity}"
+                        ) or exports.get(tail)
+                        if symbol is None:
                             raise ProteaError(
                                 f"module function {name!r} is not public or does not exist"
                             )
-                        node["name"] = exports[tail]
+                        node["name"] = symbol
                     elif head in root_asm_modules:
                         exports = root_asm_modules[head]
                         if tail not in exports:

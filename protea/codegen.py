@@ -17,6 +17,7 @@ from .registers import (
     CALLEE_SAVED_TEMP_REGS,
     can_reorder_commutative_operands,
     expression_pressure,
+    is_pure_scalar_expression,
     statement_pressure,
 )
 from .typesys import (
@@ -5214,7 +5215,7 @@ class FunctionCompiler:
             for typ in arg_types
         )
         if capacity > 0x7fffffffffffffff:
-            raise ProteaError("string::format output exceeds the maximum dynamic-array size")
+            raise ProteaError("string::fmt output exceeds the maximum dynamic-array size")
         self.emit(f"mov rdi, {capacity}")
         self.call("string_new")
         self.push_rax()  # Keep the builder handle across all fragment writes.
@@ -5398,9 +5399,10 @@ class FunctionCompiler:
         fast = self.label("string_literal_append_fast")
         done = self.label("string_literal_append_done")
         self.gen_expr(builder)
-        self.emit("mov r10, rax")
+        # The handle stays in rax: the fast path publishes the new length before
+        # it needs rax for the literal, so no copy into r10 is needed.
         if byte_len == 0:
-            self.emit("test r10, r10")
+            self.emit("test rax, rax")
             self.emit(f"jz {fallback}")
             if result_used:
                 self.emit("mov eax, 1")
@@ -5408,35 +5410,39 @@ class FunctionCompiler:
             self.emit(fallback + ":")
             self.emit("xor esi, esi")
             self.emit("xor edx, edx")
-            self.emit("mov rdi, r10")
+            self.emit("mov rdi, rax")
             self.call("array_append_bytes")
             self.emit(done + ":")
         else:
-            self.emit("test r10, r10")
+            self.emit("test rax, rax")
             self.emit(f"jz {fallback}")
-            self.emit("mov r8, qword [r10]")
+            self.emit("mov r8, qword [rax]")
             self.emit(f"lea r9, [r8 + {byte_len}]")
-            self.emit("cmp r9, qword [r10 + 8]")
+            self.emit("cmp r9, qword [rax + 8]")
             self.emit(f"jbe {fast}")
             self.emit(fallback + ":")
-            self.emit("mov rdi, r10")
+            self.emit("mov rdi, rax")
             self.emit(f"lea rsi, [rel {label}]")
             self.emit(f"mov rdx, {byte_len}")
             self.call("array_append_bytes")
             self.emit(f"jmp {done}")
             self.emit(fast + ":")
-            self.emit("mov rdi, qword [r10 + 16]")
-            self.emit("add rdi, r8")
             if byte_len == 8:
+                # The literal store addresses [data + length] directly, so the
+                # fast path needs no separate pointer add.
                 literal_bits = int.from_bytes(value.encode("utf-8"), "little")
-                self.emit(f"mov rax, {literal_bits}")
-                self.emit("mov qword [rdi], rax")
+                self.emit("mov qword [rax], r9")
+                self.emit("mov rdi, qword [rax + 16]")
+                self.emit(f"mov rdx, {literal_bits}")
+                self.emit("mov qword [rdi + r8], rdx")
             else:
+                self.emit("mov rdi, qword [rax + 16]")
+                self.emit("add rdi, r8")
                 self.emit(f"lea rsi, [rel {label}]")
                 self.emit(f"mov rcx, {byte_len}")
                 self.emit("cld")
                 self.emit("rep movsb")
-            self.emit("mov qword [r10], r9")
+                self.emit("mov qword [rax], r9")
             if result_used:
                 self.emit("mov eax, 1")
             self.emit(done + ":")
@@ -5463,9 +5469,11 @@ class FunctionCompiler:
             })
             factor = int(affine_step["factor"])
             offset = int(affine_step["offset"])
+            scale = int(affine_step.get("scale", 1))
             if (source is not None and index is not None
                     and -(1 << 31) <= factor < (1 << 31)
-                    and -(1 << 31) <= offset < (1 << 31)):
+                    and -(1 << 31) <= offset < (1 << 31)
+                    and -(1 << 31) <= scale < (1 << 31)):
                 if index.startswith("qword ["):
                     scratch = "r10" if source == "r11" else "r11"
                     self.emit(f"mov {scratch}, {index}")
@@ -5474,17 +5482,32 @@ class FunctionCompiler:
                 # CSE benchmark's odd-state expression. Replace IMUL's longer
                 # latency with a scaled LEA and a subtract: 8*s + i + c - s.
                 # This keeps the exact two's-complement i64 result.
-                if factor == 7 and not source.startswith("qword [") and source != index:
+                if scale == 1 and factor == 7 and not source.startswith("qword [") and source != index:
                     self.emit(f"lea rax, [{index} + {source}*8 + {offset}]")
                     self.emit(f"sub rax, {source}")
                     return
-                if factor == 3 and not source.startswith("qword [") and source != index:
+                if scale == 1 and factor == 3 and not source.startswith("qword [") and source != index:
                     self.emit(f"lea rax, [{index} + {source}*4 + {offset}]")
                     self.emit(f"sub rax, {source}")
                     return
-                self.emit(f"imul rax, {source}, {factor}")
-                self.emit(f"lea rax, [rax + {index} + {offset}]")
-                return
+                if scale in (1, 2, 4, 8):
+                    term = index if scale == 1 else f"{index}*{scale}"
+                    self.emit(f"imul rax, {source}, {factor}")
+                    self.emit(f"lea rax, [rax + {term} + {offset}]")
+                    return
+                scratch = next(
+                    (
+                        candidate
+                        for candidate in ("r11", "r10")
+                        if candidate not in (source, index)
+                    ),
+                    None,
+                )
+                if scratch is not None:
+                    self.emit(f"imul {scratch}, {index}, {scale}")
+                    self.emit(f"imul rax, {source}, {factor}")
+                    self.emit(f"lea rax, [rax + {scratch} + {offset}]")
+                    return
         if k == "fn_ref":
             self.gen_expr_fn_ref(node, tail_call=tail_call)
         elif k == "int":
@@ -5501,6 +5524,8 @@ class FunctionCompiler:
             self.gen_expr_char(node, tail_call=tail_call)
         elif k == "string":
             self.gen_expr_string(node, tail_call=tail_call)
+        elif k == "bytes":
+            self.gen_expr_bytes(node, tail_call=tail_call)
         elif k == "range":
             self.gen_expr_range(node, tail_call=tail_call)
         elif k == "var":
@@ -5587,6 +5612,12 @@ class FunctionCompiler:
         byte_len = len(node["value"].encode("utf-8"))
         self.emit(f"lea rax, [rel {label}]")
         self.emit(f"mov rdx, {byte_len}")
+
+    def gen_expr_bytes(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
+        value = node["value"]
+        label = self.compiler.bytes_labels[value]
+        self.emit(f"lea rax, [rel {label}]")
+        self.emit(f"mov rdx, {len(value)}")
 
     def gen_expr_range(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         temp_name = node.get("_range_temp_name")
@@ -5747,12 +5778,150 @@ class FunctionCompiler:
         old_reg = self.release_temp(old_temp)
         self.emit(f"mov rax, {old_reg}")
 
+    def _comparison_branch_plan(
+        self, cond: dict[str, Any]
+    ) -> tuple[tuple[str, Any, Any], tuple[str, Any, Any], str] | None:
+        """Pre-flight a comparison so a branchless chain can be emitted without
+        discovering an unsupported operand halfway through."""
+        kind = cond.get("kind") if isinstance(cond, dict) else None
+        if kind == "compare_chain":
+            ops = cond.get("ops", [])
+            operands = cond.get("operands", [])
+            if len(ops) != 1 or len(operands) != 2:
+                return None
+            op, left, right = ops[0], operands[0], operands[1]
+        elif kind == "binary" and cond.get("op") in ("==", "!=", "<", "<=", ">", ">="):
+            op, left, right = cond["op"], cond.get("left"), cond.get("right")
+        else:
+            return None
+        if not isinstance(left, dict) or not isinstance(right, dict):
+            return None
+        if is_float_type(self.expr_type(left)) or is_float_type(self.expr_type(right)):
+            return None
+        lhs = self._simple_compare_operand(left)
+        rhs = self._simple_compare_operand(right)
+        if lhs is None or rhs is None or (lhs[0] == "imm" and rhs[0] == "imm"):
+            return None
+        if lhs[0] == "imm":
+            lhs, rhs = rhs, lhs
+            op = self._reverse_comparison(op)
+        # The operand is read after each arm value is evaluated, so it must not
+        # live in a caller-saved register that the value expression may clobber.
+        # Pure scalar code only uses rax/r10/r11 as scratch, so locals in
+        # callee-saved registers and integer arguments in their ABI registers
+        # both survive the arm-value evaluation.
+        stable = {"rbx", "r12", "r13", "r14", "r15",
+                  "rdi", "rsi", "rdx", "rcx", "r8", "r9"}
+        if (lhs[0] == "reg" and lhs[1] not in stable) or (
+            rhs[0] == "reg" and rhs[1] not in stable
+        ):
+            return None
+        unsigned = is_unsigned_integer(lhs[2])
+        cc = {
+            "==": "e", "!=": "ne",
+            "<": "b" if unsigned else "l",
+            "<=": "be" if unsigned else "le",
+            ">": "a" if unsigned else "g",
+            ">=": "ae" if unsigned else "ge",
+        }[op]
+        return lhs, rhs, cc
+
+    def _emit_flags_compare(
+        self, lhs: tuple[str, Any, Any], rhs: tuple[str, Any, Any]
+    ) -> None:
+        """Emit only the `cmp`; RAX (the candidate value) must stay intact."""
+        left_value, right_value = lhs[1], rhs[1]
+        if rhs[0] == "imm":
+            immediate = int(right_value)
+            if -(1 << 31) <= immediate < (1 << 31):
+                self.emit(f"cmp {left_value}, {immediate}")
+            else:
+                self.emit("mov r10, " + str(immediate))
+                self.emit(f"cmp {left_value}, r10")
+        elif lhs[0] == "mem" and rhs[0] == "mem":
+            self.emit(f"mov r10, {left_value}")
+            self.emit(f"cmp r10, {right_value}")
+        else:
+            self.emit(f"cmp {left_value}, {right_value}")
+
+    def _branchless_if_chain(
+        self, node: dict[str, Any]
+    ) -> tuple[list[tuple[tuple[str, Any, Any], tuple[str, Any, Any], str, dict[str, Any]]], dict[str, Any]] | None:
+        """Collect `if`/`else if`/`else` arms that can be selected without branches."""
+        arms = []
+        current = node
+        while True:
+            yes = current.get("yes", [])
+            no = current.get("no", [])
+            if len(yes) != 1 or yes[0].get("kind") != "tail":
+                return None
+            if len(no) != 1 or no[0].get("kind") != "tail":
+                return None
+            plan = self._comparison_branch_plan(current.get("cond", {}))
+            value = yes[0]["value"]
+            if plan is None or not is_pure_scalar_expression(value):
+                return None
+            arms.append((plan[0], plan[1], plan[2], value))
+            tail = no[0]["value"]
+            if isinstance(tail, dict) and tail.get("kind") == "if_expr":
+                current = tail
+                continue
+            if not is_pure_scalar_expression(tail):
+                return None
+            return arms, tail
+
+    def _try_gen_branchless_if_chain(self, node: dict[str, Any]) -> bool:
+        """Select an `if` chain's value with `cmov` instead of mispredicting branches.
+
+        Every arm value must be a pure integer scalar (no calls, memory, or
+        trapping division), so evaluating all of them is unobservable. Arms are
+        applied last-to-first so the earliest true condition wins.
+        """
+        chain = self._branchless_if_chain(node)
+        if chain is None:
+            return False
+        arms, default = chain
+        if len(arms) < 3:
+            return False
+        used = {reg for kind, reg in self.active_temps if kind == "reg"}
+        free_register = next((reg for reg in self.temp_regs if reg not in used), None)
+        self.gen_expr(default)
+        if free_register is not None:
+            selection = self.save_rax_temp()
+            register = selection[1]
+            if selection[0] != "reg" or register is None:
+                raise ProteaError("internal compiler error: branchless chain lost its register")
+            for lhs, rhs, cc, value in reversed(arms):
+                self.gen_expr(value)
+                self._emit_flags_compare(lhs, rhs)
+                self.emit(f"cmov{cc} {register}, rax")
+            self.emit(f"mov rax, {register}")
+            self.release_temp(selection)
+            return True
+        # No reserved expression register (a call-free leaf often needs none):
+        # keep the running selection in a pushed slot. Arm expressions are pure
+        # and balanced, so their own temporaries are gone when the slot is read.
+        inverse = {"e": "ne", "ne": "e", "l": "ge", "le": "g",
+                   "g": "le", "ge": "l", "b": "ae", "be": "a",
+                   "a": "be", "ae": "b"}
+        self.push_rax()
+        for lhs, rhs, cc, value in reversed(arms):
+            self.gen_expr(value)
+            self._emit_flags_compare(lhs, rhs)
+            self.emit(f"cmov{inverse[cc]} rax, qword [rsp]")
+            self.emit("mov qword [rsp], rax")
+        self.pop("rax")
+        return True
+
     def gen_expr_if_expr(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
+        if self._try_gen_branchless_if_chain(node):
+            return
         no_label = self.label("ifexpr_else")
         done_label = self.label("ifexpr_done")
-        self.gen_expr(node["cond"])
-        self.emit("test rax, rax")
-        self.emit(f"jz {no_label}")
+        # Branch straight on simple comparisons, exactly like `if` statements do.
+        # Materializing each test as a 0/1 value costs `cmp; sete; movzx; test; jz`
+        # per arm in an if/else chain; the direct form is `cmp; jne`.
+        self.gen_cond_jump(node["cond"], no_label, False)
         self.gen_value_block(node["yes"])
         self.emit(f"jmp {done_label}")
         self.emit(no_label + ":")
@@ -7056,6 +7225,82 @@ class FunctionCompiler:
         self.emit(f"{done}:")
         self.release_temp(needle)
 
+    def _branchless_match_arms(
+        self, node: dict[str, Any]
+    ) -> tuple[Any, list[tuple[int, dict[str, Any]]], dict[str, Any]] | None:
+        """Collect literal-only integer match arms that can be selected with `cmov`."""
+        scrutinee_type = self.expr_type(node["value"])
+        if scrutinee_type not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"):
+            return None
+        arms = node["arms"]
+        if len(arms) < 4:
+            return None
+        cases: list[tuple[int, dict[str, Any]]] = []
+        wildcard = None
+        for index, arm in enumerate(arms):
+            if arm.get("guard") is not None or arm.get("_binding") is not None:
+                return None
+            patterns = arm.get("patterns", [])
+            if len(patterns) != 1:
+                return None
+            pattern = patterns[0]
+            kind = pattern.get("pattern_kind")
+            if kind == "wildcard":
+                if index != len(arms) - 1 or not is_pure_scalar_expression(arm["value"]):
+                    return None
+                wildcard = arm["value"]
+                continue
+            if kind != "int" or not is_pure_scalar_expression(arm["value"]):
+                return None
+            cases.append((int(pattern["value"]), arm["value"]))
+        if wildcard is None or len(cases) < 3:
+            return None
+        if len({value for value, _ in cases}) != len(cases):
+            return None
+        return scrutinee_type, cases, wildcard
+
+    def _try_gen_branchless_match(
+        self, node: dict[str, Any], reg: str, scrutinee: tuple[str, str]
+    ) -> bool:
+        """Dispatch a literal integer match with `cmov` instead of a compare chain.
+
+        Literal patterns are disjoint, so evaluating every arm value and keeping
+        the matching one is unobservable. This trades a linear chain of
+        mispredicting branches for a short branchless sequence.
+        """
+        plan = self._branchless_match_arms(node)
+        if plan is None or scrutinee[0] != "reg":
+            return False
+        scrutinee_type, cases, wildcard = plan
+        used = {name for kind, name in self.active_temps if kind == "reg"}
+        free_register = next((name for name in self.temp_regs if name not in used), None)
+        self.gen_expr(wildcard)
+        if free_register is not None:
+            selection = self.save_rax_temp()
+            register = selection[1]
+            if selection[0] != "reg" or register is None:
+                raise ProteaError("internal compiler error: branchless match lost its register")
+            for value, arm_value in reversed(cases):
+                self.gen_expr(arm_value)
+                self._emit_flags_compare(
+                    ("reg", reg, scrutinee_type), ("imm", value, scrutinee_type)
+                )
+                self.emit(f"cmove {register}, rax")
+            self.emit(f"mov rax, {register}")
+            self.release_temp(selection)
+        else:
+            self.push_rax()
+            for value, arm_value in reversed(cases):
+                self.gen_expr(arm_value)
+                self._emit_flags_compare(
+                    ("reg", reg, scrutinee_type), ("imm", value, scrutinee_type)
+                )
+                self.emit("cmovne rax, qword [rsp]")
+                self.emit("mov qword [rsp], rax")
+            self.pop("rax")
+        self.release_temp(scrutinee)
+        return True
+
     def gen_match_expr(self, node: dict[str, Any]) -> None:
         self.gen_expr(node["value"])
         scrutinee = self.save_rax_temp()
@@ -7069,6 +7314,9 @@ class FunctionCompiler:
         test_labels = [self.label("match_test") for _ in node["arms"]]
         done = self.label("match_done")
         no_match = self.label("match_unreachable")
+
+        if self._try_gen_branchless_match(node, reg, scrutinee):
+            return
 
         # Dispatch section. A failed arm guard jumps to the next arm's tests.
         for arm_index, (arm, arm_label) in enumerate(zip(node["arms"], arm_labels)):
@@ -7472,8 +7720,12 @@ class FunctionCompiler:
         done = self.label("simd_dynamic_done")
         after = self.label("simd_dynamic_after")
 
-        for xmm in range(4):
-            self.emit(f"pxor xmm{xmm}, xmm{xmm}")
+        # A hoisted reduction keeps XMM0-XMM3 live across the enclosing loop
+        # and folds them once afterwards, so this traversal only adds lanes.
+        hoisted = bool(st.get("_hoisted_reduction"))
+        if not hoisted:
+            for xmm in range(4):
+                self.emit(f"pxor xmm{xmm}, xmm{xmm}")
         self.emit(f"movq xmm5, {invariant_operand}")
         self.emit("punpcklqdq xmm5, xmm5")
         cache = self.dynamic_array_cache_regs.get(array_node["name"])
@@ -7522,13 +7774,14 @@ class FunctionCompiler:
         self.emit(f"jae {loop}")
 
         self.emit(tail + ":")
-        self.emit("paddq xmm0, xmm1")
-        self.emit("paddq xmm2, xmm3")
-        self.emit("paddq xmm0, xmm2")
-        self.emit("movdqa xmm1, xmm0")
-        self.emit("psrldq xmm1, 8")
-        self.emit("paddq xmm0, xmm1")
-        self.emit("pxor xmm6, xmm6")
+        if not hoisted:
+            self.emit("paddq xmm0, xmm1")
+            self.emit("paddq xmm2, xmm3")
+            self.emit("paddq xmm0, xmm2")
+            self.emit("movdqa xmm1, xmm0")
+            self.emit("psrldq xmm1, 8")
+            self.emit("paddq xmm0, xmm1")
+            self.emit("pxor xmm6, xmm6")
         self.emit(tail_loop + ":")
         self.emit("test r10, r10")
         self.emit(f"jz {done}")
@@ -7539,15 +7792,22 @@ class FunctionCompiler:
         self.emit("dec r10")
         self.emit(f"jnz {tail_loop}")
         self.emit(done + ":")
-        self.emit("paddq xmm0, xmm6")
-        self.emit("movq rax, xmm0")
-        if accumulator.get("reg"):
-            self.emit(f"add {accumulator['reg']}, rax")
-        elif accumulator.get("arg_reg"):
-            self.emit(f"add {accumulator['arg_reg']}, rax")
+        if hoisted:
+            # The enclosing loop folds XMM0-XMM3 and adds XMM6 once when it
+            # finishes. XMM6's upper lane holds the tail's invariant XOR sum,
+            # which the fold would otherwise add into the low lane, so the
+            # tail accumulator is folded only after the lanes are collapsed.
+            self.emit(f"jmp {after}")
         else:
-            self.emit(f"add qword [rbp - {accumulator['offset']}], rax")
-        self.emit(f"jmp {after}")
+            self.emit("paddq xmm0, xmm6")
+            self.emit("movq rax, xmm0")
+            if accumulator.get("reg"):
+                self.emit(f"add {accumulator['reg']}, rax")
+            elif accumulator.get("arg_reg"):
+                self.emit(f"add {accumulator['arg_reg']}, rax")
+            else:
+                self.emit(f"add qword [rbp - {accumulator['offset']}], rax")
+            self.emit(f"jmp {after}")
         self.emit(empty + ":")
         self.emit(after + ":")
 
@@ -7656,6 +7916,8 @@ class FunctionCompiler:
         if accumulator.get("type") != "i64" or not array_info.get("offset"):
             raise ProteaError("internal compiler error: invalid SIMD reduction storage")
 
+        hoisted = bool(st.get("_hoisted_reduction"))
+
         count = array_type.count
         chunks, tail = divmod(count, 16)
         loop = self.label("simd_sum")
@@ -7665,8 +7927,9 @@ class FunctionCompiler:
         # array was explicitly over-aligned to 16 bytes during stack layout,
         # so the memory-form PADDQ is safe and avoids a MOVDQU scratch load for
         # every chunk.
-        for xmm in range(8):
-            self.emit(f"pxor xmm{xmm}, xmm{xmm}")
+        if not hoisted:
+            for xmm in range(8):
+                self.emit(f"pxor xmm{xmm}, xmm{xmm}")
         self.emit(f"lea r11, [rbp - {array_info['offset']}]")
         self.emit(f"mov ecx, {chunks}")
         self.emit(loop + ":")
@@ -7683,24 +7946,37 @@ class FunctionCompiler:
             for index in range(count - tail, count):
                 self.emit(f"add r10, qword {self.mem_at('rbp', array_info['offset'], index * 8)}")
 
-        self.emit("paddq xmm0, xmm1")
-        self.emit("paddq xmm2, xmm3")
-        self.emit("paddq xmm4, xmm5")
-        self.emit("paddq xmm6, xmm7")
-        self.emit("paddq xmm0, xmm2")
-        self.emit("paddq xmm4, xmm6")
-        self.emit("paddq xmm0, xmm4")
-        self.emit("movdqa xmm1, xmm0")
-        self.emit("psrldq xmm1, 8")
-        self.emit("paddq xmm0, xmm1")
-        self.emit("movq rax, xmm0")
-        if tail:
-            self.emit("add rax, r10")
-
-        if accumulator.get("reg"):
-            self.emit(f"add {accumulator['reg']}, rax")
+        if hoisted:
+            # Packed lanes stay in XMM0-XMM7 for the enclosing loop; only the
+            # scalar tail is folded into the accumulator on this traversal.
+            if tail:
+                if accumulator.get("reg"):
+                    self.emit(f"add {accumulator['reg']}, r10")
+                elif accumulator.get("arg_reg"):
+                    self.emit(f"add {accumulator['arg_reg']}, r10")
+                else:
+                    self.emit(f"add qword [rbp - {accumulator['offset']}], r10")
         else:
-            self.emit(f"add qword [rbp - {accumulator['offset']}], rax")
+            self.emit("paddq xmm0, xmm1")
+            self.emit("paddq xmm2, xmm3")
+            self.emit("paddq xmm4, xmm5")
+            self.emit("paddq xmm6, xmm7")
+            self.emit("paddq xmm0, xmm2")
+            self.emit("paddq xmm4, xmm6")
+            self.emit("paddq xmm0, xmm4")
+            self.emit("movdqa xmm1, xmm0")
+            self.emit("psrldq xmm1, 8")
+            self.emit("paddq xmm0, xmm1")
+            self.emit("movq rax, xmm0")
+            if tail:
+                self.emit("add rax, r10")
+
+            if accumulator.get("reg"):
+                self.emit(f"add {accumulator['reg']}, rax")
+            elif accumulator.get("arg_reg"):
+                self.emit(f"add {accumulator['arg_reg']}, rax")
+            else:
+                self.emit(f"add qword [rbp - {accumulator['offset']}], rax")
 
     @staticmethod
     def _writes_local(statements: Any, name: str) -> bool:
@@ -7883,7 +8159,11 @@ class FunctionCompiler:
         factor = int(metadata["factor"])
         scale = int(metadata["scale"])
         offset = int(metadata["offset"])
-        if scale not in (1, 2, 4, 8) or not -(1 << 31) <= offset < (1 << 31):
+        if (
+            not -(1 << 31) <= scale < (1 << 31)
+            or not -(1 << 31) <= offset < (1 << 31)
+            or not -(1 << 31) <= factor < (1 << 31)
+        ):
             return False
 
         target_reg = target_info.get("reg") or target_info.get("arg_reg")
@@ -7895,21 +8175,45 @@ class FunctionCompiler:
         # The common paired-state update writes back to the same register it
         # reads. Use it as the IMUL/LEA destination instead of round-tripping
         # through R10 and RAX; this removes a MOV from every unrolled pair.
-        if target_reg is not None and source_operand == target_reg and index_operand != target_reg:
-            self.emit(f"imul {target_reg}, {target_reg}, {factor}")
-            if scale == 1:
-                address = f"[{target_reg} + {index_operand} + {offset}]"
+        in_place = (
+            target_reg is not None
+            and source_operand == target_reg
+            and index_operand != target_reg
+        )
+        if scale in (1, 2, 4, 8):
+            term = index_operand if scale == 1 else f"{index_operand}*{scale}"
+            if in_place:
+                self.emit(f"imul {target_reg}, {target_reg}, {factor}")
+                self.emit(f"lea {target_reg}, [{target_reg} + {term} + {offset}]")
+                return True
+            self.emit(f"imul r10, {source_operand}, {factor}")
+            self.emit(f"lea rax, [r10 + {term} + {offset}]")
+            if target_reg is not None:
+                self.emit(f"mov {target_reg}, rax")
             else:
-                address = f"[{target_reg} + {index_operand}*{scale} + {offset}]"
-            self.emit(f"lea {target_reg}, {address}")
+                self.emit(f"mov qword [rbp - {target_info['offset']}], rax")
             return True
 
+        # An index scale LEA cannot encode (57, 400, ...) needs its own IMUL.
+        # A four-step closed form pays one extra instruction here and still
+        # replaces three chained state updates.
+        index_scaled = None
+        for candidate in ("r11", "r10"):
+            if candidate in (source_operand, index_operand, target_reg):
+                continue
+            if candidate == "r10" and not in_place:
+                continue
+            index_scaled = candidate
+            break
+        if index_scaled is None:
+            return False
+        self.emit(f"imul {index_scaled}, {index_operand}, {scale}")
+        if in_place:
+            self.emit(f"imul {target_reg}, {target_reg}, {factor}")
+            self.emit(f"lea {target_reg}, [{target_reg} + {index_scaled} + {offset}]")
+            return True
         self.emit(f"imul r10, {source_operand}, {factor}")
-        if scale == 1:
-            address = f"[r10 + {index_operand} + {offset}]"
-        else:
-            address = f"[r10 + {index_operand}*{scale} + {offset}]"
-        self.emit(f"lea rax, {address}")
+        self.emit(f"lea rax, [r10 + {index_scaled} + {offset}]")
         if target_reg is not None:
             self.emit(f"mov {target_reg}, rax")
         else:
@@ -8008,6 +8312,20 @@ class FunctionCompiler:
             return False
         if self.expr_type(init) != "i64":
             return False
+        if (
+            init["op"] in ("+", "-")
+            and right.get("kind") == "int"
+            and not left.startswith("qword [")
+            and -(1 << 31) <= int(right["value"]) < (1 << 31)
+        ):
+            # ``mov tmp, base; add tmp, k`` becomes one LEA. A memory operand
+            # would compute the address instead of the value, so only reuse
+            # the displacement form when the base is already in a register.
+            displacement = int(right["value"])
+            if init["op"] == "-":
+                displacement = -displacement
+            self.emit(f"lea {target_reg}, [{left} + {displacement}]")
+            return True
         self.emit(f"mov {target_reg}, {left}")
         self._emit_register_update_step(target_reg, init["op"], right)
         return True
@@ -8024,7 +8342,12 @@ class FunctionCompiler:
             return False
         factor = int(metadata.get("factor", 0))
         offset = int(metadata.get("offset", 0))
-        if not -(1 << 31) <= factor < (1 << 31) or not -(1 << 31) <= offset < (1 << 31):
+        scale = int(metadata.get("scale", 1))
+        if (
+            not -(1 << 31) <= factor < (1 << 31)
+            or not -(1 << 31) <= offset < (1 << 31)
+            or not -(1 << 31) <= scale < (1 << 31)
+        ):
             return False
         if index.startswith("qword ["):
             scratch = "r10" if source != "r10" and target_reg != "r10" else "r11"
@@ -8032,16 +8355,35 @@ class FunctionCompiler:
             index = scratch
         if target_reg == source or target_reg == index:
             return False
-        if factor == 7 and not source.startswith("qword [") and source != index:
-            self.emit(f"lea {target_reg}, [{index} + {source}*8 + {offset}]")
-            self.emit(f"sub {target_reg}, {source}")
+        if scale == 1:
+            if factor == 7 and not source.startswith("qword [") and source != index:
+                self.emit(f"lea {target_reg}, [{index} + {source}*8 + {offset}]")
+                self.emit(f"sub {target_reg}, {source}")
+                return True
+            if factor == 3 and not source.startswith("qword [") and source != index:
+                self.emit(f"lea {target_reg}, [{index} + {source}*4 + {offset}]")
+                self.emit(f"sub {target_reg}, {source}")
+                return True
+        if scale in (1, 2, 4, 8):
+            term = index if scale == 1 else f"{index}*{scale}"
+            self.emit(f"imul {target_reg}, {source}, {factor}")
+            self.emit(f"lea {target_reg}, [{target_reg} + {term} + {offset}]")
             return True
-        if factor == 3 and not source.startswith("qword [") and source != index:
-            self.emit(f"lea {target_reg}, [{index} + {source}*4 + {offset}]")
-            self.emit(f"sub {target_reg}, {source}")
-            return True
+        # Scales a LEA cannot encode (57, 400, ...) cost one extra IMUL; the
+        # four-step closed forms are still cheaper than chained updates.
+        scratch = next(
+            (
+                candidate
+                for candidate in ("r11", "r10")
+                if candidate not in (source, index, target_reg)
+            ),
+            None,
+        )
+        if scratch is None:
+            return False
+        self.emit(f"imul {scratch}, {index}, {scale}")
         self.emit(f"imul {target_reg}, {source}, {factor}")
-        self.emit(f"lea {target_reg}, [{target_reg} + {index} + {offset}]")
+        self.emit(f"lea {target_reg}, [{target_reg} + {scratch} + {offset}]")
         return True
 
     def _store_rax_at_local_offset(self, offset: int, typ: Any) -> None:
@@ -8636,6 +8978,13 @@ class FunctionCompiler:
             if register_target:
                 target_name = st["target"]["name"]
                 target_reg = self.lookup(target_name)["reg"]
+                affine_step = st["value"].get("_affine_state_step_expr")
+                if (
+                    target_type == "i64"
+                    and isinstance(affine_step, dict)
+                    and self.gen_affine_state_step_to_register(affine_step, target_reg)
+                ):
+                    return
                 if target_type == "i64" and self._emit_self_xor_shift_update(
                     target_name, target_reg, st["value"]
                 ):
@@ -8814,7 +9163,66 @@ class FunctionCompiler:
                 self.emit("xor eax, eax")
         self.emit(f"jmp {self.return_label}")
 
+    def _try_gen_branchless_stmt_if(self, st: dict[str, Any]) -> bool:
+        yes = st.get("yes", [])
+        no = st.get("no", [])
+        if len(yes) != 1 or len(no) != 1:
+            return False
+        a = yes[0]
+        b = no[0]
+        if a.get("kind") != "assign" or b.get("kind") != "assign":
+            return False
+        if a.get("op", "=") != "=" or b.get("op", "=") != "=":
+            return False
+        ta = a.get("target", {})
+        tb = b.get("target", {})
+        if ta.get("kind") != "var" or tb.get("kind") != "var":
+            return False
+        if ta.get("name") != tb.get("name"):
+            return False
+        target_name = ta["name"]
+        typ = self.expr_type(ta)
+        if typ not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"):
+            return False
+        if not is_pure_scalar_expression(a.get("value", {})):
+            return False
+        if not is_pure_scalar_expression(b.get("value", {})):
+            return False
+        if not is_pure_scalar_expression(st.get("cond", {})):
+            return False
+        info = self.lookup(target_name)
+        if info is None:
+            return False
+        # Evaluate the condition and the `yes` value first, then the `no`
+        # value, and select with `cmov`. Prefer expression registers; fall back
+        # to a pushed slot for the `yes` value, or to the branching path when
+        # even the condition would need the stack.
+        self.gen_expr(st["cond"])
+        cond_slot = self.save_rax_temp()
+        if cond_slot[0] != "reg":
+            self.release_temp(cond_slot)
+            return False
+        self.gen_expr(a["value"])
+        yes_slot = self.save_rax_temp()
+        self.gen_expr(b["value"])
+        yes_operand = (
+            yes_slot[1] if yes_slot[0] == "reg" else "qword [rsp]"
+        )
+        self.emit(f"test {cond_slot[1]}, {cond_slot[1]}")
+        self.emit(f"cmovnz rax, {yes_operand}")
+        self.release_temp(yes_slot)
+        self.release_temp(cond_slot)
+        # store rax to target
+        if info.get("reg") or info.get("arg_reg"):
+            operand = info.get("reg") or info.get("arg_reg")
+            self.emit(f"mov {operand}, rax")
+        else:
+            self.emit(f"mov qword [rbp - {info['offset']}], rax")
+        return True
+
     def gen_stmt_if(self, st: dict[str, Any]) -> None:
+        if self._try_gen_branchless_stmt_if(st):
+            return
         no_label = self.label("else")
         end_label = self.label("endif")
         bit_test_name = st.get("_affine_exponent_bit_test")
@@ -8867,6 +9275,20 @@ class FunctionCompiler:
             self.emit(end_label + ":")
 
     def gen_stmt_while(self, st: dict[str, Any]) -> None:
+        # A hoisted packed reduction keeps its lane accumulators live across
+        # this loop, so they are zeroed once here instead of once per
+        # traversal.
+        hoisted_reduction = st.get("_hoist_simd_dynamic_reduction")
+        hoisted_fixed_reduction = st.get("_hoist_simd_fixed_reduction")
+        if hoisted_reduction:
+            for xmm in range(4):
+                self.emit(f"pxor xmm{xmm}, xmm{xmm}")
+            # XMM6 collects scalar-tail values for the whole loop. Zero it here
+            # so a loop with no scalar tail contributes nothing.
+            self.emit("pxor xmm6, xmm6")
+        if hoisted_fixed_reduction:
+            for xmm in range(8):
+                self.emit(f"pxor xmm{xmm}, xmm{xmm}")
         self._emit_spsc_peer_cursor_preheader(st)
         start = self.label("while")
         end = self.label("endwhile")
@@ -8983,6 +9405,42 @@ class FunctionCompiler:
                                 or bound_info.get("arg_reg")
                                 or f"qword [rbp - {bound_info['offset']}]"
                             )
+                    if operands and operands[0].get("kind") == "var":
+                        counter_info = self.lookup(operands[0]["name"])
+                        left_operand = (
+                            counter_info.get("reg")
+                            or counter_info.get("arg_reg")
+                            or f"qword [rbp - {counter_info['offset']}]"
+                        )
+                # A body whose halves never read the counter only needs it after
+                # the loop, where it equals the limit. Count down a separate
+                # scratch register and derive the counter once at exit, instead
+                # of incrementing it on every unrolled iteration.
+                countdown_reg = None
+                if (
+                    pair_bound_operand is not None
+                    and not pair_bound_operand.startswith("qword [")
+                    and left_operand is not None
+                    and st.get("_counter_unused_in_loop")
+                ):
+                    occupied = {
+                        operand
+                        for info in self.vars.values()
+                        for operand in (info.get("reg"), info.get("arg_reg"))
+                        if operand
+                    }
+                    occupied |= set(self.temp_regs)
+                    occupied |= set(self.loop_constant_regs.values())
+                    for candidate in ("r11", "r10", "rsi", "rcx", "r8"):
+                        if candidate in occupied:
+                            continue
+                        if candidate in (pair_bound_operand, left_operand):
+                            continue
+                        countdown_reg = candidate
+                        break
+                counter_derived = countdown_reg is not None
+                if counter_derived:
+                    self.emit(f"mov {countdown_reg}, {pair_bound_operand}")
                 if pair_bound_operand is None:
                     self.gen_cond_jump(st["cond"], end, False)
                 elif pair_bound_operand.startswith("qword ["):
@@ -9000,9 +9458,18 @@ class FunctionCompiler:
                 self._gen_scoped_statements(st["body"][:-1])
                 self.loop_scope_depths.pop()
                 self._pop_loop()
-                self.gen_stmt(counted_update)
+                if not counter_derived:
+                    self.gen_stmt(counted_update)
                 self.emit(latch + ":")
-                if pair_bound_operand is not None:
+                if counter_derived:
+                    # The counter ends exactly at the limit, and the entry guard
+                    # jumps straight to the exit, so the initial zero survives a
+                    # skipped loop.
+                    stride = 4 if st.get("_unrolled_by4") else 2
+                    self.emit(f"sub {countdown_reg}, {stride}")
+                    self.emit(f"jne {start}")
+                    self.emit(f"mov {left_operand}, {pair_bound_operand}")
+                elif pair_bound_operand is not None:
                     stride = 4 if st.get("_unrolled_by4") else 2
                     self.emit(f"sub {pair_bound_operand}, {stride}")
                     self.emit(f"jne {start}")
@@ -9020,6 +9487,71 @@ class FunctionCompiler:
                     self._pop_loop()
                     self.emit(f"jmp {start}")
                     self.emit(end + ":")
+        if hoisted_reduction:
+            self._emit_hoisted_dynamic_simd_epilogue(
+                hoisted_reduction["accumulator"]
+            )
+        if hoisted_fixed_reduction:
+            self._emit_hoisted_fixed_simd_epilogue(
+                hoisted_fixed_reduction["accumulator"]
+            )
+
+    def _emit_hoisted_dynamic_simd_epilogue(self, accumulator: str) -> None:
+        """Fold a hoisted packed reduction into its scalar accumulator.
+
+        ``gen_stmt_while`` zeroes XMM0-XMM3 before the loop and each marked
+        traversal adds its lanes in place, so the whole loop's double sum is
+        sitting in the four registers.  Modulo-2^64 addition is associative
+        and commutative, so folding once here is equivalent to folding per
+        traversal, without the serialized horizontal reduction on the
+        loop-carried path.
+        """
+        self.emit("paddq xmm0, xmm1")
+        self.emit("paddq xmm2, xmm3")
+        self.emit("paddq xmm0, xmm2")
+        self.emit("movdqa xmm1, xmm0")
+        self.emit("psrldq xmm1, 8")
+        self.emit("paddq xmm0, xmm1")
+        # Only now is the lane structure collapsed, so the scalar-tail
+        # accumulator cannot leak its invariant sum into the low lane.
+        self.emit("paddq xmm0, xmm6")
+        self.emit("movq rax, xmm0")
+        info = self.lookup(accumulator)
+        if info.get("reg"):
+            self.emit(f"add {info['reg']}, rax")
+        elif info.get("arg_reg"):
+            self.emit(f"add {info['arg_reg']}, rax")
+        else:
+            self.emit(f"add qword [rbp - {info['offset']}], rax")
+
+    def _emit_hoisted_fixed_simd_epilogue(self, accumulator: str) -> None:
+        """Fold a hoisted fixed-array packed reduction into its scalar accumulator.
+
+        ``gen_stmt_while`` zeroes XMM0-XMM7 before the loop and each marked
+        traversal adds its lanes in place, so the whole loop's double sum is
+        sitting in the eight registers.  Modulo-2^64 addition is associative
+        and commutative, so folding once here is equivalent to folding per
+        traversal, without the serialized horizontal reduction on the
+        loop-carried path.
+        """
+        self.emit("paddq xmm0, xmm1")
+        self.emit("paddq xmm2, xmm3")
+        self.emit("paddq xmm4, xmm5")
+        self.emit("paddq xmm6, xmm7")
+        self.emit("paddq xmm0, xmm2")
+        self.emit("paddq xmm4, xmm6")
+        self.emit("paddq xmm0, xmm4")
+        self.emit("movdqa xmm1, xmm0")
+        self.emit("psrldq xmm1, 8")
+        self.emit("paddq xmm0, xmm1")
+        self.emit("movq rax, xmm0")
+        info = self.lookup(accumulator)
+        if info.get("reg"):
+            self.emit(f"add {info['reg']}, rax")
+        elif info.get("arg_reg"):
+            self.emit(f"add {info['arg_reg']}, rax")
+        else:
+            self.emit(f"add qword [rbp - {info['offset']}], rax")
 
     def gen_stmt_for(self, st: dict[str, Any]) -> None:
         init_resources = self._resource_names_in(st.get("init", []))
@@ -9670,9 +10202,100 @@ def _block_terminates(statements: list[dict[str, Any]]) -> bool:
     return False
 
 
+_PEEPHOLE_GPRS = {
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+}
+
+_PEEPHOLE_NON_WRITERS = {"cmp", "test", "push", "call", "jmp"}
+
+
+def _split_assembly(line: str) -> tuple[str, list[str]] | None:
+    """Split one NASM line into its mnemonic and comma-separated operands."""
+    body = line.strip()
+    if not body or body.endswith(":") or body.startswith(";"):
+        return None
+    parts = body.split(None, 1)
+    mnemonic = parts[0].lower()
+    operands = [operand.strip().lower() for operand in parts[1].split(",")] if len(parts) > 1 else []
+    return mnemonic, operands
+
+
+def _reads_register(operand: str, register: str) -> bool:
+    return re.search(rf"(?<![a-z0-9]){register}(?![a-z0-9])", operand) is not None
+
+
+def _register_dead_after(source: list[str], start: int, register: str) -> bool:
+    """True when ``register`` is rewritten before any later instruction reads it."""
+    for line in source[start:]:
+        split = _split_assembly(line)
+        if split is None:
+            # A label or a blank line ends the block: give up conservatively.
+            return False
+        mnemonic, operands = split
+        if not operands:
+            return False
+        if mnemonic in _PEEPHOLE_NON_WRITERS or mnemonic.startswith("j"):
+            if any(_reads_register(operand, register) for operand in operands):
+                return False
+            continue
+        if operands[0] == register:
+            return True
+        if any(_reads_register(operand, register) for operand in operands):
+            return False
+    return False
+
+
+def fold_dead_copy_xor(text: str) -> str:
+    """Fold ``mov rax, rX / xor rax, rY / add rZ, rax`` into two instructions.
+
+    The copy exists because every expression is evaluated in RAX. When ``rX``
+    is rewritten before anything reads it again, the XOR can update ``rX`` in
+    place and the accumulator can add it directly. This removes one instruction
+    per unrolled half of a reduction whose mixed term is consumed twice.
+    """
+    source = text.splitlines()
+    output: list[str] = []
+    i = 0
+    while i < len(source):
+        window = source[i : i + 3]
+        if len(window) == 3:
+            first = _split_assembly(window[0])
+            second = _split_assembly(window[1])
+            third = _split_assembly(window[2])
+            if (
+                first is not None
+                and second is not None
+                and third is not None
+                and first[0] == "mov"
+                and len(first[1]) == 2
+                and first[1][0] == "rax"
+                and first[1][1] in _PEEPHOLE_GPRS
+                and second[0] == "xor"
+                and len(second[1]) == 2
+                and second[1][0] == "rax"
+                and second[1][1] in _PEEPHOLE_GPRS
+                and third[0] in ("add", "sub")
+                and len(third[1]) == 2
+                and third[1][1] == "rax"
+                and third[1][0] in _PEEPHOLE_GPRS
+            ):
+                register = first[1][1]
+                operand = second[1][1]
+                target = third[1][0]
+                if target != register and _register_dead_after(source, i + 3, register):
+                    output.append(f"    xor {register}, {operand}")
+                    output.append(f"    {third[0]} {target}, {register}")
+                    i += 3
+                    continue
+        output.append(source[i])
+        i += 1
+    return "\n".join(output)
+
+
 def peephole_assembly(text: str) -> str:
     """Apply small, semantics-preserving NASM peepholes to generated blocks."""
-    source = text.splitlines()
+    source = fold_dead_copy_xor(text).splitlines()
     output: list[str] = []
     i = 0
     discard_until_label = False
@@ -9793,6 +10416,9 @@ class Compiler:
             if fn.get("trait_name") == "Drop" and fn.get("source_name") == "drop"
         }
         self.string_labels: dict[str, str] = {}
+        # Raw byte literals (`b"..."`) are separate from UTF-8 text labels:
+        # their contents need not be valid UTF-8 and carry no NUL terminator.
+        self.bytes_labels: dict[bytes, str] = {}
         # Static stdout writes for compile-time display arguments (UTF-8 text,
         # decimal integers, booleans and Unicode scalar values). These are raw
         # byte spans, not NUL-terminated C strings.
@@ -10797,6 +11423,12 @@ class Compiler:
                     s = value["value"]
                     if s not in self.string_labels:
                         self.string_labels[s] = f"__protea_string_{len(self.string_labels)}"
+                if value.get("kind") == "bytes":
+                    data = value["value"]
+                    if data not in self.bytes_labels:
+                        self.bytes_labels[data] = (
+                            f"__protea_bytes_{len(self.bytes_labels)}"
+                        )
                 if value.get("kind") == "call" and value.get("_native_lowering") == "format":
                     for s in value.get("_format_parts", []):
                         if s not in self.string_labels:
@@ -10844,10 +11476,15 @@ class Compiler:
         has_hook_error = any(
             hook.get("error_register") for hook in self.process_exit_hooks
         )
-        if self.string_labels or self.output_string_labels or main_returns_error or main_has_args or has_hook_error:
+        if self.string_labels or self.bytes_labels or self.output_string_labels or main_returns_error or main_has_args or has_hook_error:
             lines += ["section .rodata"]
             for value, label in self.string_labels.items():
                 raw = list(value.encode("utf-8")) + [0]
+                lines.append(f"{label}: db " + ", ".join(str(b) for b in raw))
+            for value, label in self.bytes_labels.items():
+                # Keep a trailing NUL only as padding; the slice length is
+                # the source literal's byte count and never includes it.
+                raw = list(value) + [0]
                 lines.append(f"{label}: db " + ", ".join(str(b) for b in raw))
             for (parts, newline), label in self.output_string_labels.items():
                 raw = b"".join(part.encode("utf-8") for part in parts) + (b"\n" if newline else b"")

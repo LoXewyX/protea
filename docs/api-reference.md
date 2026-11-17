@@ -40,6 +40,22 @@ use "lib/math.p" as math;
 use "lib/math.p"::{double as twice};
 ```
 
+A source module can also overload one function name by argument count:
+
+```protea
+// lib/shape.p
+pub fn pick(label: &str) -> i64 { ret 1; }
+pub fn pick(label: &str, weight: i64) -> i64 { ret weight; }
+```
+
+Each overload gets its own symbol, and `shape::pick(...)` calls are resolved
+from the argument count at compile time, so overload resolution adds no table,
+branch, or allocation. Two definitions with the same name and the same arity
+remain a compile error. A selected import (`use "lib/shape.p"::{pick}`) or a
+bare function reference names a symbol without an argument count, so it cannot
+target an overloaded name; call it through the module path instead. `std::http`
+uses this for `res(body)` and `res(status, body)`.
+
 Assembly files remain explicit about their ABI declarations and also accept namespace-first aliases:
 
 ```protea
@@ -311,14 +327,19 @@ Import with `use std::io;`.
 | `io::printf(template, values...)` | Writes a string-literal `{}`/`{N}` template to stdout without a newline |
 | `io::println(values...)` | Writes zero or more supported values to stdout, then one newline |
 | `io::eprintln(err)` | Writes one `error` value to stderr; flushes pending stdout first |
-| `io::write_str(value)` | `(&str) -> (i64, error)` |
-| `io::write(value)` | Alias for `write_str`; returns `(bytes_written, error)` |
+| `io::write(value)` | `(&[u8]) -> (i64, error)`; writes raw bytes, including a `b"..."` literal |
+| `io::write_all(value)` | `(&[u8]) -> (i64, error)`; same write under its Rust-style name |
+| `io::eprint(values...)` | Writes zero or more supported values to stderr without a newline |
+| `io::read_to_end()` | `() -> i8[]`; reads the remaining standard input as bytes |
+| `io::read_to_string()` | `() -> i8[]`; same read under its Rust-style name (no UTF-8 validation) |
+| `io::read_exact(buffer, count)` | `(*u8, i64) -> (i64, error)`; fills `count` bytes or fails at EOF; `unsafe` |
+| `io::copy()` | `() -> (i64, error)`; copies standard input to standard output until EOF, returns bytes written |
 | `io::write_i64(value)` | `(i64) -> (i64, error)` |
 | `io::write_char(value)` | `(char) -> (i64, error)` |
 | `io::write_newline()` | `() -> (i64, error)` |
 | `io::flush()` | `() -> (i64, error)` |
 
-`print` and `println` select formatters using compile-time types and write arguments consecutively without automatic separators. `println` appends exactly one newline. `printf` requires a string literal as its first argument and uses the same `{}`/`{N}` placeholder grammar as `string::format`, including `{{`/`}}` escapes; it validates placeholder indices, argument counts, and formatter types at compile time and appends no newline. Scalar formatters cover signed and unsigned integer widths, `f16`, `f32`, `f64`, `bool`, `char`, `&str`, and `error`. `Range<T>` values for integer and character endpoints are printed in source notation (`start..end` or `start..=end`). Fixed-size arrays, including arrays of `&str`, are formatted recursively as nested lists when their leaf scalar type has a formatter. Dynamic-array formatting is currently provided for `i8[]`, `i64[]`, and the immutable `&str[]` command-line argument slice. A named-field value is printed as `Name { field: value, ... }`, with nested named-field fields formatted recursively and `&str` fields written as their bytes; a field whose type has no scalar formatter (an enum, raw pointer, or function value) prints as its type name.
+`print` and `println` select formatters using compile-time types and write arguments consecutively without automatic separators. `println` appends exactly one newline. `printf` requires a string literal as its first argument and uses the same `{}`/`{N}` placeholder grammar as `string::fmt`, including `{{`/`}}` escapes; it validates placeholder indices, argument counts, and formatter types at compile time and appends no newline. Scalar formatters cover signed and unsigned integer widths, `f16`, `f32`, `f64`, `bool`, `char`, `&str`, and `error`. `Range<T>` values for integer and character endpoints are printed in source notation (`start..end` or `start..=end`). Fixed-size arrays, including arrays of `&str`, are formatted recursively as nested lists when their leaf scalar type has a formatter. Dynamic-array formatting is currently provided for `i8[]`, `i64[]`, and the immutable `&str[]` command-line argument slice. A named-field value is printed as `Name { field: value, ... }`, with nested named-field fields formatted recursively and `&str` fields written as their bytes; a field whose type has no scalar formatter (an enum, raw pointer, or function value) prints as its type name.
 
 The convenience formatting functions do not return I/O errors. Use the fallible `write_*` functions or `flush` when the caller must handle write failures. The output buffer is flushed automatically before process exit and when it fills.
 
@@ -348,13 +369,13 @@ Import with `use std::string;`. String builders are owned `i8[]` UTF-8 byte arra
 | `builder.append_bool(value)` | `(bool) -> bool` |
 | `builder.append_char(value)` | `(char) -> bool`; encodes UTF-8 |
 | `builder.append_error(value)` | `(error) -> bool` |
-| `string::format(template, values...)` | Returns an owned `i8[]`; template must be a literal with `{}` or positional `{N}` placeholders |
+| `string::fmt(template, values...)` | Returns an owned `i8[]`; template must be a literal with `{}` or positional `{N}` placeholders |
 
-Builder capacity grows geometrically. `string::format` accepts `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`, with `{{` and `}}` escaping literal braces. Positional placeholders such as `{0}` and `{1}` may reorder or repeat arguments; all supplied arguments must be referenced. Pass `&builder` to format an owned string without moving it. When a format call is passed directly to `io::print` or `io::println`, its pieces are streamed to the existing output buffer without allocating a temporary `i8[]`.
+Builder capacity grows geometrically. `string::fmt` accepts `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`, with `{{` and `}}` escaping literal braces. Positional placeholders such as `{0}` and `{1}` may reorder or repeat arguments; all supplied arguments must be referenced. Pass `&builder` to format an owned string without moving it. When a format call is passed directly to `io::print` or `io::println`, its pieces are streamed to the existing output buffer without allocating a temporary `i8[]`.
 
 ## 5.2. `std::fmt`
 
-`use std::fmt;` provides the shorter `fmt::format(template, values...)` spelling. It uses the same compile-time parser and output fusion as `string::format`.
+`use std::fmt;` provides the shorter `fmt::format(template, values...)` spelling. It uses the same compile-time parser and output fusion as `string::fmt`.
 
 ## 5.3. `std::display`
 
@@ -386,6 +407,8 @@ Each constructor takes an initial capacity and returns a typed dynamic array han
 | Constructor | Result type |
 |---|---|
 | `array::new<T>(capacity)` | `T[]` (generic; `T` one of the supported scalar element types) |
+| `array::allocation_count()` | `i64`; storage mappings created so far (headers, data buffers, fresh growth) |
+| `array::growth_count()` | `i64`; growth operations so far, in place or allocate-and-copy |
 
 ### Array methods
 
@@ -494,6 +517,73 @@ fn main() {
 
 Built-in flags are `linux`, `unix`, `protea`, and `x86_64`; built-in keys are `target_os`, `target_arch`, `target_family`, `target_pointer_width`, `target_endian`, and `endian`. Add flags or features with `--cfg NAME` and `--cfg 'feature="name"'`. A disabled import is not resolved. `#[cfg]` applies to item declarations and statements, not to arbitrary expressions.
 
+### Attributes, imports, and `#[route(...)]`
+
+Attributes are compiler built-ins. Protea has no user-defined attribute or
+macro system, and attributes are not importable items: `use`/`import` loads
+`.p` modules and `.asm`/`.s`/`.S` assembly, not attributes. A `#[route(...)]`
+written on a function inside an imported `.p` module is retained by module
+expansion, so that route is still registered in the root dispatcher.
+
+`#[route(method: "GET", path: "/query")]` marks a free function as an HTTP
+route. The compiler generates one ordinary `routes` function with a static
+method/path if-chain and passes it to `http::serve`:
+
+```protea
+use std::http;
+
+#[route(method: "GET", path: "/query")]
+fn query_route(query: &str) -> String {
+    let decoded: String = http::decode_query(query);
+    ret http::res(decoded.as_str());
+}
+
+fn main() -> error {
+    let (status, server_error) = http::serve(8080, routes);
+    if status < 0 {
+        ret server_error;
+    }
+    ret server_error;
+}
+```
+
+A handler may take no parameters, `query: &str`, or `(query: &str, body: &str)`,
+and must return `String`. The method and path are matched by the generated
+dispatcher, so they are not repeated as handler arguments. Unmatched requests
+get `404 Not Found`; duplicate method/path pairs are compile-time errors, and
+routes from imported `.p` modules are included. The generated if-chain is the
+same shape as a hand-written handler: it adds no runtime routing table, no
+function-pointer dispatch beyond the existing `http::serve` callback,
+and no per-request allocation except one owned `String` per captured segment.
+`http::json(body)` and `http::html(body)` build responses with the
+corresponding `Content-Type` without extra wrapper calls.
+
+Paths may capture segments. `:name` matches exactly one non-empty segment and
+`*name` matches the rest of the path, slashes included (it may be empty and
+must be the last segment). Captures are passed after the optional `query` and
+`body` parameters as `&str`, in path order:
+
+```protea
+#[route(method: "GET", path: "/users/:id")]
+fn user(query: &str, id: &str) -> String {
+    ret http::res(string::fmt("id={} q={}", id, query));
+}
+
+#[route(method: "GET", path: "/files/*path")]
+fn file(path: &str) -> String {
+    ret http::res(string::fmt("file={}", path));
+}
+```
+
+Because the leading `query` and `body` parameters are optional, a pattern with
+`N` captures accepts `N`, `N + 1`, or `N + 2` handler parameters: the first one
+or two are `query` and `body`, and the trailing `N` are the captures. Exact
+paths are compared before patterns, so `/users/me` wins over `/users/:id`, and
+two patterns with the same shape (`/users/:id` and `/users/:name`) are reported
+as duplicates. `http::match_path(pattern, path)` and
+`http::path_param(pattern, path, name)` expose the same matching and capture
+rules to ordinary code.
+
 ### `#[unsafe]` and `#[uninit]`
 
 `#[uninit]` skips the zero-fill of a fixed-size array local. The program must write every element before reading it; the compiler cannot prove that a native call filled the whole buffer. A function must therefore be marked `#[unsafe]` to use `#[uninit]`:
@@ -508,6 +598,22 @@ fn receive(buffer: *u8) {
 ```
 
 The attribute is a promise, not a run-time check. Standard-library source modules are trusted and may use `#[uninit]` without the attribute; user code cannot. Safe code should use a zero-initialized array when the write-before-read invariant is not obvious. `#[unsafe]` emits no code.
+
+### `#[unused]`
+
+A local declaration whose name is never referenced again, or a user function that no call or function reference names, is a compile error. Mark the item `#[unused]` to state that it is intentionally kept:
+
+```protea
+#[unused]
+fn future_helper() { }
+
+fn main() {
+    #[unused]
+    let scratch: i64 = 40 + 2;
+}
+```
+
+A later read or plain write counts as a use, so `var x: i64; x = f();` is fine. Names beginning with `_` are exempt, and destructuring declarations plus `for`/`for-in` bindings have no attribute position. Public functions, `main`, methods, trait methods, test functions, imported module functions, and trusted standard-library sources are not checked. `#[unused]` emits no code.
 
 Raw pointer *operations* are gated the same way. Dereferencing a raw pointer (`*pointer`) and indexing one (`pointer[i]`) are allowed only inside a function marked `#[unsafe]`; safe code can still create, store, pass, compare, and null-check raw pointers:
 
@@ -602,20 +708,15 @@ Import with `use std::http;`.
 
 | Function | Signature / behavior |
 |---|---|
-| `http::serve(port, body)` | `(i64, &str) -> (i64, error)`; serves until the listener fails |
+| `http::serve(port, handler)` | `(i64, fn(String, String, String, String) -> String) -> (i64, error)`; calls `handler(method, path, query, body)` per request |
 | `http::serve_routes(port, routes)` | `(i64, &str) -> (i64, error)`; serves a routing table, `404` for unmatched requests |
-| `http::serve_handler(port, handler)` | `(i64, fn(String, String, String, String) -> String) -> (i64, error)`; calls `handler(method, path, query, body)` per request |
 | `http::query_value(query, name)` | `(&str, &str) -> String`; decoded value of `name` in a raw query string, empty when absent |
 | `http::decode_query(query)` | `(&str) -> String`; percent- and `+`-decode a whole query string |
+| `http::match_path(pattern, path)` | `(&str, &str) -> bool`; `:name` matches one segment, `*name` the rest of the path |
+| `http::path_param(pattern, path, name)` | `(&str, &str, &str) -> String`; owned capture text, empty when unmatched |
 | `http::serve_connection(connection, response_text)` | `(i64, &str) -> void`; serves one accepted connection to EOF |
-| `http::response(body)` | `(&str) -> String`; complete HTTP/1.1 200 response with `Content-Length` |
-| `http::response_status(status, body)` | `(i64, &str) -> String`; complete response with the given status code |
-
-`serve` builds the response once, then multiplexes up to 62 keep-alive
-connections with `poll(2)` in the calling thread. It answers each complete
-request header with the fixed response and ignores the request body; methods,
-paths, and headers are not parsed, and pipelined requests in one read are not
-split.
+| `http::res(body)` | `(&str) -> String`; complete HTTP/1.1 200 response with `Content-Length` |
+| `http::res(status, body)` | `(i64, &str) -> String`; complete response with the given status code |
 
 `serve_routes` parses a newline-separated routing table once and prebuilds one
 response per route. Each line is `METHOD SP /path SP body`, where the body runs
@@ -627,15 +728,15 @@ bytes, and 1024 response bytes per route; larger routes are skipped. Request
 header fields and bodies are not interpreted, and pipelined requests in one read
 are not split.
 
-`serve_handler` parses the request line, collects the body, and calls
+`serve` parses the request line, collects the body, and calls
 `handler(method, path, query, body)`. The four arguments are owned `String`
 values, so the handler inspects them with `.as_str()`; four `&str` arguments
 are not possible because they would need eight argument registers. `path` is
 the target cut at `?`, `query` is the still-encoded query string (empty when
 the target has none), and `body` is the collected request body (empty when the
 request has none). The handler returns the complete response text, so it can
-inspect the request and compute any body or status with `response` /
-`response_status`; returning an empty string closes the connection.
+inspect the request and compute any body or status with `res(body)` or
+`res(status, body)`; returning an empty string closes the connection.
 `query_value(body, name)` reads an `application/x-www-form-urlencoded` form
 field from the collected body.
 
@@ -648,17 +749,17 @@ the result cannot be split reliably, so use `query_value` for individual
 parameters. The handler runs in the server thread and shares the same
 62-connection poll loop and request-size limit.
 
-Both `serve_routes` and `serve_handler` accept any method token: `GET`, `HEAD`,
+`serve` and `serve_routes` accept any method token: `GET`, `HEAD`,
 `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, and others are matched verbatim
 against the route or passed to the handler, so matching is case-sensitive.
-`serve_handler` collects bodies: a `Content-Length` body is read into the body
+`serve` collects bodies: a `Content-Length` body is read into the body
 buffer, and a `Transfer-Encoding: chunked` body is decoded with validation of
 chunk sizes, extensions, trailers, and the final empty chunk. Bodies up to 8192
 bytes are passed to the handler; a larger declared or decoded body gets
 `413 Payload Too Large` and the connection is closed, and malformed chunk
 framing also closes it. Requests without a body, and requests whose body was
-fully read, keep the connection alive. `serve` and `serve_routes` still do not
-expose bodies: a `Content-Length` body is not read, so that connection is
+fully read, keep the connection alive. `serve_routes` still does not expose
+bodies: a `Content-Length` body is not read, so that connection is
 closed after the response because the unread body would otherwise be parsed as
 the next request, while a chunked body is discarded incrementally so that
 connection stays usable for the next request.
@@ -1047,3 +1148,13 @@ floating-point, raw-pointer, and nested `#[repr(C)]` struct fields. Layout uses
 natural System V field alignment and trailing struct padding. Protea passes
 these structs by pointer only, leaving allocation and lifetime management to
 the caller. C source can be compiled independently with GCC or Clang to GNU Assembly (`.s`) and imported through the native assembly interface; Protea does not translate C source.
+
+Rust and C++ use the same export-then-import path. A `no_std` Rust crate built
+with `rustc --crate-type=lib -C panic=abort --emit asm` produces a `.s` that
+stands alone, because the driver links with `ld` and adds no Rust runtime,
+allocator, or unwinder. Recent rustc versions emit `.prefalign`, which binutils
+2.43 rejects; rewrite it to `.p2align` before importing. C++ needs
+`-fno-exceptions -fno-rtti` and must not depend on libstdc++. There is no flag
+for prebuilt `.o` objects or `.a` archives, so any library has to be exported
+as assembly first. See `examples/interop/` for a working Rust, C, C++, and
+preprocessed `.S` demo.

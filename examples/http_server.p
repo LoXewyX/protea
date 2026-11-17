@@ -4,7 +4,7 @@ use std::io;
 fn main() -> error {
     var written: i64;
     var write_error: error;
-    written, write_error = io::write_str("http server listening on http://127.0.0.1:8080\n");
+    written, write_error = io::write(b"http server listening on http://127.0.0.1:8080\n");
     if write_error != null {
         ret write_error;
     }

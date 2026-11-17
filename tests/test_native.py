@@ -28,9 +28,125 @@ class NativeProteaTests(unittest.TestCase):
         "cpu_dispatch": "1\n64\n63\n3\n64\n-1\n-1\n",
         "simd_avx": "11\n22\n33\n44\n\n3\n6\n8\n8\n",
         "null_safety": "0\n99\n",
-        "error_handling": "write_str succeeded: 10λ\n",
+        "error_handling": "write succeeded: 10λ\n",
         "drop_ownership": "21",
     }
+
+    def test_http_request_path_costs_eight_mappings_and_no_growth(self):
+        source_text = """
+            use std::array;
+            use std::http;
+            use std::io;
+            use std::string;
+            fn main() {
+                let allocations_before: i64 = array::allocation_count();
+                let growths_before: i64 = array::growth_count();
+                var method: String = string::new(3);
+                method.append_str("GET");
+                var path: String = string::new(1);
+                path.append_str("/");
+                var query: String = string::new(0);
+                var body: String = string::new(0);
+                var response: String = http::res("Hello, World!");
+                let allocations: i64 = array::allocation_count() - allocations_before;
+                let growths: i64 = array::growth_count() - growths_before;
+                io::println(allocations, ":", growths, ":", query.as_str().byte_len(),
+                            ":", body.as_str().byte_len(), ":", response.as_str().is_empty());
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-http-request-cost-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "request_cost.p"
+            executable = tempdir / "request_cost"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            # serve_loop's request path: one mapping for "GET" header + data, the
+            # same for "/", one header-only mapping for the empty query and body,
+            # and two for the response. Pre-sizing means no growth at all.
+            self.assertEqual(result.stdout, "8:0:0:0:false\n")
+
+    def test_array_counters_show_that_presized_strings_never_grow(self):
+        source_text = """
+            use std::array;
+            use std::io;
+            use std::string;
+            fn main() {
+                let g0: i64 = array::growth_count();
+                var grown: String = string::new(0);
+                grown.append_str("abcdefghij");
+                let grown_growths: i64 = array::growth_count() - g0;
+
+                let a0: i64 = array::allocation_count();
+                let g1: i64 = array::growth_count();
+                var exact: String = string::new(16);
+                exact.append_str("abcdefghij");
+                let exact_growths: i64 = array::growth_count() - g1;
+                let exact_allocs: i64 = array::allocation_count() - a0;
+
+                io::println(grown_growths > 0, ":", exact_growths, ":", exact_allocs);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-array-counters-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "array_counters.p"
+            executable = tempdir / "array_counters"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, "true:0:2\n")
+
+    def test_io_read_exact_and_copy_share_the_stdin_prefetch_buffer(self):
+        source_text = """
+            use std::io;
+            #[unsafe]
+            fn read_five(buffer: *u8) -> (i64, error) {
+                io::read_exact(buffer, 5)
+            }
+            fn main() -> error {
+                var buffer: u8[8];
+                var read: i64;
+                var err: error;
+                read, err = read_five(&raw buffer[0]);
+                if err != null { ret err; }
+                io::println("read=", read);
+                var copied: i64;
+                copied, err = io::copy();
+                if err != null { ret err; }
+                io::println("copied=", copied);
+                ret null;
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-io-read-exact-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "io_read_exact.p"
+            executable = tempdir / "io_read_exact"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], input="abcdefgh", check=True,
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, "read=5\nfghcopied=3\n")
 
     def test_test_runner_synthesizes_main_and_runs_marked_functions(self):
         source_text = """

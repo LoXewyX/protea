@@ -4,7 +4,7 @@ use std::string;
 
 fn main() {
     var name: &str = "Protea";
-    var message: i8[] = string::format("hello {}, version {}", name, 1);
+    var message: i8[] = string::fmt("hello {}, version {}", name, 1);
     println(message);
 
     var builder: i8[] = string::new(0);

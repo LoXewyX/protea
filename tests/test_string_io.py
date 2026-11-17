@@ -298,7 +298,7 @@ class NativeStringIoTests(unittest.TestCase):
             use std::string;
             fn main() {
                 var minimum: i64 = -9223372036854775807 - 1;
-                var value: i8[] = string::format("λ {} {} {} {} {{ok}}", "text", minimum, true, '😀');
+                var value: i8[] = string::fmt("λ {} {} {} {} {{ok}}", "text", minimum, true, '😀');
                 io::println(value);
             }
         """)
@@ -324,11 +324,11 @@ class NativeStringIoTests(unittest.TestCase):
             use std::string;
             fn main() {
                 var name: i8[] = string::concat("owned", " λ");
-                var formatted: i8[] = string::format("hello {}", &name);
+                var formatted: i8[] = string::fmt("hello {}", &name);
                 io::println(formatted);
-                io::println(string::format("stream {}", &name));
+                io::println(string::fmt("stream {}", &name));
                 var empty: i8[] = null;
-                io::println("empty=[", string::format("{}", &empty), "]");
+                io::println("empty=[", string::fmt("{}", &empty), "]");
             }
         """)
         self.assertEqual(result.stdout, "hello owned λ\nstream owned λ\nempty=[]\n")
@@ -366,9 +366,9 @@ class NativeStringIoTests(unittest.TestCase):
             use std::io;
             use std::string;
             fn main() {
-                var value: i8[] = string::format("{1}-{0}-{1} {2}", 10, 20, 30);
+                var value: i8[] = string::fmt("{1}-{0}-{1} {2}", 10, 20, 30);
                 io::println(value);
-                io::println(string::format("{0} {0} {1}", 7, 8));
+                io::println(string::fmt("{0} {0} {1}", 7, 8));
             }
         """)
         self.assertEqual(result.stdout, "20-10-20 30\n7 7 8\n")
@@ -377,11 +377,11 @@ class NativeStringIoTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="protea-format-errors-") as temp:
             source = Path(temp) / "main.p"
             for body, message in (
-                ('string::format("{} {}", 1)', "has 2 placeholders but received 1 values"),
-                ('string::format("{2}", 1)', "references argument 2"),
-                ('string::format("{0}", 1, 2)', "argument 1 is never used"),
-                ('string::format("{name}", 1)', r"supports only \{\} placeholders"),
-                ('string::format(template, 1)', "requires a string literal"),
+                ('string::fmt("{} {}", 1)', "has 2 placeholders but received 1 values"),
+                ('string::fmt("{2}", 1)', "references argument 2"),
+                ('string::fmt("{0}", 1, 2)', "argument 1 is never used"),
+                ('string::fmt("{name}", 1)', r"supports only \{\} placeholders"),
+                ('string::fmt(template, 1)', "requires a string literal"),
             ):
                 with self.subTest(body=body):
                     source.write_text(
@@ -416,9 +416,9 @@ class NativeStringIoTests(unittest.TestCase):
             use std::io;
             use std::string;
             fn main() {
-                io::println(string::format("answer={} enabled={}", 42, true));
+                io::println(string::fmt("answer={} enabled={}", 42, true));
                 var name: i8[] = string::concat("Protea", "!");
-                io::println(string::format("name={}", &name));
+                io::println(string::fmt("name={}", &name));
             }
         """
         with tempfile.TemporaryDirectory(prefix="protea-format-stream-") as temp:
@@ -556,7 +556,7 @@ class NativeStringIoTests(unittest.TestCase):
                 use std::string;
                 #[unsafe]
                 fn main() {{
-                    var contents: i8[] = string::format("file={{}}", 42);
+                    var contents: i8[] = string::fmt("file={{}}", 42);
                     var count: i64;
                     var err: error;
                     count, err = io::write_file_bytes("{escaped_path}", &raw contents[0], contents.len());

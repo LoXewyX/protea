@@ -2,26 +2,22 @@
 //
 // Two serving modes are available:
 //
-//   * `serve(port, body)` answers every request with one fixed body. The
-//     response is built once, so the per-request path is one read and one
-//     write.
-//   * `serve_routes(port, routes)` parses the request line (method and
-//     target) and answers from a routing table, falling back to 404.
-//   * `serve_handler(port, handler)` parses the request line and calls a
-//     handler that computes the response for each request.
+//   * `serve(port, handler)` parses each request line, collects the body, and
+//     calls a handler that computes the response for that request.
+//   * `serve_routes(port, routes)` answers from a `METHOD /path body` table,
+//     falling back to 404.
 //
-// Each of the three spins up one worker thread per CPU (SO_REUSEPORT shares
-// the listening port), and every worker multiplexes up to 62 keep-alive
+// Each mode spins up one worker thread per CPU (SO_REUSEPORT shares the
+// listening port), and every worker multiplexes up to 62 keep-alive
 // connections with poll(2).
 //
-// Request bodies are not exposed by `serve` or `serve_routes`, and header
-// fields are not interpreted; pipelined requests in a single read are not
-// split. A client that waits for each response (the normal keep-alive pattern)
-// is handled correctly. A Content-Length body is not read, so that connection
-// is closed after the response. A chunked body is discarded incrementally, so
-// that connection stays usable for the next request. `serve_handler` instead
-// collects Content-Length and chunked bodies up to MAX_BODY_BYTES and passes
-// them to the handler.
+// `serve` collects Content-Length and chunked bodies up to MAX_BODY_BYTES and
+// passes them to the handler. `serve_routes` does not read a Content-Length
+// body, so that connection is closed after the response; a chunked body is
+// discarded incrementally so the connection stays usable. Header fields are
+// not interpreted, and pipelined requests in a single read are not split. A
+// client that waits for each response (the normal keep-alive pattern) is
+// handled correctly.
 
 use std::array;
 use std::net;
@@ -45,40 +41,62 @@ const MAX_BODY_BYTES: i64 = 8192;
 
 // Reason phrase for the status codes this module emits.
 fn status_text(status: i64) -> &str {
-    if status == 201 {
-        ret "201 Created";
+    match status {
+        201 => "201 Created",
+        204 => "204 No Content",
+        400 => "400 Bad Request",
+        404 => "404 Not Found",
+        413 => "413 Payload Too Large",
+        500 => "500 Internal Server Error",
+        _ => "200 OK",
     }
-    if status == 204 {
-        ret "204 No Content";
-    }
-    if status == 400 {
-        ret "400 Bad Request";
-    }
-    if status == 404 {
-        ret "404 Not Found";
-    }
-    if status == 413 {
-        ret "413 Payload Too Large";
-    }
-    if status == 500 {
-        ret "500 Internal Server Error";
-    }
-    ret "200 OK";
 }
 
-// Build a complete HTTP/1.1 response with `status` and a plain-text body.
-pub fn response_status(status: i64, body: &str) -> String {
-    string::format(
-        "HTTP/1.1 {}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
-        status_text(status),
-        body.byte_len(),
-        body
-    )
+// Build a complete response into one exactly-sized buffer. The reason phrase,
+// content type, and body are copied directly and the length is written with
+// `append_i64`, so no format machinery runs and the string never grows.
+fn build_response(status: i64, content_type: &str, body: &str) -> String {
+    let reason: &str = status_text(status);
+    let length: i64 = body.byte_len();
+    var response: String = string::new(
+        reason.byte_len() + content_type.byte_len() + length + 96
+    );
+    response.append_str("HTTP/1.1 ");
+    response.append_str(reason);
+    response.append_str("\r\nContent-Type: ");
+    response.append_str(content_type);
+    response.append_str("\r\nContent-Length: ");
+    response.append_i64(length);
+    response.append_str("\r\nConnection: keep-alive\r\n\r\n");
+    response.append_str(body);
+    ret response;
+}
+
+fn response_status(status: i64, body: &str) -> String {
+    build_response(status, "text/plain; charset=utf-8", body)
 }
 
 // Build the complete HTTP/1.1 200 response used by `serve`.
-pub fn response(body: &str) -> String {
-    ret response_status(200, body);
+pub fn res(body: &str) -> String {
+    response_status(200, body)
+}
+
+// Build a complete HTTP/1.1 response with an explicit status code. This is a
+// compile-time overload of `res` chosen by argument count, so both forms share
+// the same response builder.
+pub fn res(status: i64, body: &str) -> String {
+    response_status(status, body)
+}
+
+// Build the complete HTTP/1.1 200 response for a JSON document. The caller
+// supplies already-encoded JSON; this helper only sets the response headers.
+pub fn json(body: &str) -> String {
+    build_response(200, "application/json", body)
+}
+
+// Build the complete HTTP/1.1 200 response for an HTML document.
+pub fn html(body: &str) -> String {
+    build_response(200, "text/html; charset=utf-8", body)
 }
 
 // Serve one accepted connection until the peer closes it or a read/write
@@ -136,138 +154,6 @@ pub fn serve_connection(connection: i64, response_text: &str) {
             }
         }
     }
-}
-
-// Listen on `port` and answer every request with `body` until the listener
-// fails. Up to 62 clients are served concurrently from one poll loop.
-// Returns the listener error that stopped the accept loop.
-pub fn serve_raw(port: i64, body_ptr: *u8, body_len: i64) -> (i64, error) {
-    var listener: i64;
-    var listen_error: error;
-    listener, listen_error = net::listen(port);
-    if listen_error != null {
-        ret -1, listen_error;
-    }
-
-    var body_owner: String = string::new(0);
-    array::append_bytes(body_owner, body_ptr, body_len);
-    let body_str: &str = body_owner.as_str();
-    var response_owner: String = response(body_str);
-    let response_text: &str = response_owner.as_str();
-
-    // Poll slot 0 is the listener; slots 1..=MAX_CONNECTIONS are clients.
-    var fds: i64[63];
-    var counts: i64[63];
-    #[uninit] var buffers: u8[63][2048];
-    var ready: u8[63];
-
-    fds[0] = listener;
-    var clear: i64 = 1;
-    while clear < 63 {
-        fds[clear] = -1;
-        clear += 1;
-    }
-
-    while true {
-        var ready_count: i64;
-        var poll_error: error;
-        ready_count, poll_error = net::poll_fds(&raw fds[0], 63, -1, &raw ready[0]);
-        if poll_error != null {
-            net::close(listener);
-            ret -1, poll_error;
-        }
-
-        var index: i64 = 0;
-        while index < ready_count {
-            let slot: i64 = ready[index] as i64;
-            index += 1;
-
-            if slot == 0 {
-                // A new client is waiting; place it in the first free slot.
-                var accepted_connection: i64;
-                var accept_error: error;
-                accepted_connection, accept_error = net::accept(listener);
-
-                if accept_error == null {
-                    var free_slot: i64 = -1;
-                    var probe: i64 = 1;
-                    while probe < 63 {
-                        if fds[probe] < 0 {
-                            free_slot = probe;
-                            probe = 63;
-                        } else {
-                            probe += 1;
-                        }
-                    }
-
-                    if free_slot > 0 {
-                        fds[free_slot] = accepted_connection;
-                        counts[free_slot] = 0;
-                        net::set_nodelay(accepted_connection);
-                    } else {
-                        // All slots are busy: drop the connection.
-                        net::close(accepted_connection);
-                    }
-                }
-            } else {
-                let client: i64 = fds[slot];
-                let used: i64 = counts[slot];
-
-                if used >= MAX_REQUEST_BYTES {
-                    net::close(client);
-                    fds[slot] = -1;
-                    counts[slot] = 0;
-                } else {
-                    var received: i64;
-                    var receive_error: error;
-                    received, receive_error = net::recv(
-                        client,
-                        &raw buffers[slot][used],
-                        MAX_REQUEST_BYTES - used
-                    );
-
-                    if receive_error != null || received <= 0 {
-                        net::close(client);
-                        fds[slot] = -1;
-                        counts[slot] = 0;
-                    } else {
-                        let total: i64 = used + received;
-                        counts[slot] = total;
-
-                        var header_end: i64 = -1;
-                        var scan: i64 = 0;
-                        while scan + 3 < total {
-                            if buffers[slot][scan] == 13
-                                && buffers[slot][scan + 1] == 10
-                                && buffers[slot][scan + 2] == 13
-                                && buffers[slot][scan + 3] == 10
-                            {
-                                header_end = scan + 4;
-                                scan = total;
-                            } else {
-                                scan += 1;
-                            }
-                        }
-
-                        if header_end > 0 {
-                            var sent: i64;
-                            var send_error: error;
-                            sent, send_error = net::send(client, response_text);
-                            if send_error != null || sent <= 0 {
-                                net::close(client);
-                                fds[slot] = -1;
-                                counts[slot] = 0;
-                            } else {
-                                counts[slot] = 0;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    ret 0, null;
 }
 
 // True when the header line between `start` and `end` begins with `name`
@@ -635,7 +521,7 @@ fn read_chunked(
 // per-request path only parses the request line, finds a route, and writes the
 // stored bytes. Routes beyond the table limits (16 routes, 16 method bytes,
 // 128 path bytes, or a response over 1024 bytes) are skipped.
-pub fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
+fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
     var listener: i64;
     var listen_error: error;
     listener, listen_error = net::listen(port);
@@ -696,7 +582,7 @@ pub fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
                     let method_byte_length: i64 = spec_method_end - spec_line_start;
                     let path_byte_length: i64 = spec_path_end - spec_path_start;
 
-                    var header_owner: String = string::format(
+                    var header_owner: String = string::fmt(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
                         body_byte_length
                     );
@@ -1030,10 +916,7 @@ fn decode_bytes(source: *u8, length: i64) -> String {
     var index: i64 = 0;
 
     while index < length && count < 2048 {
-        var byte: i64 = source[index] as i64;
-        if byte < 0 {
-            byte += 256;
-        }
+        let byte: i64 = source[index] as i64;
 
         if byte == 43 {
             // '+': form-encoded space.
@@ -1061,7 +944,7 @@ fn decode_bytes(source: *u8, length: i64) -> String {
         }
     }
 
-    var result: String = string::new(0);
+    var result: String = string::new(count);
     array::append_bytes(result, &raw decoded[0], count);
     ret result;
 }
@@ -1072,17 +955,7 @@ fn decode_bytes(source: *u8, length: i64) -> String {
 // `=` becomes indistinguishable from a real one; use `query_value` to read
 // individual parameters.
 pub fn decode_query(query: &str) -> String {
-    let query_ptr: *i8 = query.as_ptr();
-    let query_length: i64 = query.byte_len();
-
-    var staging: u8[2048];
-    var staged: i64 = 0;
-    while staged < query_length && staged < 2048 {
-        staging[staged] = query_ptr[staged] as u8;
-        staged += 1;
-    }
-
-    ret decode_bytes(&raw staging[0], staged);
+    decode_bytes(query.as_ptr() as *u8, query.byte_len())
 }
 
 // Return the decoded value stored under `name` in a raw query string.
@@ -1143,6 +1016,167 @@ pub fn query_value(query: &str, name: &str) -> String {
     ret string::new(0);
 }
 
+// Whether `name` covers the pattern bytes in `[start, end)`.
+fn capture_name_is(
+    pattern_ptr: *i8,
+    start: i64,
+    end: i64,
+    name_ptr: *i8,
+    name_length: i64
+) -> bool {
+    if end - start != name_length {
+        ret false;
+    }
+    var index: i64 = 0;
+    while index < name_length {
+        if pattern_ptr[start + index] != name_ptr[index] {
+            ret false;
+        }
+        index += 1;
+    }
+    ret true;
+}
+
+// Match `pattern` against `path` and report the byte range of the capture
+// called `name` inside `path`. An empty `name` asks for the match only.
+//
+// Returns `(-1, 0)` when the pattern does not match, otherwise the captured
+// range; a range with `end <= start` means the requested name was not
+// captured (or the capture is empty). `:name` matches exactly one non-empty
+// path segment, while `*name` matches the rest of the path, slashes included,
+// and may be empty. Literal bytes must compare equal and segment boundaries
+// are not otherwise special, so the caller is expected to pass a pattern that
+// was already validated.
+fn route_match(pattern: &str, path: &str, name: &str) -> (i64, i64) {
+    let pattern_ptr: *i8 = pattern.as_ptr();
+    let pattern_length: i64 = pattern.byte_len();
+    let path_ptr: *i8 = path.as_ptr();
+    let path_length: i64 = path.byte_len();
+    let name_ptr: *i8 = name.as_ptr();
+    let name_length: i64 = name.byte_len();
+
+    var pattern_index: i64 = 0;
+    var path_index: i64 = 0;
+    var capture_start: i64 = 0;
+    var capture_end: i64 = 0;
+
+    while pattern_index < pattern_length {
+        let pattern_byte: i64 = pattern_ptr[pattern_index] as i64;
+        if pattern_byte == 42 {
+            // '*' keeps everything left, including an empty remainder.
+            var wildcard_start: i64 = pattern_index + 1;
+            var wildcard_end: i64 = wildcard_start;
+            while wildcard_end < pattern_length {
+                wildcard_end += 1;
+            }
+            if capture_name_is(
+                pattern_ptr,
+                wildcard_start,
+                wildcard_end,
+                name_ptr,
+                name_length
+            ) {
+                capture_start = path_index;
+                capture_end = path_length;
+            }
+            ret capture_start, capture_end;
+        }
+        if pattern_byte == 58 {
+            // ':name' consumes one path segment, which must not be empty.
+            var pattern_name_start: i64 = pattern_index + 1;
+            var pattern_name_end: i64 = pattern_name_start;
+            while pattern_name_end < pattern_length {
+                let pattern_name_byte: i64 = pattern_ptr[pattern_name_end] as i64;
+                if pattern_name_byte == 47 {
+                    break;
+                }
+                pattern_name_end += 1;
+            }
+            if path_index >= path_length {
+                ret -1, 0;
+            }
+            let first_path_byte: i64 = path_ptr[path_index] as i64;
+            if first_path_byte == 47 {
+                ret -1, 0;
+            }
+            var segment_end: i64 = path_index;
+            while segment_end < path_length {
+                let segment_byte: i64 = path_ptr[segment_end] as i64;
+                if segment_byte == 47 {
+                    break;
+                }
+                segment_end += 1;
+            }
+            if capture_name_is(
+                pattern_ptr,
+                pattern_name_start,
+                pattern_name_end,
+                name_ptr,
+                name_length
+            ) {
+                capture_start = path_index;
+                capture_end = segment_end;
+            }
+            pattern_index = pattern_name_end;
+            path_index = segment_end;
+            continue;
+        }
+
+        if path_index >= path_length {
+            ret -1, 0;
+        }
+        let path_byte: i64 = path_ptr[path_index] as i64;
+        if path_byte != pattern_byte {
+            ret -1, 0;
+        }
+        pattern_index += 1;
+        path_index += 1;
+    }
+
+    if path_index != path_length {
+        ret -1, 0;
+    }
+    ret capture_start, capture_end;
+}
+
+// Whether the route `pattern` matches `path`. `:name` matches one non-empty
+// segment and `*name` matches the rest of the path, slashes included. Both are
+// used by the dispatcher generated for `#[route(...)]` functions, and can also
+// be called directly.
+pub fn match_path(pattern: &str, path: &str) -> bool {
+    var start: i64;
+    var end: i64;
+    start, end = route_match(pattern, path, "");
+    ret start >= 0;
+}
+
+// Return the text captured by `:name` or `*name` when `pattern` matches
+// `path`, or an empty string when the pattern does not match or has no such
+// capture. The result is an owned copy, so it stays valid after `path` is
+// dropped.
+pub fn path_param(pattern: &str, path: &str, name: &str) -> String {
+    var start: i64;
+    var end: i64;
+    start, end = route_match(pattern, path, name);
+    if start < 0 || end <= start {
+        ret string::new(0);
+    }
+
+    let path_ptr: *i8 = path.as_ptr();
+    var staging: u8[2048];
+    var count: i64 = 0;
+    var index: i64 = start;
+    while index < end && count < 2048 {
+        staging[count] = path_ptr[index] as u8;
+        count += 1;
+        index += 1;
+    }
+
+    var result: String = string::new(count);
+    array::append_bytes(result, &raw staging[0], count);
+    ret result;
+}
+
 // Listen on `port` and answer every request with the response computed by
 // `handler`.
 //
@@ -1155,7 +1189,7 @@ pub fn query_value(query: &str, name: &str) -> String {
 // the collected body (empty when the request has none). Content-Length and
 // chunked bodies up to MAX_BODY_BYTES are collected; larger bodies get 413
 // Payload Too Large and the connection is closed. The handler returns the
-// complete response text, built with `response` or `response_status`;
+// complete response text, built with `res(body)` or `res(status, body)`;
 // returning an empty string closes the connection. `query_value(body, name)`
 // reads an application/x-www-form-urlencoded form field from the body.
 //
@@ -1164,7 +1198,7 @@ pub fn query_value(query: &str, name: &str) -> String {
 //
 // Like `serve` and `serve_routes`, this multiplexes up to 62 keep-alive
 // connections with poll(2). Pipelined requests are not split.
-pub fn serve_handler_raw(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error) {
+fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error) {
     var listener: i64;
     var listen_error: error;
     listener, listen_error = net::listen(port);
@@ -1435,13 +1469,13 @@ pub fn serve_handler_raw(port: i64, handler: fn(String, String, String, String) 
                         body_counts[slot] = 0;
                         chunk_states[slot] = 0;
                     } else {
-                        var method_owner: String = string::new(0);
+                        var method_owner: String = string::new(method_end);
                         array::append_bytes(
                             method_owner,
                             &raw buffers[slot][0],
                             method_end
                         );
-                        var path_owner: String = string::new(0);
+                        var path_owner: String = string::new(query_start - target_start);
                         array::append_bytes(
                             path_owner,
                             &raw buffers[slot][target_start],
@@ -1453,9 +1487,9 @@ pub fn serve_handler_raw(port: i64, handler: fn(String, String, String, String) 
                             query_pointer = &raw buffers[slot][query_start + 1];
                             query_length = target_end - query_start - 1;
                         }
-                        var query_owner: String = string::new(0);
+                        var query_owner: String = string::new(query_length);
                         array::append_bytes(query_owner, query_pointer, query_length);
-                        var body_owner: String = string::new(0);
+                        var body_owner: String = string::new(body_counts[slot]);
                         if body_counts[slot] > 0 {
                             array::append_bytes(
                                 body_owner,
@@ -1493,64 +1527,12 @@ pub fn serve_handler_raw(port: i64, handler: fn(String, String, String, String) 
 }
 
 #[unsafe]
-fn http_worker_entry(payload: *u8) -> void {
-    let slots: *i64 = payload as *i64;
-    let port: i64 = slots[0];
-    let body_ptr: *u8 = slots[1] as *u8;
-    let body_len: i64 = slots[2];
-    var _s: i64;
-    var _e: error;
-    _s, _e = serve_raw(port, body_ptr, body_len);
-}
-
-pub fn serve(port: i64, body: &str) -> (i64, error) {
-    let body_ptr: *u8 = body.as_ptr() as *u8;
-    let body_len: i64 = body.byte_len();
-    let workers: i64 = runtime::num_cpus();
-    if workers <= 1 {
-        ret serve_raw(port, body_ptr, body_len);
-    }
-
-    var payload: u8[24];
-    let slots: *i64 = (&raw payload[0]) as *i64;
-    slots[0] = port;
-    slots[1] = body_ptr as i64;
-    slots[2] = body_len;
-
-    var handles: i64[64];
-    var spawn_index: i64 = 0;
-    while spawn_index < workers - 1 {
-        let handle: *u8 = thread::spawn_bytes(
-            http_worker_entry,
-            &raw payload[0],
-            24
-        );
-        if handle != null { handles[spawn_index] = handle as i64; } else { handles[spawn_index] = 0; }
-        spawn_index += 1;
-    }
-
-    var status: i64;
-    var server_error: error;
-    status, server_error = serve_raw(port, body_ptr, body_len);
-
-    var join_index: i64 = 0;
-    while join_index < workers - 1 {
-        if handles[join_index] != 0 {
-            thread::join(handles[join_index] as *u8);
-        }
-        join_index += 1;
-    }
-
-    ret status, server_error;
-}
-
-#[unsafe]
 fn serve_routes_worker_entry(payload: *u8) -> void {
     let slots: *i64 = payload as *i64;
     let port: i64 = slots[0];
     let routes_ptr: *u8 = slots[1] as *u8;
     let routes_len: i64 = slots[2];
-    var routes_owner: String = string::new(0);
+    var routes_owner: String = string::new(routes_len);
     array::append_bytes(routes_owner, routes_ptr, routes_len);
     let routes_str: &str = routes_owner.as_str();
     var _s: i64;
@@ -1604,7 +1586,7 @@ pub fn serve_routes(port: i64, routes: &str) -> (i64, error) {
 }
 
 #[unsafe]
-fn serve_handler_worker_entry(payload: *u8) -> void {
+fn serve_worker_entry(payload: *u8) -> void {
     let slots: *i64 = payload as *i64;
     let port: i64 = slots[0];
     let handler_ptr: *u8 = slots[1] as *u8;
@@ -1612,13 +1594,13 @@ fn serve_handler_worker_entry(payload: *u8) -> void {
         handler_ptr as fn(i8[], i8[], i8[], i8[]) -> i8[];
     var _s: i64;
     var _e: error;
-    _s, _e = serve_handler_raw(port, handler);
+    _s, _e = serve_loop(port, handler);
 }
 
-pub fn serve_handler(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error) {
+pub fn serve(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error) {
     let workers: i64 = runtime::num_cpus();
     if workers <= 1 {
-        ret serve_handler_raw(port, handler);
+        ret serve_loop(port, handler);
     }
 
     var payload: u8[16];
@@ -1630,7 +1612,7 @@ pub fn serve_handler(port: i64, handler: fn(String, String, String, String) -> S
     var spawn_index: i64 = 0;
     while spawn_index < workers - 1 {
         let handle: *u8 = thread::spawn_bytes(
-            serve_handler_worker_entry,
+            serve_worker_entry,
             &raw payload[0],
             16
         );
@@ -1644,7 +1626,7 @@ pub fn serve_handler(port: i64, handler: fn(String, String, String, String) -> S
 
     var status: i64;
     var server_error: error;
-    status, server_error = serve_handler_raw(port, handler);
+    status, server_error = serve_loop(port, handler);
 
     var join_index: i64 = 0;
     while join_index < workers - 1 {

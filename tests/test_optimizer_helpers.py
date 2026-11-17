@@ -1,4 +1,8 @@
-from protea.optimizer import _address_taken, _expression_stats
+from protea.optimizer import (
+    _address_taken,
+    _affine_state_closed_form,
+    _expression_stats,
+)
 
 
 def test_address_taken_tracks_direct_and_indexed_borrows():
@@ -183,3 +187,38 @@ def test_dynamic_array_cache_marker_collection_handles_nested_blocks():
     ]
 
     assert FunctionCompiler._marked_dynamic_array_names(statements) == {"values"}
+
+
+def test_affine_state_closed_form_matches_step_by_step_iteration():
+    def step(state: int, index: int, multiplier: int, increment: int) -> int:
+        return state * multiplier + index + increment
+
+    for multiplier, increment in ((7, 3), (49, 0), (2, 1), (3, 5)):
+        state = 5
+        index = 11
+        states = [state]
+        for _ in range(4):
+            state = step(state, index, multiplier, increment)
+            index += 1
+            states.append(state)
+        for steps in range(5):
+            factor, index_scale, offset = _affine_state_closed_form(
+                multiplier, increment, steps
+            )
+            expected = states[steps]
+            assert 5 * factor + 11 * index_scale + offset == expected
+
+
+def test_affine_state_closed_form_pairs_with_the_existing_pair_lowering():
+    # multiplier=7, increment=3 is what the pair loop already emits: the
+    # two-step state uses factor 49, index scale 8 and offset 25.
+    assert _affine_state_closed_form(7, 3, 1) == (7, 1, 3)
+    assert _affine_state_closed_form(7, 3, 2) == (49, 8, 25)
+    assert _affine_state_closed_form(7, 3, 3) == (343, 57, 180)
+    assert _affine_state_closed_form(7, 3, 4) == (2401, 400, 1266)
+
+
+def test_affine_state_closed_form_rejects_overflowing_constants():
+    assert _affine_state_closed_form((1 << 20) - 1, 0, 2) is None
+    assert _affine_state_closed_form(7, 1 << 31, 1) is None
+    assert _affine_state_closed_form(1, 0, 0) == (1, 0, 0)

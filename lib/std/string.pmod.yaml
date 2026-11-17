@@ -24,7 +24,7 @@ functions:
     - - right
       - '&str'
     return: i8[]
-  format:
+  fmt:
     lowering: format
 traits:
 - name: StringBuilder

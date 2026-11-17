@@ -14,6 +14,8 @@ Scalar locals and fixed-size arrays live in function stack frames; string litera
 - The canonical compiler command is `proteac.py`, the Python package is `protea`, example/module sources use `.p`, and benchmark artifacts use Protea naming. `pebblec.py` and `.peb` source imports remain as deprecated migration compatibility paths.
 - Assembly-focused regression tests count static `CALL` sites and inspect backward loop spans. Scalar `while`, range, fixed-array, CSE and dynamic-array iteration loops are checked for unnecessary helper calls; explicit `noinline` calls are separately tested as intentional loop call sites.
 - Signed division and remainder by compile-time `i64` constants use exact magic-multiplier sequences instead of `IDIV` for non-power-of-two divisors. Dynamic divisors retain the checked division path.
+- At `-O3`, a vectorized dynamic-array XOR reduction whose traversal is the only accumulator user inside an enclosing loop keeps its four SSE2 accumulators packed for the whole loop and folds them once afterwards. Addition modulo 2^64 is associative, so the double sum is unchanged, and the serialized horizontal fold plus scalar accumulator update leave the loop-carried path. The transform is declined when the accumulator is read elsewhere in the loop or the loop contains `break`/`continue`.
+- At `-O3`, a vectorized fixed-array i64 sum whose traversal is the only accumulator user inside an enclosing loop keeps its eight SSE2 accumulators packed for the whole loop and folds them once afterwards, with the (at most fifteen element) scalar tail accumulating into the scalar accumulator on every traversal. The transform is declined when the accumulator is read elsewhere in the loop or the loop contains `break`/`continue`.
 - At `-O3`, large fixed-size `i64` array sum loops with a single pure accumulator update are vectorized using eight independent SSE2 accumulators and a memory-operand `PADDQ` reduction. Only arrays selected for this lowering are over-aligned to 16 bytes in the stack frame; all other fixed arrays retain natural element alignment. The transformation preserves modulo-2^64 arithmetic and emits a scalar tail for lengths not divisible by sixteen. Loops with extra statements, calls, or other side effects keep the scalar lowering.
 - Ordinary fixed-array range loops with a register-backed induction variable now address elements directly through `[RBP + index*scale - offset]`, removing a per-iteration base-address `LEA`.
 - Fixed-array `for value in array` loops prioritize their hidden induction variable, yielded item, and loop-carried accumulators for preserved-register allocation. This avoids per-iteration stack traffic when the function's register pressure permits it.
@@ -22,7 +24,7 @@ Scalar locals and fixed-size arrays live in function stack frames; string litera
 - At `-O3`, a narrowly proven `state = state * A + C` counted recurrence is evaluated with binary exponentiation modulo 2^64, reducing its recurrence work from O(n) to O(log n). The transform is declined when state, counter, or bound addresses are taken, or when the counter is read after the loop.
 - At `-O3`, the exact scalar tail-recursive accumulator pattern `n <= 0 ? total : f(n - 1, total + n)` is replaced by a triangular-number formula. The even factor is divided before multiplication to preserve wrapping `i64` semantics, including at `i64::MAX`.
 - Scalar SPSC send/receive checks the waiter flag before using an atomic exchange. If no waiter is registered, the hot path avoids the locked operation; a waiter that registers afterward rechecks the queue condition before sleeping, preventing a lost wakeup.
-- At `-O2` and above, basic-block common-subexpression elimination reuses repeated pure scalar expressions, including `f16`/`f32`/`f64`, across straight-line statements. A per-variable version map invalidates a cached expression whenever one of its inputs changes. At `-O3`, CSE runs after counted-loop unrolling so its materialized temporaries do not prevent the unroller from recognizing canonical loops. CSE temporaries local to a loop iteration use lexical live intervals and can share a physical register when their uses do not overlap. Paired counted-loop reductions with affine state updates can keep one state register live, substitute the odd iteration's state expression, and update the next even state with one multiply plus `LEA`; this is declined for address-taken state or accumulators. Control-flow joins are region boundaries; address-taken inputs, short-circuit expressions, memory reads, pointer operations, calls inside candidates, side effects, and potentially trapping arithmetic are excluded. Very small pure scalar leaf functions, including imported Protea-module helpers, are inlined automatically to a fixed point; `inline fn` opts larger bounded leaf functions in, while `noinline fn` prevents body inlining.
+- At `-O2` and above, basic-block common-subexpression elimination reuses repeated pure scalar expressions, including `f16`/`f32`/`f64`, across straight-line statements. A per-variable version map invalidates a cached expression whenever one of its inputs changes. At `-O3`, CSE runs after counted-loop unrolling so its materialized temporaries do not prevent the unroller from recognizing canonical loops. CSE temporaries local to a loop iteration use lexical live intervals and can share a physical register when their uses do not overlap. Paired counted-loop reductions with affine state updates can keep one state register live, substitute the odd iteration's state expression, and update the next even state with one multiply plus `LEA`; a body that is exactly one affine recurrence plus the reduction that consumes it is unrolled four-way with the closed form for `state[i+4]` and one shared accumulator. Both are declined for address-taken state or accumulators. Control-flow joins are region boundaries; address-taken inputs, short-circuit expressions, memory reads, pointer operations, calls inside candidates, side effects, and potentially trapping arithmetic are excluded. Very small pure scalar leaf functions, including imported Protea-module helpers, are inlined automatically to a fixed point; `inline fn` opts larger bounded leaf functions in, while `noinline fn` prevents body inlining.
 - The backend uses conservative live intervals to reuse registers for non-overlapping scalar locals and parameters. Loop-carried values declared outside a loop body and `for` initializer variables remain live across the loop back edge; scalar locals declared inside the body keep lexical within-iteration intervals and can reuse registers when their uses do not overlap. Loop use remains strongly weighted, and address-taken values and compiler-generated match bindings remain stack-backed.
 - For commutative `i64`/`bool` expression trees, the backend uses Sethi-Ullman scheduling when both operands are pure eager scalar expressions: it evaluates the subtree with greater temporary pressure first, reducing simultaneously live values and stack spills. Calls, external globals, address-taken locals, short-circuit expressions, memory operations, division/remainder, exponentiation, and other potentially trapping or effectful expressions retain source evaluation order.
 - Simple assignments to stack-backed scalar locals now evaluate the right-hand side first and write directly to the known stack slot, avoiding an unnecessary lvalue-address temporary across calls.
@@ -32,6 +34,56 @@ At `-O3`, independent register-resident `i64` products with `2^k ± 1` coefficie
 ```bash
 python benchmarks/rust_protea/run_benchmarks.py --workload all --runs 15 --warmups 3
 ```
+
+### Measuring a small change reliably
+
+The runner reports a ratio of central tendencies plus each side's median
+absolute deviation (MAD). On a noisy desktop host the default settings can
+report a 15–25% MAD, which is larger than most compiler changes are worth: a
+1.06× result measured that way means nothing. Two settings make repeated runs
+converge to under 1% MAD, enough to resolve a 5% difference:
+
+```bash
+python benchmarks/rust_protea/run_benchmarks.py \
+    --workload common-subexpression --runs 51 --warmups 10 --stat min
+```
+
+- `--stat min` reports the fastest run of each side. Interference from other
+  processes only ever makes a run slower, so the minimum is the most stable
+  estimator here; `--stat median` and `--stat trimmed` with few runs are not
+  sufficient for sub-5% comparisons.
+- Keep the default CPU pinning. `--pin none` measured a 17–26% MAD on the same
+  workload.
+- Compare against the same run: rebuild both sides each time, and read the
+  "matching checksum" line before trusting any timing.
+- To measure a lowering change rather than a gap against Rust, build both
+  binaries and compare them directly: `--ab OLD NEW` runs the two Protea
+  binaries interleaved on one workload, checks that both print the expected
+  checksum, and reports the ratio of mins plus the median paired ratio (below
+  1.0 means `NEW` is faster). Rust's binary does not move with the compiler, so
+  it cannot resolve a 1-3% change on its own.
+
+### Where the CSE loop stands
+
+The counted-loop affine reduction in `common-subexpression` now runs four-way:
+`-O3` unrolls it with the closed form
+`state = 2401 * state + 400 * index + 1266` (plus the per-half offsets derived
+from `A^3 + A^2 + A + 1`) and feeds all four halves into one accumulator. The
+loop-carried chain costs one `IMUL` (3 cycles) plus one `LEA` (1 cycle) per four
+iterations, the body is 11 instructions per iteration against the Rust
+reference's 11.25, and the ratio of mins against Rust is 1.042-1.052× (pinned,
+21-31 runs across four sessions, matching checksum) for 5M iterations.
+
+That is where it stops: four live halves leave no callee-saved register for the
+loop bound or the latch counter, so both live in the frame and the pre-guard is
+dropped, which is why the loop sits above 1.03× instead of at it. A variant with
+one accumulator per half spilled the state and the counter to memory and
+measured 6% slower than the shared-accumulator form.
+
+Closed forms are required, not incidental. Replacing the closed form with
+sequential `state = 7 * state + index + k` steps removes an `IMUL` per half but
+puts two dependent update steps on the loop-carried path, and measured **1.81×**
+slower against the reference (checksum still correct).
 
 
 ## API reference
@@ -60,7 +112,7 @@ fn main() {
 }
 ```
 
-A Protea source module exports functions with `pub fn`; unmarked functions are private to that module. Separate modules can export functions with the same name because each module has its own namespace (`math::parse`, `json::parse`). A root module can also define its own `parse`. Duplicate definitions in the same module remain compile errors. Imports are resolved relative to the importing source file first, then the project directory. Cyclic imports and importing a second `main` entry point are rejected.
+A Protea source module exports functions with `pub fn`; unmarked functions are private to that module. Separate modules can export functions with the same name because each module has its own namespace (`math::parse`, `json::parse`). A root module can also define its own `parse`. A source module may also overload one name by arity: `pub fn pick(label: &str)` and `pub fn pick(label: &str, weight: i64)` coexist, each gets its own symbol, and `pick(...)` calls are resolved at compile time by argument count. Two definitions with the same name and the same arity remain compile errors. Imports are resolved relative to the importing source file first, then the project directory. Cyclic imports and importing a second `main` entry point are rejected.
 
 `use std::path::module;` resolves to `<lib-root>/std/path/module.pmod.yaml`, or to `<lib-root>/std/path/module.p` when no manifest exists. Fully qualified calls such as `std::io::println(...)` load the module automatically, without an import declaration. By default, `<lib-root>` is the bundled `lib/` directory. Set `PROTEA_STD_PATH` or pass `--std-path <directory>` to use another library root containing a `std/` folder. Module names are discovered from files, so a standard module can be written as ordinary Protea source without compiler changes. See [Standard-library modules](docs/stdlib-modules.md).
 
@@ -133,13 +185,13 @@ the C runtime or libc. For a standalone C program, use `gcc -O3 helper.c -o help
 
 The old global `print` and `println` built-ins have been removed. Import `std::io` and call `io::print(...)`, `io::println(...)`, or `io::eprintln(error)`. `io::printf` accepts a string-literal template with `{}` and positional `{N}` placeholders, escaped `{{`/`}}`, and writes the formatted values without appending a newline. Formatting is selected from each argument's static type using formatter declarations in `io.pmod.yaml`; `i8[]` values are written as raw UTF-8 bytes, while other supported arrays are formatted as lists. Output is accumulated in a shared 4 KiB buffer and flushed automatically before process exit or when full. When a program consists only of compile-time-known stdout displays, Protea instead folds the formatted bytes into `.rodata`, coalesces consecutive `print`/`println` calls, and emits a direct Linux `write` syscall without linking the I/O runtime; a trivial `main` is lowered directly into `_start`. String literals retain the `&str` pointer-plus-UTF-8-byte-length representation elsewhere and are not promoted to heap-owned `String` values.
 
-`io::write_str`, `io::write_i64`, `io::write_char`, `io::write_newline`, and `io::flush` expose fallible operations returning `(bytes_written, error)`. `io::read_line()` (also `io::input()`) returns one owned line without its trailing newline; `io::read_all()` reads the remaining standard input. Both return owned `i8[]` byte arrays. `io::read_file(path)` reads a whole file into an owned byte array and returns `null` on failure. `io::write_file(path, text)` creates or truncates a file, and `io::append_file(path, text)` creates or appends; both return `(bytes_written, error)`. `io::write_file_bytes(path, pointer, count)` writes a raw byte slice, so a builder can be saved without making a second copy. File paths may contain at most 4095 bytes and cannot contain NUL. Call `io::flush()` when output must reach the file descriptor before continuing or when you need to handle a write error explicitly. `io::eprintln(error)` flushes pending stdout output before writing the error to stderr. `io::print`/`io::println` are convenience formatting functions and do not return I/O errors.
+`io::write(data: &[u8])`, `io::write_all(data: &[u8])`, `io::write_i64`, `io::write_char`, `io::write_newline`, and `io::flush` expose fallible operations returning `(bytes_written, error)`; both write functions accept a `b"..."` literal or any other `&[u8]` view. `io::read_line()`, `io::read_to_end()`, and `io::read_to_string()` return owned byte arrays, and `io::eprint` mirrors `io::print` on stderr. `io::read_exact(buffer, count)` fills a byte buffer exactly or reports an unexpected end of file, and `io::copy()` streams standard input to standard output until EOF, returning the byte count. `io::read_line()` (also `io::input()`) returns one owned line without its trailing newline; `io::read_all()` reads the remaining standard input. Both return owned `i8[]` byte arrays. `io::read_file(path)` reads a whole file into an owned byte array and returns `null` on failure. `io::write_file(path, text)` creates or truncates a file, and `io::append_file(path, text)` creates or appends; both return `(bytes_written, error)`. `io::write_file_bytes(path, pointer, count)` writes a raw byte slice, so a builder can be saved without making a second copy. File paths may contain at most 4095 bytes and cannot contain NUL. Call `io::flush()` when output must reach the file descriptor before continuing or when you need to handle a write error explicitly. `io::eprintln(error)` flushes pending stdout output before writing the error to stderr. `io::print`/`io::println` are convenience formatting functions and do not return I/O errors.
 
 ### `std::string`
 
 Import with `use std::string;`. Strings are owned `i8[]` UTF-8 byte arrays, so they use the normal dynamic-array ownership and automatic cleanup rules. `String` is currently a source-level alias for this owned byte-buffer type; `&String` borrows the array handle, while `&str` is a pointer-plus-byte-length slice. `string::new(capacity)` creates a builder, and `string::concat(left, right)` joins two borrowed `&str` slices with one exact-size allocation. Builder methods `append_str`, `append_i64`, `append_bool`, `append_char`, and `append_error` append in place; capacity grows geometrically, and each slice is copied in a block rather than rebuilding the full string.
 
-`string::format("name={} ready={}", name, ready)` accepts a string literal with `{}` placeholders and escaped braces `{{` and `}}`. Positional placeholders `{0}`, `{1}`, etc. can reorder or repeat arguments; every supplied value must be used. Placeholder indices and types are checked at compile time; supported values are `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`. Borrow an owned string with `&value` to include it without moving it. The formatter returns an owned `i8[]`. When used directly as an argument to `io::print` or `io::println`, the compiler streams its literal and formatted pieces into the existing output buffer without allocating an intermediate string.
+`string::fmt("name={} ready={}", name, ready)` accepts a string literal with `{}` placeholders and escaped braces `{{` and `}}`. Positional placeholders `{0}`, `{1}`, etc. can reorder or repeat arguments; every supplied value must be used. Placeholder indices and types are checked at compile time; supported values are `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`. Borrow an owned string with `&value` to include it without moving it. The formatter returns an owned `i8[]`. When used directly as an argument to `io::print` or `io::println`, the compiler streams its literal and formatted pieces into the existing output buffer without allocating an intermediate string.
 
 ### `std::display`
 
@@ -154,7 +206,7 @@ fractional zeros, and render `NaN`, `inf`, and `-inf`. See
 
 ### `std::fmt`
 
-Use `use std::fmt;` and write `fmt::format("value={}", value)` for the shorter Rust-like spelling. It shares the same compile-time checks and direct-to-output optimization as `string::format`; `string::format` remains available.
+Use `use std::fmt;` and write `fmt::format("value={}", value)` for the shorter Rust-like spelling. It shares the same compile-time checks and direct-to-output optimization as `string::fmt`; `string::fmt` remains available.
 
 ### `std::array`
 
@@ -207,33 +259,31 @@ must be closed exactly once.
 
 ### `std::http`
 
-Import with `use std::http;`. `http::serve(port, body)` listens and answers every
-complete request header with `HTTP/1.1 200 OK`, a `Content-Length` header, and
-`body`; up to 62 keep-alive connections are multiplexed with `poll(2)` in one
-thread. Start one process per CPU to use more cores, since `std::net` listeners
-set `SO_REUSEPORT`. `http::serve_routes(port, routes)` serves several responses
+Import with `use std::http;`. `http::serve(port, handler)` listens, parses each
+request line, collects the body, and calls `handler(method, path, query, body)`,
+where `query` is the still-encoded query string and `body` is the collected
+body; the four arguments are owned `String` values, since four `&str` arguments
+would exceed the six argument registers. Up to 62 keep-alive connections are
+multiplexed with `poll(2)` per worker, one worker thread per CPU (`SO_REUSEPORT`
+shares the port). `http::serve_routes(port, routes)` serves several responses
 from a newline-separated table of `METHOD /path body` lines: it parses the
 request line, matches method and path (query strings are ignored), and answers
-unmatched requests with `404 Not Found`. `http::serve_handler(port, handler)`
-parses each request line, collects the body, and calls
-`handler(method, path, query, body)`, where `query` is the still-encoded query
-string and `body` is the collected body; the four arguments are owned `String`
-values, since four `&str` arguments would exceed the six argument registers. `http::query_value` splits parameters before
+unmatched requests with `404 Not Found`. `http::query_value` splits parameters before
 decoding, so encoded `&` and `=` inside a value round-trip, and
 `http::decode_query` decodes a whole string; `http::query_value(body, name)`
 reads `application/x-www-form-urlencoded` form fields from a collected body. The
 handler returns the complete response, so routes can compute per-request bodies
-and statuses. `http::response(body)` and
-`http::response_status(status, body)` build response bytes, and
+and statuses. `http::res(body)` builds a `200 OK` response and
+`http::res(status, body)` builds one with an explicit status code, and
 `http::serve_connection(connection, response_text)` serves a single
 already-accepted connection. Method tokens are matched verbatim, so `GET`, `HEAD`, `POST`, `PUT`, `PATCH`,
 `DELETE`, `OPTIONS`, and other methods all work (matching is case-sensitive).
-Header fields are not interpreted. `serve_handler` reads `Content-Length`
+Header fields are not interpreted. `serve` reads `Content-Length`
 bodies and decodes `Transfer-Encoding: chunked` bodies (chunk sizes,
 extensions, trailers, and the final empty chunk are validated) up to 8192
 bytes; larger bodies get `413 Payload Too Large` and the connection is closed,
-and malformed chunk framing also closes it. `serve` and `serve_routes` still do
-not expose bodies: a `Content-Length` body closes the connection after the
+and malformed chunk framing also closes it. `serve_routes` still does not
+expose bodies: a `Content-Length` body closes the connection after the
 response, while a chunked body is discarded incrementally so the connection
 stays usable. Pipelined requests in one read are not split. See
 `examples/http_server.p`, `examples/http_handler_server.p`, and
@@ -384,8 +434,9 @@ The compiler writes generated NASM source next to the output executable by defau
 Run the compiler's tests:
 
 ```bash
-python -m unittest discover -s tests -v
+python -m pytest tests -q           # parallel by default through pytest-xdist
 # or: make test
+# serial fallback: python -m unittest discover -s tests -v  (or: make test-unittest)
 ```
 
 ## Compiler architecture
@@ -533,7 +584,7 @@ Named-field types can be declared as local values, initialized with `Point { x: 
 
 Function values have an explicit `fn(ParamTypes...) -> ReturnType` type. Top-level functions can be used as values, and lambdas use `|name: Type| -> ReturnType { ... }` (or `|| -> ReturnType { ... }` for zero parameters). Lambdas are currently captureless: references to outer local variables are rejected. Function values use indirect calls and are not closures.
 
-Rust-style function attributes include `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, and `#[noinline]`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `#[inline]` opts a larger bounded leaf function into call-site expansion; `#[inline(never)]` and `#[noinline]` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `#[uninit]` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `lib/std/http.p` uses it for its connection buffers.
+Rust-style function attributes include `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, and `#[noinline]`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `#[inline]` opts a larger bounded leaf function into call-site expansion; `#[inline(never)]` and `#[noinline]` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `#[uninit]` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `lib/std/http.p` uses it for its connection buffers. `#[unused]` marks a local that is never referenced, or a user function that nothing references; without it such a declaration is a compile error. A later read or plain write counts as a use. Names beginning with `_` are exempt, and destructuring plus `for`/`for-in` bindings have no attribute position. Public functions, `main`, methods, test functions, imported module functions, and trusted standard-library sources are not checked.
 
 ### Conditional compilation
 
@@ -662,7 +713,7 @@ if err != null {
 }
 ```
 
-The blank identifier `_` discards a result without declaring storage for it: `_, err = io::write_str("hello")`. Two-result functions use Protea's internal pair-return ABI: the first result is returned in `RAX`, the second in `RDX`. An imported assembly function can use the same convention. Function signatures support exactly two scalar results at present. If one result is `error`, it must be the second result. A single `-> error` return is also supported. A pair-return call must be consumed by a two-destination assignment or forwarded by `return other_function(...)`; it cannot be used as an ordinary scalar expression.
+The blank identifier `_` discards a result without declaring storage for it: `_, err = io::write(b"hello")`. Two-result functions use Protea's internal pair-return ABI: the first result is returned in `RAX`, the second in `RDX`. An imported assembly function can use the same convention. Function signatures support exactly two scalar results at present. If one result is `error`, it must be the second result. A single `-> error` return is also supported. A pair-return call must be consumed by a two-destination assignment or forwarded by `return other_function(...)`; it cannot be used as an ordinary scalar expression.
 
 `null` is the no-error value and can be compared with `==` or `!=`. `error("message")` creates a static error value pointing to a NUL-terminated UTF-8 string in `.rodata`. The argument must be a string literal and cannot contain an embedded NUL. This keeps errors heap-free, but intentionally means Protea does not yet support dynamically formatted error messages or Go's `error` interface. Errors can be passed to functions and returned to callers.
 
@@ -903,14 +954,14 @@ Destructors run in reverse local declaration order at function and nested-block 
 
 ### Strings and characters
 
-String and character values are UTF-8 at the I/O boundary. For fallible output, use `io::write_str`, `io::write_char`, `io::write_i64`, and `io::write_newline`, which return `(i64, error)`. The buffered `io::print` and `io::println` formatters are convenience functions for code that intentionally handles write errors only at flush/exit.
+String and character values are UTF-8 at the I/O boundary. For fallible output, use `io::write` or `io::write_all` (`&[u8]`), `io::write_char`, `io::write_i64`, and `io::write_newline`, which return `(i64, error)`; `io::eprint` writes to stderr without a newline. The buffered `io::print` and `io::println` formatters are convenience functions for code that intentionally handles write errors only at flush/exit.
 
 ```protea
 use std::io;
-let greeting: &str = "Hello, Protea!";
+let greeting: &[u8] = b"Hello, Protea!";
 var written: i64;
 var err: error;
-written, err = io::write_str(greeting);
+written, err = io::write_all(greeting);
 if err != null { return err; }
 written, err = io::write_char('λ');
 if err != null { return err; }
@@ -1067,7 +1118,7 @@ use std::io;
 fn main() -> error {
     var written: i64;
     var err: error;
-    written, err = io::write_str("hello\n");
+    written, err = io::write(b"hello\n");
     if err != null {
         return err;
     }
@@ -1153,7 +1204,7 @@ fn main() {
 
 `array::new<T>` constructs typed storage. The `Array` interface supplies unsuffixed `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, and `free` receiver methods for all supported scalar element types.
 
-`io::print` and `io::println` are selected from each argument's static type at compile time. They accept zero or more arguments; values are written in sequence with no implicit separators, and `io::println` appends exactly one newline after all arguments. Scalar forms support `i64`, `u8`, `bool`, `char`, `&str`, and `error`. Dynamic `i8[]` values are emitted as raw bytes; supported non-string arrays and the immutable `&str[]` command-line argument slice are formatted as `[a, b, c]`. Array formatting uses specialized assembly helpers and does not perform runtime type dispatch. `string::format` used directly as a print argument streams into the same buffered output path without constructing a temporary string. This formatted API is part of buffered `std::io`; there are no global print built-ins.
+`io::print` and `io::println` are selected from each argument's static type at compile time. They accept zero or more arguments; values are written in sequence with no implicit separators, and `io::println` appends exactly one newline after all arguments. Scalar forms support `i64`, `u8`, `bool`, `char`, `&str`, and `error`. Dynamic `i8[]` values are emitted as raw bytes; supported non-string arrays and the immutable `&str[]` command-line argument slice are formatted as `[a, b, c]`. Array formatting uses specialized assembly helpers and does not perform runtime type dispatch. `string::fmt` used directly as a print argument streams into the same buffered output path without constructing a temporary string. This formatted API is part of buffered `std::io`; there are no global print built-ins.
 
 ### YAML manifests and expanded imports (0.11.30)
 
@@ -1189,7 +1240,7 @@ Protea's `-O2`/`-O3` optimizer automatically expands small pure scalar functions
 
 When a program's only output operations are `std::io::print`/`println` calls whose arguments are all string literals, Protea lowers the complete UTF-8 byte sequence (including a requested newline) to static read-only data and emits Linux `write(1, ...)` syscalls directly. The fast path retries interrupted and partial writes, uses no formatter or buffered-I/O runtime, and omits the `std::io`/array assembly objects from the final link. It is deliberately disabled when the program contains other calls that could interact with buffered output, preserving output ordering.
 
-String literals have type `&str`: an immutable UTF-8 slice represented as a pointer plus byte length. They are stored statically, are not heap-allocated, and their lengths are measured in UTF-8 bytes. `String` remains the owning, heap-backed type; the literal-output optimization does not change that distinction.
+String literals have type `&str`: an immutable UTF-8 slice represented as a pointer plus byte length. Byte literals such as `b"\x00\xff"` have type `&[u8]`: the same pointer-plus-count representation over static bytes that need not be valid UTF-8. Neither form is heap-allocated, and both lengths are measured in bytes. `String` remains the owning, heap-backed type; the literal-output optimization does not change that distinction.
 
 
 ### MPSC affinity diagnostics

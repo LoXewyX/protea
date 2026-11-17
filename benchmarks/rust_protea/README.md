@@ -1,6 +1,6 @@
 # Rust vs Protea microbenchmarks
 
-This directory contains thirty-four independent Rust/Protea workloads. They are
+This directory contains forty independent Rust/Protea workloads. They are
 intended to test specific compiler paths, not to rank the languages overall.
 
 ## Workloads
@@ -45,11 +45,52 @@ intended to test specific compiler paths, not to rank the languages overall.
 | `channel-spsc-batch-large-throughput` | 312,500 repeated 64-value transfers through a four-batch (256-value) SPSC ring | `10710000000` |
 | `channel-batch-throughput` | Same 200,000 values transferred 64 at a time; Rust sends fixed `[i64; 64]` messages | `339998300000` |
 | `waitgroup-fan-in` | 128 four-worker completion fan-ins versus Rust's standard `Barrier` | `512` |
+| `conditionals-if` | 20M-iteration eight-way `if`/`else` chain over a data-dependent xorshift selector | `-5706370437842960047` |
+| `conditionals-match-dense` | Same selector and arm values as `conditionals-if` as a `match` over eight contiguous keys | `-5706370437842960047` |
+| `conditionals-match-sparse` | Same arm values as `conditionals-match-dense` with keys 12,500 apart, so no small jump table is possible | `-5706370437842960047` |
+| `loops-while` | 100,000 traversals of a 1,024-element array with a loop-carried recurrence, driven by `while` | `-4011241784611184830` |
+| `loops-for-range` | Same traversal driven by `for index in 0..1024` | `-4011241784611184830` |
+| `loops-for-in` | Same traversal driven by `for value in values` | `-4011241784611184830` |
+| `binary-operators` | 20M-iteration loop mixing `% 2` parity, `&`, `|`, `^`, and shifts on the induction value | `52390972416` |
 
 Both implementations use wrapping 64-bit arithmetic where required. The
 runner verifies that all runs produce the expected matching checksum.
 
 ### Interpretation notes
+
+- The three `conditionals-*` workloads isolate the branch construct. They share
+  the same 20M-iteration loop, xorshift64 selector, arm values, and dependent
+  `total` recurrence; the only difference is whether the selection is written
+  as an `if`/`else` chain, a dense `match`, or a `match` whose keys are spread
+  far apart. The selector is derived from the loop state rather than `i & mask`,
+  so it is unpredictable, cannot be folded, and cannot be grouped by the
+  periodic-branch pass. The shared checksum proves all three execute the same
+  arithmetic.
+- The three `conditionals-*` workloads now exercise the `-O3` branchless
+  selection added for pure integer chains: every arm value is evaluated and the
+  matching one is chosen with `cmov`, for both `if`/`else` chains and literal
+  `match` arms with a wildcard. On a P-core (min of 21 runs, three sessions)
+  Protea takes about 35% of Rust's time on all three (0.35x, 0.35x, 0.33x),
+  with matching checksums. That is a comparison between a branchless selection
+  and Rust's jump-table or compare-chain dispatch under an unpredictable
+  xorshift selector; arms with calls, memory access, guards, bindings,
+  division, or floats still use the branching path.
+- `binary-operators` exercises modulo, bitwise AND/OR/XOR, and shifts in one
+  20M-iteration loop. `i % 2` is compared with zero, so the power-of-two
+  reduction turns it into a bit test, and the `-O3` unroll-by-two makes each
+  half's induction parity statically known: `(i ^ 1) & 1` folds to `1` in the
+  even half and to `0` in the odd half. The unrolled hot body drops from 41 to
+  34 instructions. On a P-core (min of 21 runs, three sessions) Protea takes
+  0.79-0.83x of Rust's time with matching checksums, down from 1.07x before the
+  parity fold; later sessions on the same host measured the high end of that
+  range while load was higher.
+- The three `loops-*` workloads isolate the loop construct. They run the same
+  100,000 traversals of the same 1,024-element array with the same loop-carried
+  `total = total * 3 + (value ^ (total >> 29))` recurrence, and differ only in
+  whether the traversal is a `while`, a `for index in 0..1024` range, or a
+  `for value in values` iteration. The recurrence is a true dependency chain,
+  so neither compiler can vectorize or hoist it; this is what the earlier
+  reduction-style loop benchmarks could not guarantee.
 
 - `tail-recursive-sum` is an algorithmic-optimization test: Protea recognizes a
   narrow tail-recursive triangular-sum pattern and replaces it with a closed
@@ -135,6 +176,14 @@ python benchmarks/rust_protea/run_benchmarks.py --workload register-pressure --w
 python benchmarks/rust_protea/run_benchmarks.py --workload nested-loops --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload nested-loops-low --warmups 3 --runs 15
 
+# Compare conditional lowering and loop constructs
+python benchmarks/rust_protea/run_benchmarks.py --workload conditionals-if --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload conditionals-match-dense --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload conditionals-match-sparse --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload loops-while --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload loops-for-range --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload loops-for-in --warmups 3 --runs 15
+
 # Compare native threads, the async facade, channels, and waitgroup fan-in
 python benchmarks/rust_protea/run_benchmarks.py --workload threads --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload async-spawn --warmups 3 --runs 15
@@ -155,7 +204,7 @@ python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-batch-la
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-batch-throughput --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload waitgroup-fan-in --warmups 3 --runs 15
 
-# Run all thirty-four workloads
+# Run all forty workloads
 python benchmarks/rust_protea/run_benchmarks.py --workload all --warmups 3 --runs 15 --memory-runs 1
 ```
 
@@ -321,7 +370,17 @@ P-core/E-core jobs each round.
   count; `recv_batch` blocks only while empty, then returns up to the requested
   number of queued values. The batch benchmark transfers 64 values per call.
 
-Run on an otherwise idle machine for more repeatable results. The runner pins
+Run on an otherwise idle machine for more repeatable results. For the
+construct workloads, pin to one P-core (`--pin 0`) and use at least 5 warm-ups
+and 21 measured runs: the min-based ratio then reproduces within 0.005 across
+three independent sessions on the reference host. The reported statistic is the
+minimum because SMT-sibling interference inflates the median (MAD up to 28% on
+the conditional workloads) without changing the interference-free minimum; a
+1-ms-scale interference burst costs 24% MAD on a 16-ms window, which is why the
+loop workloads time 100,000 traversals (~76 ms) instead of 20,000. Pinning to an
+SMT-free E-core (`--pin 4`) drops MAD to 0.1-3.8%, but it also shifts every
+ratio by 8-23% (for example `loops-while` goes from 0.984 on the P-core to
+1.16-1.21 on the E-core), so P-core and E-core results must not be mixed. The runner pins
 each benchmark process with `taskset`, so a suite cannot land on a performance
 core in one run and an efficiency core in the next. Single-threaded workloads are pinned to one logical P-core (CPU `0` on the
 reference host) instead of the `0,2` pair, so the process no longer migrates

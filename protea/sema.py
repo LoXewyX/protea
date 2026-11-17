@@ -839,6 +839,7 @@ class SemanticAnalyzer:
         self._infer_returns()
         for fn in self.program["funcs"]:
             FunctionSemantics(self, fn).run()
+        self._check_unused_functions()
         self.program["_struct_types"] = dict(self.struct_types)
         main_ret = self.functions["main"]["ret"]
         if main_ret not in ("void", "error"):
@@ -846,6 +847,53 @@ class SemanticAnalyzer:
                 "main must not ret a value; use `fn main()` or `fn main() -> error`"
             )
         return self.program
+
+    def _check_unused_functions(self) -> None:
+        """Require `#[unused]` on a user function that nothing references.
+
+        Public functions, methods, trait implementations, test functions,
+        trusted standard-library sources, and imported (mangled) module
+        functions are part of an external surface, so they are not checked.
+        A function only counts as used when a call or function reference names
+        it; recursive self-reference alone still looks unused, as in Rust.
+        """
+        referenced: set[str] = set()
+
+        def walk(value: Any, owner: str) -> None:
+            if isinstance(value, dict):
+                if value.get("kind") in ("call", "fn_ref"):
+                    target = value.get("name")
+                    if isinstance(target, str) and target != owner:
+                        referenced.add(target)
+                for child in value.values():
+                    walk(child, owner)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    walk(child, owner)
+
+        for fn in self.program["funcs"]:
+            walk(fn.get("body", []), fn["name"])
+        for fn in self.program["funcs"]:
+            name = fn["name"]
+            attributes = fn.get("attributes") or []
+            if (
+                name == "main"
+                or name in self.native_call_specs
+                or fn.get("public")
+                or fn.get("method_owner")
+                or fn.get("trait_name")
+                or fn.get("_trusted_uninit")
+                or fn.get("declaration_only")
+                or "__" in name
+                or "test" in attributes
+                or "unused" in attributes
+            ):
+                continue
+            if name not in referenced:
+                raise ProteaError(
+                    f"function {name}: is never used; mark it #[unused] to keep an "
+                    "unused function"
+                )
 
     def _infer_returns(self) -> None:
         # The process entry point is deliberately not an integer-returning
@@ -1108,10 +1156,86 @@ class FunctionSemantics:
                 decl = self._find_decl(name)
                 if decl is not None and decl["init"] is None:
                     initial.add(name)
+        self._check_unused_bindings()
         self._definite_init_block(self.fn["body"], initial)
         self._ownership_check()
         self._resource_scope_check()
         self._borrow_check()
+
+    def _check_unused_bindings(self) -> None:
+        """Require `#[unused]` on a local declaration that is never referenced.
+
+        A later read or write counts as a use, so `var x: i64; x = f();` is
+        fine. Destructured declarations and names starting with `_` are exempt
+        because they have no place for the attribute and are already an
+        explicit discard spelling, respectively.
+        """
+        declared: list[tuple[str, dict[str, Any]]] = []
+
+        def collect(items: list[dict[str, Any]]) -> None:
+            for st in items:
+                kind = st["kind"]
+                if kind == "var":
+                    # A C-style for-init is rewritten to a var statement, and a
+                    # for-in binding has no attribute position; both are exempt
+                    # from the attribute requirement (the loop header itself is
+                    # already an explicit binding site).
+                    if not st.get("_destructured") and not st.get("loop_header"):
+                        declared.append((st["name"], st))
+                    collect_expr(st.get("init"))
+                elif kind == "for_in":
+                    # `for name in ...` has no place for a declaration
+                    # attribute; use `for _ in ...` when the value is unused.
+                    collect(st["body"])
+                elif kind == "if":
+                    collect(st["yes"])
+                    collect(st["no"])
+                elif kind == "while":
+                    collect(st["body"])
+                elif kind == "for":
+                    collect(st.get("init", []))
+                    collect(st.get("post", []))
+                    collect(st["body"])
+                elif kind == "block":
+                    collect(st["body"])
+
+        def collect_expr(value: Any) -> None:
+            if isinstance(value, dict):
+                for child in value.values():
+                    collect_expr(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    collect_expr(child)
+
+        collect(self.fn["body"])
+        if not declared:
+            return
+
+        used: set[str] = set()
+
+        def walk(value: Any) -> None:
+            if isinstance(value, dict):
+                # Only expression references count; a declaration statement also
+                # has kind "var" but no resolved `_type` of its own. A later
+                # read or plain write both prove the binding is used.
+                if value.get("kind") == "var" and "_type" in value:
+                    used.add(value["name"])
+                for child in value.values():
+                    walk(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    walk(child)
+
+        walk(self.fn["body"])
+        for name, declaration in declared:
+            if name.startswith("_") or name in used:
+                continue
+            if "unused" in (declaration.get("attributes") or []):
+                continue
+            raise ProteaError(
+                f"function {self.name}: local variable {name!r} is never used; "
+                "mark its declaration #[unused]"
+            )
 
     def _find_decl(self, name: str) -> dict[str, Any] | None:
         def walk(items: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1720,6 +1844,8 @@ class FunctionSemantics:
             typ = "char"
         elif kind == "string":
             typ = "&str"
+        elif kind == "bytes":
+            typ = SliceType("u8", False)
         elif kind == "var":
             if "::" in node["name"]:
                 enum_name, variant_name = node["name"].split("::", 1)
@@ -1973,22 +2099,22 @@ class FunctionSemantics:
             elif node.get("_native_lowering") == "format":
                 if not node.get("args") or node["args"][0].get("kind") != "string":
                     raise ProteaError(
-                        f"function {self.name}: string::format requires a string literal as its first argument"
+                        f"function {self.name}: string::fmt requires a string literal as its first argument"
                     )
                 self.expr_type(node["args"][0])
                 template = node["args"][0]["value"]
                 parts, arg_indices, saw_explicit_index = self._parse_braced_format(
-                    template, "string::format"
+                    template, "string::fmt"
                 )
                 format_args = node["args"][1:]
                 if not saw_explicit_index and len(format_args) != len(parts) - 1:
                     raise ProteaError(
-                        f"function {self.name}: string::format has {len(parts) - 1} placeholders but received {len(format_args)} values"
+                        f"function {self.name}: string::fmt has {len(parts) - 1} placeholders but received {len(format_args)} values"
                     )
                 for arg_index in arg_indices:
                     if arg_index >= len(format_args):
                         raise ProteaError(
-                            f"function {self.name}: string::format references argument {arg_index} but received {len(format_args)} values"
+                            f"function {self.name}: string::fmt references argument {arg_index} but received {len(format_args)} values"
                         )
                 used_indices = set(arg_indices)
                 if len(used_indices) != len(format_args):
@@ -1997,7 +2123,7 @@ class FunctionSemantics:
                         if index not in used_indices
                     )
                     raise ProteaError(
-                        f"function {self.name}: string::format argument {unused} is never used"
+                        f"function {self.name}: string::fmt argument {unused} is never used"
                     )
                 arg_types = []
                 for arg in format_args:
@@ -2005,7 +2131,7 @@ class FunctionSemantics:
                     is_borrowed_string = arg_type == "&i8[]"
                     if arg_type not in ("&str", "i64", "u8", "bool", "char", "error") and not is_borrowed_string:
                         raise ProteaError(
-                            f"function {self.name}: string::format does not support values of type {type_name(arg_type)}"
+                            f"function {self.name}: string::fmt does not support values of type {type_name(arg_type)}"
                         )
                     arg_types.append(arg_type)
                 node["_format_parts"] = parts
@@ -5198,6 +5324,8 @@ def _rough_expr_type(
         return "null"
     if kind == "string":
         return "&str"
+    if kind == "bytes":
+        return SliceType("u8", False)
     if kind == "call":
         if node["name"] == "assert" or node.get("_native_lowering") == "display":
             return "void"

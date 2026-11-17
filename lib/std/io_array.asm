@@ -17,6 +17,7 @@ global io_read_all
 global io_read_file
 
 extern array_new_i8
+extern io_flush
 extern array_append_bytes
 extern array_free
 
@@ -262,3 +263,183 @@ io_read_file:
     ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits
+
+
+section .bss
+alignb 16
+__protea_io_copy_buffer: resb 8192
+
+section .rodata
+__protea_io_read_exact_eof: db "io: unexpected end of file", 0
+__protea_io_copy_error: db "io: read or write failed", 0
+
+section .text
+
+; Read exactly `count` bytes from stdin into `buffer`. Bytes already prefetched
+; by read_line are consumed first, so mixing read_line and read_exact does not
+; lose input. Returns the bytes read and an "unexpected end of file" error when
+; stdin ends before count bytes arrive.
+global io_read_exact
+io_read_exact:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                    ; destination buffer
+    mov r13, rsi                    ; requested byte count
+    xor r14, r14                    ; bytes copied so far
+    test r13, r13
+    jz .read_exact_ok
+.read_exact_prefetch:
+    mov rbx, qword [rel __protea_io_input_pos]
+    mov r15, qword [rel __protea_io_input_len]
+    cmp rbx, r15
+    jae .read_exact_syscall
+    mov rcx, r15
+    sub rcx, rbx                    ; prefetched bytes available
+    mov rax, r13
+    sub rax, r14                    ; bytes still needed
+    cmp rcx, rax
+    cmovae rcx, rax
+    lea rsi, [rel __protea_io_input_buffer]
+    add rsi, rbx
+    lea rdi, [r12 + r14]
+    add r14, rcx
+    add rbx, rcx
+    mov qword [rel __protea_io_input_pos], rbx
+    cld
+    rep movsb
+    cmp r14, r13
+    jb .read_exact_syscall
+    jmp .read_exact_ok
+.read_exact_syscall:
+    xor eax, eax                    ; SYS_read
+    xor edi, edi                    ; stdin
+    lea rsi, [r12 + r14]
+    mov rdx, r13
+    sub rdx, r14
+    syscall
+    test rax, rax
+    jg .read_exact_got
+    cmp rax, -4
+    je .read_exact_syscall
+    test rax, rax
+    jz .read_exact_eof
+    jmp .read_exact_fail
+.read_exact_got:
+    add r14, rax
+    cmp r14, r13
+    jb .read_exact_prefetch
+.read_exact_ok:
+    mov rax, r14
+    xor edx, edx
+    jmp .read_exact_return
+.read_exact_eof:
+    lea rdx, [rel __protea_io_read_exact_eof]
+    mov rax, r14
+    jmp .read_exact_return
+.read_exact_fail:
+    lea rdx, [rel __protea_io_copy_error]
+    mov rax, r14
+.read_exact_return:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; Copy standard input to standard output until EOF in 8 KiB chunks, including
+; bytes already prefetched by read_line. Returns the bytes written.
+global io_copy
+io_copy:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    call io_flush                   ; keep buffered println output ahead of the copy
+    xor r12, r12                    ; total bytes written
+    mov r13, qword [rel __protea_io_input_len]
+    mov r14, qword [rel __protea_io_input_pos]
+    cmp r14, r13
+    jae .copy_read
+    mov qword [rel __protea_io_input_pos], r13
+    lea rbx, [rel __protea_io_input_buffer]
+    add rbx, r14
+    mov r15, r13
+    sub r15, r14                    ; prefetched bytes left
+    xor r14, r14
+.copy_prefetch_write:
+    mov eax, 1                      ; SYS_write
+    mov edi, 1                      ; stdout
+    lea rsi, [rbx + r14]
+    mov rdx, r15
+    sub rdx, r14
+    syscall
+    test rax, rax
+    jg .copy_prefetch_ok
+    cmp rax, -4
+    je .copy_prefetch_write
+    jmp .copy_fail
+.copy_prefetch_ok:
+    add r14, rax
+    add r12, rax
+    cmp r14, r15
+    jb .copy_prefetch_write
+.copy_read:
+    xor eax, eax                    ; SYS_read
+    xor edi, edi
+    lea rsi, [rel __protea_io_copy_buffer]
+    mov edx, 8192
+    syscall
+    test rax, rax
+    jg .copy_have
+    cmp rax, -4
+    je .copy_read
+    test rax, rax
+    jz .copy_done
+    jmp .copy_fail
+.copy_have:
+    mov r13, rax
+    xor r14, r14
+.copy_write:
+    mov eax, 1
+    mov edi, 1
+    lea rsi, [rel __protea_io_copy_buffer]
+    add rsi, r14
+    mov rdx, r13
+    sub rdx, r14
+    syscall
+    test rax, rax
+    jg .copy_wrote
+    cmp rax, -4
+    je .copy_write
+    jmp .copy_fail
+.copy_wrote:
+    add r14, rax
+    add r12, rax
+    cmp r14, r13
+    jb .copy_write
+    jmp .copy_read
+.copy_done:
+    mov rax, r12
+    xor edx, edx
+    jmp .copy_return
+.copy_fail:
+    lea rdx, [rel __protea_io_copy_error]
+    mov rax, r12
+.copy_return:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret

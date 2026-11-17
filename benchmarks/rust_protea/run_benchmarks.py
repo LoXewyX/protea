@@ -330,6 +330,48 @@ WORKLOADS = {
         "clock": "monotonic wall clock",
         "description": "200,000 values transferred in batches of 64 through bounded channels",
     },
+    "conditionals-if": {
+        "rust": HERE / "benchmark_conditionals_if.rs",
+        "protea": HERE / "benchmark_conditionals_if.p",
+        "checksum": -5_706_370_437_842_960_047,
+        "description": "20M-iteration eight-way if/else chain over a data-dependent xorshift selector",
+    },
+    "conditionals-match-dense": {
+        "rust": HERE / "benchmark_conditionals_match_dense.rs",
+        "protea": HERE / "benchmark_conditionals_match_dense.p",
+        "checksum": -5_706_370_437_842_960_047,
+        "description": "same selector and arm values as conditionals-if, expressed as a match over eight contiguous keys",
+    },
+    "conditionals-match-sparse": {
+        "rust": HERE / "benchmark_conditionals_match_sparse.rs",
+        "protea": HERE / "benchmark_conditionals_match_sparse.p",
+        "checksum": -5_706_370_437_842_960_047,
+        "description": "same arm values as conditionals-match-dense with keys 12,500 apart, so no small jump table is possible",
+    },
+    "loops-while": {
+        "rust": HERE / "benchmark_loops_while.rs",
+        "protea": HERE / "benchmark_loops_while.p",
+        "checksum": -4_011_241_784_611_184_830,
+        "description": "100,000 traversals of a 1,024-element array with a loop-carried recurrence, driven by while",
+    },
+    "loops-for-range": {
+        "rust": HERE / "benchmark_loops_for_range.rs",
+        "protea": HERE / "benchmark_loops_for_range.p",
+        "checksum": -4_011_241_784_611_184_830,
+        "description": "same traversal as loops-while, driven by for index in 0..1024",
+    },
+    "loops-for-in": {
+        "rust": HERE / "benchmark_loops_for_in.rs",
+        "protea": HERE / "benchmark_loops_for_in.p",
+        "checksum": -4_011_241_784_611_184_830,
+        "description": "same traversal as loops-while, driven by for value in values",
+    },
+    "binary-operators": {
+        "rust": HERE / "benchmark_binary_ops.rs",
+        "protea": HERE / "benchmark_binary_ops.p",
+        "checksum": 52_390_972_416,
+        "description": "20M-iteration loop mixing modulo, bitwise AND/OR/XOR, and shifts; modulo by powers of two is strength-reduced to bitwise AND",
+    },
     "waitgroup-fan-in": {
         "rust": HERE / "benchmark_waitgroup.rs",
         "protea": HERE / "benchmark_waitgroup.p",
@@ -637,6 +679,88 @@ def run_workload(
         return protea_central / rust_central, wall_ratio
 
 
+def run_ab(
+    name: str,
+    config: dict[str, object],
+    binaries: tuple[Path, Path],
+    args: argparse.Namespace,
+) -> tuple[float, float]:
+    """Time two Protea builds of one workload against each other.
+
+    The Rust binary is not involved: this mode exists to A/B a codegen change
+    with the same interleaved, pinned protocol (and the same checksum check),
+    so a one- or two-percent change is not buried in session-to-session drift.
+    """
+    expected_checksum = int(config["checksum"])
+    run_args = [str(value) for value in config.get("args", [])]
+    pin = resolve_pin(args, config)
+    labels = ("A", "B")
+    executables = [
+        (label, Path(binary), "protea") for label, binary in zip(labels, binaries)
+    ]
+
+    print(f"\n=== {name} (A/B) ===")
+    print(str(config["description"]))
+    print(f"Process CPU affinity: {pin or 'unmanaged'}")
+    for label, executable, _ in executables:
+        print(f"{label}: {executable}")
+
+    with isolated_siblings(pin, args.isolate):
+        samples: dict[str, list[int]] = {label: [] for label in labels}
+        process_samples: dict[str, list[int]] = {label: [] for label in labels}
+        checksums: dict[str, set[int]] = {label: set() for label in labels}
+
+        for _ in range(args.warmups):
+            for label, executable, language in executables:
+                _, checksum, _ = run_once(executable, language, run_args, pin=pin)
+                checksums[label].add(checksum)
+
+        paired_ratios: list[float] = []
+        for run_index in range(args.runs):
+            order = executables if run_index % 2 == 0 else list(reversed(executables))
+            pair: dict[str, int] = {}
+            for label, executable, language in order:
+                elapsed, checksum, process_ns = run_once(
+                    executable, language, run_args, pin=pin
+                )
+                samples[label].append(elapsed)
+                process_samples[label].append(process_ns)
+                checksums[label].add(checksum)
+                pair[label] = elapsed
+            if pair.get("A", 0):
+                paired_ratios.append(pair["B"] / pair["A"])
+
+        for label in labels:
+            found = checksums[label]
+            if len(found) != 1:
+                raise SystemExit(f"Non-deterministic checksum(s) for {name}/{label}: {found}")
+            checksum = next(iter(found))
+            if checksum != expected_checksum:
+                raise SystemExit(
+                    f"Checksum mismatch for {name}/{label}: {checksum}, "
+                    f"expected={expected_checksum}"
+                )
+
+        clock_description = str(config.get("clock", "per-thread CPU clock; excludes scheduler wait"))
+        print(f"\nTimed workload ({clock_description}):")
+        for label in labels:
+            summarize(label, samples[label])
+        label = {"median": "medians", "min": "mins", "trimmed": "trimmed medians"}.get(
+            args.stat, "medians"
+        )
+        first = central_value(samples["A"], args.stat)
+        second = central_value(samples["B"], args.stat)
+        ratio = second / first if first else 1.0
+        print(f"Ratio of {label} (B/A): {ratio:.3f}x (above 1.0 means B took longer)")
+        print(f"Median paired ratio (B/A): {statistics.median(paired_ratios):.3f}x")
+        print(f"Matching checksum: {expected_checksum}")
+
+        first_process = central_value(process_samples["A"], args.stat)
+        second_process = central_value(process_samples["B"], args.stat)
+        wall_ratio = second_process / first_process if first_process else 1.0
+        return ratio, wall_ratio
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=11, help="measured runs per executable (default: 11)")
@@ -666,6 +790,11 @@ def main() -> int:
              "slowest 20%%)",
     )
     parser.add_argument(
+        "--ab", nargs=2, type=Path, metavar=("A", "B"), default=None,
+        help="skip the Rust build and time two Protea binaries of --workload against "
+             "each other, reporting the paired B/A ratio (for A/B-ing a codegen change)",
+    )
+    parser.add_argument(
         "--isolate", action="store_true",
         help="offline the SMT siblings of the pinned CPUs for the run (requires root); "
              "restores them on exit. Gives P-core speed with E-core-like stability",
@@ -673,7 +802,14 @@ def main() -> int:
     args = parser.parse_args()
     if args.runs < 1 or args.warmups < 0 or args.memory_runs < 0:
         parser.error("--runs must be >= 1; --warmups and --memory-runs must be >= 0")
-    tool_paths = {name: shutil.which(name) for name in ("rustc", "nasm", "ld")}
+    if args.ab is not None:
+        if args.workload == "all":
+            parser.error("--ab times two builds of one workload; pass a specific --workload")
+        unavailable = [str(path) for path in args.ab if not path.is_file()]
+        if unavailable:
+            parser.error("--ab binaries not found: " + ", ".join(unavailable))
+    needed_tools = ("taskset",) if args.ab is not None else ("rustc", "nasm", "ld")
+    tool_paths = {name: shutil.which(name) for name in needed_tools}
     missing = [name for name, path in tool_paths.items() if path is None]
     if missing:
         raise SystemExit(
@@ -706,6 +842,9 @@ def main() -> int:
     ratios: list[tuple[float, float]] = []
     for name in names:
         config = WORKLOADS[name]
+        if args.ab is not None:
+            run_ab(name, config, (args.ab[0], args.ab[1]), args)
+            continue
         for key in ("rust", "protea"):
             if not Path(config[key]).is_file():
                 raise SystemExit(f"Benchmark source missing: {config[key]}")

@@ -37,7 +37,7 @@ fn main() -> error {
     }
 
     // Each write_* function returns (bytes_written, error), like Go's io APIs.
-    _, err = io::write_str("write_str succeeded: ");
+    _, err = io::write(b"write succeeded: ");
     if err != null {
         ret err;
     }

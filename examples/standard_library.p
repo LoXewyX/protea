@@ -7,7 +7,7 @@ fn main() -> error {
     // reports errors; ordinary print/println calls use the same buffer.
     var accepted: i64;
     var write_error: error;
-    accepted, write_error = io::write_str("buffered write: ");
+    accepted, write_error = io::write(b"buffered write: ");
     if write_error != null {
         ret write_error;
     }

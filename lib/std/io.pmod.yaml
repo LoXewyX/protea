@@ -122,17 +122,46 @@ functions:
     newline_symbol: io_write_newline
     flush_symbol: io_flush
     stderr_symbol: io_write_stderr_error
-  write_str:
+  eprint:
+    lowering: display
+    return: void
+    newline: false
+    stream: stderr
+    error_only: true
+    formatters:
+      i8: __protea_io_print_i64
+      i16: __protea_io_print_i64
+      i32: __protea_io_print_i64
+      i64: __protea_io_print_i64
+      u8: __protea_io_print_i64
+      u16: __protea_io_print_i64
+      u32: __protea_io_print_i64
+      u64: __protea_io_print_u64
+      bool: __protea_io_print_bool
+      char: __protea_io_print_char
+      '&str': __protea_io_print_str
+      error: __protea_io_print_error
+      f16: __protea_io_print_f16
+      f32: __protea_io_print_f32
+      f64: __protea_io_print_f64
+    array_formatters:
+      i8: __protea_io_print_i8_array
+      i64: __protea_io_print_i64_array
+      '&str': __protea_io_print_str_array
+    newline_symbol: io_write_newline
+    flush_symbol: io_flush
+    stderr_symbol: io_write_stderr_error
+  write_all:
     symbol: io_write_str
     params:
     - - value
-      - '&str'
+      - '&[u8]'
     return: (i64, error)
   write:
     symbol: io_write_str
     params:
     - - value
-      - '&str'
+      - '&[u8]'
     return: (i64, error)
   write_i64:
     symbol: io_write_i64
@@ -166,6 +195,27 @@ functions:
     symbol: io_read_all
     params: []
     return: i8[]
+  read_to_end:
+    symbol: io_read_all
+    params: []
+    return: i8[]
+  read_to_string:
+    symbol: io_read_all
+    params: []
+    return: i8[]
+  read_exact:
+    symbol: io_read_exact
+    unsafe: true
+    params:
+    - - buffer
+      - '*u8'
+    - - count
+      - i64
+    return: (i64, error)
+  copy:
+    symbol: io_copy
+    params: []
+    return: (i64, error)
   read_file:
     symbol: io_read_file
     params:

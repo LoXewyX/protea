@@ -108,6 +108,49 @@ class BuiltinCompileTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, directory, True)
         return path
 
+    def test_bytes_literal_has_borrowed_u8_slice_type(self):
+        assembly, _imports, ir = compile_source(
+            self._write(
+                """
+                use std::io;
+                fn main() {
+                    let data: &[u8] = b"ab\\x00\\xff";
+                    io::println(len(data));
+                }
+                """
+            ),
+            optimize_level=1,
+            dump_ir=True,
+        )
+        self.assertIn("__protea_bytes_0: db 97, 98, 0, 255, 0", assembly)
+        self.assertIn("&[u8]", ir)
+        self.assertIn("mov rdx, 4", assembly)
+
+    def test_unused_local_requires_the_unused_attribute(self):
+        with self.assertRaisesRegex(
+            ProteaError, r"local variable 'scratch' is never used.*#\[unused\]"
+        ):
+            compile_source(self._write("fn main() { let scratch: i64 = 1; }"))
+
+    def test_unused_local_can_be_marked(self):
+        assembly, _imports, _ir = compile_source(
+            self._write("fn main() { #[unused] let scratch: i64 = 1; }")
+        )
+        self.assertIn("main:", assembly)
+
+    def test_unused_function_requires_the_unused_attribute(self):
+        with self.assertRaisesRegex(
+            ProteaError, r"function helper: is never used.*#\[unused\]"
+        ):
+            compile_source(
+                self._write("fn helper() -> i64 { 1 }\nfn main() { }")
+            )
+
+    def test_unused_function_can_be_marked(self):
+        compile_source(
+            self._write("#[unused]\nfn helper() -> i64 { 1 }\nfn main() { }")
+        )
+
     def test_repeat_array_literal_rejects_wrong_count(self):
         with self.assertRaisesRegex(ProteaError, "repeats 3 elements"):
             compile_source(
@@ -293,7 +336,7 @@ class BuiltinCompileTests(unittest.TestCase):
 class NativeBuiltinTests(unittest.TestCase):
     def compile_and_run(
         self, source_text: str, *, check: bool = True,
-        extra_args: list[str] | None = None,
+        extra_args: list[str] | None = None, optimize: str = "-O2",
     ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory(prefix="protea-builtins-run-") as temp:
             directory = Path(temp)
@@ -303,7 +346,7 @@ class NativeBuiltinTests(unittest.TestCase):
             built = subprocess.run(
                 [
                     str(ROOT / "proteac.py"), str(source),
-                    *(extra_args or []), "-O2", "-o", str(executable),
+                    *(extra_args or []), optimize, "-o", str(executable),
                 ],
                 cwd=ROOT,
                 check=False,
@@ -319,6 +362,101 @@ class NativeBuiltinTests(unittest.TestCase):
                 check=check,
                 timeout=10,
             )
+
+    def test_optimized_parity_fold_matches_unoptimized_output(self):
+        source = """
+            use std::io;
+
+            fn workload(span: i64, multiplier: i64, increment: i64) -> i64 {
+                var total: i64 = 0;
+                var state: i64 = 1;
+                var i: i64 = 0;
+                while i < span {
+                    var mixed: i64 = state * multiplier + increment;
+                    total = total + mixed * (i + 1);
+                    total = total + ((mixed) ^ (i + 2));
+                    state = state * 7 + i + 3;
+                    i = i + 1;
+                }
+                total
+            }
+
+            fn parity(span: i64) -> i64 {
+                var hits: i64 = 0;
+                var i: i64 = 0;
+                while i < span {
+                    if ((i & 1) == 0) { hits = hits + 1; }
+                    if ((i % 2) != 0) { hits = hits + 1000; }
+                    i = i + 2;
+                }
+                hits
+            }
+
+            fn main() {
+                io::println(workload(0, -3, 11));
+                io::println(parity(0));
+                io::println(workload(1, -3, 11));
+                io::println(parity(1));
+                io::println(workload(2, -3, 11));
+                io::println(parity(2));
+                io::println(workload(3, -3, 11));
+                io::println(parity(3));
+                io::println(workload(101, -3, 11));
+                io::println(parity(101));
+            }
+        """
+        unoptimized = self.compile_and_run(source, optimize="-O0")
+        optimized = self.compile_and_run(source, optimize="-O3")
+        self.assertEqual(unoptimized.stdout, optimized.stdout)
+
+    def test_unrolled_loop_derives_the_counter_from_the_limit(self):
+        """The four-way body drops its increment; the tail must still see ``i``."""
+        source = """
+            use std::io;
+
+            fn workload(span: i64) -> i64 {
+                var state: i64 = 1311768467463790320;
+                var total: i64 = 0;
+                var i: i64 = 0;
+                while i < span {
+                    state = state ^ (state >> 12);
+                    state = state ^ (state << 25);
+                    state = state ^ (state >> 27);
+                    total = total + state * 2685821657736338717;
+                    i = i + 1;
+                }
+                total + i
+            }
+
+            fn main() {
+                io::println(workload(-3));
+                io::println(workload(0));
+                io::println(workload(1));
+                io::println(workload(2));
+                io::println(workload(3));
+                io::println(workload(4));
+                io::println(workload(7));
+                io::println(workload(101));
+            }
+        """
+        unoptimized = self.compile_and_run(source, optimize="-O0")
+        optimized = self.compile_and_run(source, optimize="-O3")
+        self.assertEqual(unoptimized.stdout, optimized.stdout)
+
+    def test_io_write_accepts_byte_literal(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+            fn main() {
+                var written: i64;
+                var err: error;
+                written, err = io::write(b"raw bytes\\n");
+                io::println(err == null);
+                io::println(written);
+            }
+            """
+        )
+        self.assertEqual(result.stdout, "raw bytes\ntrue\n10\n")
 
     def test_cfg_and_labeled_destructuring_execute(self):
         result = self.compile_and_run(
@@ -352,7 +490,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 }
 
                 var skipped: i64 = 0;
-                'outer: for k in 0..3 {
+                'outer: for _ in 0..3 {
                     for m in 0..3 {
                         if m == 1 { continue 'outer; }
                         skipped += 1;
@@ -793,18 +931,22 @@ class NativeBuiltinTests(unittest.TestCase):
             use std::io;
             use std::net;
 
+            #[unused]
             fn send_batch(queue: *u8, values: &[i64]) -> i64 {
                 ret channel::send_batch_slice(queue, values);
             }
 
+            #[unused]
             fn recv_batch(queue: *u8, values: &mut [i64]) -> i64 {
                 ret channel::recv_batch_slice(queue, values);
             }
 
+            #[unused]
             fn recv_into(fd: i64, buffer: &mut [u8]) -> (i64, error) {
                 ret net::recv_slice(fd, buffer);
             }
 
+            #[unused]
             fn send_from(fd: i64, buffer: &[u8]) -> (i64, error) {
                 ret net::send_slice(fd, buffer);
             }

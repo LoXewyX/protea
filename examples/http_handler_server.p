@@ -3,71 +3,93 @@ use std::io;
 use std::string;
 use std::time;
 
-// Called for every request with the parsed request line and collected body.
-// The arguments are owned Strings; `query` is still percent-encoded, and
-// `http::query_value` splits parameters before decoding, so encoded '&' and
-// '=' inside a value round-trip. `body` is empty when the request has none.
-fn handle(method: String, path: String, query: String, body: String) -> String {
-    let method_text: &str = method.as_str();
-    let path_text: &str = path.as_str();
-    let body_text: &str = body.as_str();
+// Each #[route] function is called only when its method and path match.
+// The compiler generates a `routes` dispatcher with a static if-chain, so the
+// request path needs no routing table, allocation, or indirect call beyond the
+// existing http::serve callback.
+//
+// Handler signatures may be:
+//   fn() -> String
+//   fn(query: &str) -> String
+//   fn(query: &str, body: &str) -> String
+// A path may capture segments with `:name` (one segment) or `*name` (the rest
+// of the path); each capture is passed after the optional query and body, in
+// path order. The route's method and path are already matched, so they are not
+// repeated as arguments.
 
-    if path_text == "/echo" {
-        ret http::response(string::format(
-            "{} {} body={}",
-            method_text,
-            path_text,
-            body_text
-        ));
+#[route(method: "GET", path: "/")]
+fn index() -> String {
+    http::res("Hello, World!")
+}
+
+#[route(method: "GET", path: "/health")]
+fn health() -> String {
+    http::res("ok")
+}
+
+#[route(method: "GET", path: "/greet")]
+fn greet(query: &str) -> String {
+    let name_owner: String = http::query_value(query, "name");
+    let name: &str = name_owner.as_str();
+    if name.byte_len() == 0 {
+        ret http::res("Hello, stranger!");
     }
-    if path_text == "/form" {
-        if method_text != "POST" {
-            ret http::response_status(404, "Not Found");
-        }
-        let form_name_owner: String = http::query_value(body_text, "name");
-        let form_name: &str = form_name_owner.as_str();
-        if form_name.byte_len() == 0 {
-            ret http::response("Hello, form stranger!");
-        }
-        ret http::response(string::format("Hello, {}!", form_name));
+    http::res(string::fmt("Hello, {}!", name))
+}
+
+#[route(method: "GET", path: "/hello/:name")]
+fn hello_name(query: &str, name: &str) -> String {
+    let note: String = http::query_value(query, "note");
+    if note.byte_len() == 0 {
+        ret http::res(string::fmt("Hello, {}!", name));
     }
-    if method_text != "GET" {
-        ret http::response_status(404, "Not Found");
+    http::res(string::fmt("Hello, {}! ({})", name, note.as_str()))
+}
+
+#[route(method: "GET", path: "/files/*path")]
+fn file(path: &str) -> String {
+    ret http::res(string::fmt("file={}", path));
+}
+
+#[route(method: "GET", path: "/query")]
+fn query_route(query: &str) -> String {
+    let decoded: String = http::decode_query(query);
+    http::res(string::fmt("query={}", decoded.as_str()))
+}
+
+#[route(method: "POST", path: "/form")]
+fn form(_query: &str, body: &str) -> String {
+    let form_name_owner: String = http::query_value(body, "name");
+    let form_name: &str = form_name_owner.as_str();
+    if form_name.byte_len() == 0 {
+        ret http::res("Hello, form stranger!");
     }
-    if path_text == "/" {
-        ret http::response("Hello, World!");
+    http::res(string::fmt("Hello, {}!", form_name))
+}
+
+#[route(method: "POST", path: "/echo")]
+fn echo(query: &str, body: &str) -> String {
+    http::res(string::fmt("query={} body={}", query, body))
+}
+
+#[route(method: "GET", path: "/json")]
+fn json_route() -> String {
+    http::json("[1,2,3]")
+}
+
+#[route(method: "GET", path: "/time")]
+fn time_route() -> String {
+    var now: i64;
+    var now_error: error;
+    now, now_error = time::unix_ns();
+    if now_error != null {
+        ret http::res(500, "clock unavailable");
     }
-    if path_text == "/health" {
-        ret http::response("ok");
-    }
-    if path_text == "/greet" {
-        let name_owner: String = http::query_value(query.as_str(), "name");
-        let name: &str = name_owner.as_str();
-        if name.byte_len() == 0 {
-            ret http::response("Hello, stranger!");
-        }
-        ret http::response(string::format("Hello, {}!", name));
-    }
-    if path_text == "/query" {
-        let decoded: String = http::decode_query(query.as_str());
-        ret http::response(string::format("query={}", decoded.as_str()));
-    }
-    if path_text == "/time" {
-        var now: i64;
-        var now_error: error;
-        now, now_error = time::unix_ns();
-        if now_error != null {
-            ret http::response_status(500, "clock unavailable");
-        }
-        ret http::response(string::format("unix_ns={}", now));
-    }
-    ret http::response_status(404, "Not Found");
+    http::res(string::fmt("unix_ns={}", now))
 }
 
 fn main() -> error {
-    var written: i64;
-    var write_error: error;
-    written, write_error = io::write_str("http server listening on http://127.0.0.1:8082\n");
+    var (written, write_error) = io::write(b"http server listening on http://127.0.0.1:8082\n");
     if write_error != null {
         ret write_error;
     }
@@ -76,8 +98,9 @@ fn main() -> error {
         ret write_error;
     }
 
-    var status: i64;
-    var server_error: error;
-    status, server_error = http::serve_handler(8082, handle);
-    ret server_error;
+    let (status, server_error) = http::serve(8082, routes);
+    if status < 0 {
+        ret server_error;
+    }
+    server_error
 }

@@ -9,4 +9,10 @@ benchmarks/**/target/
 # compiler outputs
 *.o
 *.asm
-a.out
+
+# interop demo: exported assembly, cargo build directory, and the binary
+examples/interop/native/*.s
+examples/interop/interop
+examples/interop/rust/target/
+examples/interop/cargo_serde/native/
+examples/interop/cargo_serde/target/

@@ -65,7 +65,6 @@ fn probe_response_len(address: &str) -> Result<usize, String> {
 fn client(
     address: String,
     expected: usize,
-    origin: Instant,
     deadline_ns: Arc<AtomicU64>,
     ready: Arc<Barrier>,
     start: Arc<Barrier>,
@@ -77,7 +76,7 @@ fn client(
     ready.wait();
     start.wait();
 
-    let deadline = origin + Duration::from_nanos(deadline_ns.load(Ordering::Relaxed));
+    let deadline = Instant::now() + Duration::from_nanos(deadline_ns.load(Ordering::Relaxed));
     let mut buffer = vec![0u8; expected];
     let mut completed = 0u64;
     let mut rounds = 0u32;
@@ -123,7 +122,6 @@ fn main() {
 
     let expected = probe_response_len(&address).expect("startup probe failed");
     let clients = threads * connections;
-    let origin = Instant::now();
     let deadline_ns = Arc::new(AtomicU64::new(0));
     let ready = Arc::new(Barrier::new(clients + 1));
     let start = Arc::new(Barrier::new(clients + 1));
@@ -137,16 +135,14 @@ fn main() {
         let start = Arc::clone(&start);
         let total = Arc::clone(&total);
         handles.push(std::thread::spawn(move || {
-            client(address, expected, origin, deadline_ns, ready, start, total)
+            client(address, expected, deadline_ns, ready, start, total)
         }));
     }
 
     ready.wait();
     let measured_start = Instant::now();
     deadline_ns.store(
-        (measured_start + Duration::from_secs_f64(seconds))
-            .saturating_duration_since(origin)
-            .as_nanos() as u64,
+        Duration::from_secs_f64(seconds).as_nanos() as u64,
         Ordering::Relaxed,
     );
     start.wait();

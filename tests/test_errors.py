@@ -49,7 +49,7 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_error_literal_from_function_after_other_global_labels_uses_global_symbol(self):
         asm, _imports, _ir = self.compile_text("""
-            fn first() -> error { error("first error") }
+            #[unused] fn first() -> error { error("first error") }
             fn second() -> error { error("second error") }
             fn main() -> i64 {
                 var err: error = second();
