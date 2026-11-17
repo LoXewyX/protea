@@ -1,10 +1,10 @@
 ; Linux x86-64 thread runtime for Protea.
 ;
 ; This is a deliberately small 1:1 OS-thread layer: each spawn creates one
-; Linux task with CLONE_VM/CLONE_THREAD and a dedicated mmap stack. The handle
-; is a context page at the start of the stack mapping. Its child_tid field is
-; cleared by the kernel at exit; join waits on that futex word and releases
-; the combined mapping.
+; Linux task with CLONE_VM/CLONE_THREAD and a dedicated stack. In the default
+; heap-free profile the stack comes from a static pool of 32 stacks, and join
+; returns it for reuse. With --heap each spawn instead maps one 4 KiB context
+; page followed by the child stack and join unmaps the pair.
 ;
 ; thread_spawn(task: fn(i64)->void, arg: i64) -> context* (or null)
 ; thread_join(context*) -> bool
@@ -14,6 +14,7 @@
 ; A caller must join each successful handle exactly once. Do not free or reuse
 ; an argument's storage before the child has completed.
 
+; protea-no-heap: supported
 bits 64
 default rel
 
@@ -37,7 +38,10 @@ default rel
 %define MAP_PRIVATE_ANON     0x22
 %define THREAD_STACK_SIZE    1048576
 %define THREAD_CONTEXT_PAGE   4096
-%define THREAD_MAP_SIZE       (THREAD_STACK_SIZE + THREAD_CONTEXT_PAGE)
+; Payload page: thread_spawn_bytes copies the caller's value here so the child
+; never reads the (possibly dead) caller stack frame.
+%define THREAD_PAYLOAD_PAGE   4096
+%define THREAD_MAP_SIZE       (THREAD_STACK_SIZE + THREAD_CONTEXT_PAGE + THREAD_PAYLOAD_PAGE)
 
 %define CLONE_VM             0x00000100
 %define CLONE_FS             0x00000200
@@ -49,14 +53,39 @@ default rel
 %define CLONE_CHILD_SETTID   0x01000000
 %define CLONE_CHILD_CLEARTID 0x00200000
 
+; Heap-free profile: every thread stack, thread-scope handle, and task-pool
+; control block comes from these static pools.
+%define THREAD_STATIC_COUNT   32
+%define THREAD_SCOPE_COUNT    8
+%define TASK_POOL_STATIC_SIZE (4 * 1024 * 1024)
+
+%ifdef PROTEA_NO_HEAP
+section .bss
+align 16
+protea_thread_contexts: resb THREAD_STATIC_COUNT * 64
+protea_thread_stacks:   resb THREAD_STATIC_COUNT * THREAD_STACK_SIZE
+protea_thread_payloads: resb THREAD_STATIC_COUNT * THREAD_PAYLOAD_PAGE
+protea_thread_scopes:   resb THREAD_SCOPE_COUNT * 4096
+protea_task_pool_area:  resb TASK_POOL_STATIC_SIZE
+%endif
+
 section .data
 align 8
 protea_thread_active:      dq 0
 protea_runtime_max_threads: dq 0
+%ifdef PROTEA_NO_HEAP
+protea_thread_static_mask: dq (1 << THREAD_STATIC_COUNT) - 1
+protea_thread_scope_mask:  dq (1 << THREAD_SCOPE_COUNT) - 1
+protea_thread_static_lock: dd 0
+protea_thread_scope_lock:  dd 0
+protea_task_pool_used:     dq 0
+protea_task_pool_lock:     dd 0
+%endif
 
 section .text
 
 global protea_thread_spawn
+global protea_thread_spawn_bytes
 global protea_thread_join
 global protea_thread_yield
 global protea_thread_spin_loop
@@ -75,18 +104,175 @@ global protea_task_pool_submit_batch
 global protea_task_pool_submit_ptr_batch
 global protea_task_pool_wait
 global protea_task_pool_free
+%ifdef PROTEA_NO_HEAP
+; Consumed weakly by the array/string runtime to map a running thread to its
+; per-thread pool shard without linking the thread runtime into every program.
+global protea_thread_stacks
+%endif
+
+%ifdef PROTEA_NO_HEAP
+; Static stack-pool helpers. The mask marks free stack slots; join returns the
+; slot, so repeated spawn/join cycles reuse the same 32 stacks.
+protea_thread_static_alloc:
+    push rbx
+.static_alloc_lock:
+    mov eax, 1
+    xchg eax, [rel protea_thread_static_lock]
+    test eax, eax
+    jz .static_alloc_locked
+    pause
+    jmp .static_alloc_lock
+.static_alloc_locked:
+    mov rbx, [rel protea_thread_static_mask]
+    test rbx, rbx
+    jz .static_alloc_full
+    bsf rax, rbx
+    btr rbx, rax
+    mov [rel protea_thread_static_mask], rbx
+    mov dword [rel protea_thread_static_lock], 0
+    pop rbx
+    ret
+.static_alloc_full:
+    mov dword [rel protea_thread_static_lock], 0
+    mov rax, -1
+    pop rbx
+    ret
+
+; RDI=slot index returned by protea_thread_static_alloc.
+protea_thread_static_free:
+    test rdi, rdi
+    js .static_free_done
+    cmp rdi, THREAD_STATIC_COUNT
+    jae .static_free_done
+    push rcx
+.static_free_lock:
+    mov eax, 1
+    xchg eax, [rel protea_thread_static_lock]
+    test eax, eax
+    jz .static_free_locked
+    pause
+    jmp .static_free_lock
+.static_free_locked:
+    mov rcx, rdi
+    mov rax, 1
+    shl rax, cl
+    or [rel protea_thread_static_mask], rax
+    mov dword [rel protea_thread_static_lock], 0
+    pop rcx
+.static_free_done:
+    ret
+
+protea_thread_scope_alloc:
+    push rbx
+.scope_alloc_lock:
+    mov eax, 1
+    xchg eax, [rel protea_thread_scope_lock]
+    test eax, eax
+    jz .scope_alloc_locked
+    pause
+    jmp .scope_alloc_lock
+.scope_alloc_locked:
+    mov rbx, [rel protea_thread_scope_mask]
+    test rbx, rbx
+    jz .scope_alloc_full
+    bsf rcx, rbx
+    btr rbx, rcx
+    mov [rel protea_thread_scope_mask], rbx
+    mov dword [rel protea_thread_scope_lock], 0
+    mov rax, rcx
+    shl rax, 12
+    lea rdx, [rel protea_thread_scopes]
+    add rax, rdx
+    pop rbx
+    ret
+.scope_alloc_full:
+    mov dword [rel protea_thread_scope_lock], 0
+    xor eax, eax
+    pop rbx
+    ret
+
+protea_thread_scope_release:
+    test rdi, rdi
+    jz .scope_release_done
+    lea rax, [rel protea_thread_scopes]
+    mov rcx, rdi
+    sub rcx, rax
+    shr rcx, 12
+    cmp rcx, THREAD_SCOPE_COUNT
+    jae .scope_release_done
+.scope_release_lock:
+    mov eax, 1
+    xchg eax, [rel protea_thread_scope_lock]
+    test eax, eax
+    jz .scope_release_locked
+    pause
+    jmp .scope_release_lock
+.scope_release_locked:
+    mov rax, 1
+    shl rax, cl
+    or [rel protea_thread_scope_mask], rax
+    mov dword [rel protea_thread_scope_lock], 0
+.scope_release_done:
+    ret
+
+; RDI=byte count. Bump-allocates from the static task-pool region. Freed pools
+; are reclaimed at process exit, so an exhausted region makes pool_new fail.
+protea_task_pool_static_alloc:
+    push rbx
+.task_pool_lock:
+    mov eax, 1
+    xchg eax, [rel protea_task_pool_lock]
+    test eax, eax
+    jz .task_pool_locked
+    pause
+    jmp .task_pool_lock
+.task_pool_locked:
+    mov rbx, [rel protea_task_pool_used]
+    mov rax, rbx
+    add rax, rdi
+    jc .task_pool_full
+    cmp rax, TASK_POOL_STATIC_SIZE
+    ja .task_pool_full
+    mov [rel protea_task_pool_used], rax
+    mov dword [rel protea_task_pool_lock], 0
+    lea rax, [rel protea_task_pool_area]
+    add rax, rbx
+    pop rbx
+    ret
+.task_pool_full:
+    mov dword [rel protea_task_pool_lock], 0
+    xor eax, eax
+    pop rbx
+    ret
+%endif
 
 ; RDI=function pointer RSI=argument. Returns opaque context pointer in RAX.
 protea_thread_spawn:
+    xor edx, edx                   ; no payload copy: the argument is in RSI
+    jmp protea_thread_spawn_common
+
+; thread_spawn_bytes(task: fn(*u8)->void, data: *u8, size: i64) -> context*
+; Copies `size` bytes of `data` into the child's own mapping, so the caller may
+; reuse or discard the value as soon as this returns. The child receives a
+; pointer to the copy. Sizes above one page are rejected (returns null).
+protea_thread_spawn_bytes:
+protea_thread_spawn_common:
+    push rbx
     push r12
     push r13
     push r14
     push r15
-    sub rsp, 8                     ; align before the runtime_cpu_count call
+    sub rsp, 16                    ; align before the runtime_cpu_count call
     mov r12, rdi                   ; task function pointer
-    mov r13, rsi                   ; task argument
+    mov r13, rsi                   ; task argument (or payload source)
+    mov rbx, rdx                   ; payload byte count (0 = pass RSI as-is)
     test r12, r12
     jz .spawn_fail_no_reservation
+    test rbx, rbx
+    jle .spawn_payload_ok
+    cmp rbx, THREAD_PAYLOAD_PAGE
+    jg .spawn_fail_no_reservation
+.spawn_payload_ok:
 
     ; Initialize the default parallelism from the process affinity mask.
     mov rcx, qword [rel protea_runtime_max_threads]
@@ -115,8 +301,46 @@ protea_thread_spawn:
     jmp .reserve_retry
 
 .reserved:
-    ; Allocate one mapping containing a private context page followed by the
-    ; child stack. This avoids a second mmap/munmap pair for every task.
+%ifdef PROTEA_NO_HEAP
+    ; Heap-free profile: take a stack slot from the static pool. The context
+    ; handle lives in its own static array; join returns the slot for reuse.
+    call protea_thread_static_alloc
+    cmp rax, -1
+    je .spawn_release_slot
+    mov r15, rax
+    mov rax, r15
+    shl rax, 6                       ; 64-byte context stride
+    lea r14, [rel protea_thread_contexts]
+    add r14, rax
+    mov rax, r15
+    imul rax, THREAD_STACK_SIZE
+    lea rdx, [rel protea_thread_stacks]
+    add rdx, rax
+    lea rax, [rdx + THREAD_STACK_SIZE]
+    and rax, -16
+    mov qword [r14], r12
+    mov qword [r14 + 8], r13
+    mov qword [r14 + 16], rax        ; stack top
+    mov qword [r14 + 24], THREAD_STACK_SIZE
+    mov qword [r14 + 32], 0          ; kernel child_tid word
+    mov qword [r14 + 40], r15        ; static pool index
+    test rbx, rbx
+    jle .spawn_payload_ready
+    ; Payload area for this slot, copied byte-wise before the clone.
+    mov rax, r15
+    shl rax, 12                      ; THREAD_PAYLOAD_PAGE stride
+    lea rdi, [rel protea_thread_payloads]
+    add rdi, rax
+    mov qword [r14 + 8], rdi         ; child argument: pointer to the copy
+    mov rsi, r13
+    mov rcx, rbx
+    cld
+    rep movsb
+.spawn_payload_ready:
+    mov rsi, qword [r14 + 16]        ; clone stack = this slot's stack top
+%else
+    ; Allocate one mapping containing a private context page, a payload page,
+    ; and the child stack. This avoids a second mmap/munmap pair for every task.
     mov eax, SYS_MMAP
     xor edi, edi
     mov esi, THREAD_MAP_SIZE
@@ -135,15 +359,25 @@ protea_thread_spawn:
     mov qword [r14 + 32], 0          ; kernel child_tid word
     mov qword [r14 + 40], 0          ; reserved
 
-    ; Keep the first page for the context and use the remaining mapping as a
-    ; private 1 MiB stack.
-    lea r15, [r14 + THREAD_CONTEXT_PAGE]
+    ; Keep the first page for the context, the second for the payload copy,
+    ; and use the remaining mapping as a private 1 MiB stack.
+    lea r15, [r14 + THREAD_CONTEXT_PAGE + THREAD_PAYLOAD_PAGE]
     mov qword [r14 + 16], r15
+    test rbx, rbx
+    jle .spawn_heap_payload_ready
+    lea rdi, [r14 + THREAD_CONTEXT_PAGE]
+    mov qword [r14 + 8], rdi         ; child argument: pointer to the copy
+    mov rsi, r13
+    mov rcx, rbx
+    cld
+    rep movsb
+.spawn_heap_payload_ready:
 
     ; Linux clone's child resumes after syscall with RSP set to child_stack.
     ; R12 is callee-saved and carries the context address into the child.
     lea rsi, [r15 + THREAD_STACK_SIZE]
     and rsi, -16
+%endif
     mov rdi, (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)
     lea rdx, [r14 + 32]            ; initialize handle TID before parent returns
     lea r10, [r14 + 32]            ; kernel clears and futex-wakes this on exit
@@ -159,11 +393,12 @@ protea_thread_spawn:
     ; Parent returns the context handle. The child_tid word is initialized by
     ; the kernel because CLONE_CHILD_SETTID was requested.
     mov rax, r14
-    add rsp, 8
+    add rsp, 16
     pop r15
     pop r14
     pop r13
     pop r12
+    pop rbx
     ret
 
 .thread_child:
@@ -177,19 +412,25 @@ protea_thread_spawn:
     ud2
 
 .spawn_free_stack:
+%ifdef PROTEA_NO_HEAP
+    mov rdi, qword [r14 + 40]
+    call protea_thread_static_free
+%else
     mov rdi, r14
     mov esi, THREAD_MAP_SIZE
     mov eax, SYS_MUNMAP
     syscall
+%endif
 .spawn_release_slot:
     lock dec qword [rel protea_thread_active]
 .spawn_fail_no_reservation:
     xor eax, eax
-    add rsp, 8
+    add rsp, 16
     pop r15
     pop r14
     pop r13
     pop r12
+    pop rbx
     ret
 
 ; RDI=context. Waits for kernel to clear child_tid and wakes on futex. Handles
@@ -213,10 +454,15 @@ protea_thread_join:
     syscall
     jmp .join_wait                 ; EAGAIN/EINTR and spurious wake are safe
 .join_done:
+%ifdef PROTEA_NO_HEAP
+    mov rdi, qword [r12 + 40]
+    call protea_thread_static_free
+%else
     mov rdi, r12
     mov rsi, qword [r12 + 24]
     mov eax, SYS_MUNMAP
     syscall
+%endif
     mov eax, 1
     pop r12
     ret
@@ -431,6 +677,12 @@ protea_task_pool_new:
     and rax, -4096
     mov r15, rax
 
+%ifdef PROTEA_NO_HEAP
+    mov rdi, r15
+    call protea_task_pool_static_alloc
+    test rax, rax
+    jz .pool_new_fail_stack
+%else
     mov eax, SYS_MMAP
     xor edi, edi
     mov rsi, r15
@@ -441,6 +693,7 @@ protea_task_pool_new:
     syscall
     test rax, rax
     js .pool_new_fail_stack
+%endif
     mov r12, rax
 
     mov qword [r12], r13
@@ -495,10 +748,12 @@ protea_task_pool_new:
     inc r14
     jmp .pool_new_join_created
 .pool_new_unmap:
+%ifndef PROTEA_NO_HEAP
     mov rdi, r12
     mov rsi, qword [r12 + 72]
     mov eax, SYS_MUNMAP
     syscall
+%endif
 .pool_new_fail_stack:
     add rsp, 8
     pop r15
@@ -763,6 +1018,10 @@ protea_task_pool_free:
     inc r14
     jmp .pool_free_join_loop
 .pool_free_unmap:
+%ifdef PROTEA_NO_HEAP
+    ; The static pool block is reclaimed when the process exits.
+    mov eax, 1
+%else
     mov rdi, r12
     mov rsi, qword [r12 + 72]
     mov eax, SYS_MUNMAP
@@ -770,6 +1029,7 @@ protea_task_pool_free:
     test rax, rax
     setns al
     movzx eax, al
+%endif
     pop r14
     pop r13
     pop r12
@@ -895,6 +1155,11 @@ global protea_thread_scope
 global protea_thread_scope_free
 
 protea_thread_scope_new:
+%ifdef PROTEA_NO_HEAP
+    call protea_thread_scope_alloc
+    test rax, rax
+    jz .scn_fail
+%else
     mov eax, SYS_MMAP
     xor edi, edi
     mov esi, 4096
@@ -905,6 +1170,7 @@ protea_thread_scope_new:
     syscall
     test rax, rax
     js .scn_fail
+%endif
     mov qword [rax], 0
     ret
 .scn_fail:
@@ -975,31 +1241,44 @@ protea_thread_scope:
     ; RDI=scope_fn fn(*u8)->void
     test rdi, rdi
     jz .sc_done
+    push r12
     push r14
+    sub rsp, 8
     mov r14, rdi               ; scope_fn
     ; allocate scope
     call protea_thread_scope_new
     test rax, rax
     jz .sc_done_pop
-    push rax                   ; save scope ptr
+    mov r12, rax               ; scope ptr
     mov rdi, rax
     call r14                   ; scope_fn(scope)
-    pop rdi                    ; scope
+    mov rdi, r12
     call protea_thread_scope_join_all
     ; free
+    mov rdi, r12
+%ifdef PROTEA_NO_HEAP
+    call protea_thread_scope_release
+%else
     mov esi, 4096
     mov eax, SYS_MUNMAP
     syscall
+%endif
 .sc_done_pop:
+    add rsp, 8
     pop r14
+    pop r12
 .sc_done:
     ret
 
 protea_thread_scope_free:
     test rdi, rdi
     jz .scf_done
+%ifdef PROTEA_NO_HEAP
+    call protea_thread_scope_release
+%else
     mov esi, 4096
     mov eax, SYS_MUNMAP
     syscall
+%endif
 .scf_done:
     ret

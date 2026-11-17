@@ -45,6 +45,60 @@ from .typesys import (
 )
 
 
+def struct_display_strings(typ: StructType, formatters: dict[str, Any]) -> list[str]:
+    """Static text a named-field display emits, so `.rodata` can hold it.
+
+    Strings registered while generating a function body are too late: the
+    read-only section is written before any function code.
+    """
+    strings = [type_name(typ), " { ", ", ", " }"]
+
+    def walk(struct_type: StructType, depth: int = 0) -> None:
+        if depth > 16:
+            return
+        for field_name, field_type, _offset in struct_type.fields:
+            strings.append(f"{field_name}: ")
+            if isinstance(field_type, StructType):
+                strings.append(type_name(field_type))
+                walk(field_type, depth + 1)
+            elif not is_str_type(field_type) and type_name(field_type) not in formatters:
+                strings.append(type_name(field_type))
+
+    walk(typ)
+    return strings
+
+
+def struct_display_symbols(typ: StructType, formatters: dict[str, Any]) -> set[str]:
+    """Runtime helpers a named-field display calls for its scalar fields."""
+    symbols: set[str] = set()
+
+    def walk(struct_type: StructType, depth: int = 0) -> None:
+        if depth > 16:
+            return
+        for _field_name, field_type, _offset in struct_type.fields:
+            if isinstance(field_type, StructType):
+                walk(field_type, depth + 1)
+            elif is_str_type(field_type):
+                symbols.add("io_write_str")
+            else:
+                symbol = formatters.get(type_name(field_type))
+                if symbol:
+                    symbols.add(symbol)
+
+    walk(typ)
+    return symbols
+
+
+def is_aggregate_return(typ: Any) -> bool:
+    """Whether a value of this type is returned through a caller-owned buffer.
+
+    Named-field values and Range<T> descriptors are aggregates: a Protea
+    caller passes the destination address in the ABI slot after the declared
+    arguments, and the callee returns that address in RAX.
+    """
+    return isinstance(typ, (StructType, RangeType))
+
+
 def signed_division_magic(divisor: int) -> tuple[int, int]:
     """Return (multiplier, shift) for exact signed i64 division by a constant.
 
@@ -173,6 +227,10 @@ class FunctionCompiler:
         self.temp_regs: list[str] = []
         self.has_call = self._has_nonintrinsic_call(fn["body"]) or self.ownership_cleanup or self.drop_cleanup
         self.allocate_registers(fn["body"])
+        # Named-field types are returned through a caller-provided destination
+        # pointer (a hidden trailing argument). The callee keeps that pointer in
+        # a dedicated frame slot, allocated by layout_vars.
+        self.struct_ret_offset: int | None = None
         self.dynamic_array_cache_regs: dict[str, tuple[str, str]] = {}
         # Share the optimizer's AST matcher instead of maintaining a second
         # recursive walk with subtly different eligibility rules.
@@ -313,7 +371,8 @@ class FunctionCompiler:
                 # Parameters assigned to callee-saved registers must retain
                 # those locations across calls. Only leaf parameters that have
                 # not already been allocated use their incoming ABI registers.
-                if not info.get("reg"):
+                # Named-field types are aggregates and stay memory-backed.
+                if not info.get("reg") and not isinstance(info.get("type"), StructType):
                     info["arg_reg"] = self.ARG_REGS[slot]
         # The allocator may keep safe incoming parameters in their original
         # ABI registers even when another local forces a frame. Populate the
@@ -1236,7 +1295,8 @@ class FunctionCompiler:
             return True
         if kind == "var":
             typ = node.get("_type")
-            return (typ is not None and not isinstance(typ, (ArrayType, DynamicArrayType, RangeType))
+            return (typ is not None
+                    and not isinstance(typ, (ArrayType, DynamicArrayType, RangeType, StructType))
                     and not is_str_type(typ) and scalar_size(typ) in (1, 2, 4, 8))
         if kind == "unary" and node.get("op") in ("+", "-", "!", "~"):
             return FunctionCompiler._call_argument_fastpath_safe(node.get("value"))
@@ -1309,7 +1369,8 @@ class FunctionCompiler:
             if node.get("name") == target_name:
                 return False
             typ = node.get("_type")
-            return (typ is not None and not isinstance(typ, (ArrayType, DynamicArrayType, RangeType))
+            return (typ is not None
+                    and not isinstance(typ, (ArrayType, DynamicArrayType, RangeType, StructType))
                     and not is_str_type(typ) and scalar_size(typ) in (1, 2, 4, 8))
         if kind == "unary" and node.get("op") in ("+", "-", "!", "~"):
             return FunctionCompiler._independent_scalar_expression(
@@ -1338,7 +1399,7 @@ class FunctionCompiler:
             result_type = node.get("_type")
             return (
                 result_type is not None
-                and not isinstance(result_type, ArrayType)
+                and not isinstance(result_type, (ArrayType, StructType))
                 and not is_str_type(result_type)
                 and scalar_size(result_type) in (1, 2, 4, 8)
                 and all(
@@ -1720,9 +1781,10 @@ class FunctionCompiler:
         uses_r8_r9_scratch = False
         uses_non_scalar_values = False
         has_affine_exponentiation = False
+        uses_power_of_two_division = False
         def inspect_function(node: Any) -> None:
             nonlocal function_has_call, uses_division, uses_string_values, uses_r8_r9_scratch
-            nonlocal uses_non_scalar_values, has_affine_exponentiation
+            nonlocal uses_non_scalar_values, has_affine_exponentiation, uses_power_of_two_division
             if isinstance(node, dict):
                 if node.get("_affine_exponentiation"):
                     has_affine_exponentiation = True
@@ -1731,6 +1793,13 @@ class FunctionCompiler:
                 if ((node.get("kind") == "binary" and node.get("op") in ("/", "%"))
                         or (node.get("kind") == "assign" and node.get("op") in ("/=", "%="))):
                     uses_division = True
+                    if node.get("kind") == "binary" and node.get("right", {}).get("kind") in ("int", "bool", "char"):
+                        try:
+                            magnitude = abs(int(node["right"]["value"]))
+                        except (TypeError, ValueError):
+                            magnitude = 0
+                        if magnitude > 1 and magnitude & (magnitude - 1) == 0:
+                            uses_power_of_two_division = True
                 if node.get("kind") == "string" or is_str_type(node.get("_type")):
                     uses_string_values = True
                 node_type = node.get("_type")
@@ -1786,13 +1855,21 @@ class FunctionCompiler:
         # those two caller-saved registers can also hold expression temporaries.
         # Calls, string paths, division, indexing/array paths, membership and
         # SIMD lowering remain conservative because they may clobber them.
-        volatile_temp_regs = (
-            [reg for reg in ("r8", "r9") if reg not in occupied_incoming]
-            if (not function_has_call and not self.has_call and not uses_division
-                and not uses_string_values and not uses_r8_r9_scratch
-                and not uses_non_scalar_values and not has_affine_exponentiation)
-            else []
-        )
+        if (not function_has_call and not self.has_call and not uses_string_values
+                and not uses_r8_r9_scratch and not uses_non_scalar_values
+                and not has_affine_exponentiation):
+            if not uses_division:
+                volatile_temp_regs = [reg for reg in ("r8", "r9") if reg not in occupied_incoming]
+            elif (not uses_power_of_two_division and "rcx" not in occupied_incoming):
+                # Magic (non-power-of-two) division never touches RCX, so it is
+                # a safe caller-saved temporary in call-free functions. Using it
+                # avoids the callee-saved PUSH/POP traffic for intermediates
+                # such as a quotient retained across a remainder computation.
+                volatile_temp_regs = ["rcx"]
+            else:
+                volatile_temp_regs = []
+        else:
+            volatile_temp_regs = []
         base_pressure = min(
             self._pressure_with_register_locals(
                 statements, set(), address_taken_cache
@@ -1903,6 +1980,10 @@ class FunctionCompiler:
         elif (not function_has_call and not uses_division and not uses_string_values
                 and not uses_r8_r9_scratch):
             volatile_local_regs = [reg for reg in ("r8", "r9") if reg not in occupied_incoming]
+        elif (not function_has_call and uses_division
+                and not uses_power_of_two_division and not uses_string_values
+                and not uses_r8_r9_scratch and "rcx" not in occupied_incoming):
+            volatile_local_regs = ["rcx"]
         if affine_leaf_fastpath:
             register_pool = [*volatile_local_regs, "rbx", *CALLEE_SAVED_TEMP_REGS]
         else:
@@ -2094,6 +2175,9 @@ class FunctionCompiler:
         """
         if self.address_taken_names:
             return False
+        if is_aggregate_return(self.fn.get("ret")):
+            # The hidden destination pointer always needs a frame slot.
+            return False
         if any(isinstance(info.get("type"), (StructType, RangeType)) for info in self.vars.values()):
             return False
         if not self.has_call:
@@ -2274,13 +2358,92 @@ class FunctionCompiler:
 
         collect_range_call_temps(stmts)
 
+        # A named-field type or Range<T> descriptor used as a value (a literal
+        # in expression position, or a call result consumed outside a local
+        # initializer) needs stable frame storage. Register one hidden slot
+        # per such node.
+        struct_temp_index = 0
+
+        def new_struct_temp(typ: Any) -> str:
+            nonlocal struct_temp_index
+            temp_name = f"__protea_struct_temp_{struct_temp_index}"
+            struct_temp_index += 1
+            if temp_name in self.vars:
+                raise ProteaError(
+                    f"function {self.name}: reserved compiler temporary name {temp_name!r} is already in use"
+                )
+            self.vars[temp_name] = {
+                "type": typ, "param": False, "mutable": True, "init": True,
+                "hidden": True, "struct_temp": True,
+            }
+            return temp_name
+
+        def collect_struct_temps(value: Any, in_literal: bool = False) -> None:
+            if isinstance(value, dict):
+                if value.get("kind") == "var" and isinstance(value.get("init"), dict):
+                    # A literal or call initializer writes straight into the
+                    # declared variable, so it needs no separate slot.
+                    init = value["init"]
+                    if init.get("kind") == "struct_lit":
+                        init["_struct_target_name"] = value.get("name")
+                        for field_value in init.get("_field_values") or []:
+                            collect_struct_temps(field_value, True)
+                        return
+                    if (init.get("kind") == "call"
+                            and is_aggregate_return(init.get("_type"))):
+                        init["_struct_target_name"] = value.get("name")
+                        for child in init.values():
+                            collect_struct_temps(child)
+                        return
+                if (value.get("kind") == "assign"
+                        and value.get("op", "=") == "="
+                        and isinstance(value.get("target"), dict)
+                        and value["target"].get("kind") == "var"
+                        and isinstance(value.get("value"), dict)
+                        and value["value"].get("kind") in ("call", "struct_lit")
+                        and is_aggregate_return(value["value"].get("_type"))):
+                    # `slot = literal` and `slot = call()` build the value in
+                    # the destination slot instead of a scratch aggregate.
+                    # This applies to named-field values and Range<T> alike.
+                    rhs = value["value"]
+                    rhs["_struct_target_name"] = value["target"]["name"]
+                    if rhs["kind"] == "struct_lit":
+                        for field_value in rhs.get("_field_values") or []:
+                            collect_struct_temps(field_value, True)
+                        return
+                    for child in rhs.values():
+                        collect_struct_temps(child)
+                    return
+                if (value.get("kind") == "struct_lit"
+                        and isinstance(value.get("_type"), StructType)):
+                    if not in_literal:
+                        value["_struct_temp_name"] = new_struct_temp(value["_type"])
+                    # Nested literals are written in place by the initializer,
+                    # but a field initializer may still call a function that
+                    # returns a named-field type.
+                    for field_value in value.get("_field_values") or []:
+                        collect_struct_temps(field_value, True)
+                    return
+                if (value.get("kind") == "call"
+                        and is_aggregate_return(value.get("_type"))
+                        and not value.get("_struct_target_name")):
+                    value["_struct_temp_name"] = new_struct_temp(value["_type"])
+                for child in value.values():
+                    collect_struct_temps(child, in_literal)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    collect_struct_temps(child, in_literal)
+
+        collect_struct_temps(stmts)
+
         # Fixed-array display expressions need stable frame storage. Named
         # arrays and indexed subarrays only need a saved base pointer; an
         # inline literal also needs a temporary aggregate slot.
         array_print_index = 0
         range_print_index = 0
+        struct_print_index = 0
         def collect_array_display_temps(value: Any) -> None:
-            nonlocal array_print_index, range_print_index
+            nonlocal array_print_index, range_print_index, struct_print_index
             if isinstance(value, dict):
                 if (value.get("kind") == "call"
                         and value.get("_native_lowering") == "display"
@@ -2288,6 +2451,41 @@ class FunctionCompiler:
                     for argument, argument_type in zip(
                         value.get("args", []), value.get("_format_types", [])
                     ):
+                        if isinstance(argument_type, StructType):
+                            # A named-field value evaluates to its address, but
+                            # the address cannot stay in a register across the
+                            # formatter calls that print its fields.
+                            def new_print_slot() -> str:
+                                nonlocal struct_print_index
+                                name = f"__protea_struct_print_base_{struct_print_index}"
+                                struct_print_index += 1
+                                if name in self.vars:
+                                    raise ProteaError(
+                                        f"function {self.name}: reserved compiler temporary name {name!r} is already in use"
+                                    )
+                                self.vars[name] = {
+                                    "type": "i64", "param": False, "mutable": True,
+                                    "init": True, "hidden": True,
+                                    "struct_print_base": True,
+                                }
+                                return name
+
+                            argument["_struct_print_base_name"] = new_print_slot()
+                            nested: list[str] = []
+
+                            def collect_nested(t: StructType, depth: int = 0) -> None:
+                                if depth > 16:
+                                    raise ProteaError(
+                                        f"function {self.name}: named-field type {type_name(t)} nests too deeply to display"
+                                    )
+                                for _field_name, field_type, _offset in t.fields:
+                                    if isinstance(field_type, StructType):
+                                        nested.append(new_print_slot())
+                                        collect_nested(field_type, depth + 1)
+
+                            collect_nested(argument_type)
+                            argument["_struct_print_nested_slots"] = nested
+                            continue
                         if isinstance(argument_type, RangeType):
                             base_name = f"__protea_range_print_base_{range_print_index}"
                             range_print_index += 1
@@ -2420,6 +2618,11 @@ class FunctionCompiler:
             elif isinstance(typ, StructType) and self.compiler.type_needs_drop(typ):
                 cursor += 1
                 info["drop_flag_offset"] = cursor
+
+        if is_aggregate_return(self.fn.get("ret")):
+            cursor = (cursor + 7) // 8 * 8
+            cursor += 8
+            self.struct_ret_offset = cursor
 
         if self.ownership_cleanup or self.drop_cleanup:
             cursor = (cursor + 7) // 8 * 8
@@ -2599,6 +2802,175 @@ class FunctionCompiler:
         self.emit("mov eax, 202")  # Linux x86-64 futex syscall
         self.emit("syscall")
         self.emit(no_waiter + ":")
+        self.emit("mov rax, r8")
+        self.emit("mov edx, 1")
+        self.emit(f"jmp {done}")
+        self.emit(slow + ":")
+        self.emit("mov rdi, r9")
+        self.call(name)
+        self.emit(done + ":")
+
+    def _emit_mpmc_send_inline(self, name: str) -> None:
+        """Inline the uncontended MPMC/MPSC send fast path.
+
+        Mirrors protea_channel_mpsc_send: reserve TAIL with CAS, publish the
+        payload and then its packed sequence word, and wake a registered
+        receiver. Null, closed, full, mode-1, or collided slots fall back to
+        the runtime, which owns spinning, parking, and retry policy.
+        """
+        slow = self.label("mpmc_send_slow")
+        done = self.label("mpmc_send_done")
+        space = self.label("mpmc_send_space")
+        wake = self.label("mpmc_send_wake")
+        lock_retry = self.label("mpmc_send_lock_retry")
+        lock_spin = self.label("mpmc_send_lock_spin")
+        locked = self.label("mpmc_send_locked")
+        unlock = self.label("mpmc_send_unlock")
+        success = self.label("mpmc_send_success")
+
+        self.emit("mov r9, rdi")
+        self.emit("mov r8, rsi")
+        self.emit("test r9, r9")
+        self.emit(f"jz {slow}")
+        self.emit("cmp qword [r9 + 80], 2")   # CHANNEL_MODE; SPSC keeps its runtime
+        self.emit(f"jb {slow}")
+        self.emit("mov r10, qword [r9 + 192]")  # producer-owned TAIL
+        self.emit("bt r10, 63")
+        self.emit(f"jc {slow}")               # closed: runtime returns false
+        self.emit("mov rax, r10")
+        self.emit("sub rax, qword [r9 + 384]")  # cached HEAD
+        self.emit("cmp rax, qword [r9 + 0]")    # logical capacity
+        self.emit(f"jb {space}")
+        self.emit("mov rcx, qword [r9 + 128]")  # refresh exact HEAD
+        self.emit("mov qword [r9 + 384], rcx")
+        self.emit("mov rax, r10")
+        self.emit("sub rax, rcx")
+        self.emit("cmp rax, qword [r9 + 0]")
+        self.emit(f"jae {slow}")              # full: runtime spins/parks
+        self.emit(space + ":")
+        self.emit("mov rcx, r10")
+        self.emit("and rcx, qword [r9 + 96]")  # physical ring mask
+        self.emit("mov r11, qword [r9 + 104]") # packed payload+sequence slots
+        self.emit("mov rax, rcx")
+        self.emit("shl rax, 6")
+        self.emit("add r11, rax")
+        self.emit("cmp qword [r11], r10")
+        self.emit(f"jne {slow}")              # unrecycled slot: runtime retries
+        self.emit("lea rdx, [r10 + 1]")
+        self.emit("mov rax, r10")
+        self.emit("lock cmpxchg qword [r9 + 192], rdx")
+        self.emit(f"jne {slow}")              # lost reservation: runtime retries
+        self.emit("mov qword [r11 + 8], r8")
+        self.emit("lea rax, [r10 + 1]")
+        self.emit("mov qword [r11], rax")
+        self.emit("cmp dword [r9 + 320], 0")  # RECV_LOCK
+        self.emit(f"jne {wake}")
+        self.emit("cmp dword [r9 + 260], 0")  # RECV_WAITERS
+        self.emit(f"je {success}")
+        self.emit(wake + ":")
+        self.emit(lock_retry + ":")
+        self.emit("cmp dword [r9 + 320], 0")
+        self.emit(f"jne {lock_spin}")
+        self.emit("xor eax, eax")
+        self.emit("mov edx, 1")
+        self.emit("lock cmpxchg dword [r9 + 320], edx")
+        self.emit(f"je {locked}")
+        self.emit(lock_spin + ":")
+        self.emit("pause")
+        self.emit(f"jmp {lock_retry}")
+        self.emit(locked + ":")
+        self.emit("cmp dword [r9 + 260], 0")
+        self.emit(f"je {unlock}")
+        self.emit("inc dword [r9 + 264]")     # RECV_EPOCH
+        self.emit("mov dword [r9 + 320], 0")
+        self.emit("lea rdi, [r9 + 264]")
+        self.emit("mov esi, 129")             # FUTEX_WAKE
+        self.emit("mov edx, 1")
+        self.emit("mov eax, 202")             # SYS_futex
+        self.emit("syscall")
+        self.emit(f"jmp {success}")
+        self.emit(unlock + ":")
+        self.emit("mov dword [r9 + 320], 0")
+        self.emit(success + ":")
+        self.emit("mov eax, 1")
+        self.emit(f"jmp {done}")
+        self.emit(slow + ":")
+        self.emit("mov rdi, r9")
+        self.emit("mov rsi, r8")
+        self.call(name)
+        self.emit(done + ":")
+
+    def _emit_mpmc_recv_inline(self, name: str, *, cas_claim: bool = True) -> None:
+        """Inline the uncontended MPMC/MPSC receive fast path.
+
+        Mirrors protea_channel_mc_recv: claim HEAD with CAS when the slot
+        sequence is ready, read the packed payload, recycle the slot, and wake
+        a registered sender. The MPSC specialization owns HEAD, so it advances
+        it with a plain store. Empty, null, mode-1, or lost claims fall back to
+        the runtime, which blocks and retries with its futex protocol.
+        """
+        slow = self.label("mpmc_recv_slow")
+        done = self.label("mpmc_recv_done")
+        wake = self.label("mpmc_recv_wake")
+        lock_retry = self.label("mpmc_recv_lock_retry")
+        lock_spin = self.label("mpmc_recv_lock_spin")
+        locked = self.label("mpmc_recv_locked")
+        unlock = self.label("mpmc_recv_unlock")
+        result = self.label("mpmc_recv_result")
+
+        self.emit("mov r9, rdi")
+        self.emit("test r9, r9")
+        self.emit(f"jz {slow}")
+        self.emit("cmp qword [r9 + 80], 2")   # CHANNEL_MODE; SPSC keeps its runtime
+        self.emit(f"jb {slow}")
+        self.emit("mov rax, qword [r9 + 128]")  # consumer-claimed HEAD
+        self.emit("mov rcx, rax")
+        self.emit("and rcx, qword [r9 + 96]")
+        self.emit("mov r11, qword [r9 + 104]")
+        self.emit("mov r10, rcx")
+        self.emit("shl r10, 6")
+        self.emit("add r11, r10")
+        self.emit("lea rdx, [rax + 1]")
+        self.emit("cmp qword [r11], rdx")
+        self.emit(f"jne {slow}")              # empty: runtime blocks
+        if cas_claim:
+            self.emit("lock cmpxchg qword [r9 + 128], rdx")
+            self.emit(f"jne {slow}")          # lost claim: runtime retries
+        else:
+            self.emit("mov qword [r9 + 128], rdx")  # sole consumer owns HEAD
+        self.emit("mov r8, qword [r11 + 8]")
+        self.emit("mov rcx, qword [r9 + 88]")  # physical ring capacity
+        self.emit("add rcx, rax")
+        self.emit("mov qword [r11], rcx")
+        self.emit("cmp dword [r9 + 320], 0")  # RECV_LOCK
+        self.emit(f"jne {wake}")
+        self.emit("cmp dword [r9 + 324], 0")  # SEND_WAITERS
+        self.emit(f"je {result}")
+        self.emit(wake + ":")
+        self.emit(lock_retry + ":")
+        self.emit("cmp dword [r9 + 320], 0")
+        self.emit(f"jne {lock_spin}")
+        self.emit("xor eax, eax")
+        self.emit("mov edx, 1")
+        self.emit("lock cmpxchg dword [r9 + 320], edx")
+        self.emit(f"je {locked}")
+        self.emit(lock_spin + ":")
+        self.emit("pause")
+        self.emit(f"jmp {lock_retry}")
+        self.emit(locked + ":")
+        self.emit("cmp dword [r9 + 324], 0")
+        self.emit(f"je {unlock}")
+        self.emit("inc dword [r9 + 328]")     # SEND_EPOCH
+        self.emit("mov dword [r9 + 320], 0")
+        self.emit("lea rdi, [r9 + 328]")
+        self.emit("mov esi, 129")             # FUTEX_WAKE
+        self.emit("mov edx, 1")
+        self.emit("mov eax, 202")             # SYS_futex
+        self.emit("syscall")
+        self.emit(f"jmp {result}")
+        self.emit(unlock + ":")
+        self.emit("mov dword [r9 + 320], 0")
+        self.emit(result + ":")
         self.emit("mov rax, r8")
         self.emit("mov edx, 1")
         self.emit(f"jmp {done}")
@@ -3404,7 +3776,7 @@ class FunctionCompiler:
         source_type = node["_source_type"]
         target_type = node["target"]
         self.gen_expr(node["value"])
-        if source_type == target_type:
+        if node.get("_pointer_cast") or source_type == target_type:
             return
 
         source_float = is_float_type(source_type)
@@ -4035,7 +4407,17 @@ class FunctionCompiler:
             base = node["base"]
             base_type = self.expr_type(base)
             field_offset = int(node.get("_field_offset", 0))
-            if isinstance(base_type, (StructType, RangeType)):
+            if isinstance(base_type, StructType):
+                is_place = base.get("kind") in ("var", "member", "index") or (
+                    base.get("kind") == "unary" and base.get("op") == "*"
+                )
+                if is_place:
+                    self.gen_addr(base)
+                else:
+                    # A named-field rvalue is represented by its address, so
+                    # `make_point().x` reads through the value directly.
+                    self.gen_expr(base)
+            elif isinstance(base_type, RangeType):
                 self.gen_addr(base)
             elif is_ref_type(base_type) or is_raw_pointer_type(base_type):
                 self.gen_expr(base)
@@ -4140,6 +4522,8 @@ class FunctionCompiler:
             return ("reg", info["reg"], typ)
         if info.get("arg_reg"):
             return ("reg", info["arg_reg"], typ)
+        if "offset" not in info:
+            return None
         return ("mem", f"qword [rbp - {info['offset']}]", typ)
 
     @staticmethod
@@ -4264,6 +4648,8 @@ class FunctionCompiler:
         info = self.lookup(node["name"])
         typ = info["type"]
         if isinstance(typ, (ArrayType, DynamicArrayType, RangeType)) or is_str_type(typ):
+            return False
+        if not (info.get("reg") or info.get("arg_reg")) and "offset" not in info:
             return False
         self._load_local_to_register(info, target)
         return True
@@ -5233,7 +5619,8 @@ class FunctionCompiler:
             else:
                 raise ProteaError(f"unsupported imported assembly global type {type_name(typ)}")
         elif info.get("reg"):
-            self.emit(f"mov rax, {info['reg']}")
+            if info["reg"] != "rax":
+                self.emit(f"mov rax, {info['reg']}")
         elif info.get("arg_reg"):
             if is_str_type(typ):
                 self.emit(f"mov rax, {info['arg_reg']}")
@@ -5258,6 +5645,10 @@ class FunctionCompiler:
             self.emit(f"mov rax, qword [rbp - {info['offset']}]")
             self.emit(f"mov rdx, qword {self.mem_at('rbp', info['offset'], 8)}")
         else:
+            if "offset" not in info:
+                # Fall back to register 0 / no-op; should not happen for real locals.
+                self.emit("xor eax, eax")
+                return
             addr = self.mem_at("rbp", info["offset"])
             width = scalar_size(typ)
             if width == 1:
@@ -5377,11 +5768,38 @@ class FunctionCompiler:
     def gen_expr_index_or_member(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         typ = self.expr_type(node)
         self.gen_addr(node)
-        if not isinstance(typ, ArrayType):
+        if not isinstance(typ, (ArrayType, StructType)):
+            # Named-field values are represented by their address, so a
+            # field of aggregate type already yields the value.
             self.emit_load("rax", typ)
 
     def gen_expr_struct_lit(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
-        raise ProteaError("type literals are only valid as type variable initializers")
+        """Materialize a named-field literal into hidden frame storage.
+
+        A literal used as a variable initializer is written directly into that
+        variable by gen_stmt_var. Everywhere else the value needs a stable
+        address, which collect_vars reserves as a hidden temporary. The value
+        itself is the address of that storage.
+        """
+        temp_name = node.get("_struct_target_name") or node.get("_struct_temp_name")
+        if not temp_name:
+            raise ProteaError(
+                f"function {self.name}: a named-field literal is only supported as a variable initializer, assignment target, argument, or return value"
+            )
+        info = self.lookup(temp_name)
+        typ = info["type"]
+        if not isinstance(typ, StructType):
+            raise ProteaError(
+                f"internal compiler error: literal temporary {temp_name!r} is not a named-field type"
+            )
+        if self.compiler.type_needs_drop(typ):
+            # The temporary is not registered as an owner, so it cannot carry
+            # move-only fields without leaking or double-freeing them.
+            raise ProteaError(
+                f"function {self.name}: a Drop-managed named-field literal cannot be used as a temporary value; bind it to a local first"
+            )
+        self._emit_struct_initializer(typ, info["offset"], node["_field_values"])
+        self.emit(f"lea rax, [rbp - {info['offset']}]")
 
     def gen_expr_call(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         name = node["name"]
@@ -5495,6 +5913,14 @@ class FunctionCompiler:
                     base_info = self.lookup(arg["_range_print_base_name"])
                     self._emit_range_display(
                         arg, arg_type, base_info["offset"], descriptor,
+                    )
+                elif isinstance(arg_type, StructType):
+                    base_info = self.lookup(arg["_struct_print_base_name"])
+                    self.gen_expr(arg)
+                    self.emit(f"mov qword [rbp - {base_info['offset']}], rax")
+                    self._emit_struct_display(
+                        arg_type, base_info["offset"],
+                        iter(arg.get("_struct_print_nested_slots") or []), descriptor,
                     )
                 else:
                     self.gen_expr(arg)
@@ -5630,11 +6056,34 @@ class FunctionCompiler:
             got = self.expr_type(arg)
             self.check_expected(got, param_type, f"argument to {name}", arg)
 
+        # A named-field result is written directly into caller-owned storage
+        # whose address travels in the slot after the declared arguments.
+        struct_ret_offset: int | None = None
+        if is_aggregate_return(sig["ret"]):
+            dest_name = node.get("_struct_target_name") or node.get("_struct_temp_name")
+            if not dest_name:
+                raise ProteaError(
+                    f"function {self.name}: a value returned by {name} must be bound to a local or a temporary before use"
+                )
+            dest_info = self.lookup(dest_name)
+            if (dest_info.get("reg") or dest_info.get("arg_reg")
+                    or dest_info.get("external_global")):
+                raise ProteaError(
+                    f"function {self.name}: a value returned by {name} needs frame storage"
+                )
+            struct_ret_offset = dest_info["offset"]
+            slot_types.append("ptr")
+            if len(slot_types) > len(self.ARG_REGS):
+                raise ProteaError(
+                    f"call to {name} uses {len(slot_types)} ABI argument registers; Protea supports six"
+                )
+
         channel_preloaded = self._spsc_channel_preloaded_for_call(node)
         scalar_args = (
             (indirect or sig.get("abi") != "C")
+            and struct_ret_offset is None
             and len(slot_types) == len(args)
-            and all(not isinstance(param_type, ArrayType) and not is_str_type(param_type)
+            and all(not isinstance(param_type, (ArrayType, StructType)) and not is_str_type(param_type)
                     for _arg, (_param_name, param_type) in zip(args, sig["params"]))
         )
         link_name = self._external_link_name(node) if not indirect else ""
@@ -5737,6 +6186,11 @@ class FunctionCompiler:
                     self.push_reg("rdx")
                 else:
                     self.push_rax()
+            if struct_ret_offset is not None:
+                # Pushed last so the reverse pop order assigns it to the
+                # trailing ABI slot, after every declared argument.
+                self.emit(f"lea rax, [rbp - {struct_ret_offset}]")
+                self.push_rax()
             for i in range(len(slot_types) - 1, -1, -1):
                 self.pop(self.ARG_REGS[i])
         if tail_call:
@@ -5784,6 +6238,10 @@ class FunctionCompiler:
             elif int(self.compiler.program.get("_opt_level", 1)) >= 2 and link_name == "protea_channel_spsc_spin_recv_unchecked":
                 receive_regs = self.spsc_multi_return_regs or (None, None)
                 self._emit_spsc_spin_recv_inline(self._spsc_cursor_for_call(node, "recv"), self._spsc_peer_cursor_for_call(node, "recv"), channel_preloaded=channel_preloaded, mask_reg=(self.spsc_cursor_plan or {}).get("mask_reg"), check_closed=False, check_null=not bool((self.spsc_cursor_plan or {}).get("channel_nonnull")), value_dest_reg=receive_regs[0], available_used=not self.spsc_multi_return_second_unused)
+            elif int(self.compiler.program.get("_opt_level", 1)) >= 2 and link_name == "protea_channel_send":
+                self._emit_mpmc_send_inline(name)
+            elif int(self.compiler.program.get("_opt_level", 1)) >= 2 and link_name == "protea_channel_recv":
+                self._emit_mpmc_recv_inline(name)
             else:
                 self.call(name)
             if not indirect and sig.get("abi") == "C" and sig.get("ret") in ("f32", "f64"):
@@ -7598,19 +8056,23 @@ class FunctionCompiler:
             self.emit(f"mov qword {self.mem_at('rbp', base_offset, 16)}, 0")
             self.emit(f"mov byte {self.mem_at('rbp', base_offset, 16)}, {1 if value['inclusive'] else 0}")
             return
-        if value.get("kind") == "var" and isinstance(self.expr_type(value), RangeType):
-            self.gen_expr(value)  # Range variables evaluate to a pointer to their inline descriptor.
-            self.emit("mov r10, rax")
-            self.emit(f"lea r11, [rbp - {base_offset}]")
-            self.emit("mov rax, qword [r10]")
-            self.emit("mov qword [r11], rax")
-            self.emit("mov rax, qword [r10 + 8]")
-            self.emit("mov qword [r11 + 8], rax")
-            self.emit("mov qword [r11 + 16], 0")
-            self.emit("mov al, byte [r10 + 16]")
-            self.emit("mov byte [r11 + 16], al")
+        if value.get("_struct_target_name") is not None:
+            # The producer (a call) writes the descriptor into this slot.
+            self.gen_expr(value)
             return
-        raise ProteaError("internal compiler error: unsupported Range initializer")
+        # Any other Range value (a local, a parameter, or a call result)
+        # evaluates to a pointer to a 24-byte descriptor. Copy the three
+        # meaningful words and leave the descriptor padding untouched.
+        self.gen_expr(value)
+        self.emit("mov r10, rax")
+        self.emit(f"lea r11, [rbp - {base_offset}]")
+        self.emit("mov rax, qword [r10]")
+        self.emit("mov qword [r11], rax")
+        self.emit("mov rax, qword [r10 + 8]")
+        self.emit("mov qword [r11 + 8], rax")
+        self.emit("mov al, byte [r10 + 16]")
+        self.emit("mov byte [r11 + 16], al")
+        return
 
     def _copy_struct_from_rax_to_local(self, struct_type: StructType, base_offset: int) -> None:
         """Copy an owned struct value addressed by RAX into an inline local slot.
@@ -7636,18 +8098,189 @@ class FunctionCompiler:
                 byte_offset += width
                 remaining -= width
 
+    def _emit_aggregate_copy(
+        self, *, source_base: str, dest_base: str, size: int,
+        scratch: str = "rdx",
+    ) -> None:
+        """Copy `size` bytes between two memory bases through one register.
+
+        `source_base`/`dest_base` are register names or RBP-relative frame
+        expressions. The scratch register must not hold a live argument when
+        this runs from a prologue.
+        """
+        low, word, dword = self.REG_PARTS.get(scratch, (scratch, scratch, scratch))
+        byte_offset = 0
+        for width, part, qualifier in (
+            (8, scratch, "qword"),
+            (4, dword, "dword"),
+            (2, word, "word"),
+            (1, low, "byte"),
+        ):
+            while size - byte_offset >= width:
+                suffix = "" if byte_offset == 0 else f" + {byte_offset}"
+                self.emit(f"mov {part}, {qualifier} [{source_base}{suffix}]")
+                self.emit(f"mov {qualifier} [{dest_base}{suffix}], {part}")
+                byte_offset += width
+
+    def _emit_static_string(self, text: str) -> None:
+        """Write a compile-time string with the runtime string writer."""
+        labels = self.compiler.string_labels
+        if text not in labels:
+            labels[text] = f"__protea_string_{len(labels)}"
+        label = labels[text]
+        self.emit(f"lea rax, [rel {label}]")
+        # Use the 32-bit immediate form: NASM may shorten `mov rdx, N` only in
+        # later passes, which moves every following label and trips its
+        # label-redef-late diagnostic on this many short writes.
+        self.emit(f"mov edx, {len(text.encode('utf-8'))}")
+        self.emit("mov rdi, rax")
+        self.emit("mov rsi, rdx")
+        self.call("io_write_str")
+
+    def _emit_struct_display(
+        self, struct_type: StructType, base_offset: int,
+        nested_slots: Any, descriptor: dict[str, Any],
+    ) -> None:
+        """Print a named-field value as `Name { field: value, ... }`.
+
+        `base_offset` holds the address of the value being printed, so field
+        reads survive the formatter calls. Nested named-field fields consume
+        one prepared pointer slot each, in declaration order.
+        """
+        self._emit_static_string(type_name(struct_type))
+        self._emit_static_string(" { ")
+        for position, (field_name, field_type, field_offset) in enumerate(struct_type.fields):
+            if position:
+                self._emit_static_string(", ")
+            self._emit_static_string(f"{field_name}: ")
+            if isinstance(field_type, StructType):
+                nested_offset = self.lookup(next(nested_slots))["offset"]
+                self.emit(f"mov r11, qword [rbp - {base_offset}]")
+                self.emit(f"lea rax, [r11 + {field_offset}]")
+                self.emit(f"mov qword [rbp - {nested_offset}], rax")
+                self._emit_struct_display(
+                    field_type, nested_offset, nested_slots, descriptor,
+                )
+                continue
+            if is_str_type(field_type):
+                self.emit(f"mov r11, qword [rbp - {base_offset}]")
+                self.emit(f"mov rdi, qword [r11 + {field_offset}]")
+                self.emit(f"mov rsi, qword [r11 + {field_offset + 8}]")
+                self.call("io_write_str")
+                continue
+            formatter = descriptor.get("formatters", {}).get(type_name(field_type))
+            if formatter is None:
+                # No scalar formatter for this field (for example a nested
+                # array): fall back to the field's type name.
+                self._emit_static_string(type_name(field_type))
+                continue
+            self._load_field_scalar(base_offset, field_offset, field_type)
+            self.emit("mov rdi, rax")
+            self.call(formatter)
+        self._emit_static_string(" }")
+
+    def _load_field_scalar(self, base_offset: int, field_offset: int, typ: Any) -> None:
+        """Load a scalar field widened into RAX through a saved base pointer."""
+        self.emit(f"mov r11, qword [rbp - {base_offset}]")
+        address = f"[r11 + {field_offset}]" if field_offset else "[r11]"
+        width = scalar_size(typ)
+        if width == 1:
+            self.emit(
+                f"{'movsx rax, byte' if is_signed_integer(typ) else 'movzx eax, byte'} {address}"
+            )
+        elif width == 2:
+            self.emit(
+                f"{'movsx rax, word' if is_signed_integer(typ) else 'movzx eax, word'} {address}"
+            )
+        elif width == 4:
+            self.emit(
+                f"{'movsxd rax, dword' if is_signed_integer(typ) else 'mov eax, dword'} {address}"
+            )
+        else:
+            self.emit(f"mov rax, qword {address}")
+
+    def _emit_struct_return(self) -> None:
+        """Copy the aggregate addressed by RAX into the caller's destination.
+
+        By-value aggregate returns use a caller-provided buffer, so the
+        returned bytes always outlive this frame. The destination pointer is
+        also the result register (RAX), matching how a named-field value or
+        a Range descriptor is represented everywhere else in code generation.
+        """
+        if self.struct_ret_offset is None:
+            raise ProteaError(
+                f"internal compiler error: aggregate return slot for {self.name} is unavailable"
+            )
+        self.emit("mov r10, rax")
+        self.emit(f"mov r11, qword [rbp - {self.struct_ret_offset}]")
+        self._emit_aggregate_copy(
+            source_base="r10", dest_base="r11", size=type_size(self.fn["ret"]),
+        )
+        self.emit("mov rax, r11")
+
+    def _emit_range_return(self, value: dict[str, Any]) -> None:
+        """Write a Range<T> result into the caller's descriptor buffer.
+
+        A range literal is materialized directly into that buffer, and any
+        other range value is copied from the descriptor it evaluates to. The
+        destination address is the result, matching how a range value is
+        represented everywhere else.
+        """
+        if self.struct_ret_offset is None:
+            raise ProteaError(
+                f"internal compiler error: aggregate return slot for {self.name} is unavailable"
+            )
+        if value.get("kind") == "range":
+            self.gen_expr(value["start"])
+            self.push_rax()
+            self.gen_expr(value["end"])
+            self.emit("mov r10, rax")
+            self.pop("rax")
+            self.emit(f"mov r11, qword [rbp - {self.struct_ret_offset}]")
+            self.emit("mov qword [r11], rax")
+            self.emit("mov qword [r11 + 8], r10")
+            self.emit(f"mov byte [r11 + 16], {1 if value['inclusive'] else 0}")
+            self.emit("mov rax, r11")
+            return
+        self.gen_expr(value)
+        self.emit("mov r10, rax")
+        self.emit(f"mov r11, qword [rbp - {self.struct_ret_offset}]")
+        self.emit("mov rax, qword [r10]")
+        self.emit("mov qword [r11], rax")
+        self.emit("mov rax, qword [r10 + 8]")
+        self.emit("mov qword [r11 + 8], rax")
+        self.emit("mov al, byte [r10 + 16]")
+        self.emit("mov byte [r11 + 16], al")
+        self.emit("mov rax, r11")
+
     def _emit_struct_initializer(self, struct_type: StructType, base_offset: int,
                                   field_values: list[dict[str, Any]]) -> None:
         for (_field_name, field_type, field_offset), value in zip(struct_type.fields, field_values):
             absolute = base_offset - field_offset
             if isinstance(field_type, StructType):
                 nested_values = value.get("_field_values")
-                if nested_values is None or value.get("kind") != "struct_lit":
-                    raise ProteaError("nested type fields must be initialized with a type literal")
-                self._emit_struct_initializer(field_type, absolute, nested_values)
+                if nested_values is not None and value.get("kind") == "struct_lit":
+                    self._emit_struct_initializer(field_type, absolute, nested_values)
+                    continue
+                # Any other named-field value already denotes an address, so
+                # the field can be copied into place in one block move.
+                self.gen_expr(value)
+                self.emit("mov r10, rax")
+                self._emit_aggregate_copy(
+                    source_base="r10",
+                    dest_base=f"rbp - {absolute}",
+                    size=type_size(field_type),
+                    scratch="r11",
+                )
             else:
                 self.gen_expr(value)
-                self._store_rax_at_local_offset(absolute, field_type)
+                if is_str_type(field_type):
+                    # A string slice is a (pointer, byte length) pair: RAX and
+                    # RDX already hold the two words of the field slot.
+                    self.emit(f"mov qword [rbp - {absolute}], rax")
+                    self.emit(f"mov qword [rbp - {absolute - 8}], rdx")
+                else:
+                    self._store_rax_at_local_offset(absolute, field_type)
 
     def gen_stmt(self, st: dict[str, Any]) -> None:
         k = st["kind"]
@@ -7701,8 +8334,14 @@ class FunctionCompiler:
                   and init.get("kind") == "var" and init.get("_move_out")):
                 self.gen_expr(init)  # RAX points at the source struct; its Drop flag is cleared.
                 self._copy_struct_from_rax_to_local(typ, info["offset"])
+            elif init is not None and not self.compiler.type_needs_drop(typ):
+                # A plain named-field value: a call result, another local, or
+                # a field read. The expression yields the value's address.
+                self.gen_expr(init)
+                if init.get("_struct_target_name") != st["name"]:
+                    self._copy_struct_from_rax_to_local(typ, info["offset"])
             else:
-                raise ProteaError(f"type {st['name']} must be initialized with a type literal or an owning move")
+                raise ProteaError(f"type {st['name']} must be initialized with a type literal or a value")
             if self.compiler.type_needs_drop(typ):
                 self.emit(f"mov byte [rbp - {info['drop_flag_offset']}], 1")
         elif isinstance(typ, DynamicArrayType):
@@ -7888,6 +8527,29 @@ class FunctionCompiler:
                 self._copy_struct_from_rax_to_local(target_type, target_info["offset"])
                 self.emit(f"mov byte [rbp - {flag_offset}], 1")
                 return
+            if isinstance(target_type, StructType) and st["target"].get("kind") == "var":
+                target_info = self.lookup(st["target"]["name"])
+                if target_info.get("external_global") or target_info.get("reg"):
+                    raise ProteaError(
+                        f"function {self.name}: a named-field value needs frame storage"
+                    )
+                self.gen_expr(st["value"])
+                if st["value"].get("_struct_target_name") != st["target"]["name"]:
+                    self._copy_struct_from_rax_to_local(target_type, target_info["offset"])
+                return
+            if isinstance(target_type, StructType):
+                # A field or element of aggregate type: keep the destination
+                # address while the right-hand side is evaluated.
+                self.gen_addr(st["target"])
+                dest_temp = self.save_rax_temp()
+                self.gen_expr(st["value"])
+                self.emit("mov r10, rax")
+                dest_reg = self.release_temp(dest_temp)
+                self._emit_aggregate_copy(
+                    source_base="r10", dest_base=dest_reg,
+                    size=type_size(target_type), scratch="r11",
+                )
+                return
             if isinstance(target_type, RangeType) and st["target"].get("kind") == "var":
                 target_info = self.lookup(st["target"]["name"])
                 if target_info.get("range_param"):
@@ -8012,6 +8674,15 @@ class FunctionCompiler:
         is_discarded_main_tail = self.name == "main" and self.fn["ret"] == "void"
         if self.fn["ret"] != "infer" and not is_discarded_main_tail:
             self.check_expected(self.expr_type(st["value"]), self.fn["ret"], f"return from {self.name}", st["value"])
+        if isinstance(self.fn["ret"], RangeType):
+            self._emit_range_return(st["value"])
+            self.emit(f"jmp {self.return_label}")
+            return
+        if isinstance(self.fn["ret"], StructType):
+            self.gen_expr(st["value"])
+            self._emit_struct_return()
+            self.emit(f"jmp {self.return_label}")
+            return
         if self._tail_call_target(st["value"]) is not None:
             self.gen_expr(st["value"], tail_call=True)
             return
@@ -8046,6 +8717,15 @@ class FunctionCompiler:
                 and not is_discarded_main_return
             ):
                 self.check_expected(self.expr_type(st["value"]), self.fn["ret"], f"return from {self.name}", st["value"])
+            if isinstance(self.fn["ret"], RangeType):
+                self._emit_range_return(st["value"])
+                self.emit(f"jmp {self.return_label}")
+                return
+            if isinstance(self.fn["ret"], StructType):
+                self.gen_expr(st["value"])
+                self._emit_struct_return()
+                self.emit(f"jmp {self.return_label}")
+                return
             if (
                 not is_discarded_main_return
                 and self._tail_call_target(st["value"]) is not None
@@ -8363,12 +9043,14 @@ class FunctionCompiler:
             inclusive_check = self.label("range_for_inclusive")
             check_done = self.label("range_for_check_done")
             self.emit(start_label + ":")
-            self._load_local_to_register(item_info, "rax")
-            self._load_local_to_register(end_info, "r11")
-            self.emit("cmp rax, r11")
+            # Read the inclusive flag first: `test` overwrites the flags that
+            # a preceding `cmp` would need for the exclusive comparison.
             self._load_local_to_register(inclusive_info, "r10")
             self.emit("test r10, r10")
             self.emit(f"jnz {inclusive_check}")
+            self._load_local_to_register(item_info, "rax")
+            self._load_local_to_register(end_info, "r11")
+            self.emit("cmp rax, r11")
             self.emit(f"{'jae' if is_unsigned_integer(item_type) else 'jge'} {end_label}")
             self.emit(f"jmp {check_done}")
             self.emit(inclusive_check + ":")
@@ -8645,6 +9327,81 @@ class FunctionCompiler:
             index += count
         return slots
 
+    def _struct_ret_slot(self) -> int | None:
+        """Argument register carrying the hidden destination of a by-value value.
+
+        Protea passes and returns named-field types as addresses. The caller
+        supplies the destination pointer in the slot after the last declared
+        argument, which keeps the visible parameter numbering stable.
+        """
+        if not is_aggregate_return(self.fn.get("ret")):
+            return None
+        index = 0
+        for _name, typ in self.fn["params"]:
+            index += 2 if is_str_type(typ) else 1
+        if index >= len(self.ARG_REGS):
+            raise ProteaError(
+                f"function {self.name}: an aggregate return leaves no System V argument register for its destination pointer"
+            )
+        return index
+
+    def _prune_unused_saved_temp_regs(self) -> None:
+        """Drop prologue saves for callee-saved temps the body never touches.
+
+        The pressure estimator is deliberately conservative and can reserve a
+        preserved register that lowering never reaches. In call-free functions
+        there is no pre-call alignment constraint: a removed save simply turns
+        its eight bytes into frame padding, so local offsets keep pointing at
+        the same addresses.
+        """
+        if self.has_call or not self.temp_regs:
+            return
+        removable: list[str] = []
+        for reg in self._saved_temp_regs():
+            pattern = re.compile(rf"\b{re.escape(reg)}[bdw]?\b")
+            if any(
+                pattern.search(line)
+                for line in self.lines
+                if line.strip() not in (f"push {reg}", f"pop {reg}")
+            ):
+                continue
+            removable.append(reg)
+        if not removable:
+            return
+
+        drop = {f"push {reg}" for reg in removable} | {
+            f"pop {reg}" for reg in removable
+        }
+        old_saved = (len(self._saved_local_regs())
+                     + len(self.loop_constant_regs)
+                     + len(self._saved_temp_regs()))
+        self.temp_regs = [reg for reg in self.temp_regs if reg not in removable]
+        new_saved = (len(self._saved_local_regs())
+                     + len(self.loop_constant_regs)
+                     + len(self._saved_temp_regs()))
+        old_frame = self.frame_size
+        # Call-free leaf frames reserve no alignment padding, so a removed
+        # save only needs to be given back as frame space when the frame holds
+        # locals at fixed RBP-relative offsets.
+        new_frame = old_frame + (old_saved - new_saved) * 8 if old_frame else 0
+        old_lea = f"lea rsp, [rbp - {old_saved * 8}]"
+        new_lea = f"lea rsp, [rbp - {new_saved * 8}]"
+
+        rewritten: list[str] = []
+        for line in self.lines:
+            stripped = line.strip()
+            if stripped in drop:
+                continue
+            if stripped == f"sub rsp, {old_frame}" and new_frame:
+                line = f"    sub rsp, {new_frame}"
+            elif stripped == f"add rsp, {old_frame}" and new_frame:
+                line = f"    add rsp, {new_frame}"
+            elif stripped == old_lea:
+                line = f"    {new_lea}"
+            rewritten.append(line)
+        self.lines = rewritten
+        self.frame_size = new_frame
+
     def compile(self) -> str:
         self._param_slots()  # Validate ABI register usage before generating code.
         self.emit(f"{self.name}:")
@@ -8673,6 +9430,18 @@ class FunctionCompiler:
             # first proven-pure traversal, after the source array exists.
             self.emit(f"mov {length_reg}, -1")
 
+        # Capture the hidden named-field result pointer before any parameter
+        # store, because those stores may overwrite the register holding it.
+        sret_slot = self._struct_ret_slot()
+        if sret_slot is not None:
+            if self.struct_ret_offset is None:
+                raise ProteaError(
+                    f"internal compiler error: named-field return slot for {self.name} is unavailable"
+                )
+            self.emit(
+                f"mov qword [rbp - {self.struct_ret_offset}], {self.ARG_REGS[sret_slot]}"
+            )
+
         for p_name, p_type, slot in self._param_slots():
             if self.vars[p_name].get("arg_reg"):
                 continue  # Parameter remains in its incoming ABI register.
@@ -8687,6 +9456,17 @@ class FunctionCompiler:
             elif is_str_type(p_type):
                 self.emit(f"mov qword [rbp - {off}], {self.ARG_REGS[slot]}")
                 self.emit(f"mov qword {self.mem_at('rbp', off, 8)}, {self.ARG_REGS[slot + 1]}")
+            elif isinstance(p_type, StructType):
+                # By-value named-field type: the caller passes a pointer to
+                # its storage; copy the aggregate into this function's slot.
+                # R11 is free here and, unlike RDX, is never an argument
+                # register whose value a later prologue store still needs.
+                self._emit_aggregate_copy(
+                    source_base=self.ARG_REGS[slot],
+                    dest_base=f"rbp - {off}",
+                    size=type_size(p_type),
+                    scratch="r11",
+                )
             elif scalar_size(p_type) == 1:
                 self.emit(f"mov byte [rbp - {off}], {self.ARG_LOW_REGS[slot]}")
             elif scalar_size(p_type) == 2:
@@ -8697,6 +9477,8 @@ class FunctionCompiler:
                 self.emit(f"mov qword [rbp - {off}], {self.ARG_REGS[slot]}")
             if isinstance(p_type, DynamicArrayType) and not is_str_type(p_type.element):
                 self.emit(f"mov byte [rbp - {self.vars[p_name]['owner_flag_offset']}], 1")
+            if isinstance(p_type, StructType) and self.compiler.type_needs_drop(p_type):
+                self.emit(f"mov byte [rbp - {self.vars[p_name]['drop_flag_offset']}], 1")
 
         if self.spsc_cursor_plan is not None:
             cursor_channel = self.spsc_cursor_plan["channel"]
@@ -8775,6 +9557,7 @@ class FunctionCompiler:
             raise ProteaError(f"internal compiler error: unbalanced expression stack in {self.name}")
         if self.active_temps:
             raise ProteaError(f"internal compiler error: unreleased expression temporaries in {self.name}")
+        self._prune_unused_saved_temp_regs()
         return "\n".join(self.lines)
 
 
@@ -8907,10 +9690,17 @@ def peephole_assembly(text: str) -> str:
 
 
 class Compiler:
-    def __init__(self, program: dict[str, Any], *, cpu_mode: str = "auto"):
+    def __init__(
+        self,
+        program: dict[str, Any],
+        *,
+        cpu_mode: str = "auto",
+        no_heap: bool = True,
+    ):
         if cpu_mode not in ("auto", "baseline"):
             raise ProteaError("CPU mode must be 'auto' or 'baseline'")
         self.cpu_mode = cpu_mode
+        self.no_heap = no_heap
         self.program = program
         self.required_features = self._required_cpu_features(program)
         # Runtime probing is only emitted when the optimized program actually
@@ -9941,6 +10731,11 @@ class Compiler:
                     descriptor = value.get("_native_descriptor", {})
                     formatters = descriptor.get("formatters", {})
                     for ft in value.get("_format_types", []):
+                        if isinstance(ft, StructType):
+                            for text in struct_display_strings(ft, formatters):
+                                if text not in self.string_labels:
+                                    self.string_labels[text] = f"__protea_string_{len(self.string_labels)}"
+                            continue
                         if str(ft) not in formatters:
                             tn = type_name(ft)
                             if tn not in self.string_labels:
@@ -10076,6 +10871,11 @@ class Compiler:
                     descriptor = value.get("_native_descriptor", {})
                     formatters = descriptor.get("formatters", {})
                     for ft in value.get("_format_types", []):
+                        if isinstance(ft, StructType):
+                            for text in struct_display_strings(ft, formatters):
+                                if text not in self.string_labels:
+                                    self.string_labels[text] = f"__protea_string_{len(self.string_labels)}"
+                            continue
                         if str(ft) not in formatters:
                             tn = type_name(ft)
                             if tn not in self.string_labels:
@@ -10103,6 +10903,14 @@ class Compiler:
                                 symbol = descriptor.get("array_formatters", {}).get(str(ptype.element))
                                 if symbol:
                                     native_symbols.add(symbol)
+                            elif isinstance(ptype, StructType):
+                                # Named-field display formats every scalar
+                                # field through the usual scalar formatters.
+                                native_symbols.update(
+                                    struct_display_symbols(
+                                        ptype, descriptor.get("formatters", {})
+                                    )
+                                )
                             elif isinstance(ptype, RangeType):
                                 # Range display calls the scalar formatter
                                 # for both endpoints and writes `..` / `..=`.
@@ -10145,41 +10953,58 @@ class Compiler:
                 "    ; Materialize argv as an immutable array of (pointer, byte-length) string slices.",
                 "    mov r12, qword [rsp]",
                 "    lea r13, [rsp + 8]",
-                "    ; Allocate the 24-byte array header: len, capacity, data pointer.",
-                "    mov eax, 9",
-                "    xor edi, edi",
-                "    mov esi, 24",
-                "    mov edx, 3",
-                "    mov r10d, 0x22",
-                "    mov r8, -1",
-                "    xor r9d, r9d",
-                "    syscall",
-                "    test rax, rax",
-                "    js .L_protea_args_alloc_fail",
-                "    mov r14, rax",
-                "    mov qword [r14], r12",
-                "    mov qword [r14 + 8], r12",
-                "    ; Allocate 16 bytes per argument (pointer + length); keep a valid empty mapping for argc=0.",
-                "    mov rax, 0x0ffffffffffffff",
-                "    cmp r12, rax",
-                "    ja .L_protea_args_alloc_fail",
-                "    mov rsi, r12",
-                "    shl rsi, 4",
-                "    test rsi, rsi",
-                "    jnz .L_protea_args_data_size_ready",
-                "    mov esi, 16",
-                ".L_protea_args_data_size_ready:",
-                "    mov eax, 9",
-                "    xor edi, edi",
-                "    mov edx, 3",
-                "    mov r10d, 0x22",
-                "    mov r8, -1",
-                "    xor r9d, r9d",
-                "    syscall",
-                "    test rax, rax",
-                "    js .L_protea_args_alloc_fail",
-                "    mov r15, rax",
-                "    mov qword [r14 + 16], r15",
+            ]
+            if self.no_heap:
+                lines += [
+                    "    ; heap-free profile: argv uses a static .bss buffer instead of mmap.",
+                    "    mov rax, 4096",
+                    "    cmp r12, rax",
+                    "    ja .L_protea_args_alloc_fail",
+                    "    lea r14, [rel __protea_args_header]",
+                    "    mov qword [r14], r12",
+                    "    mov qword [r14 + 8], r12",
+                    "    lea r15, [rel __protea_args_data]",
+                    "    mov qword [r14 + 16], r15",
+                ]
+            else:
+                lines += [
+                    "    ; Allocate the 24-byte array header: len, capacity, data pointer.",
+                    "    mov eax, 9",
+                    "    xor edi, edi",
+                    "    mov esi, 24",
+                    "    mov edx, 3",
+                    "    mov r10d, 0x22",
+                    "    mov r8, -1",
+                    "    xor r9d, r9d",
+                    "    syscall",
+                    "    test rax, rax",
+                    "    js .L_protea_args_alloc_fail",
+                    "    mov r14, rax",
+                    "    mov qword [r14], r12",
+                    "    mov qword [r14 + 8], r12",
+                    "    ; Allocate 16 bytes per argument (pointer + length); keep a valid empty mapping for argc=0.",
+                    "    mov rax, 0x0ffffffffffffff",
+                    "    cmp r12, rax",
+                    "    ja .L_protea_args_alloc_fail",
+                    "    mov rsi, r12",
+                    "    shl rsi, 4",
+                    "    test rsi, rsi",
+                    "    jnz .L_protea_args_data_size_ready",
+                    "    mov esi, 16",
+                    ".L_protea_args_data_size_ready:",
+                    "    mov eax, 9",
+                    "    xor edi, edi",
+                    "    mov edx, 3",
+                    "    mov r10d, 0x22",
+                    "    mov r8, -1",
+                    "    xor r9d, r9d",
+                    "    syscall",
+                    "    test rax, rax",
+                    "    js .L_protea_args_alloc_fail",
+                    "    mov r15, rax",
+                    "    mov qword [r14 + 16], r15",
+                ]
+            lines += [
                 "    xor ebx, ebx",
                 ".L_protea_args_copy_loop:",
                 "    cmp rbx, r12",
@@ -10327,6 +11152,14 @@ class Compiler:
                     to_f32=needs_f16_to_f32,
                     to_f16=needs_f32_to_f16,
                 ),
+            ]
+        if self.no_heap and main_has_args:
+            lines += [
+                "section .bss",
+                "align 16",
+                "__protea_args_header: resb 24",
+                "__protea_args_data: resb 65536",
+                "",
             ]
         lines += ["section .note.GNU-stack noalloc noexec nowrite progbits", ""]
         assembly = peephole_assembly("\n".join(lines))

@@ -1,19 +1,25 @@
 ; Bounded, blocking i64 channels for Linux x86-64.
 ;
 ; MPMC/MPSC use a 640-byte header with cache-line-separated shared metadata.
-; MPMC uses producer/consumer locks at 512 and 320, with monotonic HEAD/TAIL
-; at 128 and 192. Specialized MPSC uses an atomic TAIL reservation plus a
-; per-slot sequence array (pointer at 104), avoiding the MPMC producer lock on
-; its send fast path; it requires exactly one consumer. MPSC uses the high TAIL
-; bit as a close/reservation-stop bit. SPSC has a 512-byte header and places its
+; Both use an atomic TAIL reservation plus a per-slot sequence array (pointer
+; at 104): producers reserve with CAS on TAIL, and generic MPMC consumers claim
+; with CAS on HEAD while the specialized single-consumer MPSC receiver owns
+; HEAD. Endpoint locks at 512 and 320 remain only for the full/empty futex
+; handshake. MPSC uses the high TAIL bit as a close/reservation-stop bit, and
+; generic MPMC close sets it as well. MPSC requires exactly one consumer. SPSC has a 512-byte header and places its
 ; ring at offset 512; this reuses the MPMC_SEND_LOCK line, which SPSC does not
 ; access. The SPSC ring retains its single-producer/single-consumer cursor
 ; protocol. MPMC and MPSC physical rings are power-of-two sized and indexed
 ; with a mask; logical capacity remains exactly the requested value. R8 carries
 ; scalar messages across Linux futex syscalls. Close wakes all waiters; receivers
 ; drain accepted values before reporting closed. Free only after all users stop.
+;
+; Heap-free builds allocate headers, rings, and MPSC sequence arrays from one
+; static bump region instead of mmap; freed channels are reclaimed at exit.
 
+; protea-no-heap: supported
 bits 64
+extern protea_thread_stacks:weak
 default rel
 
 %define SYS_MMAP        9
@@ -29,7 +35,7 @@ default rel
 %define CHANNEL_RECV_WAITERS 64 ; legacy header fields, retained for layout compatibility
 %define CHANNEL_SEND_WAITERS 68
 %define CHANNEL_MODE     80
-%define CHANNEL_MPSC_SEQ       104 ; MPSC per-slot sequence array (separate mapping)
+%define CHANNEL_MPSC_SEQ       104 ; per-slot payload+sequence array (separate mapping)
 %define CHANNEL_MPSC_SEQ_SIZE  112 ; byte length of the sequence mapping (MPSC-only metadata)
 %define MPSC_SEQ_STRIDE         64 ; isolate each sequence counter on its own cache line
 %define MPSC_SEQ_SHIFT           6
@@ -187,6 +193,75 @@ default rel
 %define MPSC_PARK_TIMEOUT_NS SPSC_PARK_TIMEOUT_NS
 %endif
 
+; Heap-free builds take channel storage from one 8 MiB static region. A freed
+; channel is reclaimed at process exit, so repeated create/free can exhaust the
+; region and make a constructor return null.
+%define CHANNEL_STATIC_SIZE (8 * 1024 * 1024)
+%ifdef PROTEA_NO_HEAP
+section .bss
+align 64
+protea_channel_area: resb CHANNEL_STATIC_SIZE
+section .data
+align 8
+protea_channel_used: dq 0
+protea_channel_lock: dd 0
+%endif
+
+section .text
+
+; Internal: RDI=byte count. Returns 64-byte-aligned storage from the static
+; region (freshly reserved bytes are zero) or -1 when it is exhausted.
+protea_channel_alloc:
+%ifdef PROTEA_NO_HEAP
+    add rdi, 63
+    jc .channel_alloc_fail
+    and rdi, -64
+.channel_alloc_lock:
+    mov eax, 1
+    xchg eax, [rel protea_channel_lock]
+    test eax, eax
+    jz .channel_alloc_locked
+    pause
+    jmp .channel_alloc_lock
+.channel_alloc_locked:
+    mov rcx, [rel protea_channel_used]
+    mov rdx, rcx
+    add rdx, rdi
+    jc .channel_alloc_full
+    cmp rdx, CHANNEL_STATIC_SIZE
+    ja .channel_alloc_full
+    mov [rel protea_channel_used], rdx
+    mov dword [rel protea_channel_lock], 0
+    lea rax, [rel protea_channel_area]
+    add rax, rcx
+    ret
+.channel_alloc_full:
+    mov dword [rel protea_channel_lock], 0
+.channel_alloc_fail:
+    mov rax, -1
+    ret
+%else
+    mov rsi, rdi
+    xor edi, edi
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, SYS_MMAP
+    syscall
+    ret
+%endif
+
+; Internal: RDI=pointer, RSI=byte length.
+protea_channel_release:
+%ifdef PROTEA_NO_HEAP
+    ret
+%else
+    mov eax, SYS_MUNMAP
+    syscall
+    ret
+%endif
+
 section .rodata
 channel_null_error: db "channel: null handle", 0
 
@@ -227,8 +302,9 @@ protea_channel_new:
 
     ; MPMC rings use a power-of-two physical stride. Monotonic HEAD/TAIL
     ; sequences enforce the requested logical capacity; indexing wraps with AND
-    ; instead of INC/CMP/CMOV on every send and receive. The extra allocation
-    ; is less than one ring's worth of slots.
+    ; instead of INC/CMP/CMOV on every send and receive. The stride is at least
+    ; two slots because a consumer claims a slot before reading it, so a
+    ; one-slot logical ring still needs a spare physical slot to stay live.
     mov r14, 1
 .new_round_capacity:
     cmp r14, r12
@@ -238,19 +314,19 @@ protea_channel_new:
     jg .new_round_capacity
     jmp .new_fail_pushed
 .new_capacity_ready:
+    ; A consumer claims a slot before reading it, so the producer needs one
+    ; spare physical slot before it can recycle the claimed slot.
+    cmp r14, 2
+    jae .new_stride_ready
+    mov r14, 2
+.new_stride_ready:
     mov rsi, r14
     shl rsi, 3
     test rsi, rsi
     js .new_fail_pushed             ; reject a ring size with the sign bit set
 
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, CHANNEL_HEADER
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    mov rdi, CHANNEL_HEADER
+    call protea_channel_alloc
     test rax, rax
     js .new_fail_pushed
     mov r13, rax
@@ -323,26 +399,48 @@ protea_channel_new:
     test rsi, rsi
     js .new_free_header
     mov qword [r13 + 56], rsi
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    mov rdi, rsi
+    call protea_channel_alloc
     test rax, rax
     js .new_free_header
     mov qword [r13 + 48], rax
+
+    ; Per-slot sequences let producers reserve TAIL with CAS and consumers claim
+    ; HEAD with CAS, so the generic endpoint fast paths do not take the
+    ; endpoint locks. The array is indexed by the physical slot and padded to
+    ; one cache line per entry.
+    mov rsi, r14
+    shl rsi, MPSC_SEQ_SHIFT
+    mov qword [r13 + CHANNEL_MPSC_SEQ_SIZE], rsi
+    mov rdi, rsi
+    call protea_channel_alloc
+    test rax, rax
+    js .new_free_ring
+    mov qword [r13 + CHANNEL_MPSC_SEQ], rax
+    mov rdi, rax
+    xor edx, edx
+.new_init_seq:
+    mov rax, rdx
+    shl rax, MPSC_SEQ_SHIFT
+    mov qword [rdi + rax], rdx
+    inc rdx
+    cmp rdx, r14
+    jb .new_init_seq
+    mov qword [r13 + CHANNEL_MODE], 3
+
     mov rax, r13
     pop r14
     pop r13
     pop r12
     ret
+.new_free_ring:
+    mov rdi, qword [r13 + 48]
+    mov rsi, qword [r13 + 56]
+    call protea_channel_release
 .new_free_header:
     mov rdi, r13
     mov esi, CHANNEL_HEADER
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_channel_release
 .new_fail_pushed:
     xor eax, eax
     pop r14
@@ -358,59 +456,13 @@ protea_channel_new:
     ; lock-free consumer fast path; the consumer lock is acquired only when it
     ; must coordinate with a producer registering a full-queue waiter.
 protea_channel_mpsc_new:
-    ; The specialized MPSC queue uses a per-slot sequence array so producers
-    ; can reserve tail positions atomically without holding the MPMC send lock.
-    ; Keep the payload ring allocated by the common constructor and allocate
-    ; one cache-line-sized sequence entry per physical slot.
+    ; The common constructor already builds the sequence-backed ring shared by
+    ; both lock-free layouts; MPSC only narrows the receive contract.
     push rbx
     call protea_channel_new
     test rax, rax
     jz .mpsc_new_done
-    mov rbx, rax
-
-    mov rsi, qword [rbx + CHANNEL_RING_CAPACITY]
-    mov rax, 0x01ffffffffffffff     ; ensure capacity * 64 cannot overflow
-    cmp rsi, rax
-    ja .mpsc_new_fail
-    shl rsi, MPSC_SEQ_SHIFT
-    mov qword [rbx + CHANNEL_MPSC_SEQ_SIZE], rsi       ; byte length of the sequence mapping
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
-    test rax, rax
-    js .mpsc_new_fail
-
-    mov rdi, rax
-    mov qword [rbx + CHANNEL_MPSC_SEQ], rdi
-    mov rcx, qword [rbx + CHANNEL_RING_CAPACITY]
-    xor edx, edx
-.mpsc_new_init_seq:
-    mov rax, rdx
-    shl rax, MPSC_SEQ_SHIFT
-    mov qword [rdi + rax], rdx
-    inc rdx
-    cmp rdx, rcx
-    jb .mpsc_new_init_seq
-
-    mov qword [rbx + CHANNEL_MODE], 2
-    mov rax, rbx
-    jmp .mpsc_new_done
-
-.mpsc_new_fail:
-    ; The common constructor already allocated the payload ring and header.
-    mov rdi, qword [rbx + 48]
-    mov rsi, qword [rbx + 56]
-    mov eax, SYS_MUNMAP
-    syscall
-    mov rdi, rbx
-    mov esi, CHANNEL_HEADER
-    mov eax, SYS_MUNMAP
-    syscall
-    xor eax, eax
+    mov qword [rax + CHANNEL_MODE], 2
 .mpsc_new_done:
     pop rbx
     ret
@@ -443,13 +495,8 @@ protea_channel_spsc_new:
     jc .spsc_new_fail_pushed
     add rsi, SPSC_HEADER        ; one mapping: header + ring
     jc .spsc_new_fail_pushed
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    mov rdi, rsi
+    call protea_channel_alloc
     test rax, rax
     js .spsc_new_fail_pushed
     mov r13, rax                    ; mapping base / channel handle
@@ -507,6 +554,8 @@ protea_channel_send:
     jz .send_fail
     mov r9, rdi
     mov r8, rsi
+    cmp qword [r9 + CHANNEL_MODE], 2
+    jae protea_channel_mpsc_send
 .send_retry:
     cmp dword [r9 + MPMC_SEND_LOCK], 0
     jne .send_spin
@@ -705,8 +754,16 @@ protea_channel_mpsc_send:
     mov rax, rcx
     shl rax, MPSC_SEQ_SHIFT
     add rsi, rax                    ; padded per-slot sequence address
+    ; A single consumer publishes HEAD only after it has loaded the payload,
+    ; so the conservative capacity check above is enough: it admits this
+    ; position only when the slot's previous use was already consumed. Multi-
+    ; consumer channels keep the per-slot probe, because a claim can advance
+    ; HEAD before the claimed payload has been read.
+    cmp qword [r9 + CHANNEL_MODE], 2
+    je .mpsc_send_slot_ready
     cmp qword [rsi], r10            ; slot must belong to this position
     jne .mpsc_send_retry
+.mpsc_send_slot_ready:
 
     lea rdx, [r10 + 1]
     mov rax, r10
@@ -723,9 +780,9 @@ protea_channel_mpsc_send:
     jmp .mpsc_send_retry_tail_loaded
 
 .mpsc_send_reserved:
-    ; RCX still holds the slot index used to locate its sequence entry.
-    mov rdx, qword [r9 + 48]
-    mov qword [rdx + rcx * 8], r8
+    ; RSI addresses the padded slot: payload at +8, sequence at +0, so the
+    ; consumer finds both on one cache line.
+    mov qword [rsi + 8], r8
     lea rax, [r10 + 1]
     mov qword [rsi], rax
     ; Publish the slot sequence with a plain store. The receiver-waiter
@@ -883,7 +940,7 @@ protea_channel_spsc_send:
     mov eax, 1
     ret
 .spsc_send_full:
-    mov r11d, 64
+    mov r11d, 256
 .spsc_send_spin:
     pause
     mov rax, qword [r9 + SPSC_TAIL]
@@ -928,6 +985,9 @@ protea_channel_recv:
     test rdi, rdi
     jz .recv_null
     mov r9, rdi
+    cmp qword [r9 + CHANNEL_MODE], 2
+    je protea_channel_mpsc_recv     ; single consumer: HEAD release, no recycle
+    ja protea_channel_mc_recv
 .recv_retry:
     cmp dword [r9 + MPMC_RECV_LOCK], 0
     jne .recv_spin
@@ -1092,8 +1152,8 @@ protea_channel_mpsc_recv:
     mov r9, rdi
 
 ; Single-consumer fast path. HEAD is consumer-owned; a slot is ready only
-; when its sequence equals HEAD+1. The sequence is returned to the producer
-; with HEAD+physical_capacity after the payload has been read.
+; when its sequence equals HEAD+1, and publishing HEAD both releases the slot
+; and reports progress to producers.
 .mpsc_recv_retry:
     mov r10, qword [r9 + MPMC_HEAD]
     mov rcx, r10
@@ -1107,13 +1167,12 @@ protea_channel_mpsc_recv:
     cmp r11, rax
     jne .mpsc_recv_empty
 
-    mov rdx, qword [r9 + 48]
-    mov r8, qword [rdx + rcx * 8]
-    mov rax, qword [r9 + CHANNEL_RING_CAPACITY]
-    add rax, r10
-    mov qword [rsi], rax              ; release the slot
+    mov r8, qword [rsi + 8]
+    ; The single consumer releases a slot by publishing HEAD, which happens
+    ; after the payload load. Recycling the slot sequence here as well would
+    ; cost a cross-core write per message for no extra safety.
     lea rax, [r10 + 1]
-    mov qword [r9 + MPMC_HEAD], rax   ; then publish consumed position
+    mov qword [r9 + MPMC_HEAD], rax   ; publish consumed position
     ; Fence-free publication: the sender-waiter observations below are hopeful.
     ; A producer that registers between this HEAD store and those checks is not
     ; woken by this release; it wakes on MPSC_PARK_TIMEOUT_NS and rechecks HEAD.
@@ -1237,6 +1296,172 @@ protea_channel_mpsc_recv:
 .mpsc_recv_null:
     ret
 
+; Lock-free multi-consumer receive. HEAD is claimed with CMPXCHG so several
+; consumers can dequeue concurrently; a slot is ready when its sequence equals
+; HEAD+1, and it is returned to producers as HEAD+physical_capacity only after
+; the payload has been read. Locks remain in the slow path for waiter
+; registration, matching the MPSC handshake.
+protea_channel_mc_recv:
+    test rdi, rdi
+    jz .mc_recv_null
+    mov r9, rdi
+.mc_recv_retry:
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov rcx, r10
+    and rcx, qword [r9 + CHANNEL_RING_MASK]
+    mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]
+    mov rax, rcx
+    shl rax, MPSC_SEQ_SHIFT
+    add rsi, rax
+    mov r11, qword [rsi]
+    lea rax, [r10 + 1]
+    cmp r11, rax
+    jne .mc_recv_empty
+    mov rax, r10
+    lea rdx, [r10 + 1]
+    lock cmpxchg qword [r9 + MPMC_HEAD], rdx
+    jne .mc_recv_retry
+    mov r8, qword [rsi + 8]
+    mov rax, qword [r9 + CHANNEL_RING_CAPACITY]
+    add rax, r10
+    mov qword [rsi], rax
+    ; Wake a blocked producer only when one may be waiting.
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .mc_recv_signal_senders
+    cmp dword [r9 + MPMC_SEND_WAITERS], 0
+    je .mc_recv_return_value
+.mc_recv_signal_senders:
+.mc_recv_signal_lock_retry:
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .mc_recv_signal_lock_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx
+    je .mc_recv_signal_locked
+.mc_recv_signal_lock_spin:
+    pause
+    jmp .mc_recv_signal_lock_retry
+.mc_recv_signal_locked:
+    cmp dword [r9 + MPMC_SEND_WAITERS], 0
+    je .mc_recv_signal_unlock
+    inc dword [r9 + MPMC_SEND_EPOCH]
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    lea rdi, [r9 + MPMC_SEND_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, 1
+    mov eax, SYS_FUTEX
+    syscall
+    jmp .mc_recv_return_value
+.mc_recv_signal_unlock:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+.mc_recv_return_value:
+    mov rax, r8
+    mov edx, 1
+    ret
+.mc_recv_empty:
+%if MPMC_RECV_ADAPTIVE_SPINS > 0
+    mov edi, MPMC_RECV_ADAPTIVE_SPINS
+.mc_recv_empty_spin:
+    pause
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov rcx, r10
+    and rcx, qword [r9 + CHANNEL_RING_MASK]
+    mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]
+    mov rax, rcx
+    shl rax, MPSC_SEQ_SHIFT
+    add rsi, rax
+    lea rax, [r10 + 1]
+    cmp qword [rsi], rax
+    je .mc_recv_retry
+    dec edi
+    jnz .mc_recv_empty_spin
+%endif
+.mc_recv_wait_lock_retry:
+    cmp dword [r9 + MPMC_RECV_LOCK], 0
+    jne .mc_recv_wait_lock_spin
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx
+    je .mc_recv_wait_locked
+.mc_recv_wait_lock_spin:
+    pause
+    jmp .mc_recv_wait_lock_retry
+.mc_recv_wait_locked:
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov rcx, r10
+    and rcx, qword [r9 + CHANNEL_RING_MASK]
+    mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]
+    mov rax, rcx
+    shl rax, MPSC_SEQ_SHIFT
+    add rsi, rax
+    lea rax, [r10 + 1]
+    cmp qword [rsi], rax
+    je .mc_recv_wait_retry_now
+    mov r11, qword [r9 + MPMC_TAIL]
+    mov rax, r11
+    btr rax, 63
+    cmp rax, r10
+    jne .mc_recv_register_waiter
+    bt r11, 63
+    jc .mc_recv_wait_closed
+.mc_recv_register_waiter:
+    mov r10d, dword [r9 + MPMC_RECV_EPOCH]
+    lock inc dword [r9 + MPMC_RECV_WAITERS]
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    lea rdi, [r9 + MPMC_RECV_EPOCH]
+    mov esi, FUTEX_WAIT
+    mov edx, r10d
+    sub rsp, 16
+    mov qword [rsp], 0
+    mov qword [rsp + 8], MPSC_PARK_TIMEOUT_NS
+    mov r10, rsp
+    mov eax, SYS_FUTEX
+    syscall
+    add rsp, 16
+    lock dec dword [r9 + MPMC_RECV_WAITERS]
+    jmp .mc_recv_retry
+.mc_recv_wait_retry_now:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    jmp .mc_recv_retry
+.mc_recv_wait_closed:
+    mov dword [r9 + MPMC_RECV_LOCK], 0
+    xor eax, eax
+    xor edx, edx
+.mc_recv_null:
+    ret
+
+; Nonblocking multi-consumer receive used to drain a batch. Returns
+; RAX=value, RDX=available; losing the HEAD claim reports unavailable.
+protea_channel_mc_try_recv:
+    test rdi, rdi
+    jz .mc_try_recv_empty
+    mov r9, rdi
+    mov r10, qword [r9 + MPMC_HEAD]
+    mov rcx, r10
+    and rcx, qword [r9 + CHANNEL_RING_MASK]
+    mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]
+    mov rax, rcx
+    shl rax, MPSC_SEQ_SHIFT
+    add rsi, rax
+    lea rax, [r10 + 1]
+    cmp qword [rsi], rax
+    jne .mc_try_recv_empty
+    mov rax, r10
+    lea rdx, [r10 + 1]
+    lock cmpxchg qword [r9 + MPMC_HEAD], rdx
+    jne .mc_try_recv_empty
+    mov r8, qword [rsi + 8]
+    mov rax, qword [r9 + CHANNEL_RING_CAPACITY]
+    add rax, r10
+    mov qword [rsi], rax
+    mov rax, r8
+    mov edx, 1
+    ret
+.mc_try_recv_empty:
+    xor eax, eax
+    xor edx, edx
+    ret
+
 ; Nonblocking SPSC operations. These functions never sleep and never wake
 ; another participant. Their successful path therefore needs only the x86-64
 ; TSO release/acquire ordering provided by ordinary aligned MOV loads/stores:
@@ -1350,7 +1575,7 @@ protea_channel_spsc_recv:
 .spsc_recv_empty:
     cmp dword [r9 + 32], 0
     jne .spsc_recv_closed
-    mov r11d, 64
+    mov r11d, 256
 .spsc_recv_spin:
     pause
     mov rax, qword [r9 + SPSC_HEAD]
@@ -1643,7 +1868,7 @@ protea_channel_spsc_send_batch:
     mov rax, r15
     jmp .spsc_send_batch_done
 .spsc_send_batch_full:
-    mov r11d, 64
+    mov r11d, 256
 .spsc_send_batch_spin:
     pause
     mov rax, qword [r12 + SPSC_TAIL]
@@ -1779,7 +2004,7 @@ protea_channel_spsc_recv_batch:
     jnz .spsc_recv_batch_return
     cmp dword [r12 + 32], 0
     jne .spsc_recv_batch_return
-    mov r11d, 64
+    mov r11d, 256
 .spsc_recv_batch_spin:
     pause
     mov rax, qword [r12 + SPSC_HEAD]
@@ -1849,6 +2074,8 @@ protea_channel_send_batch:
     mov r13, rsi
     mov r14, rdx
     xor r15d, r15d
+    cmp qword [r12 + CHANNEL_MODE], 2
+    jae .send_batch_lockfree
 .send_batch_retry:
     cmp dword [r12 + MPMC_SEND_LOCK], 0
     jne .send_batch_spin
@@ -1994,6 +2221,22 @@ protea_channel_send_batch:
     pop r12
     pop rbx
     ret
+.send_batch_lockfree:
+    test r14, r14
+    jz .send_batch_lf_done
+.send_batch_lf_loop:
+    mov rdi, r12
+    mov rsi, qword [r13]
+    call protea_channel_send
+    test eax, eax
+    jz .send_batch_lf_done
+    add r13, 8
+    add r15, 1
+    sub r14, 1
+    jnz .send_batch_lf_loop
+.send_batch_lf_done:
+    mov rax, r15
+    jmp .send_batch_done
 .send_batch_zero:
     xor eax, eax
     ret
@@ -2010,6 +2253,8 @@ protea_channel_recv_batch:
     mov r12, rdi
     mov r13, rsi
     mov r14, rdx
+    cmp qword [r12 + CHANNEL_MODE], 2
+    jae .recv_batch_lockfree
 .recv_batch_retry:
     cmp dword [r12 + MPMC_RECV_LOCK], 0
     jne .recv_batch_spin
@@ -2148,6 +2393,44 @@ protea_channel_recv_batch:
     mov dword [r12 + MPMC_RECV_LOCK], 0
     xor r8d, r8d
     jmp .recv_batch_done
+.recv_batch_lockfree:
+    xor ebx, ebx
+    test r14, r14
+    jz .recv_batch_lf_done
+    mov rdi, r12
+    call protea_channel_recv
+    test edx, edx
+    jz .recv_batch_lf_done
+    mov qword [r13], rax
+    add r13, 8
+    add rbx, 1
+    sub r14, 1
+.recv_batch_lf_more:
+    test r14, r14
+    jz .recv_batch_lf_done
+    mov rdi, r12
+    call protea_channel_mc_try_recv
+    test edx, edx
+    jz .recv_batch_lf_done
+    mov qword [r13], rax
+    add r13, 8
+    add rbx, 1
+    sub r14, 1
+    jmp .recv_batch_lf_more
+.recv_batch_lf_done:
+    test rbx, rbx
+    jz .recv_batch_lf_return
+    cmp dword [r12 + MPMC_SEND_WAITERS], 0
+    je .recv_batch_lf_return
+    inc dword [r12 + MPMC_SEND_EPOCH]
+    lea rdi, [r12 + MPMC_SEND_EPOCH]
+    mov esi, FUTEX_WAKE
+    mov edx, FUTEX_WAKE_ALL
+    mov eax, SYS_FUTEX
+    syscall
+.recv_batch_lf_return:
+    mov r8, rbx
+    jmp .recv_batch_done
 .recv_batch_zero:
     xor eax, eax
     ret
@@ -2160,8 +2443,11 @@ protea_channel_close:
     cmp qword [r12 + CHANNEL_MODE], 1
     je .close_spsc
     cmp qword [r12 + CHANNEL_MODE], 2
+    je .close_lockfree_reservations
+    cmp qword [r12 + CHANNEL_MODE], 3
     jne .close_mpmc_begin
-    lock bts qword [r12 + MPMC_TAIL], 63 ; reject new MPSC reservations
+.close_lockfree_reservations:
+    lock bts qword [r12 + MPMC_TAIL], 63 ; reject new reservations
 .close_mpmc_begin:
 
     ; MPMC close serializes with both endpoint critical sections. Every path
@@ -2266,29 +2552,28 @@ protea_channel_free:
     cmp qword [r12 + CHANNEL_MODE], 1
     je .free_spsc_contiguous
     cmp qword [r12 + CHANNEL_MODE], 2
+    je .free_sequence
+    cmp qword [r12 + CHANNEL_MODE], 3
     jne .free_mpmc_ring
+.free_sequence:
     mov rdi, qword [r12 + CHANNEL_MPSC_SEQ]
     mov rsi, qword [r12 + CHANNEL_MPSC_SEQ_SIZE]       ; padded sequence-mapping byte length
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_channel_release
 .free_mpmc_ring:
     ; MPMC/MPSC channels retain separate header and payload-ring mappings.
     mov rdi, qword [r12 + 48]
     mov rsi, qword [r12 + 56]
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_channel_release
     mov rdi, r12
     mov esi, CHANNEL_HEADER
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_channel_release
     jmp .free_pop
 .free_spsc_contiguous:
     ; SPSC header and ring are one mapping.
     mov rdi, r12
     mov rsi, qword [r12 + 56]
     add rsi, SPSC_HEADER
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_channel_release
 .free_pop:
     pop r12
 .free_done:

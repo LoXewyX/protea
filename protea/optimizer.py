@@ -3253,6 +3253,11 @@ def _expr_names(node: Any) -> set[str]:
     if isinstance(node, dict):
         if node.get("kind") == "var":
             names.add(node["name"])
+        # An indirect call invokes the function value stored in a variable,
+        # so that variable must be counted as read even though "name" is
+        # normally a function identifier rather than a local.
+        if node.get("kind") == "call" and node.get("_indirect"):
+            names.add(node["name"])
         for key, value in node.items():
             if key not in ("name", "_type", "type", "mutable"):
                 names |= _expr_names(value)

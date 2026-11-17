@@ -44,6 +44,20 @@ def _parse_integer_token(token: Token) -> int:
     return int(text.replace("_", ""), 0)
 
 
+_STATIC_CALL_TYPES = {
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+    "f16", "f32", "f64", "char", "bool", "error",
+}
+
+
+def _trait_owner_symbol(name: str) -> str:
+    """Build the function-name prefix used for methods of a target type."""
+    return "".join(
+        ch if ch.isalnum() or ch == "_" else "_"
+        for ch in name.replace("[]", "_array")
+    )
+
+
 class Parser:
     # Pratt precedence, low to high. `in` is a membership operator over fixed arrays.
     PRECEDENCE = {
@@ -94,6 +108,10 @@ class Parser:
         self.i = 0
         self.loop_id = 0
         self.lambda_id = 0
+        # f16 is experimental: type mentions and literals inside a function
+        # require that function to opt in with #[experimental_f16].
+        self._function_depth = 0
+        self._f16_allowed = False
         # AtomicI64 is a compiler-provided cell type. It is recognized only
         # through its canonical `std::atomic::AtomicI64` spelling; the parser
         # canonicalizes that path to the internal name below.
@@ -273,6 +291,8 @@ class Parser:
             base = self.take().value
         else:
             base = self.take().value
+        if base == "f16":
+            self._require_f16_experimental(token)
         qualified_atomic = False
         if self.at("::") and self.peek().kind == "ID":
             parts = [base]
@@ -499,6 +519,10 @@ class Parser:
         attributes: list[str] | None = None,
     ) -> dict[str, Any]:
         self.expect("fn")
+        previous_f16_allowed = self._f16_allowed
+        previous_function_depth = self._function_depth
+        self._f16_allowed = "experimental_f16" in (attributes or [])
+        self._function_depth = previous_function_depth + 1
         source_name = self.ident()
         type_params, lifetimes = self._parse_generic_params()
         params = self.parse_params()
@@ -506,6 +530,8 @@ class Parser:
         ret = self.parse_return_type("void" if declaration_only else "infer")
         if declaration_only:
             self.expect(";")
+            self._f16_allowed = previous_f16_allowed
+            self._function_depth = previous_function_depth
             return {
                 "name": source_name,
                 "params": params,
@@ -517,6 +543,8 @@ class Parser:
             }
         body = self.parse_block(allow_tail=True)
         name = f"{method_owner}__{source_name}" if method_owner else source_name
+        self._f16_allowed = previous_f16_allowed
+        self._function_depth = previous_function_depth
         return {
             "name": name,
             "source_name": source_name,
@@ -571,6 +599,18 @@ class Parser:
             return self.cfg.key(name, ast.literal_eval(value_token.value))
         return self.cfg.flag(name)
 
+    def _require_f16_experimental(self, token: Any) -> None:
+        """Reject f16 syntax unless the enclosing function opted in.
+
+        Module-level declarations (trait targets, type aliases) stay ungated;
+        executable use inside a function requires #[experimental_f16].
+        """
+        if self._function_depth and not self._f16_allowed:
+            raise ProteaError(
+                f"{token.line}:{token.col}: f16 is experimental; mark the "
+                "enclosing function #[experimental_f16] to opt in"
+            )
+
     def _parse_function_attribute(self, name: str, argument: str | None) -> str:
         if name == "inline":
             if argument not in (None, "always", "never"):
@@ -582,6 +622,10 @@ class Parser:
             return "noinline"
         if name == "unsafe" and argument is None:
             return "unsafe"
+        if name == "test" and argument is None:
+            return "test"
+        if name == "experimental_f16" and argument is None:
+            return "experimental_f16"
         suffix = f"({argument})" if argument is not None else ""
         raise ProteaError(f"unsupported function attribute #[{name}{suffix}]")
 
@@ -609,16 +653,32 @@ class Parser:
             attributes.append(attribute)
         return attributes, enabled
 
-    def _parse_item_attributes(self) -> tuple[list[str], bool, bool]:
+    def _parse_item_attributes(self) -> tuple[list[str], bool, bool, list[str]]:
         attributes: list[str] = []
         enabled = True
         repr_c = False
+        derives: list[str] = []
         while self.tok().kind == "ATTRIBUTE_START":
             self.take()
             name = self.ident()
             if name == "cfg":
                 self.expect("(")
                 enabled = self._parse_cfg_expression() and enabled
+                self.expect(")")
+                self.expect("]")
+                continue
+            if name == "derive":
+                self.expect("(")
+                if self.at(")"):
+                    raise ProteaError("#[derive(...)] requires at least one derive name")
+                while True:
+                    derives.append(self.ident())
+                    if self.at(","):
+                        self.take()
+                        if self.at(")"):
+                            break
+                        continue
+                    break
                 self.expect(")")
                 self.expect("]")
                 continue
@@ -641,7 +701,80 @@ class Parser:
             if attribute in attributes:
                 raise ProteaError(f"duplicate function attribute #[{attribute}]")
             attributes.append(attribute)
-        return attributes, enabled, repr_c
+        return attributes, enabled, repr_c, derives
+
+    def _derive_impl(
+        self, declaration: dict[str, Any], derives: list[str]
+    ) -> dict[str, Any]:
+        """Synthesize the methods implied by `#[derive(...)]`.
+
+        Only `PartialEq` and `Eq` are derived.  `Clone`, `Debug`, and
+        `Default` would have to return the named-field type by value, which the
+        language still rejects, and `Hash`/`Ord` have no matching trait yet.
+        """
+        name = declaration["name"]
+        seen: list[str] = []
+        for derive in derives:
+            if derive in seen:
+                raise ProteaError(f"duplicate derive {derive!r}")
+            if derive not in ("PartialEq", "Eq"):
+                raise ProteaError(
+                    f"unsupported derive {derive!r}; Protea derives PartialEq and Eq only"
+                )
+            seen.append(derive)
+        if "Eq" in seen and "PartialEq" not in seen:
+            raise ProteaError("#[derive(Eq)] requires #[derive(PartialEq)] as well")
+
+        comparisons: list[dict[str, Any]] = []
+        for field_name, _field_type in declaration["fields"]:
+            comparisons.append(
+                {
+                    "kind": "binary",
+                    "op": "==",
+                    "left": {
+                        "kind": "member",
+                        "base": {"kind": "var", "name": "self"},
+                        "name": field_name,
+                    },
+                    "right": {
+                        "kind": "member",
+                        "base": {"kind": "var", "name": "other"},
+                        "name": field_name,
+                    },
+                }
+            )
+        expression: Any = (
+            comparisons[0] if comparisons else {"kind": "bool", "value": True}
+        )
+        for item in comparisons[1:]:
+            expression = {
+                "kind": "binary",
+                "op": "&&",
+                "left": expression,
+                "right": item,
+            }
+        method = {
+            "name": f"{_trait_owner_symbol(name)}__eq",
+            "source_name": "eq",
+            "params": [("self", f"&{name}"), ("other", f"&{name}")],
+            "ret": "bool",
+            "explicit_ret": True,
+            "lifetimes": [],
+            "type_params": [],
+            "body": [{"kind": "tail", "value": expression}],
+            "public": False,
+            "method_owner": name,
+            "trait_name": None,
+            "noinline": False,
+            "inline": False,
+            "attributes": [],
+        }
+        return {
+            "trait": None,
+            "target": name,
+            "methods": [method],
+            "derived": list(seen),
+        }
 
     def _parse_generic_params(self) -> tuple[list[str], list[str]]:
         """Parse `<T, U, 'a>` into type and lifetime parameters."""
@@ -721,10 +854,7 @@ class Parser:
             self.take()
             trait_name = self.ident()
         owner_name = type_name(target_type)
-        owner_symbol = "".join(
-            ch if ch.isalnum() or ch == "_" else "_"
-            for ch in owner_name.replace("[]", "_array")
-        )
+        owner_symbol = _trait_owner_symbol(owner_name)
         self.expect("{")
         methods: list[dict[str, Any]] = []
         while not self.at("}"):
@@ -1170,7 +1300,7 @@ class Parser:
         constants: list[dict[str, Any]] = []
         type_aliases: list[dict[str, Any]] = []
         while not self.at("<eof>"):
-            attributes, enabled, repr_c = self._parse_item_attributes()
+            attributes, enabled, repr_c, derives = self._parse_item_attributes()
             lengths = (
                 (imports, len(imports)),
                 (externs, len(externs)),
@@ -1185,6 +1315,11 @@ class Parser:
             )
             struct_names = set(self.struct_names)
             generated_before = len(self.generated_functions)
+            if derives and not self.at("type"):
+                token = self.tok()
+                raise ProteaError(
+                    f"{token.line}:{token.col}: #[derive(...)] is only valid on a named-field type declaration"
+                )
             if repr_c and not self.at("type"):
                 token = self.tok()
                 raise ProteaError(
@@ -1197,6 +1332,10 @@ class Parser:
                 if "alias" in declaration:
                     if repr_c:
                         raise ProteaError("#[repr(C)] is only valid on a struct declaration")
+                    if derives:
+                        raise ProteaError(
+                            "#[derive(...)] is only valid on named-field type declarations"
+                        )
                     type_aliases.append({
                         "name": declaration["name"],
                         "target": declaration["alias"],
@@ -1205,6 +1344,8 @@ class Parser:
                     if repr_c:
                         declaration["repr_c"] = True
                     structs.append(declaration)
+                    if derives:
+                        impls.append(self._derive_impl(declaration, derives))
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif self.at("enum"):
                 if attributes:
@@ -1530,14 +1671,23 @@ class Parser:
                 inline = keyword_inline or attribute_inline
                 if noinline and inline:
                     raise ProteaError("a function cannot be both inline and noinline")
-                funcs.append(
-                    self._parse_function_decl(
-                        public=public,
-                        noinline=noinline,
-                        inline=inline,
-                        attributes=attributes,
-                    )
+                test_attribute = "test" in attributes
+                if test_attribute and not self.cfg.flag("test"):
+                    # Like Rust, `#[test]` implies `#[cfg(test)]`: the function
+                    # is absent from ordinary builds and appears with --cfg test.
+                    enabled = False
+                declaration = self._parse_function_decl(
+                    public=public,
+                    noinline=noinline,
+                    inline=inline,
+                    attributes=attributes,
                 )
+                if test_attribute:
+                    if declaration["params"]:
+                        raise ProteaError("#[test] functions cannot declare parameters")
+                    if declaration["ret"] not in ("void", "infer"):
+                        raise ProteaError("#[test] functions must not return a value")
+                funcs.append(declaration)
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             else:
                 token = self.tok()
@@ -2168,6 +2318,36 @@ class Parser:
             no = self.parse_block(allow_tail=True)
         return {"kind": "if_expr", "cond": cond, "yes": yes, "no": no}
 
+    def _parse_ufcs_call(self) -> dict[str, Any]:
+        """Parse `<Type as Iface>::method(args)` (or `<Type>::method(args)`)."""
+        self.expect("<")
+        target = self.parse_type()
+        trait_name = None
+        if self.at("as"):
+            self.take()
+            trait_name = self.ident()
+        self.expect(">")
+        self.expect("::")
+        method = self.ident()
+        self.expect("(")
+        args = []
+        if not self.at(")"):
+            while True:
+                args.append(self.parse_expr())
+                if not self.at(","):
+                    break
+                self.take()
+        self.expect(")")
+        node: dict[str, Any] = {
+            "kind": "call",
+            "name": f"{_trait_owner_symbol(type_name(target))}__{method}",
+            "args": args,
+            "_ufcs": True,
+        }
+        if trait_name is not None:
+            node["_ufcs_trait"] = trait_name
+        return node
+
     def _looks_like_method_type_args(self) -> bool:
         """Disambiguate `value.method<T>()` from `value.field < other`."""
         depth = 0
@@ -2179,10 +2359,8 @@ class Parser:
             elif value == ">":
                 depth -= 1
                 if depth == 0:
-                    return (
-                        index + 1 < len(self.toks)
-                        and self.toks[index + 1].value == "("
-                    )
+                    next_value = self.toks[index + 1].value if index + 1 < len(self.toks) else ""
+                    return next_value in ("(", ",", ")", ";", "+", "-", "*", "/", "%", "==", "!=", "<=", ">=", "&&", "||", "=")
             elif value in (";", "{", "}", "<eof>"):
                 return False
             index += 1
@@ -2224,6 +2402,8 @@ class Parser:
             self.take()
             text, suffix = _split_numeric_literal(token.value)
             clean = text.replace("_", "")
+            if suffix == "f16":
+                self._require_f16_experimental(token)
             if suffix in _FLOAT_LITERAL_SUFFIXES:
                 left = {
                     "kind": "float",
@@ -2241,6 +2421,8 @@ class Parser:
         elif token.kind == "FLOAT":
             self.take()
             text, suffix = _split_numeric_literal(token.value)
+            if suffix == "f16":
+                self._require_f16_experimental(token)
             left = {
                 "kind": "float",
                 "value": float(text.replace("_", "")),
@@ -2258,19 +2440,35 @@ class Parser:
                     f"{token.line}:{token.col}: char literal must contain exactly one Unicode scalar value"
                 )
             left = {"kind": "char", "value": ord(value)}
+        elif token.value == "<":
+            left = self._parse_ufcs_call()
         elif token.kind == "ID":
             name = self.take().value
             # Module functions use Rust-style paths; `.` remains reserved for
             # instance methods and field access rather than module qualification.
+            parts = [name]
             while self.at("::") and self.peek().kind == "ID":
                 self.take()
-                name += "::" + self.take().value
+                parts.append(self.take().value)
+            # Support turbofish on a qualified path: `path::foo::<T>`.
+            if self.at("::") and self.i + 1 < len(self.toks) and self.toks[self.i + 1].value == "<":
+                self.take()
+            name = "::".join(parts)
             qualified_atomic = name in (
                 "std::atomic::AtomicI64",
                 "atomic::AtomicI64",
             )
             if qualified_atomic:
                 name = "AtomicI64"
+            if (
+                len(parts) == 2
+                and self.at("(")
+                and (parts[0] in self.struct_names or parts[0] in _STATIC_CALL_TYPES)
+            ):
+                # `Type::method(args)` is the associated-function spelling of
+                # a declared method, lowered to the same mangled call as
+                # `<Type>::method(args)`.
+                name = f"{_trait_owner_symbol(parts[0])}__{parts[1]}"
             if name in ("true", "false"):
                 left = {"kind": "bool", "value": name == "true"}
             elif name == "null":
@@ -2297,6 +2495,33 @@ class Parser:
                         )
                 self.expect("}")
                 left = {"kind": "struct_lit", "name": name, "fields": fields}
+            elif self.at("<") and self._looks_like_method_type_args():
+                _free_type_args: list[Any] = []
+                self.take()
+                if self.at(">"):
+                    raise ProteaError("type arguments cannot be empty")
+                while True:
+                    _free_type_args.append(self.parse_type())
+                    if not self.at(","):
+                        break
+                    self.take()
+                self.expect(">")
+                if self.at("("):
+                    self.take()
+                    args = []
+                    if not self.at(")"):
+                        while True:
+                            args.append(self.parse_expr())
+                            if not self.at(","):
+                                break
+                            self.take()
+                    self.expect(")")
+                    left = {"kind": "call", "name": name, "args": args}
+                    left["type_args"] = _free_type_args
+                else:
+                    # Generic function reference (no call): keep type args for
+                    # specialization when sema resolves the name.
+                    left = {"kind": "var", "name": name, "type_args": _free_type_args}
             elif self.at("("):
                 self.take()
                 args = []

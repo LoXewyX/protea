@@ -567,6 +567,14 @@ def expand_protea_modules(
                 spec["module"] = raw
                 spec["manifest"] = str(manifest_path)
 
+                # A generic manifest function is a compiler-rewritten spelling
+                # (for example `array::new<T>`) rather than a single runtime
+                # symbol. Export its name so module resolution accepts the call,
+                # then let semantic analysis lower it to the concrete symbol.
+                if spec.get("generic") is True:
+                    native_specs[internal_name] = spec
+                    continue
+
                 if "lowering" in spec:
                     lowering = spec["lowering"]
                     if lowering == "format":
@@ -699,6 +707,10 @@ def expand_protea_modules(
                     node["name"] = (local_globals or {})[name]
                 elif name in (namespace_globals or {}):
                     node["name"] = (namespace_globals or {})[name]
+                elif name in (local_names or {}):
+                    # Function references (e.g. passed to thread::spawn) use the
+                    # mangled module symbol so sema and codegen resolve them.
+                    node["name"] = (local_names or {})[name]
                 elif name in namespace_names:
                     # Imported Assembly globals share the same name-rewrite path
                     # as functions, retaining their mutability metadata for sema.
@@ -712,6 +724,12 @@ def expand_protea_modules(
                 elif name.startswith("std::"):
                     node["name"] = resolve_fully_qualified_std_call(name, requester)
                 attach_native_metadata(node)
+            elif node.get("kind") == "fn_ref":
+                name = node.get("name", "")
+                if name in local_names:
+                    node["name"] = local_names[name]
+                elif name in namespace_names:
+                    node["name"] = namespace_names[name]
             return False
 
         _rewrite_ast(value, visit)

@@ -10,9 +10,9 @@
 //   * `serve_handler(port, handler)` parses the request line and calls a
 //     handler that computes the response for each request.
 //
-// All three multiplex up to 62 keep-alive connections with poll(2) in a
-// single thread. Start one process per CPU (std::net listeners set SO_REUSEPORT) to
-// use more cores.
+// Each of the three spins up one worker thread per CPU (SO_REUSEPORT shares
+// the listening port), and every worker multiplexes up to 62 keep-alive
+// connections with poll(2).
 //
 // Request bodies are not exposed by `serve` or `serve_routes`, and header
 // fields are not interpreted; pipelined requests in a single read are not
@@ -25,7 +25,9 @@
 
 use std::array;
 use std::net;
+use std::runtime;
 use std::string;
+use std::thread;
 
 // Client connections tracked by one event loop.
 const MAX_CONNECTIONS: i64 = 62;
@@ -139,7 +141,7 @@ pub fn serve_connection(connection: i64, response_text: &str) {
 // Listen on `port` and answer every request with `body` until the listener
 // fails. Up to 62 clients are served concurrently from one poll loop.
 // Returns the listener error that stopped the accept loop.
-pub fn serve(port: i64, body: &str) -> (i64, error) {
+pub fn serve_raw(port: i64, body_ptr: *u8, body_len: i64) -> (i64, error) {
     var listener: i64;
     var listen_error: error;
     listener, listen_error = net::listen(port);
@@ -147,7 +149,10 @@ pub fn serve(port: i64, body: &str) -> (i64, error) {
         ret -1, listen_error;
     }
 
-    var response_owner: String = response(body);
+    var body_owner: String = string::new(0);
+    array::append_bytes(body_owner, body_ptr, body_len);
+    let body_str: &str = body_owner.as_str();
+    var response_owner: String = response(body_str);
     let response_text: &str = response_owner.as_str();
 
     // Poll slot 0 is the listener; slots 1..=MAX_CONNECTIONS are clients.
@@ -630,7 +635,7 @@ fn read_chunked(
 // per-request path only parses the request line, finds a route, and writes the
 // stored bytes. Routes beyond the table limits (16 routes, 16 method bytes,
 // 128 path bytes, or a response over 1024 bytes) are skipped.
-pub fn serve_routes(port: i64, routes: &str) -> (i64, error) {
+pub fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
     var listener: i64;
     var listen_error: error;
     listener, listen_error = net::listen(port);
@@ -1159,7 +1164,7 @@ pub fn query_value(query: &str, name: &str) -> String {
 //
 // Like `serve` and `serve_routes`, this multiplexes up to 62 keep-alive
 // connections with poll(2). Pipelined requests are not split.
-pub fn serve_handler(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error) {
+pub fn serve_handler_raw(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error) {
     var listener: i64;
     var listen_error: error;
     listener, listen_error = net::listen(port);
@@ -1485,4 +1490,169 @@ pub fn serve_handler(port: i64, handler: fn(String, String, String, String) -> S
     }
 
     ret 0, null;
+}
+
+#[unsafe]
+fn http_worker_entry(payload: *u8) -> void {
+    let slots: *i64 = payload as *i64;
+    let port: i64 = slots[0];
+    let body_ptr: *u8 = slots[1] as *u8;
+    let body_len: i64 = slots[2];
+    var _s: i64;
+    var _e: error;
+    _s, _e = serve_raw(port, body_ptr, body_len);
+}
+
+pub fn serve(port: i64, body: &str) -> (i64, error) {
+    let body_ptr: *u8 = body.as_ptr() as *u8;
+    let body_len: i64 = body.byte_len();
+    let workers: i64 = runtime::num_cpus();
+    if workers <= 1 {
+        ret serve_raw(port, body_ptr, body_len);
+    }
+
+    var payload: u8[24];
+    let slots: *i64 = (&raw payload[0]) as *i64;
+    slots[0] = port;
+    slots[1] = body_ptr as i64;
+    slots[2] = body_len;
+
+    var handles: i64[64];
+    var spawn_index: i64 = 0;
+    while spawn_index < workers - 1 {
+        let handle: *u8 = thread::spawn_bytes(
+            http_worker_entry,
+            &raw payload[0],
+            24
+        );
+        if handle != null { handles[spawn_index] = handle as i64; } else { handles[spawn_index] = 0; }
+        spawn_index += 1;
+    }
+
+    var status: i64;
+    var server_error: error;
+    status, server_error = serve_raw(port, body_ptr, body_len);
+
+    var join_index: i64 = 0;
+    while join_index < workers - 1 {
+        if handles[join_index] != 0 {
+            thread::join(handles[join_index] as *u8);
+        }
+        join_index += 1;
+    }
+
+    ret status, server_error;
+}
+
+#[unsafe]
+fn serve_routes_worker_entry(payload: *u8) -> void {
+    let slots: *i64 = payload as *i64;
+    let port: i64 = slots[0];
+    let routes_ptr: *u8 = slots[1] as *u8;
+    let routes_len: i64 = slots[2];
+    var routes_owner: String = string::new(0);
+    array::append_bytes(routes_owner, routes_ptr, routes_len);
+    let routes_str: &str = routes_owner.as_str();
+    var _s: i64;
+    var _e: error;
+    _s, _e = serve_routes_raw(port, routes_str);
+}
+
+pub fn serve_routes(port: i64, routes: &str) -> (i64, error) {
+    let routes_ptr: *u8 = routes.as_ptr() as *u8;
+    let routes_len: i64 = routes.byte_len();
+    let workers: i64 = runtime::num_cpus();
+    if workers <= 1 {
+        ret serve_routes_raw(port, routes);
+    }
+
+    var payload: u8[24];
+    let slots: *i64 = (&raw payload[0]) as *i64;
+    slots[0] = port;
+    slots[1] = routes_ptr as i64;
+    slots[2] = routes_len;
+
+    var handles: i64[64];
+    var spawn_index: i64 = 0;
+    while spawn_index < workers - 1 {
+        let handle: *u8 = thread::spawn_bytes(
+            serve_routes_worker_entry,
+            &raw payload[0],
+            24
+        );
+        if handle != null {
+            handles[spawn_index] = handle as i64;
+        } else {
+            handles[spawn_index] = 0;
+        }
+        spawn_index += 1;
+    }
+
+    var status: i64;
+    var server_error: error;
+    status, server_error = serve_routes_raw(port, routes);
+
+    var join_index: i64 = 0;
+    while join_index < workers - 1 {
+        if handles[join_index] != 0 {
+            thread::join(handles[join_index] as *u8);
+        }
+        join_index += 1;
+    }
+
+    ret status, server_error;
+}
+
+#[unsafe]
+fn serve_handler_worker_entry(payload: *u8) -> void {
+    let slots: *i64 = payload as *i64;
+    let port: i64 = slots[0];
+    let handler_ptr: *u8 = slots[1] as *u8;
+    let handler: fn(i8[], i8[], i8[], i8[]) -> i8[] =
+        handler_ptr as fn(i8[], i8[], i8[], i8[]) -> i8[];
+    var _s: i64;
+    var _e: error;
+    _s, _e = serve_handler_raw(port, handler);
+}
+
+pub fn serve_handler(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error) {
+    let workers: i64 = runtime::num_cpus();
+    if workers <= 1 {
+        ret serve_handler_raw(port, handler);
+    }
+
+    var payload: u8[16];
+    let slots: *i64 = (&raw payload[0]) as *i64;
+    slots[0] = port;
+    slots[1] = handler as *u8 as i64;
+
+    var handles: i64[64];
+    var spawn_index: i64 = 0;
+    while spawn_index < workers - 1 {
+        let handle: *u8 = thread::spawn_bytes(
+            serve_handler_worker_entry,
+            &raw payload[0],
+            16
+        );
+        if handle != null {
+            handles[spawn_index] = handle as i64;
+        } else {
+            handles[spawn_index] = 0;
+        }
+        spawn_index += 1;
+    }
+
+    var status: i64;
+    var server_error: error;
+    status, server_error = serve_handler_raw(port, handler);
+
+    var join_index: i64 = 0;
+    while join_index < workers - 1 {
+        if handles[join_index] != 0 {
+            thread::join(handles[join_index] as *u8);
+        }
+        join_index += 1;
+    }
+
+    ret status, server_error;
 }

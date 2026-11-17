@@ -20,6 +20,7 @@
 ; compiler's ownership tracking; callers must arrange exactly one free, or put
 ; the handle in a Drop-managed struct whose destructor calls arena::free.
 
+; protea-no-heap: supported
 bits 64
 default rel
 
@@ -28,6 +29,16 @@ default rel
 %define PROT_READ_WRITE      3
 %define MAP_PRIVATE_ANON     0x22
 %define ARENA_HEADER_SIZE    32
+
+%ifdef PROTEA_NO_HEAP
+%define ARENA_STATIC_HEAP_SIZE (64 * 1024 * 1024)
+section .bss
+align 16
+arena_static_heap:   resb ARENA_STATIC_HEAP_SIZE
+arena_static_used:   resq 1
+align 4
+arena_static_lock:   resd 1
+%endif
 
 section .text
 
@@ -41,6 +52,41 @@ global arena_remaining
 global arena_contains
 global arena_free
 
+%ifdef PROTEA_NO_HEAP
+; RDI=byte count. Returns 16-byte-aligned storage from the static pool, or
+; NULL when the pool is exhausted. No mapping syscall is issued. The bump
+; pointer is shared by every thread, so each arena reservation takes a spinlock.
+arena_static_alloc:
+    test rdi, rdi
+    js .static_alloc_fail
+    add rdi, 15
+    jc .static_alloc_fail
+    and rdi, -16
+.static_alloc_lock:
+    mov eax, 1
+    xchg eax, [rel arena_static_lock]
+    test eax, eax
+    jz .static_alloc_locked
+    pause
+    jmp .static_alloc_lock
+.static_alloc_locked:
+    mov rdx, [rel arena_static_used]
+    lea rcx, [rdx + rdi]
+    jc .static_alloc_full
+    cmp rcx, ARENA_STATIC_HEAP_SIZE
+    ja .static_alloc_full
+    mov [rel arena_static_used], rcx
+    mov dword [rel arena_static_lock], 0
+    lea rax, [rel arena_static_heap]
+    add rax, rdx
+    ret
+.static_alloc_full:
+    mov dword [rel arena_static_lock], 0
+.static_alloc_fail:
+    xor eax, eax
+    ret
+%endif
+
 ; RDI=capacity. Returns an opaque arena handle or NULL on invalid size/error.
 arena_new:
     push r12
@@ -52,6 +98,12 @@ arena_new:
     jc .new_fail
     test rax, rax
     js .new_fail
+%ifdef PROTEA_NO_HEAP
+    mov rdi, rax
+    call arena_static_alloc
+    test rax, rax
+    jz .new_fail
+%else
     mov rsi, rax                    ; total mapping size
 
     xor edi, edi
@@ -63,6 +115,7 @@ arena_new:
     syscall
     test rax, rax
     js .new_fail
+%endif
 
     lea rcx, [rax + ARENA_HEADER_SIZE]
     mov [rax], rcx                 ; data base
@@ -200,6 +253,10 @@ arena_contains:
 
 ; RDI=arena. NULL is accepted as a no-op.
 arena_free:
+%ifdef PROTEA_NO_HEAP
+    ; The arena's static slice is reclaimed only when the process exits.
+    ret
+%else
     test rdi, rdi
     jz .free_done
     mov rsi, [rdi + 24]
@@ -207,3 +264,4 @@ arena_free:
     syscall
 .free_done:
     ret
+%endif

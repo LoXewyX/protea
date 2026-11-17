@@ -23,6 +23,32 @@ default rel
 
 extern __protea_f16_to_f32
 
+; protea-no-heap: supported
+%ifdef PROTEA_NO_HEAP
+%define ARRAY_STATIC_HEAP_SIZE (256 * 1024 * 1024)
+; Per-thread shards: the first ARRAY_THREAD_SHARDS static stack slots (1 MiB
+; each, 32 slots in thread.asm) map to their own 16 MiB bump region, so a
+; spawned thread allocates without touching the shared lock.
+%define ARRAY_THREAD_SHARDS     8
+%define ARRAY_THREAD_SHARD_SIZE (16 * 1024 * 1024)
+%define ARRAY_THREAD_STACK_SPAN (32 * 1024 * 1024)
+
+; Weak so array-only programs do not need the thread runtime. A zero address
+; means no static thread stack can be identified and every allocation uses
+; the shared pool.
+extern protea_thread_stacks:weak
+
+section .bss
+align 16
+array_static_heap:   resb ARRAY_STATIC_HEAP_SIZE
+array_static_used:   resq 1
+alignb 16
+array_thread_heap:   resb ARRAY_THREAD_SHARDS * ARRAY_THREAD_SHARD_SIZE
+array_thread_used:   resq ARRAY_THREAD_SHARDS
+align 4
+array_static_lock:   resd 1
+%endif
+
 section .rodata
 array_null_error:   db "array: null handle", 0
 array_bounds_error: db "array: index out of bounds", 0
@@ -45,6 +71,73 @@ global array_contains
 global array_contains_f16
 global array_clone
 global array_free
+
+%ifdef PROTEA_NO_HEAP
+; RDI=byte count. Returns 16-byte-aligned storage from the static pool, or
+; NULL when every region that serves the caller is exhausted. No mapping
+; syscall is issued.
+;
+; A thread running on a static-pool stack derives its slot from RSP and takes
+; the lock-free shard path when that slot owns a shard. The shard cursor is
+; written only by the thread that currently owns the stack slot, so no lock is
+; needed. The main thread, threads on later slots, and threads whose shard is
+; exhausted fall back to the shared locked bump region.
+array_static_alloc:
+    test rdi, rdi
+    js .static_alloc_fail
+    add rdi, 15
+    jc .static_alloc_fail
+    and rdi, -16
+
+    mov rax, protea_thread_stacks
+    test rax, rax
+    jz .static_alloc_shared
+    mov rcx, rsp
+    sub rcx, rax
+    cmp rcx, ARRAY_THREAD_STACK_SPAN
+    jae .static_alloc_shared
+    shr rcx, 20                     ; 1 MiB stacks -> slot index
+    cmp rcx, ARRAY_THREAD_SHARDS
+    jae .static_alloc_shared
+    lea rdx, [rel array_thread_used]
+    mov r8, [rdx + rcx*8]
+    mov r9, r8
+    add r9, rdi
+    jc .static_alloc_shared
+    cmp r9, ARRAY_THREAD_SHARD_SIZE
+    ja .static_alloc_shared
+    mov [rdx + rcx*8], r9
+    mov rax, rcx
+    shl rax, 24                     ; shard * 16 MiB
+    lea rdx, [rel array_thread_heap]
+    add rax, r8
+    add rax, rdx
+    ret
+
+.static_alloc_shared:
+    mov eax, 1
+    xchg eax, [rel array_static_lock]
+    test eax, eax
+    jz .static_alloc_locked
+    pause
+    jmp .static_alloc_shared
+.static_alloc_locked:
+    mov rdx, [rel array_static_used]
+    lea rcx, [rdx + rdi]
+    jc .static_alloc_full
+    cmp rcx, ARRAY_STATIC_HEAP_SIZE
+    ja .static_alloc_full
+    mov [rel array_static_used], rcx
+    mov dword [rel array_static_lock], 0
+    lea rax, [rel array_static_heap]
+    add rax, rdx
+    ret
+.static_alloc_full:
+    mov dword [rel array_static_lock], 0
+.static_alloc_fail:
+    xor eax, eax
+    ret
+%endif
 
 ; RDI=capacity, RSI=element_size. Return stable header or null.
 array_new_sized:
@@ -74,6 +167,12 @@ array_new_sized:
     js .new_fail
     mov r15, rax                    ; allocation bytes
 
+%ifdef PROTEA_NO_HEAP
+    mov rdi, 32
+    call array_static_alloc
+    test rax, rax
+    jz .new_fail
+%else
     mov eax, 9                      ; SYS_mmap
     xor edi, edi
     mov esi, 32
@@ -84,6 +183,7 @@ array_new_sized:
     syscall
     test rax, rax
     js .new_fail
+%endif
     mov r14, rax                    ; header
     mov qword [r14], 0
     mov qword [r14 + 8], r12
@@ -92,6 +192,12 @@ array_new_sized:
 
     test r15, r15
     jz .new_ok
+%ifdef PROTEA_NO_HEAP
+    mov rdi, r15
+    call array_static_alloc
+    test rax, rax
+    jz .new_fail
+%else
     mov eax, 9
     xor edi, edi
     mov rsi, r15
@@ -102,15 +208,18 @@ array_new_sized:
     syscall
     test rax, rax
     js .new_free_header
+%endif
     mov qword [r14 + 16], rax
 .new_ok:
     mov rax, r14
     jmp .new_done
+%ifndef PROTEA_NO_HEAP
 .new_free_header:
     mov rdi, r14
     mov esi, 32
     mov eax, 11                     ; SYS_munmap
     syscall
+%endif
 .new_fail:
     xor eax, eax
 .new_done:
@@ -174,6 +283,21 @@ array_push:
     js .push_fail
     mov rbx, rax                    ; new allocation bytes
 
+%ifdef PROTEA_NO_HEAP
+    ; The static arena cannot grow in place: allocate, copy, and leave the old
+    ; block reserved. Exhaustion makes push fail instead of touching the heap.
+    mov rdi, rbx
+    call array_static_alloc
+    test rax, rax
+    jz .push_fail
+    mov rbx, rax
+    mov rdi, rbx
+    mov rsi, qword [r12 + 16]
+    mov rcx, r14
+    imul rcx, qword [r12 + 24]
+    cld
+    rep movsb
+%else
     ; Prefer mremap (usually in-place); fall back to allocate/copy/unmap.
     mov rdi, qword [r12 + 16]
     test rdi, rdi
@@ -217,6 +341,7 @@ array_push:
     imul rsi, qword [r12 + 24]
     mov eax, 11
     syscall
+%endif
 .push_install:
     mov qword [r12 + 16], rbx
     mov qword [r12 + 8], r15
@@ -334,6 +459,18 @@ array_append_bytes:
 .append_bytes_use_required:
     mov r15, rbx
 .append_bytes_allocate:
+%ifdef PROTEA_NO_HEAP
+    mov rdi, r15
+    call array_static_alloc
+    test rax, rax
+    jz .append_bytes_fail
+    mov rbx, rax
+    mov rdi, rbx
+    mov rsi, qword [r12 + 16]
+    mov rcx, qword [r12]
+    cld
+    rep movsb
+%else
     mov rdi, qword [r12 + 16]
     test rdi, rdi
     jz .append_bytes_fresh
@@ -370,6 +507,7 @@ array_append_bytes:
     mov rsi, qword [r12 + 8]
     mov eax, 11                     ; SYS_munmap
     syscall
+%endif
 .append_bytes_install:
     mov qword [r12 + 16], rbx
     mov qword [r12 + 8], r15
@@ -858,6 +996,10 @@ array_clone:
 
 ; RDI=handle. Releases data + header; null is harmless.
 array_free:
+%ifdef PROTEA_NO_HEAP
+    ; Static storage is reclaimed only when the process exits.
+    ret
+%else
     test rdi, rdi
     jz .free_done
     push rdi
@@ -877,6 +1019,7 @@ array_free:
     syscall
 .free_done:
     ret
+%endif
 
 ; Constructors: capacity in RDI, return a typed handle.
 %macro ARRAY_NEW 2

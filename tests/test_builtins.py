@@ -150,10 +150,24 @@ class BuiltinCompileTests(unittest.TestCase):
             compile_source(
                 self._write(
                     """
+                    #[experimental_f16]
                     fn main() {
                         let value: f16 = 65505.0_f16;
                     }
                     """
+                )
+            )
+
+    def test_f16_requires_the_experimental_attribute(self):
+        with self.assertRaisesRegex(
+            ProteaError,
+            "f16 is experimental; mark the enclosing function #\\[experimental_f16\\]",
+        ):
+            compile_source(self._write("fn main() { let value: f16 = 1.0_f16; }"))
+        with self.assertRaisesRegex(ProteaError, "uses f16, which is experimental"):
+            compile_source(
+                self._write(
+                    "use std::array;\nfn main() { var values = array::new_f16(2); }"
                 )
             )
 
@@ -378,8 +392,10 @@ class NativeBuiltinTests(unittest.TestCase):
             """
             use std::io;
 
+            #[experimental_f16]
             fn add(a: f16, b: f16) -> f16 { a + b }
 
+            #[experimental_f16]
             fn main() {
                 let half: f16 = 0.5_f16;
                 let one: f16 = half + half;
@@ -412,6 +428,7 @@ class NativeBuiltinTests(unittest.TestCase):
             use std::array;
             use std::io;
 
+            #[experimental_f16]
             fn main() {
                 var values: f16[] = array::new_f16(2);
                 values.push(0.5_f16);
@@ -452,12 +469,14 @@ class NativeBuiltinTests(unittest.TestCase):
         ]
         lines = [
             "use std::io;",
+            "#[experimental_f16]",
             "fn roundtrip(bits: u32) -> u32 {",
             "    let value: f32 = from_bits_f32(bits);",
             "    let half: f16 = value as f16;",
             "    let back: f32 = half as f32;",
             "    ret to_bits_f32(back);",
             "}",
+            "#[experimental_f16]",
             "fn main() {",
         ]
         for source_bits, _expected in cases:
@@ -805,7 +824,8 @@ class NativeBuiltinTests(unittest.TestCase):
 
                 destination.free();
             }
-            """
+            """,
+            extra_args=["--heap"],
         )
         self.assertEqual(result.stdout.splitlines(), ["true", "65", "67", "3", "3"])
 

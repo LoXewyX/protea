@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import math
 import os
 import platform
@@ -17,10 +18,21 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TARGET = HERE / "target"
 # Suite-to-suite drift came mostly from the same benchmark landing on a
-# performance core in one run and an efficiency core in the next. Workloads that
-# do not place their own threads are pinned to the same two physical P-cores
-# (CPUs 0 and 2; 1 and 3 are their SMT siblings on this host).
+# performance core in one run and an efficiency core in the next, so workloads
+# that do not place their own threads are pinned. Multi-threaded workloads need
+# room for their workers and get both P-cores (CPUs 0 and 2 on this host).
+# Single-threaded ones get a single logical P-core instead of the `0,2` pair:
+# the pair let the process migrate between two physical cores (a source of
+# run-to-run variance) while the E-core alternative cost up to 2x speed and
+# flipped several ratios. SMT-sibling contention (`constant-division` 4.5-7.9 ms,
+# up to 16% MAD) remains a measurement issue handled with `--pin 4` or sibling
+# isolation, not by giving up the core.
 DEFAULT_PIN_CPUS = "0,2"
+SMT_SIBLINGS_PATH = "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+THREAD_SPAWN_MARKERS = (
+    "thread::spawn", "thread::join", "thread::pin_cpu", "std::thread",
+    "pthread_create", "task::pool", "std::async",
+)
 WORKLOADS = {
     "tail-recursive-sum": {
         "rust": HERE / "benchmark_tail_recursive_sum.rs",
@@ -350,6 +362,55 @@ def taskset_prefix(pin: str | None) -> list[str]:
     return ["taskset", "-c", pin] if pin else []
 
 
+def parse_cpu_list(text: str) -> list[int]:
+    """Expand a kernel CPU list such as '0-3,6' into individual CPU numbers."""
+    cpus: list[int] = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        start, _, end = part.partition("-")
+        cpus.extend(range(int(start), int(end or start) + 1))
+    return cpus
+
+
+def smt_siblings(cpu: int) -> set[int]:
+    """Logical CPUs sharing ``cpu``'s physical core; empty if unknown."""
+    try:
+        with open(SMT_SIBLINGS_PATH.format(cpu=cpu), encoding="ascii") as handle:
+            return set(parse_cpu_list(handle.read()))
+    except (OSError, ValueError):
+        return set()
+
+
+def spawns_threads(config: dict[str, object]) -> bool:
+    """Whether either implementation of a workload creates its own threads."""
+    for key in ("rust", "protea"):
+        try:
+            source = Path(config[key]).read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if any(marker in source for marker in THREAD_SPAWN_MARKERS):
+            return True
+    return False
+
+
+def smt_free_cpu(allowed: list[int]) -> int | None:
+    """First allowed CPU whose physical core is not shared with an SMT sibling."""
+    for cpu in allowed:
+        if smt_siblings(cpu) == {cpu}:
+            return cpu
+    return None
+
+
+def p_core_cpu(allowed: list[int]) -> int | None:
+    """First allowed CPU that is a (shared) P-core, for single-threaded speed."""
+    for cpu in allowed:
+        if len(smt_siblings(cpu)) > 1:
+            return cpu
+    return allowed[0] if allowed else None
+
+
 def resolve_pin(args: argparse.Namespace, config: dict[str, object]) -> str | None:
     """CPU list to pin the benchmark process to, or None to leave placement alone."""
     if args.pin == "none":
@@ -360,11 +421,19 @@ def resolve_pin(args: argparse.Namespace, config: dict[str, object]) -> str | No
         return config["pin"]
     if config.get("placement"):
         return None
-    allowed = set(os.sched_getaffinity(0))
+    allowed = sorted(os.sched_getaffinity(0))
+    if not spawns_threads(config):
+        # Keep P-core speed (the E-core default cost up to 2x and flipped
+        # several ratios). Pin to a single P-core to avoid migration between
+        # two physical cores; SMT-sibling contention is a measurement issue,
+        # handled with --isolate / --stat, not by giving up the core.
+        cpu = p_core_cpu(allowed)
+        if cpu is not None:
+            return str(cpu)
     requested = [int(cpu) for cpu in DEFAULT_PIN_CPUS.split(",")]
     if all(cpu in allowed for cpu in requested):
         return DEFAULT_PIN_CPUS
-    fallback = sorted(allowed)[:2]
+    fallback = allowed[:2]
     return ",".join(str(cpu) for cpu in fallback) if fallback else None
 
 
@@ -423,6 +492,44 @@ def summarize(name: str, values: list[int]) -> None:
     )
 
 
+def central_value(values: list[int], stat: str) -> int:
+    """Central tendency used for the reported ratio (median, min, or trimmed)."""
+    if stat == "min":
+        return min(values)
+    if stat == "trimmed":
+        ordered = sorted(values)
+        keep = max(1, int(len(ordered) * 0.8))
+        return int(statistics.median(ordered[:keep]))
+    return int(statistics.median(values))
+
+
+@contextmanager
+def isolated_siblings(pin: str | None, enabled: bool):
+    """Offline the SMT siblings of the pinned CPUs for the duration (needs root)."""
+    restored: list[tuple[Path, str]] = []
+    if enabled and pin:
+        siblings: set[int] = set()
+        for cpu in parse_cpu_list(pin):
+            siblings |= smt_siblings(cpu) - {cpu}
+        for sibling in sorted(siblings):
+            path = Path(f"/sys/devices/system/cpu/cpu{sibling}/online")
+            try:
+                original = path.read_text().strip()
+                if original != "0":
+                    path.write_text("0")
+                    restored.append((path, original))
+            except OSError as exc:
+                print(f"Warning: could not isolate CPU {sibling}: {exc}", file=sys.stderr)
+    try:
+        yield
+    finally:
+        for path, original in restored:
+            try:
+                path.write_text(original)
+            except OSError as exc:
+                print(f"Warning: could not restore {path}: {exc}", file=sys.stderr)
+
+
 def run_workload(
     name: str,
     config: dict[str, object],
@@ -448,83 +555,86 @@ def run_workload(
     ])
 
     print("Building Protea (-O3, x86-64 baseline)...")
+    # The benchmarks use std::thread/std::channel, which need the mmap-backed runtime.
     protea_command = [
         sys.executable, str(ROOT / "proteac.py"), str(protea_source),
-        "-O3", "--cpu", "baseline",
+        "--heap", "-O3", "--cpu", "baseline",
     ]
     if args.std_path is not None:
         protea_command.extend(["--std-path", str(args.std_path)])
     protea_command.extend(["-o", str(protea_exe)])
     run_checked(protea_command)
 
-    samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
-    checksums: dict[str, set[int]] = {"Rust": set(), "Protea": set()}
-    process_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
-    executables = [("Rust", rust_exe, "rust"), ("Protea", protea_exe, "protea")]
+    with isolated_siblings(pin, args.isolate):
+        samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
+        checksums: dict[str, set[int]] = {"Rust": set(), "Protea": set()}
+        process_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
+        executables = [("Rust", rust_exe, "rust"), ("Protea", protea_exe, "protea")]
 
-    for _ in range(args.warmups):
-        for label, exe, language in executables:
-            elapsed, checksum, _ = run_once(exe, language, run_args, pin=pin)
-            checksums[label].add(checksum)
-
-    paired_ratios: list[float] = []
-    for run_index in range(args.runs):
-        order = executables if run_index % 2 == 0 else list(reversed(executables))
-        pair: dict[str, int] = {}
-        for label, exe, language in order:
-            elapsed, checksum, process_ns = run_once(exe, language, run_args, pin=pin)
-            samples[label].append(elapsed)
-            process_samples[label].append(process_ns)
-            checksums[label].add(checksum)
-            pair[label] = elapsed
-        if pair.get("Rust", 0):
-            paired_ratios.append(pair["Protea"] / pair["Rust"])
-
-    if len(checksums["Rust"]) != 1 or len(checksums["Protea"]) != 1:
-        raise SystemExit(f"Non-deterministic checksum(s) for {name}: {checksums}")
-    rust_checksum = next(iter(checksums["Rust"]))
-    protea_checksum = next(iter(checksums["Protea"]))
-    if rust_checksum != protea_checksum or rust_checksum != expected_checksum:
-        raise SystemExit(
-            f"Checksum mismatch for {name}: Rust={rust_checksum}, Protea={protea_checksum}, "
-            f"expected={expected_checksum}"
-        )
-
-    clock_description = str(config.get("clock", "per-thread CPU clock; excludes scheduler wait"))
-    print(f"\nTimed workload ({clock_description}):")
-    summarize("Rust", samples["Rust"])
-    summarize("Protea", samples["Protea"])
-    rust_median = statistics.median(samples["Rust"])
-    protea_median = statistics.median(samples["Protea"])
-    if rust_median:
-        print(f"Ratio of medians: {protea_median / rust_median:.3f}x (above 1.0 means Protea took longer)")
-    print(f"Median paired ratio: {statistics.median(paired_ratios):.3f}x")
-
-    print("\nWhole-process wall time (includes process startup and output):")
-    summarize("Rust", process_samples["Rust"])
-    summarize("Protea", process_samples["Protea"])
-    wall_ratio = statistics.median(process_samples["Protea"]) / statistics.median(
-        process_samples["Rust"]
-    )
-    print(f"Matching checksum: {rust_checksum}")
-
-    if args.memory_runs:
-        memory_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
-        for _ in range(args.memory_runs):
+        for _ in range(args.warmups):
             for label, exe, language in executables:
-                rss_kib, checksum = measure_peak_rss_kib(exe, language, run_args, pin=pin)
-                if checksum != expected_checksum:
-                    raise SystemExit(
-                        f"Memory-run checksum mismatch for {name}/{label}: {checksum}"
-                    )
-                memory_samples[label].append(rss_kib)
-        print("\nPeak resident memory (isolated child process RSS):")
-        for label in ("Rust", "Protea"):
-            print(
-                f"{label:16} median {statistics.median(memory_samples[label]):8.0f} KiB  "
-                f"min {min(memory_samples[label]):8d} KiB  max {max(memory_samples[label]):8d} KiB"
+                elapsed, checksum, _ = run_once(exe, language, run_args, pin=pin)
+                checksums[label].add(checksum)
+
+        paired_ratios: list[float] = []
+        for run_index in range(args.runs):
+            order = executables if run_index % 2 == 0 else list(reversed(executables))
+            pair: dict[str, int] = {}
+            for label, exe, language in order:
+                elapsed, checksum, process_ns = run_once(exe, language, run_args, pin=pin)
+                samples[label].append(elapsed)
+                process_samples[label].append(process_ns)
+                checksums[label].add(checksum)
+                pair[label] = elapsed
+            if pair.get("Rust", 0):
+                paired_ratios.append(pair["Protea"] / pair["Rust"])
+
+        if len(checksums["Rust"]) != 1 or len(checksums["Protea"]) != 1:
+            raise SystemExit(f"Non-deterministic checksum(s) for {name}: {checksums}")
+        rust_checksum = next(iter(checksums["Rust"]))
+        protea_checksum = next(iter(checksums["Protea"]))
+        if rust_checksum != protea_checksum or rust_checksum != expected_checksum:
+            raise SystemExit(
+                f"Checksum mismatch for {name}: Rust={rust_checksum}, Protea={protea_checksum}, "
+                f"expected={expected_checksum}"
             )
-    return protea_median / rust_median, wall_ratio
+
+        clock_description = str(config.get("clock", "per-thread CPU clock; excludes scheduler wait"))
+        print(f"\nTimed workload ({clock_description}):")
+        summarize("Rust", samples["Rust"])
+        summarize("Protea", samples["Protea"])
+        rust_central = central_value(samples["Rust"], args.stat)
+        protea_central = central_value(samples["Protea"], args.stat)
+        label = {"median": "medians", "min": "mins", "trimmed": "trimmed medians"}.get(args.stat, "medians")
+        if rust_central:
+            print(f"Ratio of {label}: {protea_central / rust_central:.3f}x (above 1.0 means Protea took longer)")
+        print(f"Median paired ratio: {statistics.median(paired_ratios):.3f}x")
+
+        print("\nWhole-process wall time (includes process startup and output):")
+        summarize("Rust", process_samples["Rust"])
+        summarize("Protea", process_samples["Protea"])
+        wall_ratio = central_value(process_samples["Protea"], args.stat) / central_value(
+            process_samples["Rust"], args.stat
+        )
+        print(f"Matching checksum: {rust_checksum}")
+
+        if args.memory_runs:
+            memory_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
+            for _ in range(args.memory_runs):
+                for label, exe, language in executables:
+                    rss_kib, checksum = measure_peak_rss_kib(exe, language, run_args, pin=pin)
+                    if checksum != expected_checksum:
+                        raise SystemExit(
+                            f"Memory-run checksum mismatch for {name}/{label}: {checksum}"
+                        )
+                    memory_samples[label].append(rss_kib)
+            print("\nPeak resident memory (isolated child process RSS):")
+            for label in ("Rust", "Protea"):
+                print(
+                    f"{label:16} median {statistics.median(memory_samples[label]):8.0f} KiB  "
+                    f"min {min(memory_samples[label]):8d} KiB  max {max(memory_samples[label]):8d} KiB"
+                )
+        return protea_central / rust_central, wall_ratio
 
 
 def main() -> int:
@@ -545,8 +655,20 @@ def main() -> int:
     )
     parser.add_argument(
         "--pin", default="auto",
-        help="CPU list passed to taskset; 'auto' (default) pins every workload that does "
-             f"not place its own threads to CPUs {DEFAULT_PIN_CPUS}, 'none' disables pinning",
+        help="CPU list passed to taskset; 'auto' (default) pins single-threaded workloads "
+             "to one logical P-core, multi-threaded ones to "
+             f"CPUs {DEFAULT_PIN_CPUS}, and 'none' disables pinning",
+    )
+    parser.add_argument(
+        "--stat", choices=["median", "min", "trimmed"], default="median",
+        help="central tendency used for the reported ratio: median (default), min "
+             "(interference-free, recommended for noisy SMT hosts), or trimmed (drop the "
+             "slowest 20%%)",
+    )
+    parser.add_argument(
+        "--isolate", action="store_true",
+        help="offline the SMT siblings of the pinned CPUs for the run (requires root); "
+             "restores them on exit. Gives P-core speed with E-core-like stability",
     )
     args = parser.parse_args()
     if args.runs < 1 or args.warmups < 0 or args.memory_runs < 0:
@@ -576,7 +698,8 @@ def main() -> int:
     print(f"Measured runs: {args.runs}; warm-ups: {args.warmups}")
     pin_summary = {
         "none": "disabled",
-        "auto": f"auto ({DEFAULT_PIN_CPUS}) except workloads that place their own threads",
+        "auto": "auto (one logical P-core for single-threaded workloads, "
+                f"{DEFAULT_PIN_CPUS} otherwise) except workloads that place their own threads",
     }.get(args.pin, f"CPUs {args.pin}")
     print(f"CPU pinning: {pin_summary}")
     names = list(WORKLOADS) if args.workload == "all" else [args.workload]

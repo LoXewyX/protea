@@ -2,16 +2,16 @@
 
 Hello-world HTTP/1.1 benchmark: both servers answer `GET /` with the same `Hello, World!` body over keep-alive connections.
 
-- Date: 2026-11-15 22:54:44
+- Date: 2026-11-17 00:00:56
 - CPU: x86_64 (14 logical CPUs)
-- Load: 96 concurrent keep-alive connections (8 threads x 12), 5s per run, median of 5 runs
+- Load: 96 concurrent keep-alive connections (8 threads x 12), 3s per run, median of 2 runs
 - Protea runs one process per worker; actix-web runs one worker per core.
   Both are pinned to CPUs `0..W-1`; the load generator uses the remaining CPUs.
 
 | Workers | Protea req/s | actix-web req/s | Protea lead |
 |---:|---:|---:|---:|
-| 1 | 317,191 | 237,913 | +33.3% |
-| 7 | 598,634 | 473,119 | +26.5% |
+| 1 | 369,372 | 261,240 | +41.4% |
+| 7 | 521,284 | 424,470 | +22.8% |
 
 ## Method
 

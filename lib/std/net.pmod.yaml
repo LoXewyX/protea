@@ -44,6 +44,17 @@ functions:
     - - length
       - i64
     return: (i64, error)
+  send_bytes_i8:
+    symbol: net_send_bytes
+    unsafe: true
+    params:
+    - - connection
+      - i64
+    - - buffer
+      - '*i8'
+    - - length
+      - i64
+    return: (i64, error)
   recv_slice:
     symbol: net_recv
     params:

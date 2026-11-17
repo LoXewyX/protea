@@ -137,15 +137,35 @@ def compile_source(
     cpu_mode: str = "auto",
     std_path: Path | None = None,
     cfg: list[str] | None = None,
+    no_heap: bool = True,
+    test_mode: bool = False,
 ) -> tuple[str, list[Path], str | None]:
     if source_path.suffix != ".p":
         raise ProteaError("Protea source files must use the .p extension")
+    if test_mode:
+        cfg = [*(cfg or []), "test"]
     try:
         cfg_context = CfgContext.from_specs(cfg)
     except ValueError as exc:
         raise ProteaError(str(exc)) from exc
     source = source_path.read_text(encoding="utf-8")
     parsed = Parser(tokenize(source), cfg=cfg_context).parse()
+    if test_mode:
+        tests = [
+            function["name"]
+            for function in parsed.get("funcs", [])
+            if "test" in function.get("attributes", [])
+        ]
+        if not tests:
+            raise ProteaError("--test: no #[test] functions found")
+        if any(function["name"] == "main" for function in parsed.get("funcs", [])):
+            raise ProteaError(
+                "--test: source already defines main; remove it so the test runner "
+                "can synthesize one"
+            )
+        calls = "\n".join(f"    {name}();" for name in tests)
+        source = f"{source}\nfn main() {{\n{calls}\n}}\n"
+        parsed = Parser(tokenize(source), cfg=cfg_context).parse()
     parsed = expand_protea_modules(
         parsed, source_path, std_path=std_path, cfg=cfg_context
     )
@@ -160,7 +180,9 @@ def compile_source(
     compiler_program = ir.to_dict()
     compiler_program["_asm_globals"] = checked.get("_asm_globals", {})
     compiler_program["_opt_level"] = optimize_level
-    compiler = AssemblyCompiler(compiler_program, cpu_mode=cpu_mode)
+    compiler = AssemblyCompiler(
+        compiler_program, cpu_mode=cpu_mode, no_heap=no_heap
+    )
     assembly = compiler.compile()
     imports = resolve_imports(ir.imports, source_path)
     std_assembly_imports = {
@@ -201,6 +223,34 @@ def split_asm_sections(text: str) -> str:
             out.append(f"section .text.{line[:-1]} progbits alloc exec")
         out.append(line)
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+
+_NO_HEAP_MARKER = "protea-no-heap: supported"
+_HEAP_MEMORY_SYSCALL = re.compile(
+    r"\bSYS_MMAP\b|\bSYS_MUNMAP\b|\bSYS_MREMAP\b|\bmov\s+eax\s*,\s*(?:9|11|25)\b"
+)
+
+
+def validate_no_heap_imports(imports: list[Path]) -> None:
+    """Reject imported assembly that still asks the kernel for memory mappings.
+
+    A runtime file opts in to the heap-free profile with the marker comment
+    ``protea-no-heap: supported``; files without it are scanned for mmap and
+    friends so user assembly cannot silently defeat the profile.
+    """
+    for path in imports:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise ProteaError(f"cannot read imported assembly {path}: {exc}") from exc
+        if _NO_HEAP_MARKER in text:
+            continue
+        if _HEAP_MEMORY_SYSCALL.search(text):
+            raise ProteaError(
+                f"heap-free profile: imported assembly module {path} allocates memory "
+                "with a mapping syscall; pass --heap to link the mmap-backed runtime, "
+                "or use a module marked '; protea-no-heap: supported'"
+            )
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
@@ -254,7 +304,33 @@ def main(argv: list[str] | None = None) -> int:
         metavar="NAME[=VALUE]",
         help="define a compile-time cfg predicate (for example --cfg feature=\"http\")",
     )
+    ap.add_argument(
+        "--test",
+        action="store_true",
+        help=(
+            "compile with --cfg test, synthesize main from the #[test] functions, "
+            "and run the resulting binary"
+        ),
+    )
+    profile_group = ap.add_mutually_exclusive_group()
+    profile_group.add_argument(
+        "--heap",
+        action="store_true",
+        help=(
+            "link the mmap-backed runtime instead of the default heap-free .bss "
+            "pools; required for std::thread, std::task, std::channel, and std::sync"
+        ),
+    )
+    profile_group.add_argument(
+        "--no-heap",
+        action="store_true",
+        help=(
+            "select the default heap-free profile explicitly: arrays, strings, and "
+            "std::arena use static .bss pools and mapping-based imports are rejected"
+        ),
+    )
     args = ap.parse_args(argv)
+    no_heap = not args.heap
 
     source_path = Path(args.source).resolve()
     try:
@@ -265,7 +341,11 @@ def main(argv: list[str] | None = None) -> int:
             cpu_mode=args.cpu,
             std_path=args.std_path,
             cfg=args.cfg,
+            no_heap=no_heap,
+            test_mode=args.test,
         )
+        if no_heap:
+            validate_no_heap_imports(imports)
         if ir_text is not None:
             print(ir_text)
         if args.check:
@@ -296,11 +376,14 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="protea-") as temp:
             tempdir = Path(temp)
             objects: list[str] = []
+            nasm_flags = ["-f", "elf64"]
+            if no_heap:
+                nasm_flags.append("-DPROTEA_NO_HEAP")
             generated_obj = tempdir / "program.o"
             generated_asm = tempdir / "program.asm"
             generated_asm.write_text(split_asm_sections(asm_text), encoding="utf-8")
             subprocess.run(
-                [nasm, "-f", "elf64", str(generated_asm), "-o", str(generated_obj)],
+                [nasm, *nasm_flags, str(generated_asm), "-o", str(generated_obj)],
                 check=True,
             )
             objects.append(str(generated_obj))
@@ -314,7 +397,7 @@ def main(argv: list[str] | None = None) -> int:
                         encoding="utf-8",
                     )
                     subprocess.run(
-                        [nasm, "-f", "elf64", str(split_path), "-o", str(obj)],
+                        [nasm, *nasm_flags, str(split_path), "-o", str(obj)],
                         check=True,
                     )
                 else:
@@ -330,6 +413,9 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"Built {output_path}")
         print(f"Assembly: {asm_path}")
+        if args.test:
+            print(f"Running tests: {output_path}", flush=True)
+            return subprocess.run([str(output_path)]).returncode
         return 0
     except (
         ProteaError,

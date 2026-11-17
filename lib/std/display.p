@@ -223,6 +223,7 @@ trait u64: ToString {
 }
 
 trait f16: ToString {
+    #[experimental_f16]
     fn to_string(self: f16) -> String {
         ret float_text(self as f64);
     }

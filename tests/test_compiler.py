@@ -44,6 +44,97 @@ class ProteaCompilerTests(unittest.TestCase):
             return compile_source(source_path, **kwargs)
 
 
+    def test_test_runner_requires_marked_functions_and_no_source_main(self):
+        with tempfile.TemporaryDirectory(prefix="protea-test-runner-") as temp:
+            tempdir = Path(temp)
+            empty = tempdir / "empty.p"
+            empty.write_text("fn main() { }\n", encoding="utf-8")
+            result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(empty), "--check", "--test"],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("no #[test] functions", result.stderr)
+
+            conflicting = tempdir / "conflicting.p"
+            conflicting.write_text(
+                "#[test]\nfn marked() { }\nfn main() { }\n", encoding="utf-8"
+            )
+            result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(conflicting), "--check", "--test"],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("already defines main", result.stderr)
+
+    def test_default_heap_free_check_accepts_arrays_strings_and_arena(self):
+        source_text = """
+            use std::array;
+            use std::string;
+            use std::arena;
+            use std::io;
+            fn main() {
+                var values: i64[] = array::new_i64(2);
+                values.push(1);
+                var text: i8[] = string::new(4);
+                text.append_str("ok");
+                io::println(values.len(), text.len());
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-no-heap-check-") as temp:
+            source = Path(temp) / "no_heap.p"
+            source.write_text(source_text, encoding="utf-8")
+            result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "--check"],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("OK:", result.stdout)
+
+            explicit = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "--check", "--no-heap"],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            self.assertEqual(explicit.returncode, 0, explicit.stderr)
+
+    def test_default_heap_free_check_rejects_user_assembly_that_maps_memory(self):
+        assembly_text = """
+            bits 64
+            default rel
+            global map_it
+            map_it:
+                mov eax, 9
+                syscall
+                ret
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-heap-free-reject-") as temp:
+            tempdir = Path(temp)
+            assembly = tempdir / "maps.asm"
+            assembly.write_text(assembly_text, encoding="utf-8")
+            source_text = f"""
+                import "{assembly}" {{ fn map_it(size: i64) -> *u8; }}
+                #[unsafe]
+                fn main() {{
+                    var mapping: *u8 = maps::map_it(4096);
+                    ret;
+                }}
+            """
+            source = tempdir / "maps.p"
+            source.write_text(source_text, encoding="utf-8")
+            result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "--check"],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--heap", result.stderr)
+            self.assertIn("maps.asm", result.stderr)
+
+            with_heap = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "--check", "--heap"],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            self.assertEqual(with_heap.returncode, 0, with_heap.stderr)
+
     def test_avx2_intrinsic_checks_cpu_and_os_xsave_state(self):
         asm, _imports, _ir = self.compile_text("""
             fn main() -> i64 {
@@ -320,6 +411,16 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("call array_new_i64", asm)
         self.assertIn("call array_free", asm)
 
+    def test_array_new_generic_lowers_to_typed_constructor(self):
+        asm, _imports, _ir = self.compile_text("""
+            use std::array;
+            fn main() {
+                var values: i64[] = array::new<i64>(2);
+                values.free();
+            }
+        """)
+        self.assertIn("call array_new_i64", asm)
+
     def test_print_dispatches_i64_array_formatter_from_static_type(self):
         asm, imports, _ir = self.compile_text("""
             fn main() {
@@ -466,6 +567,45 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("range_display_end", asm)
         self.assertNotIn("jmp .L_main_range_display", asm)
         self.assertTrue(any(path.name == "io.asm" for path in imports))
+
+    def test_named_field_values_print_as_debug_style_records(self):
+        asm, imports, _ir = self.compile_text("""
+            use std::io;
+            type Vec2 { x: i64, y: i64 }
+            type Named { label: &str, live: bool, at: Vec2 }
+            fn main() {
+                let n = 3;
+                let v = Vec2 { x: 1, y: -2 };
+                let named = Named { label: "pt", live: true, at: v };
+                io::println(named);
+                io::println(v);
+            }
+        """, optimize_level=0, cpu_mode="baseline")
+        # Type name, field labels and punctuation are static text written with
+        # the runtime string writer.
+        for text in ("Vec2", "Named", " { ", ", ", " }", "x: ", "y: ", "label: ", "live: ", "at: "):
+            raw = ", ".join(str(byte) for byte in list(text.encode("utf-8")) + [0])
+            self.assertIn(f"db {raw}", asm)
+        # Scalar fields go through the usual scalar formatters, and every
+        # formatter used by a field must be declared for NASM.
+        self.assertIn("extern __protea_io_print_i64", asm)
+        self.assertIn("extern __protea_io_print_bool", asm)
+        self.assertGreaterEqual(asm.count("call __protea_io_print_i64"), 3)
+        self.assertIn("call __protea_io_print_bool", asm)
+        self.assertIn("extern io_write_str", asm)
+        self.assertTrue(any(path.name == "io.asm" for path in imports))
+
+    def test_string_fields_initialize_as_pointer_and_length_pairs(self):
+        asm, _imports, _ir = self.compile_text("""
+            type Tagged { name: &str, id: i64 }
+            fn main() {
+                let value = Tagged { name: "protea", id: 7 };
+            }
+        """, optimize_level=0, cpu_mode="baseline")
+        # The string field occupies two words: pointer then byte length.
+        self.assertIn("mov qword [rbp - 24], rax", asm)
+        self.assertIn("mov qword [rbp - 16], rdx", asm)
+        self.assertIn("mov qword [rbp - 8], rax", asm)
 
     def test_range_printing_uses_endpoint_formatter_for_char_ranges(self):
         asm, _imports, _ir = self.compile_text("""
@@ -1373,6 +1513,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
         printed, _imports, _ir = self.compile_text("""
             use std::io;
+            #[experimental_f16]
             fn main() {
                 let value: f16 = 1.5_f16;
                 io::println(value);
@@ -1384,6 +1525,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
         stored, _imports, _ir = self.compile_text("""
             use std::array;
+            #[experimental_f16]
             fn main() {
                 var values: f16[] = array::new_f16(2);
                 values.push(1.5_f16);
@@ -1410,6 +1552,7 @@ class ProteaCompilerTests(unittest.TestCase):
         contains_f16, _imports, _ir = self.compile_text("""
             use std::array;
             use std::io;
+            #[experimental_f16]
             fn main() {
                 var values: f16[] = array::new_f16(2);
                 values.push(1.5_f16);
@@ -1422,6 +1565,7 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("__protea_f32_to_f16", contains_f16)
 
         narrowed, _imports, _ir = self.compile_text("""
+            #[experimental_f16]
             fn main() {
                 let value: f16 = 1.0_f32 as f16;
             }
@@ -1610,9 +1754,26 @@ class ProteaCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "range endpoints must be integer or char"):
             self.compile_text("fn main() { for value in 1.0..6.0 { } }")
 
-    def test_range_return_by_value_is_rejected_until_aggregate_return_abi_exists(self):
-        with self.assertRaisesRegex(ProteaError, "returning Range<T> values is not supported yet"):
-            self.compile_text("fn make() -> Range<i64> { 1..5 } fn main() { }")
+    def test_range_values_are_returned_through_a_caller_provided_descriptor(self):
+        asm, _imports, ir = self.compile_text("""
+            use std::io;
+            fn span(a: i64, b: i64) -> Range<i64> { a..b }
+            fn closed(a: i64) -> Range<i64> { a..=a + 1 }
+            fn main() {
+                var current: Range<i64> = span(1, 4);
+                current = span(5, 6);
+                for item in current { io::println(item); }
+                for other in closed(7) { io::println(other); }
+            }
+        """, optimize_level=0, cpu_mode="baseline")
+        self.assertIn("Range<i64>", ir)
+        # The callee keeps the caller's destination pointer and writes the
+        # twenty-four byte descriptor there, returning that address.
+        self.assertIn("mov qword [r11 + 8], r10", asm)
+        self.assertIn("mov byte [r11 + 16], 0", asm)
+        self.assertIn("mov byte [r11 + 16], 1", asm)
+        self.assertGreaterEqual(asm.count("call span"), 2)
+        self.assertIn("call closed", asm)
 
     def test_range_returns_are_rejected_in_function_values_multi_returns_and_externs(self):
         with self.assertRaisesRegex(ProteaError, "function types cannot ret Range<T>"):
@@ -1720,12 +1881,42 @@ class ProteaCompilerTests(unittest.TestCase):
                 }
             """)
 
-    def test_generic_free_function_is_rejected(self):
-        with self.assertRaisesRegex(ProteaError, "generic free functions"):
+    def test_generic_free_function_is_supported(self):
+        asm, _, _ = self.compile_text("""
+            fn identity<T>(value: T) -> T { ret value; }
+            fn main() { let value: i64 = identity<i64>(7); }
+        """)
+        self.assertIn("__protea_generic", asm.lower())
+
+    def test_generic_free_function_infers_type_arguments(self):
+        asm, _, ir = self.compile_text("""
+            fn identity<T>(value: T) -> T { ret value; }
+            fn main() { let value: i64 = identity(7); }
+        """)
+        self.assertIn("__protea_generic", asm.lower())
+        self.assertNotIn("identity.requires explicit type arguments", ir)
+
+    def test_generic_free_function_without_inferable_type_arguments_is_rejected(self):
+        with self.assertRaisesRegex(ProteaError, "requires explicit type arguments"):
             self.compile_text("""
-                fn identity<T>(value: T) -> T { ret value; }
-                fn main() { let value: i64 = identity<i64>(7); }
+                fn make<T>() -> i64 { ret 0; }
+                fn main() { let value: i64 = make(); }
             """)
+
+    def test_raw_pointer_to_raw_pointer_cast(self):
+        asm, _, _ = self.compile_text("""
+            type Point { x: i64, y: i64 }
+            #[unsafe]
+            fn read_x(raw: *u8) -> i64 {
+                let point: *Point = raw as *Point;
+                ret (*point).x;
+            }
+            fn main() {
+                let value: Point = Point { x: 4, y: 9 };
+                let _x: i64 = read_x((&raw value) as *u8);
+            }
+        """)
+        self.assertIn("read_x", asm)
 
     def test_type_fields_and_iface_trait_methods(self):
         asm, _imports, ir = self.compile_text("""
@@ -1806,6 +1997,96 @@ class ProteaCompilerTests(unittest.TestCase):
             with self.subTest(source=source):
                 with self.assertRaises(ProteaError):
                     self.compile_text(source)
+
+    def test_derive_partial_eq_generates_a_fieldwise_eq_method(self):
+        asm, _imports, _ir = self.compile_text("""
+            #[derive(PartialEq, Eq)]
+            type Pair { left: i64, right: i64 }
+            fn main() {
+                var first: Pair = Pair { left: 1, right: 2 };
+                var second: Pair = Pair { left: 1, right: 2 };
+                let same: bool = first.eq(&second);
+            }
+        """, optimize_level=0)
+        self.assertIn("Pair__eq:", asm)
+        self.assertIn("call Pair__eq", asm)
+
+    def test_derive_rejects_unsupported_names_and_eq_without_partial_eq(self):
+        with self.assertRaisesRegex(ProteaError, "unsupported derive 'Clone'"):
+            self.compile_text("""
+                #[derive(Clone)]
+                type Pair { left: i64 }
+                fn main() { }
+            """)
+        with self.assertRaisesRegex(ProteaError, r"requires #\[derive\(PartialEq\)\]"):
+            self.compile_text("""
+                #[derive(Eq)]
+                type Pair { left: i64 }
+                fn main() { }
+            """)
+
+    def test_ufcs_and_associated_method_calls_lower_to_the_method(self):
+        asm, _imports, _ir = self.compile_text("""
+            type Form { name: i64 }
+            iface UsernameWidget { fn get(self: &Self) -> i64; }
+            trait Form: UsernameWidget {
+                fn get(self: &Form) -> i64 { self.name }
+            }
+            fn main() {
+                var form: Form = Form { name: 7 };
+                let direct: i64 = form.get();
+                let qualified: i64 = <Form as UsernameWidget>::get(&form);
+                let associated: i64 = Form::get(&form);
+            }
+        """, optimize_level=0)
+        self.assertIn("Form__get:", asm)
+        self.assertGreaterEqual(asm.count("call Form__get"), 3)
+
+    def test_ufcs_rejects_an_iface_the_method_does_not_implement(self):
+        with self.assertRaisesRegex(ProteaError, "does not implement iface Other"):
+            self.compile_text("""
+                type Form { name: i64 }
+                iface UsernameWidget { fn get(self: &Self) -> i64; }
+                iface Other { fn other(self: &Self) -> i64; }
+                trait Form: UsernameWidget { fn get(self: &Form) -> i64 { self.name } }
+                fn main() {
+                    var form: Form = Form { name: 7 };
+                    let value: i64 = <Form as Other>::get(&form);
+                }
+            """)
+
+    def test_test_attribute_is_gated_by_cfg_test(self):
+        source = """
+            #[test]
+            fn checks() { }
+            fn main() { }
+        """
+        normal, _imports, _ir = self.compile_text(source)
+        self.assertNotIn("checks:", normal)
+        tested, _imports, _ir = self.compile_text(source, cfg=["test"])
+        self.assertIn("checks:", tested)
+
+    def test_test_attribute_rejects_parameters_and_return_values(self):
+        with self.assertRaisesRegex(ProteaError, "cannot declare parameters"):
+            self.compile_text("""
+                #[test]
+                fn checks(value: i64) { }
+                fn main() { }
+            """)
+        with self.assertRaisesRegex(ProteaError, "must not return a value"):
+            self.compile_text("""
+                #[test]
+                fn checks() -> i64 { 0 }
+                fn main() { }
+            """)
+
+    def test_static_lifetime_annotation_is_accepted(self):
+        self.compile_text("""
+            fn borrowed(value: &'static str) -> &'static str { value }
+            fn main() {
+                let text: &'static str = borrowed("static");
+            }
+        """)
 
     def test_function_types_lambdas_and_named_function_values(self):
         asm, _imports, ir = self.compile_text("""
@@ -4864,6 +5145,30 @@ class ProteaCompilerTests(unittest.TestCase):
                 fn main() { let points: Point[] = null; }
             """)
 
+    def test_named_field_parameters_and_returns_pass_by_value(self):
+        asm, _imports, _ir = self.compile_text("""
+            type Point { x: i64, y: i64 }
+            fn make(x: i64, y: i64) -> Point { Point { x: x, y: y } }
+            fn total(point: Point) -> i64 { point.x + point.y }
+            fn main() -> i64 { total(make(3, 4)) }
+        """, optimize_level=0, cpu_mode="baseline")
+        main_body = asm.split("\nmain:\n", 1)[1].split("\nsection .note", 1)[0]
+        # The caller hands the hidden destination pointer to the callee.
+        self.assertIn("lea rax, [rbp - ", main_body)
+        make_body = asm.split("\n__protea_generic", 1)[0]
+        self.assertIn("make:", asm)
+        self.assertIn("total:", asm)
+        self.assertIn("qword [rbp - ", make_body)
+
+    def test_named_field_by_value_rejects_drop_managed_types(self):
+        with self.assertRaisesRegex(ProteaError, "Drop-managed named-field types cannot be passed or returned by value"):
+            self.compile_text("""
+                use std::array;
+                type Bag { values: i64[] }
+                fn size(bag: Bag) -> i64 { bag.values.len() }
+                fn main() -> i64 { 0 }
+            """)
+
     def test_dynamic_array_struct_fields_are_owned_and_dropped(self):
         asm, _imports, _ir = self.compile_text("""
             use std::array;
@@ -5164,7 +5469,7 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("cvttsd2si rax, xmm0", asm)
 
     def test_invalid_aggregate_cast_is_rejected(self):
-        with self.assertRaisesRegex(ProteaError, "casts require numeric or bool scalar types"):
+        with self.assertRaisesRegex(ProteaError, "casts require numeric, bool, or raw pointer scalar types"):
             self.compile_text("""
                 type Point { x: i64 }
                 fn main() { let p: Point = Point { x: 1 }; let raw = p as i64; }

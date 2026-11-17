@@ -10,6 +10,16 @@ functions:
     - - argument
       - i64
     return: '*u8'
+  spawn_bytes:
+    symbol: protea_thread_spawn_bytes
+    params:
+    - - task
+      - fn(*u8) -> void
+    - - data
+      - '*u8'
+    - - size
+      - i64
+    return: '*u8'
   join:
     symbol: protea_thread_join
     params:

@@ -46,11 +46,11 @@ pub fn cube(value: i64) -> i64 {
     value * value * value
 }
 
-pub fn pow(base: i64, exp: i64) -> i64 {
-    if exp < 0 { ret 0; }
+pub fn pow(base: i64, exponent: i64) -> i64 {
+    if exponent < 0 { ret 0; }
     var result: i64 = 1;
     var b: i64 = base;
-    var e: i64 = exp;
+    var e: i64 = exponent;
     while e > 0 {
         if e % 2 == 1 { result = result * b; }
         b *= b;
@@ -298,14 +298,14 @@ pub fn log10(value: f64) -> f64 {
     ln(value) / 2.302585092994046
 }
 
-pub fn pow_f64(base: f64, exp: f64) -> f64 {
+pub fn pow_f64(base: f64, exponent: f64) -> f64 {
     if base == 0.0 {
-        if exp > 0.0 { ret 0.0; }
+        if exponent > 0.0 { ret 0.0; }
         ret 1.0;
     }
-    if exp == 0.0 { ret 1.0; }
-    let exp_int: i64 = exp as i64;
-    let exp_is_int: bool = (exp_int as f64) == exp;
+    if exponent == 0.0 { ret 1.0; }
+    let exp_int: i64 = exponent as i64;
+    let exp_is_int: bool = (exp_int as f64) == exponent;
     if exp_is_int {
         var result: f64 = 1.0;
         var b: f64 = base;
@@ -322,11 +322,11 @@ pub fn pow_f64(base: f64, exp: f64) -> f64 {
         ret result;
     }
     if base < 0.0 { ret 0.0; }
-    exp(exp * ln(base))
+    exp(exponent * ln(base))
 }
 
-pub fn powf(base: f64, exp: f64) -> f64 {
-    pow_f64(base, exp)
+pub fn powf(base: f64, exponent: f64) -> f64 {
+    pow_f64(base, exponent)
 }
 
 pub fn sin(value: f64) -> f64 {

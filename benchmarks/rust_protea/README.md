@@ -323,9 +323,16 @@ P-core/E-core jobs each round.
 
 Run on an otherwise idle machine for more repeatable results. The runner pins
 each benchmark process with `taskset`, so a suite cannot land on a performance
-core in one run and an efficiency core in the next. Workloads that do not place
-their own threads are pinned to CPUs `0,2` (the two physical P-cores on the
-reference host, whose SMT siblings are `1` and `3`); the
+core in one run and an efficiency core in the next. Single-threaded workloads are pinned to one logical P-core (CPU `0` on the
+reference host) instead of the `0,2` pair, so the process no longer migrates
+between two physical cores (that alone removes a source of run-to-run variance)
+while keeping P-core speed. The remaining MAD comes from SMT-sibling contention
+(`constant-division` still spans 4.5-7.9 ms with up to 16% MAD on CPU `0`), which
+cannot be removed in software without giving up the core. Use `--pin 4` for a
+fully SMT-free (slower but stable) core, or isolate the sibling with root (see
+below). Workloads that
+spawn threads keep a multi-CPU mask on CPUs `0,2` (the two physical P-cores on
+the reference host, whose SMT siblings are `1` and `3`). The
 `channel-mpsc-affinity-*` workloads keep the full CPU set because they place
 their own threads on specific P/E cores. `threads`, `async-spawn`, and
 `waitgroup-fan-in` use `0,1,2,3` (the same two P-cores plus their SMT siblings)

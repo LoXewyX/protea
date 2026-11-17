@@ -32,6 +32,481 @@ class NativeProteaTests(unittest.TestCase):
         "drop_ownership": "21",
     }
 
+    def test_test_runner_synthesizes_main_and_runs_marked_functions(self):
+        source_text = """
+            use std::io;
+            #[test]
+            fn first() { io::println("first"); }
+            #[test]
+            fn second() { io::println("second"); }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-test-runner-native-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "tests.p"
+            executable = tempdir / "tests"
+            source.write_text(source_text, encoding="utf-8")
+            result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "--test", "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if result.returncode:
+                raise AssertionError(result.stderr)
+            self.assertTrue(result.stdout.endswith("first\nsecond\n"), result.stdout)
+
+    def test_default_heap_free_profile_runs_arrays_strings_and_arena_from_static_storage(self):
+        source_text = """
+            use std::array;
+            use std::string;
+            use std::arena;
+            use std::io;
+            type ArenaOwner { handle: *u8 }
+            trait ArenaOwner: Drop {
+                fn drop(self: &mut Self) { arena::free(self.handle); }
+            }
+            #[unsafe]
+            fn main() {
+                var values: i64[] = array::new_i64(1);
+                values.push(10);
+                values.push(20);
+                var text: i8[] = string::new(4);
+                text.append_str("heap-free");
+                var owner: ArenaOwner = ArenaOwner { handle: arena::new(64) };
+                var cell: *u8 = arena::alloc(owner.handle, 8, 8);
+                *cell = 65;
+                io::println(values.len(), ":", text.len(), ":", *cell);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-no-heap-native-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "no_heap.p"
+            executable = tempdir / "no_heap"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "2:9:65\n")
+
+            # The heap-free branch must not carry even an unused syscall path.
+            for runtime in ("array.asm", "arena.asm"):
+                preprocessed = subprocess.run(
+                    ["nasm", "-E", "-DPROTEA_NO_HEAP", str(ROOT / "lib" / "std" / runtime)],
+                    check=True, text=True, capture_output=True,
+                )
+                self.assertNotIn("syscall", preprocessed.stdout)
+
+    def test_default_heap_free_profile_runs_threads_and_waitgroup_from_static_pools(self):
+        source_text = """
+            use std::io;
+            use std::sync;
+            use std::thread;
+
+            fn complete(group: *u8) -> void {
+                sync::waitgroup_done(group);
+            }
+
+            fn main() {
+                var group: *u8 = sync::waitgroup_new();
+                if group == null { io::println("no-group"); ret; }
+                sync::waitgroup_add(group, 40);
+                var started: i64 = 0;
+                var round: i64 = 0;
+                while round < 40 {
+                    var handle: *u8 = thread::spawn_ptr(complete, group);
+                    if handle != null {
+                        started += 1;
+                        thread::join(handle);
+                    }
+                    round += 1;
+                }
+                io::println(started);
+                io::println(sync::waitgroup_wait(group));
+                sync::waitgroup_free(group);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-heap-free-threads-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "threads.p"
+            executable = tempdir / "threads"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=20
+            )
+            # 40 sequential spawn/join cycles only fit the 32-stack static pool
+            # if join returns each stack for reuse.
+            self.assertEqual(result.stdout, "40\ntrue\n")
+
+    def test_thread_spawn_bytes_copies_arbitrary_values(self):
+        source_text = """
+            use std::io;
+            use std::thread;
+
+            type Job {
+                base: i64,
+                step: i64,
+            }
+
+            #[unsafe]
+            fn run_job(payload: *u8) {
+                let job: *Job = payload as *Job;
+                io::println((*job).base + (*job).step);
+            }
+
+            fn main() {
+                var job: Job = Job { base: 40, step: 2 };
+                let handle: *u8 = thread::spawn_bytes(run_job, (&raw job) as *u8, size_of(job));
+                job.base = 0;
+                job.step = 0;
+                thread::join(handle);
+            }
+        """
+        for extra in ([], ["--heap"]):
+            with tempfile.TemporaryDirectory(prefix="protea-spawn-bytes-") as temp:
+                tempdir = Path(temp)
+                source = tempdir / "spawn_bytes.p"
+                executable = tempdir / "spawn_bytes"
+                source.write_text(source_text, encoding="utf-8")
+                compile_result = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", *extra, "-o", str(executable)],
+                    cwd=ROOT, check=False, text=True, capture_output=True,
+                )
+                if compile_result.returncode:
+                    raise AssertionError(compile_result.stderr)
+                result = subprocess.run(
+                    [str(executable)], check=True, capture_output=True, text=True, timeout=20
+                )
+                # The payload was copied before the caller zeroed its own struct.
+                self.assertEqual(result.stdout, "42\n")
+
+    def test_default_heap_free_profile_runs_channels_from_a_static_region(self):
+        source_text = """
+            use std::channel;
+            use std::io;
+
+            fn main() {
+                var queue: *u8 = channel::new(4);
+                io::println(queue != null);
+                io::println(channel::send(queue, 10));
+                io::println(channel::send(queue, 20));
+                var value: i64;
+                var ok: bool;
+                value, ok = channel::recv(queue);
+                io::println(value, ":", ok);
+                channel::close(queue);
+                value, ok = channel::recv(queue);
+                io::println(value, ":", ok);
+                value, ok = channel::recv(queue);
+                io::println(value, ":", ok);
+                channel::free(queue);
+
+                var spsc: *u8 = channel::spsc_new(2);
+                io::println(spsc != null);
+                io::println(channel::spsc_try_send(spsc, 7));
+                value, ok = channel::spsc_try_recv(spsc);
+                io::println(value, ":", ok);
+                channel::free(spsc);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-heap-free-channels-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "channels.p"
+            executable = tempdir / "channels"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=20
+            )
+            self.assertEqual(result.stdout, (
+                "true\ntrue\ntrue\n10:true\n20:true\n0:false\ntrue\ntrue\n7:true\n"
+            ))
+
+            # The heap-free channel runtime must not carry a mapping syscall.
+            preprocessed = subprocess.run(
+                ["nasm", "-E", "-DPROTEA_NO_HEAP", str(ROOT / "lib" / "std" / "channel.asm")],
+                check=True, text=True, capture_output=True,
+            )
+            self.assertNotIn("SYS_MMAP", preprocessed.stdout)
+            self.assertNotIn("SYS_MUNMAP", preprocessed.stdout)
+
+    def test_default_heap_free_channels_return_null_when_the_static_region_is_exhausted(self):
+        source_text = """
+            use std::channel;
+            use std::io;
+
+            fn main() {
+                var created: i64 = 0;
+                while true {
+                    var queue: *u8 = channel::spsc_new(1);
+                    if queue == null { break; }
+                    created += 1;
+                    if created > 100000 { io::println("runaway"); break; }
+                }
+                io::println(created >= 1000);
+                io::println(channel::spsc_new(1) == null);
+                io::println(channel::new(1) == null);
+                io::println(channel::mpsc_new(1) == null);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-heap-free-channel-exhaustion-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "exhaustion.p"
+            executable = tempdir / "exhaustion"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=60
+            )
+            # The 8 MiB region holds far more than 1000 minimal SPSC rings, and
+            # all constructors share it, so once it is full every one fails.
+            self.assertEqual(result.stdout, "true\ntrue\ntrue\ntrue\n")
+
+    def test_default_heap_free_array_pool_is_thread_safe(self):
+        source_text = """
+            use std::array;
+            use std::io;
+            use std::runtime;
+            use std::string;
+            use std::sync;
+            use std::thread;
+
+            fn note(state: *u8, ok: bool) -> void {
+                if not ok {
+                    sync::mutex_i64_lock(state);
+                    var failures: i64 = sync::mutex_i64_get(state);
+                    sync::mutex_i64_set(state, failures + 1);
+                    sync::mutex_i64_unlock(state);
+                }
+            }
+
+            fn worker(state: *u8) -> void {
+                var round: i64 = 0;
+                while round < 250 {
+                    var values: i64[] = array::new_i64(1);
+                    values.push(round + 1);
+                    note(state, values.len() == 1);
+                    note(state, values[0] == round + 1);
+                    var text: i8[] = string::new(8);
+                    text.append_str("abc");
+                    note(state, text.len() == 3);
+                    values.free();
+                    text.free();
+                    round += 1;
+                }
+            }
+
+            fn main() {
+                runtime::maxprocs(8);
+                var state: *u8 = sync::mutex_i64_new(0);
+                var first: *u8 = thread::spawn_ptr(worker, state);
+                var second: *u8 = thread::spawn_ptr(worker, state);
+                var third: *u8 = thread::spawn_ptr(worker, state);
+                var fourth: *u8 = thread::spawn_ptr(worker, state);
+                thread::join(first);
+                thread::join(second);
+                thread::join(third);
+                thread::join(fourth);
+                io::println(sync::mutex_i64_get(state));
+                sync::mutex_i64_free(state);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-heap-free-array-pool-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "array_pool.p"
+            executable = tempdir / "array_pool"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=60
+            )
+            # Four threads allocate arrays and strings concurrently; a shared
+            # bump pointer without the lock overlaps blocks and corrupts values.
+            self.assertEqual(result.stdout, "0\n")
+
+    def test_default_heap_free_arena_pool_is_thread_safe(self):
+        source_text = """
+            use std::arena;
+            use std::io;
+            use std::runtime;
+            use std::sync;
+            use std::thread;
+
+            fn note(state: *u8, ok: bool) -> void {
+                if not ok {
+                    sync::mutex_i64_lock(state);
+                    var failures: i64 = sync::mutex_i64_get(state);
+                    sync::mutex_i64_set(state, failures + 1);
+                    sync::mutex_i64_unlock(state);
+                }
+            }
+
+            #[unsafe]
+            fn worker(state: *u8) -> void {
+                let tag: u8 = (thread::current_id() & 255) as u8;
+                var round: i64 = 0;
+                while round < 100 {
+                    var scratch: *u8 = arena::new(4096);
+                    if scratch == null {
+                        note(state, false);
+                        ret;
+                    }
+                    var cell: *u8 = arena::alloc(scratch, 8, 8);
+                    if cell == null {
+                        note(state, false);
+                        ret;
+                    }
+                    *cell = tag;
+                    note(state, arena::used(scratch) == 8);
+                    note(state, *cell == tag);
+                    arena::free(scratch);
+                    round += 1;
+                }
+            }
+
+            fn main() {
+                runtime::maxprocs(8);
+                var state: *u8 = sync::mutex_i64_new(0);
+                var first: *u8 = thread::spawn_ptr(worker, state);
+                var second: *u8 = thread::spawn_ptr(worker, state);
+                var third: *u8 = thread::spawn_ptr(worker, state);
+                var fourth: *u8 = thread::spawn_ptr(worker, state);
+                thread::join(first);
+                thread::join(second);
+                thread::join(third);
+                thread::join(fourth);
+                io::println(sync::mutex_i64_get(state));
+                sync::mutex_i64_free(state);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-heap-free-arena-pool-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "arena_pool.p"
+            executable = tempdir / "arena_pool"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=60
+            )
+            # Two threads reserving the same arena would share its bump offset
+            # and either observe used != 8 or read a peer's overwritten tag.
+            self.assertEqual(result.stdout, "0\n")
+
+    def test_default_heap_free_pool_shards_serve_threads_without_the_lock(self):
+        source_text = """
+            use std::array;
+            use std::io;
+            use std::runtime;
+            use std::sync;
+            use std::thread;
+
+            fn note(state: *u8, ok: bool) -> void {
+                if not ok {
+                    sync::mutex_i64_lock(state);
+                    var failures: i64 = sync::mutex_i64_get(state);
+                    sync::mutex_i64_set(state, failures + 1);
+                    sync::mutex_i64_unlock(state);
+                }
+            }
+
+            #[unsafe]
+            fn allocate(rounds: i64, state: *u8) -> void {
+                var round: i64 = 0;
+                while round < rounds {
+                    var values: i64[] = array::new_i64(2);
+                    var pushed: bool = values.push(round);
+                    if not pushed {
+                        note(state, false);
+                        ret;
+                    }
+                    note(state, values.len() == 1);
+                    var got: i64;
+                    var err: error;
+                    got, err = values.get(0);
+                    if err != null {
+                        note(state, false);
+                    } else {
+                        if got != round {
+                            note(state, false);
+                        }
+                    }
+                    round += 1;
+                }
+            }
+
+            #[unsafe]
+            fn long_worker(state: *u8) -> void {
+                // About 20.6 MB: past the 16 MiB shard, so the tail comes from
+                // the shared locked region.
+                allocate(430000, state);
+            }
+
+            #[unsafe]
+            fn short_worker(state: *u8) -> void {
+                allocate(250000, state);
+            }
+
+            fn main() {
+                runtime::maxprocs(8);
+                var state: *u8 = sync::mutex_i64_new(0);
+                var first: *u8 = thread::spawn_ptr(long_worker, state);
+                var second: *u8 = thread::spawn_ptr(short_worker, state);
+                thread::join(first);
+                thread::join(second);
+                io::println(sync::mutex_i64_get(state));
+                var extra: i64[] = array::new_i64(4);
+                var extra_pushed: bool = extra.push(7);
+                if extra_pushed {
+                    io::println(extra.len());
+                }
+                sync::mutex_i64_free(state);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-heap-free-pool-shards-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "pool_shards.p"
+            executable = tempdir / "pool_shards"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=120
+            )
+            # The long worker crosses its shard into the shared pool while the
+            # short worker stays in its own shard; both must keep intact arrays.
+            self.assertEqual(result.stdout, "0\n1\n")
+
     def test_drop_struct_move_and_replacement_run_exactly_one_drop_per_live_value(self):
         source_text = """
             use std::io;
@@ -162,7 +637,7 @@ class NativeProteaTests(unittest.TestCase):
             executable = tempdir / "spsc_spin"
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
-                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                 cwd=ROOT, check=True, text=True, capture_output=True,
             )
             result = subprocess.run(
@@ -205,7 +680,7 @@ class NativeProteaTests(unittest.TestCase):
             executable = tempdir / "spsc_try"
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
-                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                 cwd=ROOT, check=True, text=True, capture_output=True,
             )
             result = subprocess.run(
@@ -234,6 +709,89 @@ class NativeProteaTests(unittest.TestCase):
                 "adjusted sum: 33\n"
                 "iteration:\n2\n3\n4\n"
             ))
+
+    def test_range_values_returned_from_functions_iterate(self):
+        source_text = """
+            use std::io;
+            fn span(a: i64, b: i64) -> Range<i64> { a..b }
+            fn closed(a: i64) -> Range<i64> { a..=a + 2 }
+            fn main() {
+                var current: Range<i64> = span(1, 4);
+                for item in current { io::println(item); }
+                let bound: Range<i64> = closed(10);
+                for other in bound { io::println(other); }
+                current = span(20, 22);
+                for third in current { io::println(third); }
+                for fourth in span(30, 32) { io::println(fourth); }
+                io::println(closed(40));
+            }
+        """
+        expected = (
+            "1\n2\n3\n"
+            "10\n11\n12\n"
+            "20\n21\n"
+            "30\n31\n"
+            "40..=42\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="protea-range-return-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "range_return.p"
+            source.write_text(source_text, encoding="utf-8")
+            for optimize in ("-O0", "-O2"):
+                with self.subTest(optimize=optimize):
+                    executable = tempdir / f"range_return{optimize}"
+                    subprocess.run(
+                        [str(ROOT / "proteac.py"), str(source), optimize, "-o", str(executable)],
+                        cwd=ROOT, check=True, text=True, capture_output=True,
+                    )
+                    result = subprocess.run(
+                        [str(executable)], check=True, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.stdout, expected)
+
+    def test_named_field_values_print_with_field_labels(self):
+        source_text = """
+            use std::io;
+            type Vec2 { x: i64, y: i64 }
+            type Named {
+                label: &str,
+                id: u32,
+                live: bool,
+                tag: char,
+                at: Vec2,
+            }
+            type Outer { inner: Named, count: i8 }
+            fn make(x: i64, y: i64) -> Vec2 { Vec2 { x: x, y: y } }
+            fn main() {
+                let at = Vec2 { x: 3, y: -4 };
+                let named = Named { label: "pt", id: 7, live: true, tag: 'z', at: at };
+                let outer = Outer { inner: named, count: -3_i8 };
+                io::println("outer: ", outer);
+                io::println(make(10, 20));
+                io::println(at);
+            }
+        """
+        expected = (
+            "outer: Outer { inner: Named { label: pt, id: 7, live: true, tag: z, "
+            "at: Vec2 { x: 3, y: -4 } }, count: -3 }\n"
+            "Vec2 { x: 10, y: 20 }\n"
+            "Vec2 { x: 3, y: -4 }\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="protea-struct-print-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "struct_print.p"
+            source.write_text(source_text, encoding="utf-8")
+            for optimize in ("-O0", "-O2"):
+                with self.subTest(optimize=optimize):
+                    executable = tempdir / f"struct_print{optimize}"
+                    subprocess.run(
+                        [str(ROOT / "proteac.py"), str(source), optimize, "-o", str(executable)],
+                        cwd=ROOT, check=True, text=True, capture_output=True,
+                    )
+                    result = subprocess.run(
+                        [str(executable)], check=True, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.stdout, expected)
 
     def test_integer_float_bool_and_char_cast_semantics(self):
         source_text = """
@@ -597,6 +1155,56 @@ class NativeProteaTests(unittest.TestCase):
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "119\n8\n600\n5\n")
+
+    def test_named_field_types_pass_and_return_by_value(self):
+        source_text = """
+            use std::io;
+            type Vec2 { x: i64, y: i64 }
+            type Wide { a: i64, b: i64, c: i64, tag: i32 }
+            type Nest { head: Vec2, tail: Vec2 }
+            fn make(x: i64, y: i64) -> Vec2 { Vec2 { x: x, y: y } }
+            fn flip(v: Vec2) -> Vec2 { Vec2 { x: v.y, y: v.x } }
+            fn sum2(v: Vec2) -> i64 { v.x + v.y }
+            fn widesum(w: Wide) -> i64 { w.a + w.b + w.c + w.tag as i64 }
+            fn wide(tag: i32) -> Wide {
+                Wide { a: tag as i64, b: (tag * 2) as i64, c: (tag * 4) as i64, tag: tag }
+            }
+            fn ident<T>(value: T) -> T { value }
+            fn tail(v: Vec2) -> Vec2 { make(v.x + 1, v.y + 1) }
+            trait Vec2 {
+                fn total(self: Vec2) -> i64 { self.x + self.y }
+                fn negated(self: Vec2) -> Vec2 { Vec2 { x: 0 - self.x, y: 0 - self.y } }
+            }
+            fn main() {
+                let v = Vec2 { x: 3, y: 4 };
+                io::println(sum2(make(1, 2)));
+                io::println(sum2(flip(v)));
+                io::println(sum2(v));
+                io::println(v.total());
+                io::println(sum2(v.negated()));
+                io::println(sum2(tail(v)));
+                io::println(sum2(ident<Vec2>(v)));
+                io::println(widesum(wide(5)));
+                var n = Nest { head: make(1, 1), tail: make(2, 2) };
+                n.tail = flip(n.head);
+                io::println(sum2(n.tail));
+                n.head = make(6, 7);
+                io::println(sum2(flip(n.head)));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-struct-by-value-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "struct_by_value.p"
+            executable = tempdir / "struct_by_value"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(
+                result.stdout, "3\n7\n7\n7\n-7\n9\n7\n40\n2\n13\n"
+            )
 
     def test_array_range_registers_survive_calls_inside_the_loop(self):
         source_text = """

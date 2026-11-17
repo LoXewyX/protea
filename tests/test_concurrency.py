@@ -300,6 +300,16 @@ class StandardConcurrencyTests(unittest.TestCase):
         )
         self.assertIsNone(resolve_pin(namespace(pin="none"), workloads["threads"]))
 
+        # Single-threaded workloads get one whole physical core, so background
+        # work on an SMT sibling cannot perturb an instruction-identical run.
+        self.assertEqual(len(automatic.split(",")), 2)
+        single_pin = resolve_pin(namespace(pin="auto"), workloads["constant-division"])
+        self.assertEqual(len(single_pin.split(",")), 1)
+        self.assertTrue(set(single_pin.split(",")) <= allowed)
+        pcore = runner["p_core_cpu"](sorted(int(cpu) for cpu in allowed))
+        if pcore is not None:
+            self.assertEqual(single_pin, str(pcore))
+
         # The thread runtime caps concurrent children at the affinity-mask size,
         # and these workloads run four spawns at a time, so they need a
         # four-CPU mask; two CPUs would drop spawns and hang waitgroup-fan-in.
@@ -1099,7 +1109,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         )[0]
         self.assertNotIn("call protea_channel_new", constructor)
         self.assertIn("add rsi, SPSC_HEADER", constructor)
-        self.assertIn("mov eax, SYS_MMAP", constructor)
+        self.assertIn("call protea_channel_alloc", constructor)
         self.assertIn("lea rax, [r13 + SPSC_HEADER]", constructor)
         self.assertIn("mov qword [r13 + 48], rax", constructor)
         self.assertIn("mov qword [r13 + 56], rax", constructor)
@@ -1267,11 +1277,18 @@ class StandardConcurrencyTests(unittest.TestCase):
             "protea_channel_spsc_new:", 1
         )[0]
         self.assertIn("call protea_channel_new", mpsc_new)
-        self.assertIn("shl rsi, MPSC_SEQ_SHIFT", mpsc_new)
-        self.assertIn("mov qword [rbx + CHANNEL_MPSC_SEQ_SIZE], rsi", mpsc_new)
-        self.assertIn("mov eax, SYS_MMAP", mpsc_new)
-        self.assertIn("mov qword [rbx + CHANNEL_MPSC_SEQ], rdi", mpsc_new)
-        self.assertIn("mov qword [rbx + CHANNEL_MODE], 2", mpsc_new)
+        self.assertIn("mov qword [rax + CHANNEL_MODE], 2", mpsc_new)
+        self.assertNotIn("call protea_channel_alloc", mpsc_new)
+
+        # The shared constructor allocates the padded sequence mapping used by
+        # both lock-free layouts, so MPSC and MPMC do not duplicate it.
+        constructor = source.split("protea_channel_new:", 1)[1].split(
+            "protea_channel_mpsc_new:", 1
+        )[0]
+        self.assertIn("shl rsi, MPSC_SEQ_SHIFT", constructor)
+        self.assertIn("mov qword [r13 + CHANNEL_MPSC_SEQ_SIZE], rsi", constructor)
+        self.assertIn("mov qword [r13 + CHANNEL_MPSC_SEQ], rax", constructor)
+        self.assertIn("mov qword [r13 + CHANNEL_MODE], 3", constructor)
         self.assertNotIn("MPSC_SLOT_SHIFT", source)
         self.assertNotIn("MPSC_SLOT_EPOCH", source)
         self.assertNotIn("MPSC_SLOT_WAITERS", source)
@@ -1296,11 +1313,14 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("cmp dword [r9 + MPMC_RECV_LOCK], 0", mpsc_send)
         self.assertIn("MPSC_SEND_ADAPTIVE_SPINS", mpsc_send)
 
-        # The generic channel API retains the MPMC producer lock and selects
-        # the specialized MPSC receiver mode only for its full-queue policy.
+        # Generic channels default to mode 3 (lock-free MPMC): send reserves
+        # TAIL through the MPSC producer path, and mode-2 handles are routed
+        # there too because both layouts pack payload and sequence per slot.
         shared_send = source.split("protea_channel_send:", 1)[1].split(
             "protea_channel_spsc_send:", 1
         )[0]
+        self.assertIn("cmp qword [r9 + CHANNEL_MODE], 2", shared_send)
+        self.assertIn("jae protea_channel_mpsc_send", shared_send)
         self.assertIn("lock cmpxchg dword [r9 + MPMC_SEND_LOCK], edx", shared_send)
         self.assertIn("cmp qword [r9 + CHANNEL_MODE], 2", shared_send)
         self.assertIn("mov ecx, MPSC_SEND_ADAPTIVE_SPINS", shared_send)
@@ -1314,7 +1334,6 @@ class StandardConcurrencyTests(unittest.TestCase):
         )[0]
         self.assertIn("mov r10, qword [r9 + MPMC_HEAD]", mpsc_recv)
         self.assertIn("mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]", mpsc_recv)
-        self.assertIn("mov qword [rsi], rax", mpsc_recv)
         self.assertIn("mov qword [r9 + MPMC_HEAD], rax", mpsc_recv)
         self.assertIn("mov edi, MPSC_RECV_ADAPTIVE_SPINS", mpsc_recv)
         self.assertIn(".mpsc_recv_empty_spin:", mpsc_recv)
@@ -1326,7 +1345,28 @@ class StandardConcurrencyTests(unittest.TestCase):
         common_dequeue = mpsc_recv.split(".mpsc_recv_signal_senders:", 1)[0]
         self.assertNotIn("mfence", common_dequeue)
         self.assertNotIn("lock cmpxchg", common_dequeue)
+        # HEAD publication alone releases the slot; rewriting its sequence
+        # would add a cross-core store per received value.
+        self.assertNotIn("mov qword [rsi], rax", common_dequeue)
         self.assertIn("MPSC_PARK_TIMEOUT_NS", mpsc_recv)
+
+        # Multiple consumers claim HEAD with CMPXCHG instead of owning it, and
+        # a slot is released only after its payload has been read.
+        mc_recv = source.split("protea_channel_mc_recv:", 1)[1].split(
+            "protea_channel_mc_try_recv:", 1
+        )[0]
+        self.assertIn("mov r10, qword [r9 + MPMC_HEAD]", mc_recv)
+        self.assertIn("lock cmpxchg qword [r9 + MPMC_HEAD], rdx", mc_recv)
+        self.assertIn("mov qword [rsi], rax", mc_recv)
+        self.assertIn("CHANNEL_MPSC_SEQ", mc_recv)
+        self.assertIn("MPSC_PARK_TIMEOUT_NS", mc_recv)
+
+        shared_recv = source.split("protea_channel_recv:", 1)[1].split(
+            "protea_channel_mpsc_recv:", 1
+        )[0]
+        self.assertIn("je protea_channel_mpsc_recv", shared_recv)
+        self.assertIn("ja protea_channel_mc_recv", shared_recv)
+        self.assertNotIn("lock cmpxchg qword [r9 + MPMC_HEAD]", shared_recv)
 
     def test_mpmc_lock_contention_uses_read_only_pause_backoff(self):
         source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
@@ -1700,7 +1740,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-task-pool-") as temp:
                 executable = Path(temp) / "task-pool"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1751,7 +1791,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-task-pool-batch-") as temp:
                 executable = Path(temp) / "task-pool-batch"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1783,7 +1823,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-waitgroup-") as temp:
                 executable = Path(temp) / "waitgroup"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -1840,7 +1880,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-mpsc-capacity3-") as temp:
                 executable = Path(temp) / "mpsc-capacity3"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -1895,7 +1935,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-mpsc-close-inflight-") as temp:
                 executable = Path(temp) / "mpsc-close-inflight"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -1954,7 +1994,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-mpsc-specialized-") as temp:
                 executable = Path(temp) / "mpsc-specialized"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2015,7 +2055,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-mpsc-") as temp:
                 executable = Path(temp) / "channel-mpsc"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2081,7 +2121,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-mpmc-") as temp:
                 executable = Path(temp) / "channel-mpmc"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2136,7 +2176,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-scalar-wrap-") as temp:
                 executable = Path(temp) / "channel-scalar-wrap"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -2191,7 +2231,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-batch-") as temp:
                 executable = Path(temp) / "channel-batch"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2248,7 +2288,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-spsc-") as temp:
                 executable = Path(temp) / "channel-spsc"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2304,7 +2344,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-spsc-close-") as temp:
                 executable = Path(temp) / "spsc-close"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2361,7 +2401,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-spsc-batch-") as temp:
                 executable = Path(temp) / "spsc-batch"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )

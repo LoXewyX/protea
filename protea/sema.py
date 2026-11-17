@@ -50,9 +50,8 @@ SCALAR_TRAIT_TARGETS = frozenset(INTEGER_TYPES) | {
 def _has_unsupported_range_return(typ: Any) -> bool:
     """Whether a function ret shape contains a Range<T> value.
 
-    Range parameters are supported by the internal descriptor-pointer ABI,
-    but returns (including nested function-value and multi-ret signatures)
-    do not yet have an aggregate ret convention.
+    A bare `Range<T>` return uses the caller-provided aggregate buffer, but
+    the position inside function-value and multi-ret signatures does not.
     """
     if isinstance(typ, RangeType):
         return True
@@ -61,6 +60,15 @@ def _has_unsupported_range_return(typ: Any) -> bool:
     if isinstance(typ, FunctionType):
         return _has_unsupported_range_return(typ.ret)
     return False
+
+
+def _unsupported_range_return_position(typ: Any) -> bool:
+    """Whether a return type nests Range<T> where no ABI exists for it.
+
+    `fn f() -> Range<T>` is supported; a Range inside a function type or a
+    multi-ret tuple still has no value convention.
+    """
+    return not isinstance(typ, RangeType) and _has_unsupported_range_return(typ)
 
 
 def _explicit_lifetimes(typ: Any) -> set[str]:
@@ -117,6 +125,7 @@ class SemanticAnalyzer:
         # outside normal resolution until an explicit `value.method<T>()` call
         # creates a concrete specialization.
         self.generic_methods: dict[tuple[str, str], dict[str, Any]] = {}
+        self.generic_funcs: dict[str, dict[str, Any]] = {}
         self._generic_specializations: dict[tuple[str, tuple[str, ...]], dict[str, Any]] = {}
         self._generic_counter = 0
         concrete_funcs: list[dict[str, Any]] = []
@@ -126,9 +135,11 @@ class SemanticAnalyzer:
                 concrete_funcs.append(fn)
                 continue
             if not fn.get("method_owner"):
-                raise ProteaError(
-                    "generic free functions are not supported yet; declare the generic function as a method"
-                )
+                key = fn["name"]
+                if key in self.generic_funcs:
+                    raise ProteaError(f"duplicate generic function {key}")
+                self.generic_funcs[key] = fn
+                continue
             if fn.get("trait_name"):
                 raise ProteaError(
                     "generic methods in interface implementations are not supported yet"
@@ -443,17 +454,77 @@ class SemanticAnalyzer:
             raise ProteaError(
                 f"generic method {method_name!r}: unsized str cannot be passed or returned by value; use &str"
             )
-        if any(isinstance(typ, StructType) for _name, typ in fn["params"]):
+        if any(
+            isinstance(typ, StructType) and self.type_needs_drop(typ)
+            for _name, typ in fn["params"]
+        ) or (
+            isinstance(fn["ret"], StructType) and self.type_needs_drop(fn["ret"])
+        ):
             raise ProteaError(
-                f"generic method {method_name!r}: pass named-field types by reference, not by value"
+                f"generic method {method_name!r}: Drop-managed named-field types cannot be passed or returned by value; pass them by reference"
             )
-        if isinstance(fn["ret"], StructType):
-            raise ProteaError(
-                f"generic method {method_name!r}: returning named-field types by value is not supported yet"
-            )
-        if _has_unsupported_range_return(fn["ret"]):
+        if _unsupported_range_return_position(fn["ret"]):
             raise ProteaError(
                 f"generic method {method_name!r}: ret type cannot contain a Range<T> value yet"
+            )
+        self._resolve_statement_types(fn.get("body", []), owner)
+        self._generic_specializations[key] = fn
+        self.functions[fn["name"]] = fn
+        self.program["funcs"].append(fn)
+        return fn
+
+    def _specialize_generic_func(
+        self, template: dict[str, Any], type_args: list[Any]
+    ) -> dict[str, Any]:
+        params = template.get("type_params") or []
+        func_name = template.get("source_name", template["name"])
+        if len(type_args) != len(params):
+            raise ProteaError(
+                f"generic function {func_name!r} expects {len(params)} type argument(s), "
+                f"received {len(type_args)}"
+            )
+        resolved_args = [self._resolve_type(arg) for arg in type_args]
+        key = (template["name"], tuple(type_name(arg) for arg in resolved_args))
+        existing = self._generic_specializations.get(key)
+        if existing is not None:
+            return existing
+        if template["ret"] == "infer":
+            raise ProteaError(
+                f"generic function {func_name!r} must declare an explicit return type"
+            )
+        substitutions = dict(zip(params, resolved_args))
+        fn = deepcopy(template)
+        self._generic_counter += 1
+        fn["name"] = f"__protea_generic_{self._generic_counter}"
+        fn["type_params"] = []
+        fn["_generic_specialization"] = key
+        fn["params"] = [
+            (name, self._substitute_generic_type(typ, substitutions))
+            for name, typ in fn["params"]
+        ]
+        fn["ret"] = self._substitute_generic_type(fn["ret"], substitutions)
+        self._substitute_generic_ast(fn.get("body", []), substitutions)
+        owner = None
+        fn["params"] = [
+            (name, self._resolve_type(typ, owner)) for name, typ in fn["params"]
+        ]
+        fn["ret"] = self._resolve_type(fn["ret"], owner)
+        if any(typ == "str" for _name, typ in fn["params"]) or fn["ret"] == "str":
+            raise ProteaError(
+                f"generic function {func_name!r}: unsized str cannot be passed or returned by value; use &str"
+            )
+        if any(
+            isinstance(typ, StructType) and self.type_needs_drop(typ)
+            for _name, typ in fn["params"]
+        ) or (
+            isinstance(fn["ret"], StructType) and self.type_needs_drop(fn["ret"])
+        ):
+            raise ProteaError(
+                f"generic function {func_name!r}: Drop-managed named-field types cannot be passed or returned by value; pass them by reference"
+            )
+        if _unsupported_range_return_position(fn["ret"]):
+            raise ProteaError(
+                f"generic function {func_name!r}: ret type cannot contain a Range<T> value yet"
             )
         self._resolve_statement_types(fn.get("body", []), owner)
         self._generic_specializations[key] = fn
@@ -556,19 +627,16 @@ class SemanticAnalyzer:
                 raise ProteaError(
                     f"function {fn['name']}: unsized str cannot be passed or returned by value; use &str"
                 )
-            if any(isinstance(typ, StructType) for _name, typ in fn["params"]):
+            if any(
+                isinstance(typ, StructType) and self.type_needs_drop(typ)
+                for _name, typ in fn["params"]
+            ) or (
+                isinstance(fn["ret"], StructType) and self.type_needs_drop(fn["ret"])
+            ):
                 raise ProteaError(
-                    f"function {fn['name']}: pass named-field types by reference, not by value"
+                    f"function {fn['name']}: Drop-managed named-field types cannot be passed or returned by value; pass them by reference"
                 )
-            if isinstance(fn["ret"], StructType):
-                raise ProteaError(
-                    f"function {fn['name']}: returning named-field types by value is not supported yet"
-                )
-            if isinstance(fn["ret"], RangeType):
-                raise ProteaError(
-                    f"function {fn['name']}: returning Range<T> values is not supported yet"
-                )
-            if _has_unsupported_range_return(fn["ret"]):
+            if _unsupported_range_return_position(fn["ret"]):
                 raise ProteaError(
                     f"function {fn['name']}: ret type cannot contain a Range<T> value yet"
                 )
@@ -593,6 +661,10 @@ class SemanticAnalyzer:
             if any(isinstance(typ, RangeType) for _name, typ in fn["params"]):
                 raise ProteaError(
                     f"extern function {fn['name']}: Range<T> parameters are only supported for Protea functions"
+                )
+            if any(isinstance(typ, StructType) for _name, typ in fn["params"]) or isinstance(fn["ret"], StructType):
+                raise ProteaError(
+                    f"extern function {fn['name']}: named-field types cannot be passed or returned by value through the C ABI; use a pointer"
                 )
             if _has_unsupported_range_return(fn["ret"]):
                 raise ProteaError(
@@ -850,6 +922,7 @@ class FunctionSemantics:
         self.loop_depth = 0
         self.loop_labels: list[str | None] = []
         self._unsafe_depth = 0
+        self._f16_allowed = "experimental_f16" in (fn.get("attributes") or [])
 
     def _collect_symbols(self, statements: list[dict[str, Any]]) -> None:
         def walk(items: list[dict[str, Any]]) -> None:
@@ -1073,6 +1146,21 @@ class FunctionSemantics:
             or self._unsafe_depth > 0
         )
 
+    def _check_experimental_f16(self, typ: Any, where: str) -> None:
+        """Reject inferred f16 types in functions that did not opt in.
+
+        The parser gates f16 written in signatures, local types, literals, and
+        casts; this catches types inferred from calls such as
+        `array::new_f16(2)`.
+        """
+        if self._f16_allowed:
+            return
+        if "f16" in type_name(typ):
+            raise ProteaError(
+                f"function {self.name}: {where} uses f16, which is experimental; "
+                "mark the function #[experimental_f16] to opt in"
+            )
+
     def _check_unsafe_signature(
         self, signature: dict[str, Any], verb: str = "call to"
     ) -> None:
@@ -1175,6 +1263,47 @@ class FunctionSemantics:
             if index < len(arg_indices):
                 expanded.append(format_args[arg_indices[index]])
         return expanded
+
+    _ARRAY_NEW_SCALAR_SUFFIXES = frozenset({
+        "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
+        "f16", "f32", "f64", "bool", "char", "error",
+    })
+
+    def _is_array_new_name(self, name: str) -> bool:
+        if name in ("array::new", "std::array::new") or name.endswith("::array::new"):
+            return True
+        # Mangled module form produced by module resolution.
+        return name.endswith("__new") and "array" in name
+
+    def _rewrite_array_new(self, node: dict[str, Any]) -> None:
+        """Rewrite `array::new<T>(capacity)` to the concrete constructor.
+
+        The runtime still has one constructor per scalar element type, so the
+        generic spelling is lowered to the matching `array::new_<T>` call
+        instead of introducing a generic template with a per-type body.
+        """
+        type_args = node.get("type_args") or []
+        if len(type_args) != 1:
+            raise ProteaError(
+                f"function {self.name}: array::new requires exactly one type "
+                f"argument, e.g. array::new<i64>(capacity)"
+            )
+        elem = self.owner._resolve_type(type_args[0])
+        from .typesys import type_name as _type_name
+        suffix = _type_name(elem)
+        if isinstance(elem, StructType):
+            raise ProteaError(
+                f"function {self.name}: dynamic arrays of named-field types are "
+                f"not supported yet; store {suffix} values in a fixed array or "
+                f"a struct field instead"
+            )
+        if suffix not in self._ARRAY_NEW_SCALAR_SUFFIXES:
+            raise ProteaError(
+                f"function {self.name}: array::new does not support element "
+                f"type {suffix}"
+            )
+        node["name"] = f"{node['name']}_{suffix}"
+        node["type_args"] = None
 
     def expr_type(self, node: dict[str, Any]) -> Any:
         kind = node["kind"]
@@ -1455,6 +1584,32 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: range-to-fixed-array cast requires a range literal or named Range<T> value"
                         )
+                elif is_raw_pointer_type(source_type) and is_raw_pointer_type(target_type):
+                    # Raw-pointer casts only reinterpret the address; creating and
+                    # copying pointers is safe, so no `#[unsafe]` is required.
+                    node["_source_type"] = source_type
+                    node["_pointer_cast"] = True
+                    typ = target_type
+                elif is_raw_pointer_type(source_type) and is_integer_type(target_type) and scalar_size(target_type) == 8:
+                    # Pointer -> integer (usize): reinterpret the address as i64/u64.
+                    node["_source_type"] = source_type
+                    node["_pointer_cast"] = True
+                    typ = target_type
+                elif is_integer_type(source_type) and scalar_size(source_type) == 8 and is_raw_pointer_type(target_type):
+                    # Integer -> pointer (usize): reinterpret the integer as an address.
+                    node["_source_type"] = source_type
+                    node["_pointer_cast"] = True
+                    typ = target_type
+                elif isinstance(source_type, FunctionType) and is_raw_pointer_type(target_type):
+                    # Function reference -> raw pointer (its code address).
+                    node["_source_type"] = source_type
+                    node["_pointer_cast"] = True
+                    typ = target_type
+                elif is_raw_pointer_type(source_type) and isinstance(target_type, FunctionType):
+                    # Raw pointer -> function pointer (caller guarantees the address).
+                    node["_source_type"] = source_type
+                    node["_pointer_cast"] = True
+                    typ = target_type
                 else:
                     scalar_cast_types = {"bool"}
                     if not (
@@ -1462,7 +1617,7 @@ class FunctionSemantics:
                         and (is_numeric(target_type) or target_type in scalar_cast_types)
                     ):
                         raise ProteaError(
-                            f"function {self.name}: `as` casts require numeric or bool scalar types, "
+                            f"function {self.name}: `as` casts require numeric, bool, or raw pointer scalar types, "
                             f"got {type_name(source_type)} as {type_name(target_type)}"
                         )
                     node["_source_type"] = source_type
@@ -1580,6 +1735,16 @@ class FunctionSemantics:
             else:
                 info = self.symbols.get(node["name"])
                 if info is None:
+                    # Generic free function referenced as a value: specialize it
+                    # first so its signature becomes available.
+                    type_args = node.get("type_args")
+                    if type_args and node["name"] in self.owner.generic_funcs:
+                        template = self.owner.generic_funcs[node["name"]]
+                        specialized = self.owner._specialize_generic_func(
+                            template, type_args
+                        )
+                        node["name"] = specialized["name"]
+                        node["type_args"] = None
                     signature = self.owner.signature(node["name"])
                     if signature is None:
                         raise ProteaError(
@@ -2037,11 +2202,71 @@ class FunctionSemantics:
                 node["_simd_intrinsic"] = True
                 typ = spec["ret"]
             else:
+                type_args = node.get("type_args")
+                if node["name"] in self.owner.generic_funcs:
+                    template = self.owner.generic_funcs[node["name"]]
+                    if not type_args:
+                        # Infer type arguments from the call arguments when every
+                        # type parameter appears (by name) as a parameter type.
+                        type_params = template.get("type_params") or []
+                        inferred: dict[str, Any] = {}
+                        if len(node["args"]) == len(template.get("params", [])):
+                            for (_pname, ptype), arg in zip(
+                                template["params"], node["args"]
+                            ):
+                                if isinstance(ptype, str) and ptype in type_params:
+                                    at = self.expr_type(arg)
+                                    if ptype not in inferred:
+                                        inferred[ptype] = at
+                        if len(inferred) == len(type_params) and type_params:
+                            type_args = [inferred[tp] for tp in type_params]
+                    if type_args:
+                        specialized = self.owner._specialize_generic_func(
+                            template, type_args
+                        )
+                        node["name"] = specialized["name"]
+                        # The call now names a concrete function; keep later
+                        # type-resolution passes from specializing it again.
+                        node["type_args"] = None
+                    else:
+                        raise ProteaError(
+                            f"function {self.name}: generic function {node['name']!r} requires explicit type arguments"
+                        )
+                elif type_args and self._is_array_new_name(node["name"]):
+                    self._rewrite_array_new(node)
+                elif type_args:
+                    raise ProteaError(
+                        f"function {self.name}: {node['name']!r} is not a generic function"
+                    )
                 sig = self.owner.signature(node["name"])
                 if sig is None:
+                    if self._is_array_new_name(node["name"]):
+                        raise ProteaError(
+                            f"function {self.name}: array::new requires explicit "
+                            f"type arguments, e.g. array::new<i64>(capacity)"
+                        )
+                    element = str(node["name"]).removeprefix("array::new_")
+                    if node["name"].startswith("array::new_") and element in self.owner.struct_types:
+                        raise ProteaError(
+                            f"function {self.name}: dynamic arrays of named-field types are not supported yet; "
+                            f"store {element} values in a fixed array or a struct field instead"
+                        )
                     raise ProteaError(
                         f"function {self.name}: unknown function {node['name']!r}"
                     )
+                if node.get("_ufcs_trait"):
+                    declared = (
+                        self.owner.functions.get(node["name"])
+                        or self.owner.externs.get(node["name"])
+                    )
+                    if (
+                        declared is None
+                        or declared.get("trait_name") != node["_ufcs_trait"]
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: {node['name']} does not implement iface "
+                            f"{node['_ufcs_trait']}"
+                        )
                 if len(node["args"]) != len(sig["params"]):
                     raise ProteaError(
                         f"function {self.name}: {node['name']} expects {len(sig['params'])} arguments, got {len(node['args'])}"
@@ -2681,6 +2906,7 @@ class FunctionSemantics:
                     )
                 st["type"] = typ
                 self.symbols[st["name"]]["type"] = typ
+            self._check_experimental_f16(typ, f"variable {st['name']}")
             if "uninit" in (st.get("attributes") or []):
                 if not isinstance(typ, ArrayType):
                     raise ProteaError(
@@ -2726,9 +2952,9 @@ class FunctionSemantics:
                     )
             elif isinstance(typ, RangeType):
                 if init is not None:
-                    if init.get("kind") not in ("range", "var"):
+                    if init.get("kind") not in ("range", "var", "call"):
                         raise ProteaError(
-                            f"function {self.name}: Range<T> must be initialized from a range expression or another range variable"
+                            f"function {self.name}: Range<T> must be initialized from a range expression, another range value, or a call"
                         )
                     self.check_expected(
                         self.expr_type(init), typ, f"initializer for {st['name']}", init
@@ -3382,7 +3608,8 @@ class FunctionSemantics:
                 return {
                     i
                     for i, typ in enumerate(params)
-                    if isinstance(typ, DynamicArrayType)
+                    if (isinstance(typ, DynamicArrayType) and not is_str_type(typ.element))
+                    or (isinstance(typ, StructType) and self.owner.type_needs_drop(typ))
                 }
             signature = self.owner.functions.get(node.get("name"))
             if signature is not None:

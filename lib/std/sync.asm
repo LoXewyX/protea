@@ -1,6 +1,11 @@
-; WaitGroup-style counter using Linux futexes. Add work before launching tasks,
-; call done from each task, and wait from the coordinator. Free after wait.
+; Futex-backed synchronization primitives for Linux x86-64.
+;
+; WaitGroup-style counters, mutexes, spinlocks, rwlocks, barriers, condition
+; variables, once cells, and arcs all use the same handle layout. Heap-free
+; builds allocate every handle from a static slot pool instead of a private
+; 4 KiB mapping, and freeing a handle returns its slot for reuse.
 
+; protea-no-heap: supported
 bits 64
 default rel
 %define SYS_MMAP 9
@@ -12,15 +17,62 @@ default rel
 %define FUTEX_WAKE 1
 %define FUTEX_WAKE_ALL 0x7fffffff
 
-section .text
-global protea_waitgroup_new
-global protea_waitgroup_add
-global protea_waitgroup_done
-global protea_waitgroup_wait
-global protea_waitgroup_free
+; Heap-free profile: sync handles come from a static slot pool instead of one
+; 4 KiB mapping each.
+%define PROTEA_SYNC_SLOTS 64
+%define PROTEA_SYNC_SLOT_SIZE 4096
 
-; Header is one 32-bit counter in a zero-initialized mmap page.
-protea_waitgroup_new:
+%ifdef PROTEA_NO_HEAP
+section .bss
+align 16
+protea_sync_area: resb PROTEA_SYNC_SLOTS * PROTEA_SYNC_SLOT_SIZE
+section .data
+align 8
+protea_sync_mask: dq -1          ; PROTEA_SYNC_SLOTS free slots
+protea_sync_lock: dd 0
+%endif
+
+section .text
+
+; Internal: a zeroed 4096-byte handle. Returns its address, or -1 (the mmap
+; error convention) when the static pool is exhausted.
+protea_sync_page_new:
+%ifdef PROTEA_NO_HEAP
+    push rbx
+.sync_alloc_lock:
+    mov eax, 1
+    xchg eax, [rel protea_sync_lock]
+    test eax, eax
+    jz .sync_alloc_locked
+    pause
+    jmp .sync_alloc_lock
+.sync_alloc_locked:
+    mov rbx, [rel protea_sync_mask]
+    test rbx, rbx
+    jz .sync_alloc_full
+    bsf rcx, rbx
+    btr rbx, rcx
+    mov [rel protea_sync_mask], rbx
+    mov dword [rel protea_sync_lock], 0
+    mov rax, rcx
+    shl rax, 12
+    lea rdx, [rel protea_sync_area]
+    add rax, rdx
+    ; Zero the slot so a reused handle starts from a clean state.
+    mov rdi, rax
+    push rax
+    xor eax, eax
+    mov ecx, PROTEA_SYNC_SLOT_SIZE / 8
+    rep stosq
+    pop rax
+    pop rbx
+    ret
+.sync_alloc_full:
+    mov dword [rel protea_sync_lock], 0
+    mov rax, -1
+    pop rbx
+    ret
+%else
     mov eax, SYS_MMAP
     xor edi, edi
     mov esi, 4096
@@ -29,6 +81,48 @@ protea_waitgroup_new:
     mov r8, -1
     xor r9d, r9d
     syscall
+    ret
+%endif
+
+; Internal: RDI=handle returned by protea_sync_page_new.
+protea_sync_page_free:
+    test rdi, rdi
+    jz .sync_free_done
+%ifdef PROTEA_NO_HEAP
+    lea rax, [rel protea_sync_area]
+    mov rcx, rdi
+    sub rcx, rax
+    shr rcx, 12
+    cmp rcx, PROTEA_SYNC_SLOTS
+    jae .sync_free_done
+.sync_free_lock:
+    mov eax, 1
+    xchg eax, [rel protea_sync_lock]
+    test eax, eax
+    jz .sync_free_locked
+    pause
+    jmp .sync_free_lock
+.sync_free_locked:
+    mov rax, 1
+    shl rax, cl
+    or [rel protea_sync_mask], rax
+    mov dword [rel protea_sync_lock], 0
+%else
+    mov esi, 4096
+    mov eax, SYS_MUNMAP
+    syscall
+%endif
+.sync_free_done:
+    ret
+global protea_waitgroup_new
+global protea_waitgroup_add
+global protea_waitgroup_done
+global protea_waitgroup_wait
+global protea_waitgroup_free
+
+; Header is one 32-bit counter in a zero-initialized mmap page.
+protea_waitgroup_new:
+    call protea_sync_page_new
     test rax, rax
     js .new_fail
     ret
@@ -102,9 +196,7 @@ protea_waitgroup_wait:
 protea_waitgroup_free:
     test rdi, rdi
     jz .free_done
-    mov esi, 4096
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_sync_page_free
 .free_done:
     ret
 
@@ -116,14 +208,7 @@ global protea_mutex_unlock
 global protea_mutex_free
 
 protea_mutex_new:
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     test rax, rax
     js .mutex_new_fail
     ret
@@ -152,7 +237,8 @@ protea_mutex_lock:
     cmp eax, 2
     jne .mutex_lock_retry
     mov esi, FUTEX_WAIT
-    xor edx, edx
+    mov edx, 2                     ; expected value: locked with waiters
+
     xor r10d, r10d
     xor r8d, r8d
     xor r9d, r9d
@@ -196,9 +282,7 @@ protea_mutex_unlock:
 protea_mutex_free:
     test rdi, rdi
     jz .mutex_free_done
-    mov esi, 4096
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_sync_page_free
 .mutex_free_done:
     ret
 
@@ -210,14 +294,7 @@ global protea_spinlock_unlock
 global protea_spinlock_free
 
 protea_spinlock_new:
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     test rax, rax
     js .spin_new_fail
     ret
@@ -262,9 +339,7 @@ protea_spinlock_unlock:
 protea_spinlock_free:
     test rdi, rdi
     jz .spin_free_done
-    mov esi, 4096
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_sync_page_free
 .spin_free_done:
     ret
 
@@ -279,14 +354,7 @@ global protea_arc_get
 protea_arc_new:
     ; RDI=data
     push rdi
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     pop rdi
     test rax, rax
     js .arc_new_fail
@@ -318,9 +386,7 @@ protea_arc_drop:
     jne .arc_drop_notlast
     ; last: munmap handle (data not freed)
     push rdi
-    mov esi, 4096
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_sync_page_free
     pop rdi
     mov eax, 1
     ret
@@ -361,14 +427,7 @@ global protea_mutex_i64_free
 protea_mutex_i64_new:
     ; RDI=initial value
     push rdi
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     pop rdi
     test rax, rax
     js .mi64_new_fail
@@ -419,14 +478,7 @@ global protea_arc_i64_set
 protea_arc_i64_new:
     ; RDI=value
     push rdi
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     pop rdi
     test rax, rax
     js .ai64_new_fail
@@ -473,14 +525,7 @@ global protea_rwlock_write_unlock
 global protea_rwlock_free
 
 protea_rwlock_new:
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     test rax, rax
     js .rw_new_fail
     ret
@@ -593,9 +638,7 @@ protea_rwlock_write_unlock:
 protea_rwlock_free:
     test rdi, rdi
     jz .rw_free_done
-    mov esi, 4096
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_sync_page_free
 .rw_free_done:
     ret
 
@@ -607,14 +650,7 @@ global protea_barrier_free
 protea_barrier_new:
     ; RDI=count
     push rdi
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     pop rdi
     test rax, rax
     js .bar_new_fail
@@ -676,9 +712,7 @@ protea_barrier_wait:
 protea_barrier_free:
     test rdi, rdi
     jz .bar_free_done
-    mov esi, 4096
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_sync_page_free
 .bar_free_done:
     ret
 
@@ -688,14 +722,7 @@ global protea_once_run
 global protea_once_free
 
 protea_once_new:
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     test rax, rax
     js .once_new_fail
     mov dword [rax], 0
@@ -763,9 +790,7 @@ protea_once_done:
 protea_once_free:
     test rdi, rdi
     jz .once_free_done
-    mov esi, 4096
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_sync_page_free
 .once_free_done:
     ret
 
@@ -777,14 +802,7 @@ global protea_cond_broadcast
 global protea_cond_free
 
 protea_cond_new:
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     test rax, rax
     js .cond_new_fail
     mov dword [rax], 0
@@ -853,9 +871,7 @@ protea_cond_broadcast:
 protea_cond_free:
     test rdi, rdi
     jz .cond_free_done
-    mov esi, 4096
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_sync_page_free
 .cond_free_done:
     ret
 
@@ -870,14 +886,7 @@ global protea_mutex_ptr_free
 
 protea_mutex_ptr_new:
     push rdi
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     pop rdi
     test rax, rax
     js .mp_new_fail
@@ -921,14 +930,7 @@ global protea_arc_ptr_set
 
 protea_arc_ptr_new:
     push rdi
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     pop rdi
     test rax, rax
     js .ap_new_fail
@@ -967,14 +969,7 @@ global protea_oncecell_set
 global protea_oncecell_free
 
 protea_oncecell_new:
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, 4096
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    call protea_sync_page_new
     test rax, rax
     js .oc_new_fail
     mov qword [rax], 0
@@ -1012,8 +1007,6 @@ protea_oncecell_set:
 protea_oncecell_free:
     test rdi, rdi
     jz .oc_free_done
-    mov eax, SYS_MUNMAP
-    mov rsi, 4096
-    syscall
+    call protea_sync_page_free
 .oc_free_done:
     ret

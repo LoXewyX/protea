@@ -21,3 +21,5 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Check examples
         run: make check-examples
+      - name: Check heap-free pool performance
+        run: make bench-pools

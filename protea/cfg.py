@@ -21,7 +21,7 @@ class CfgContext:
         self.features = set(features or ())
 
     @classmethod
-    def default(cls) -> "CfgContext":
+    def default(cls) -> CfgContext:
         return cls(
             flags={"linux", "unix", "protea", "x86_64"},
             values={
@@ -35,7 +35,7 @@ class CfgContext:
         )
 
     @classmethod
-    def from_specs(cls, specs: list[str] | tuple[str, ...] | None) -> "CfgContext":
+    def from_specs(cls, specs: list[str] | tuple[str, ...] | None) -> CfgContext:
         context = cls.default()
         for raw_spec in specs or ():
             spec = raw_spec.strip()

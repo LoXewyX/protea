@@ -1,6 +1,12 @@
 assembly:
 - array.asm
 functions:
+  new:
+    generic: true
+    params:
+    - - capacity
+      - i64
+    return: i64[]
   new_i8:
     symbol: array_new_i8
     params:

@@ -11,7 +11,7 @@ use std::io;
 use std::array;
 
 fn main() {
-    var values: i64[] = array::new_i64(4);
+    var values: i64[] = array::new<i64>(4);
     values.push(12);
     io::println(values.len());
     values.free();
@@ -78,7 +78,7 @@ A standard module is resolved from the configured library root at `std/<module>.
 
 Protea does not provide numeric aliases such as `int`, `float`, or `double`. Numeric literals may use `_` digit separators and an optional `_type` suffix (`0_u64`, `255_u8`, `1.5_f32`) that sets the literal's type directly; suffixed values are range-checked against that type. Numeric values are not implicitly converted between different numeric types (except the legacy `u8`-to-`i64` widening conversion); representable literals can be contextually typed. Explicit scalar conversions use `value as Type` and support integer widths, `char`, `bool`, `f16`, `f32`, and `f64`. Named-field types, enums, pointers, references, ranges, and function values are not castable.
 
-`f16` is a real 2-byte binary16 type, but x86-64 has no scalar binary16 arithmetic in the baseline ISA. Protea widens both operands to `f32`, performs one SSE operation, and rounds the result back to binary16. This is portable and keeps the storage width at 16 bits, but it is not a promise of native half-precision throughput and it may differ from a direct correctly-rounded binary16 operation in rare double-rounding cases. The type is useful for compact storage and low-precision data, not for replacing `f32` in hot arithmetic loops.
+`f16` is a real 2-byte binary16 type, but x86-64 has no scalar binary16 arithmetic in the baseline ISA. Protea widens both operands to `f32`, performs one SSE operation, and rounds the result back to binary16. This is portable and keeps the storage width at 16 bits, but it is not a promise of native half-precision throughput and it may differ from a direct correctly-rounded binary16 operation in rare double-rounding cases. The type is useful for compact storage and low-precision data, not for replacing `f32` in hot arithmetic loops. It is experimental: functions that use `f16` in a signature, local type, literal, cast, or inferred type must be marked `#[experimental_f16]`, which emits no code and mirrors the `#[unsafe]` opt-in.
 
 `f128` is not implemented, and it is not an alias for `f64`. A real binary128 primitive needs 16-byte values with 16-byte alignment, a second register/stack representation beyond the existing one-GPR `f32`/`f64` path, and software arithmetic from libgcc (`__addtf3`, `__multf3`, `__divtf3`, conversion and comparison helpers). `std::io` formatting and literal parsing would need additional quad-precision code. Use `f64` for the ordinary case, or an external quad-precision library through the assembly/C ABI when 113-bit precision is required.
 
@@ -119,7 +119,7 @@ fn main() {
     var fixed: u8[4] = [1, 2, 3, 4];
     io::println(view_len(&fixed));
 
-    var dynamic: u8[] = array::new_u8(2);
+    var dynamic: u8[] = array::new<u8>(2);
     dynamic.push(7);
     dynamic.push(8);
     io::println(view_len(as_slice(&dynamic)));
@@ -170,6 +170,8 @@ trait Point {
     fn shift(self: &mut Point, dx: i64) { self.x = self.x + dx; }
 }
 ```
+
+Named-field values can also be passed and returned by value. Protea copies the aggregate into the callee's frame, and a returned value is written into storage owned by the caller, so the callee's frame can be discarded. A `Drop`-managed named-field type is rejected in those positions; pass it by reference instead. `extern` declarations still take and return these types through pointers only.
 
 Inherent methods can declare type parameters. The caller supplies concrete types explicitly, and the compiler emits one specialized function per distinct argument set:
 
@@ -270,7 +272,7 @@ A range has three fields: `start` and `end` have type `T`, and `inclusive` has t
 
 Range expressions require compatible integer or `char` endpoints. Representable integer literals can be contextually typed by an explicit `Range<T>` annotation or function parameter. Floating-point ranges are not supported.
 
-The current ABI passes a `Range<T>` function parameter as a pointer to a caller-owned descriptor; the compiler manages the lifetime of that descriptor for the duration of the call. Protea functions may accept ranges, but returning `Range<T>` by value, using it as a named-field type field, and using it in an `extern` function signature (as a parameter or return type) are not supported yet.
+The current ABI passes a `Range<T>` function parameter as a pointer to a caller-owned descriptor; the compiler manages the lifetime of that descriptor for the duration of the call. A `Range<T>` return value is written into a descriptor owned by the caller, addressed through the hidden argument slot after the declared parameters. Protea functions may accept and return ranges; using one as a named-field type field, or in an `extern` function signature (as a parameter or return type), is not supported yet.
 
 `match` also accepts range patterns for `i64` and `char` values. These patterns are separate from stored `Range<T>` values:
 
@@ -316,7 +318,7 @@ Import with `use std::io;`.
 | `io::write_newline()` | `() -> (i64, error)` |
 | `io::flush()` | `() -> (i64, error)` |
 
-`print` and `println` select formatters using compile-time types and write arguments consecutively without automatic separators. `println` appends exactly one newline. `printf` requires a string literal as its first argument and uses the same `{}`/`{N}` placeholder grammar as `string::format`, including `{{`/`}}` escapes; it validates placeholder indices, argument counts, and formatter types at compile time and appends no newline. Scalar formatters cover signed and unsigned integer widths, `f16`, `f32`, `f64`, `bool`, `char`, `&str`, and `error`. `Range<T>` values for integer and character endpoints are printed in source notation (`start..end` or `start..=end`). Fixed-size arrays, including arrays of `&str`, are formatted recursively as nested lists when their leaf scalar type has a formatter. Dynamic-array formatting is currently provided for `i8[]`, `i64[]`, and the immutable `&str[]` command-line argument slice.
+`print` and `println` select formatters using compile-time types and write arguments consecutively without automatic separators. `println` appends exactly one newline. `printf` requires a string literal as its first argument and uses the same `{}`/`{N}` placeholder grammar as `string::format`, including `{{`/`}}` escapes; it validates placeholder indices, argument counts, and formatter types at compile time and appends no newline. Scalar formatters cover signed and unsigned integer widths, `f16`, `f32`, `f64`, `bool`, `char`, `&str`, and `error`. `Range<T>` values for integer and character endpoints are printed in source notation (`start..end` or `start..=end`). Fixed-size arrays, including arrays of `&str`, are formatted recursively as nested lists when their leaf scalar type has a formatter. Dynamic-array formatting is currently provided for `i8[]`, `i64[]`, and the immutable `&str[]` command-line argument slice. A named-field value is printed as `Name { field: value, ... }`, with nested named-field fields formatted recursively and `&str` fields written as their bytes; a field whose type has no scalar formatter (an enum, raw pointer, or function value) prints as its type name.
 
 The convenience formatting functions do not return I/O errors. Use the fallible `write_*` functions or `flush` when the caller must handle write failures. The output buffer is flushed automatically before process exit and when it fills.
 
@@ -383,6 +385,7 @@ Each constructor takes an initial capacity and returns a typed dynamic array han
 
 | Constructor | Result type |
 |---|---|
+| `array::new<T>(capacity)` | `T[]` (generic; `T` one of the supported scalar element types) |
 | `array::new_i8(capacity)` | `i8[]` |
 | `array::new_u8(capacity)` | `u8[]` |
 | `array::new_i16(capacity)` | `i16[]` |
@@ -449,7 +452,7 @@ Protea uses static move semantics for owning dynamic arrays and named-field type
 
 Dynamic arrays (`T[]`, except the borrowed `&str[]` command-line argument slice) are move-only owning handles. Initializing or assigning another binding from an owner transfers ownership; the source becomes unavailable. `clone()` creates independent storage. Passing an owning array to a Protea function with a by-value `T[]` parameter and returning an array also transfer ownership. The standard `std::array` runtime must be imported when a function owns dynamic arrays so the `array_free` destructor is available.
 
-Named-field types that implement `Drop`, or contain another type that implements `Drop`, are also move-only local values. Whole-value moves between local bindings are supported. The source's Drop flag is cleared and the destination's flag is activated. Replacing an existing destination first runs its destructor. Partial moves from a Drop-managed value's fields are rejected, as are moves through borrowed references. Named-field type parameters and return values remain unsupported by value; pass these values by reference instead.
+Named-field types that implement `Drop`, or contain another type that implements `Drop`, are also move-only local values. Whole-value moves between local bindings are supported. The source's Drop flag is cleared and the destination's flag is activated. Replacing an existing destination first runs its destructor. Partial moves from a Drop-managed value's fields are rejected, as are moves through borrowed references. Drop-managed named-field types are also unsupported as by-value parameters and returns; pass these values by reference instead.
 
 A user-defined destructor has the form `trait Type: Drop { fn drop(self: &mut Self) { ... } }`. The destructor runs at function exit and nested lexical-scope exit, in reverse local declaration order. Resources declared in loop bodies are cleaned on each iteration, including `break` and `continue` paths. For a type containing nested Drop-managed fields, the outer `drop` method runs first, followed by recursive field destruction. Reassignment drops the previous value before storing its replacement. Dead-store elimination preserves locals whose destructors have observable effects.
 
@@ -484,7 +487,7 @@ fn main() {
 
 Multiple shared borrows may coexist. A mutable borrow is exclusive. The checker rejects mutation, movement, or freeing while conflicting local borrows remain live. Named-field type fields and constant array indices are tracked as separate places; dynamic indices and whole-root accesses remain conservative. Mutable reborrows such as `&mut *parent` suspend the parent loan until the child is no longer used. Local loans expire after their last statically observed use. References created in nested blocks cannot outlive the block. Moving a Drop-managed value through a borrowed reference, partially moving a field, or replacing an owning resource through an indirect place is rejected. The checker supports a conservative subset of borrowing; it is not yet a complete path-sensitive CFG or lifetime proof.
 
-**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; passing and returning structs by value, full Rust-style reborrowing, and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees; dereferencing or indexing a raw pointer requires an enclosing `#[unsafe]` function or an `unsafe { ... }` block. Protea supports a Rust-style `?` operator: `expr?` evaluates `expr` and, if it is non-null, returns it immediately from the enclosing function. On a `(T, error)` result it yields `T` and propagates the error half, so it works in functions returning `error` and in functions returning `(T, error)`. Fixed arrays can be initialized with a repeat literal `[value; count]`, and `let (value, err) = f();` binds both results of a two-result call in one declaration. Numeric literals accept `_` digit separators and optional type suffixes such as `0_u64`; `for _ in values` and `for _ in 0..n` discard the yielded value. A declaration can discard explicitly too: `let _ = expr;` or `let _: Type = expr;` evaluates the initializer, checks an explicit type, and creates no binding. See `examples/concise_features.p`. There is no garbage collector.
+**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; those `Drop`-managed structs stay reference-only when passed or returned, and full Rust-style reborrowing and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees; dereferencing or indexing a raw pointer requires an enclosing `#[unsafe]` function or an `unsafe { ... }` block. Protea supports a Rust-style `?` operator: `expr?` evaluates `expr` and, if it is non-null, returns it immediately from the enclosing function. On a `(T, error)` result it yields `T` and propagates the error half, so it works in functions returning `error` and in functions returning `(T, error)`. Fixed arrays can be initialized with a repeat literal `[value; count]`, and `let (value, err) = f();` binds both results of a two-result call in one declaration. Numeric literals accept `_` digit separators and optional type suffixes such as `0_u64`; `for _ in values` and `for _ in 0..n` discard the yielded value. A declaration can discard explicitly too: `let _ = expr;` or `let _: Type = expr;` evaluates the initializer, checks an explicit type, and creates no binding. See `examples/concise_features.p`. There is no garbage collector.
 
 ### `#[cfg]`
 
@@ -800,6 +803,7 @@ Import with `use std::thread;`.
 |---|---|---|
 | `thread::spawn(task, argument)` | `(fn(i64) -> void, i64) -> *u8` | Start a thread with an integer argument |
 | `thread::spawn_ptr(task, pointer)` | `(fn(*u8) -> void, *u8) -> *u8` | Start a thread with a raw-pointer argument |
+| `thread::spawn_bytes(task, data, size)` | `(fn(*u8) -> void, *u8, i64) -> *u8` | Start a thread after copying `size` bytes of `data` (up to one page, 4096 bytes); the task receives a pointer to the copy, so the caller may drop or reuse the original immediately. Returns `null` for sizes above one page |
 | `thread::join(handle)` | `(*u8) -> bool` | Wait for the thread and release its context |
 | `thread::yield()` | `() -> void` | Yield the calling OS thread |
 | `thread::spin_loop()` | `() -> void` | Emit the CPU `PAUSE` spin-loop hint without yielding the OS thread |
@@ -868,7 +872,7 @@ Import with `use std::channel;`. Channels are bounded, blocking queues of `i64` 
 | `channel::close(channel)` | `(*u8) -> void` | Close and wake blocked senders/receivers |
 | `channel::free(channel)` | `(*u8) -> void` | Release channel storage after all users have stopped |
 
-Closing a channel does not discard values already queued: receivers can drain them, after which `recv` returns `available == false`. MPSC producers reserve bounded ring positions with CAS and publish per-slot sequence numbers; no global producer lock is held during ordinary publication. A producer preempted between reservation and publication can temporarily stall the single FIFO consumer. MPSC close blocks new reservations and waits for all pre-close reservations to publish before exposing the closed state. Do not free a channel while another thread can still access it.
+Closing a channel does not discard values already queued: receivers can drain them, after which `recv` returns `available == false`. `channel::new` uses the lock-free MPMC layout: producers reserve ring positions with CAS on TAIL and consumers claim them with CAS on HEAD, coordinating through a cache-line-padded per-slot payload/sequence pair; the endpoint locks are entered only to register or wake a sleeping waiter. Physical ring capacity is a power of two and at least two slots, so a one-slot logical channel always has a spare physical slot that a claiming consumer has not recycled. At `-O2`/`-O3` the compiler inlines the uncontended generic send/receive fast path and falls back to the runtime for null, closed, full, empty, or a lost CAS. The specialized MPSC entry points stay in the runtime, where the single consumer releases a slot by publishing HEAD and does not rewrite the per-slot sequence; `channel::recv` on an MPSC handle uses that same single-consumer path. MPSC producers reserve bounded ring positions with CAS and publish per-slot sequence numbers; no global producer lock is held during ordinary publication. A producer preempted between reservation and publication can temporarily stall the single FIFO consumer. MPSC close blocks new reservations and waits for all pre-close reservations to publish before exposing the closed state. Do not free a channel while another thread can still access it.
 
 ### `std::atomic`
 
@@ -992,7 +996,7 @@ At `-O3`, Protea recognizes a narrow zero-based `i64` loop of the form `state = 
 
 ## 13. Current API boundaries
 
-The following are not part of the 0.12.0 API: returning `Range<T>` values by value, using `Range<T>` as a named-field type field, or using `Range<T>` in an `extern` signature; general-purpose generics; dynamic arrays of named-field types, enums, or strings; a dedicated `String` type or automatic UTF-8 validation; closures that capture local variables; allocator injection into language-owned containers; and an M:N async executor. The low-level `std::arena` bump allocator is available, but its raw-pointer allocations are outside automatic ownership and lifetime tracking. Move/drop semantics for arrays and Drop-managed local named-field types, dynamic-array fields inside types, nested lexical-scope cleanup, whole-value moves, field-sensitive direct-place loans, basic reborrowing, explicit lifetime annotations, and last-use borrowing are implemented. Full Rust-style reborrowing and a fully path-sensitive CFG borrow checker are not. The safe-reference checker is intentionally limited and should not be treated as a complete Rust-equivalent memory-safety proof. Raw pointers and imported assembly require particular care.
+The following are not part of the 0.12.0 API: using `Range<T>` as a named-field type field or in an `extern` signature; general-purpose generics; dynamic arrays of named-field types, enums, or strings; a dedicated `String` type or automatic UTF-8 validation; closures that capture local variables; allocator injection into language-owned containers; and an M:N async executor. The low-level `std::arena` bump allocator is available, but its raw-pointer allocations are outside automatic ownership and lifetime tracking. Move/drop semantics for arrays and Drop-managed local named-field types, dynamic-array fields inside types, nested lexical-scope cleanup, whole-value moves, field-sensitive direct-place loans, basic reborrowing, explicit lifetime annotations, and last-use borrowing are implemented. Full Rust-style reborrowing and a fully path-sensitive CFG borrow checker are not. The safe-reference checker is intentionally limited and should not be treated as a complete Rust-equivalent memory-safety proof. Raw pointers and imported assembly require particular care.
 
 ### Call optimization
 
