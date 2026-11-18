@@ -210,6 +210,11 @@ traits:
     - - self
       - Self
     return: Self
+  - name: sort
+    params:
+    - - self
+      - Self
+    return: void
   - name: free
     params:
     - - self
@@ -309,6 +314,13 @@ impls:
       - - self
         - i8[]
       return: i8[]
+    sort:
+      symbol: array_sort_i8
+      params:
+      - - self
+        - i8[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -408,6 +420,13 @@ impls:
       - - self
         - u8[]
       return: u8[]
+    sort:
+      symbol: array_sort_u8
+      params:
+      - - self
+        - u8[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -507,6 +526,13 @@ impls:
       - - self
         - i16[]
       return: i16[]
+    sort:
+      symbol: array_sort_i16
+      params:
+      - - self
+        - i16[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -606,6 +632,13 @@ impls:
       - - self
         - u16[]
       return: u16[]
+    sort:
+      symbol: array_sort_u16
+      params:
+      - - self
+        - u16[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -705,6 +738,13 @@ impls:
       - - self
         - i32[]
       return: i32[]
+    sort:
+      symbol: array_sort_i32
+      params:
+      - - self
+        - i32[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -804,6 +844,13 @@ impls:
       - - self
         - u32[]
       return: u32[]
+    sort:
+      symbol: array_sort_u32
+      params:
+      - - self
+        - u32[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -903,6 +950,13 @@ impls:
       - - self
         - i64[]
       return: i64[]
+    sort:
+      symbol: array_sort_i64
+      params:
+      - - self
+        - i64[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -1002,6 +1056,13 @@ impls:
       - - self
         - u64[]
       return: u64[]
+    sort:
+      symbol: array_sort_u64
+      params:
+      - - self
+        - u64[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -1101,6 +1162,13 @@ impls:
       - - self
         - f16[]
       return: f16[]
+    sort:
+      symbol: array_sort_f16
+      params:
+      - - self
+        - f16[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -1200,6 +1268,13 @@ impls:
       - - self
         - f32[]
       return: f32[]
+    sort:
+      symbol: array_sort_f32
+      params:
+      - - self
+        - f32[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -1299,6 +1374,13 @@ impls:
       - - self
         - f64[]
       return: f64[]
+    sort:
+      symbol: array_sort_f64
+      params:
+      - - self
+        - f64[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -1398,6 +1480,13 @@ impls:
       - - self
         - bool[]
       return: bool[]
+    sort:
+      symbol: array_sort_bool
+      params:
+      - - self
+        - bool[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -1497,6 +1586,13 @@ impls:
       - - self
         - char[]
       return: char[]
+    sort:
+      symbol: array_sort_char
+      params:
+      - - self
+        - char[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:
@@ -1596,6 +1692,13 @@ impls:
       - - self
         - error[]
       return: error[]
+    sort:
+      symbol: array_sort_error
+      params:
+      - - self
+        - error[]
+      return: void
+      mutates_first_arg: true
     free:
       symbol: array_free
       params:

@@ -69,6 +69,14 @@ protea_thread_scopes:   resb THREAD_SCOPE_COUNT * 4096
 protea_task_pool_area:  resb TASK_POOL_STATIC_SIZE
 %endif
 
+%ifndef PROTEA_NO_HEAP
+section .bss
+align 64
+protea_thread_map_cache_head:  resq 1
+protea_thread_map_cache_count: resq 1
+protea_thread_map_cache_lock:  resd 1
+%endif
+
 section .data
 align 8
 protea_thread_active:      dq 0
@@ -114,28 +122,16 @@ global protea_thread_stacks
 ; Static stack-pool helpers. The mask marks free stack slots; join returns the
 ; slot, so repeated spawn/join cycles reuse the same 32 stacks.
 protea_thread_static_alloc:
-    push rbx
-.static_alloc_lock:
-    mov eax, 1
-    xchg eax, [rel protea_thread_static_lock]
-    test eax, eax
-    jz .static_alloc_locked
-    pause
-    jmp .static_alloc_lock
-.static_alloc_locked:
-    mov rbx, [rel protea_thread_static_mask]
-    test rbx, rbx
-    jz .static_alloc_full
-    bsf rax, rbx
-    btr rbx, rax
-    mov [rel protea_thread_static_mask], rbx
-    mov dword [rel protea_thread_static_lock], 0
-    pop rbx
-    ret
-.static_alloc_full:
-    mov dword [rel protea_thread_static_lock], 0
+    xor eax, eax
+.static_alloc_scan:
+    lock btr qword [rel protea_thread_static_mask], rax
+    jc .static_alloc_ok
+    inc rax
+    cmp rax, THREAD_STATIC_COUNT
+    jb .static_alloc_scan
     mov rax, -1
-    pop rbx
+    ret
+.static_alloc_ok:
     ret
 
 ; RDI=slot index returned by protea_thread_static_alloc.
@@ -144,21 +140,7 @@ protea_thread_static_free:
     js .static_free_done
     cmp rdi, THREAD_STATIC_COUNT
     jae .static_free_done
-    push rcx
-.static_free_lock:
-    mov eax, 1
-    xchg eax, [rel protea_thread_static_lock]
-    test eax, eax
-    jz .static_free_locked
-    pause
-    jmp .static_free_lock
-.static_free_locked:
-    mov rcx, rdi
-    mov rax, 1
-    shl rax, cl
-    or [rel protea_thread_static_mask], rax
-    mov dword [rel protea_thread_static_lock], 0
-    pop rcx
+    lock bts qword [rel protea_thread_static_mask], rdi
 .static_free_done:
     ret
 
@@ -247,6 +229,66 @@ protea_task_pool_static_alloc:
 %endif
 
 ; RDI=function pointer RSI=argument. Returns opaque context pointer in RAX.
+%ifndef PROTEA_NO_HEAP
+; Reuse the combined context/payload/stack mappings of joined threads. Thread
+; startup is dominated by clone plus the mmap/munmap pair; keeping a small LIFO
+; cache removes the mapping syscalls for steady spawn/join cycles. The cache
+; stores its links in the context page itself, which is overwritten on reuse.
+%define THREAD_MAP_CACHE_MAX 8
+
+; Returns a mapping in RAX, or a negative errno.
+protea_thread_map_acquire:
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [rel protea_thread_map_cache_lock], edx
+    jne .map_acquire_mmap
+    mov rax, qword [rel protea_thread_map_cache_head]
+    test rax, rax
+    jz .map_acquire_unlock
+    mov rcx, qword [rax]
+    mov qword [rel protea_thread_map_cache_head], rcx
+    dec qword [rel protea_thread_map_cache_count]
+    mov dword [rel protea_thread_map_cache_lock], 0
+    ret
+.map_acquire_unlock:
+    mov dword [rel protea_thread_map_cache_lock], 0
+.map_acquire_mmap:
+    mov eax, SYS_MMAP
+    xor edi, edi
+    mov esi, THREAD_MAP_SIZE
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_PRIVATE_ANON
+    mov r8, -1
+    xor r9d, r9d
+    syscall
+    ret
+
+; RDI=mapping. Push it onto the cache, or unmap it when the cache is full or
+; the lock is contended (an uncontended fast path is the common case).
+protea_thread_map_release:
+    cmp qword [rel protea_thread_map_cache_count], THREAD_MAP_CACHE_MAX
+    jae .map_release_unmap
+    xor eax, eax
+    mov edx, 1
+    lock cmpxchg dword [rel protea_thread_map_cache_lock], edx
+    jne .map_release_unmap
+    cmp qword [rel protea_thread_map_cache_count], THREAD_MAP_CACHE_MAX
+    jae .map_release_unlock
+    mov rax, qword [rel protea_thread_map_cache_head]
+    mov qword [rdi], rax
+    mov qword [rel protea_thread_map_cache_head], rdi
+    inc qword [rel protea_thread_map_cache_count]
+    mov dword [rel protea_thread_map_cache_lock], 0
+    ret
+.map_release_unlock:
+    mov dword [rel protea_thread_map_cache_lock], 0
+.map_release_unmap:
+    mov rsi, THREAD_MAP_SIZE
+    mov eax, SYS_MUNMAP
+    syscall
+    ret
+%endif
+
 protea_thread_spawn:
     xor edx, edx                   ; no payload copy: the argument is in RSI
     jmp protea_thread_spawn_common
@@ -339,16 +381,9 @@ protea_thread_spawn_common:
 .spawn_payload_ready:
     mov rsi, qword [r14 + 16]        ; clone stack = this slot's stack top
 %else
-    ; Allocate one mapping containing a private context page, a payload page,
-    ; and the child stack. This avoids a second mmap/munmap pair for every task.
-    mov eax, SYS_MMAP
-    xor edi, edi
-    mov esi, THREAD_MAP_SIZE
-    mov edx, PROT_READ_WRITE
-    mov r10d, MAP_PRIVATE_ANON
-    mov r8, -1
-    xor r9d, r9d
-    syscall
+    ; Reuse a joined mapping when one is cached; otherwise map a private
+    ; context page, a payload page, and the child stack in one syscall.
+    call protea_thread_map_acquire
     test rax, rax
     js .spawn_release_slot
     mov r14, rax
@@ -459,9 +494,7 @@ protea_thread_join:
     call protea_thread_static_free
 %else
     mov rdi, r12
-    mov rsi, qword [r12 + 24]
-    mov eax, SYS_MUNMAP
-    syscall
+    call protea_thread_map_release
 %endif
     mov eax, 1
     pop r12

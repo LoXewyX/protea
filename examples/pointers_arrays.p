@@ -4,8 +4,8 @@ fn add(a: i64, b: i64) -> i64 {
 }
 
 // Raw pointers are a deliberate escape hatch: dereferencing one or reading
-// through a raw index requires the enclosing function to be #[unsafe].
-#[unsafe]
+// through a raw index requires the enclosing function to be @unsafe.
+@unsafe
 fn main() {
     var score: i64 = 10;
     var score_ptr: *i64 = &raw score;

@@ -1,6 +1,6 @@
 use std::io;
 
-#[unsafe]
+@unsafe
 fn main() {
     var value: i64 = 42;
     var maybe: *i64 = null;

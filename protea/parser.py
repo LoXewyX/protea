@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import json
 from copy import deepcopy
+from pathlib import Path
 from typing import Any
 
 from .cfg import CfgContext
@@ -103,9 +104,15 @@ class Parser:
         ">>>=",
     }
 
-    def __init__(self, tokens: list[Token], cfg: CfgContext | None = None):
+    def __init__(
+        self,
+        tokens: list[Token],
+        cfg: CfgContext | None = None,
+        path: str | None = None,
+    ):
         self.toks = tokens
         self.cfg = cfg or CfgContext.default()
+        self.path = path
         self.i = 0
         self.loop_id = 0
         self.lambda_id = 0
@@ -140,6 +147,25 @@ class Parser:
                 f"{token.line}:{token.col}: expected {value!r}, found {token.value!r}"
             )
         return self.take()
+
+    def _attach_location(self, node: dict[str, Any], token: Token) -> dict[str, Any]:
+        """Record the source position on a node and any unannotated children."""
+        self._fill_locations(node, token)
+        return node
+
+    def _fill_locations(self, value: Any, token: Token) -> None:
+        if isinstance(value, dict):
+            if value.get("kind") and "_line" not in value:
+                value["_line"] = token.line
+                value["_col"] = token.col
+                if self.path is not None:
+                    value["_path"] = self.path
+            for key, child in value.items():
+                if key not in ("_line", "_col", "_path"):
+                    self._fill_locations(child, token)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                self._fill_locations(child, token)
 
     def at_stmt_boundary(self) -> bool:
         """Whether the current token starts a new statement without ';'."""
@@ -520,6 +546,7 @@ class Parser:
         attributes: list[str] | None = None,
         route: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        start = self.tok()
         self.expect("fn")
         previous_f16_allowed = self._f16_allowed
         previous_function_depth = self._function_depth
@@ -542,6 +569,9 @@ class Parser:
                 "lifetimes": lifetimes,
                 "type_params": type_params,
                 "declaration_only": True,
+                "line": start.line,
+                "col": start.col,
+                "path": self.path,
             }
         body = self.parse_block(allow_tail=True)
         name = f"{method_owner}__{source_name}" if method_owner else source_name
@@ -563,6 +593,9 @@ class Parser:
             "inline": inline,
             "attributes": list(attributes or []),
             "route": route,
+            "line": start.line,
+            "col": start.col,
+            "path": self.path,
         }
 
     def _parse_cfg_expression(self) -> bool:
@@ -683,30 +716,43 @@ class Parser:
             raise ProteaError('#[route] path must start with "/"')
         return {"method": method, "path": path}
 
+    def _at_attribute_start(self) -> bool:
+        return self.tok().kind in ("ATTRIBUTE_START", "ATTRIBUTE_AT")
+
+    def _consume_attribute_start(self) -> bool:
+        """Consume ``#[`` or ``@`` and report whether a closing bracket is needed."""
+        bracketed = self.tok().kind == "ATTRIBUTE_START"
+        self.take()
+        return bracketed
+
+    def _finish_attribute(self, bracketed: bool) -> None:
+        if bracketed:
+            self.expect("]")
+
     def _parse_function_attributes(self) -> tuple[list[str], bool]:
         attributes: list[str] = []
         enabled = True
-        while self.tok().kind == "ATTRIBUTE_START":
-            self.take()
+        while self._at_attribute_start():
+            bracketed = self._consume_attribute_start()
             name = self.ident()
             if name == "cfg":
                 self.expect("(")
                 enabled = self._parse_cfg_expression() and enabled
                 self.expect(")")
-                self.expect("]")
+                self._finish_attribute(bracketed)
                 continue
             argument = None
             if self.at("("):
                 self.take()
                 argument = self.ident()
                 self.expect(")")
-            self.expect("]")
+            self._finish_attribute(bracketed)
             attribute = self._parse_function_attribute(name, argument)
             if attribute in attributes:
-                # `#[unused]` is a no-op marker; repeating it is harmless.
+                # `@unused` is a no-op marker; repeating it is harmless.
                 if attribute == "unused":
                     continue
-                raise ProteaError(f"duplicate function attribute #[{attribute}]")
+                raise ProteaError(f"duplicate function attribute #{attribute}")
             attributes.append(attribute)
         return attributes, enabled
 
@@ -718,18 +764,18 @@ class Parser:
         repr_c = False
         derives: list[str] = []
         route: dict[str, str] | None = None
-        while self.tok().kind == "ATTRIBUTE_START":
-            self.take()
+        while self._at_attribute_start():
+            bracketed = self._consume_attribute_start()
             name = self.ident()
             if name == "cfg":
                 self.expect("(")
                 enabled = self._parse_cfg_expression() and enabled
                 self.expect(")")
-                self.expect("]")
+                self._finish_attribute(bracketed)
                 continue
             if name == "route":
                 if route is not None:
-                    raise ProteaError("duplicate #[route(...)] attribute")
+                    raise ProteaError("duplicate @route(...) attribute")
                 route = self._parse_route_attribute()
                 attributes.append(
                     "route(method: "
@@ -738,12 +784,12 @@ class Parser:
                     + json.dumps(route["path"])
                     + ")"
                 )
-                self.expect("]")
+                self._finish_attribute(bracketed)
                 continue
             if name == "derive":
                 self.expect("(")
                 if self.at(")"):
-                    raise ProteaError("#[derive(...)] requires at least one derive name")
+                    raise ProteaError("@derive(...) requires at least one derive name")
                 while True:
                     derives.append(self.ident())
                     if self.at(","):
@@ -753,15 +799,15 @@ class Parser:
                         continue
                     break
                 self.expect(")")
-                self.expect("]")
+                self._finish_attribute(bracketed)
                 continue
             if name == "repr":
                 if repr_c:
-                    raise ProteaError("duplicate #[repr(C)] attribute")
+                    raise ProteaError("duplicate @repr(C) attribute")
                 self.expect("(")
                 self.expect("C")
                 self.expect(")")
-                self.expect("]")
+                self._finish_attribute(bracketed)
                 repr_c = True
                 continue
             argument = None
@@ -769,13 +815,13 @@ class Parser:
                 self.take()
                 argument = self.ident()
                 self.expect(")")
-            self.expect("]")
+            self._finish_attribute(bracketed)
             attribute = self._parse_function_attribute(name, argument)
             if attribute in attributes:
-                # `#[unused]` is a no-op marker; repeating it is harmless.
+                # `@unused` is a no-op marker; repeating it is harmless.
                 if attribute == "unused":
                     continue
-                raise ProteaError(f"duplicate function attribute #[{attribute}]")
+                raise ProteaError(f"duplicate function attribute #{attribute}")
             attributes.append(attribute)
         return attributes, enabled, repr_c, derives, route
 
@@ -923,7 +969,10 @@ class Parser:
         return {"name": name, "methods": methods}
 
     def parse_trait_block(self) -> dict[str, Any]:
-        self.expect("trait")
+        if self.at("class"):
+            self.take()
+        else:
+            self.expect("class")
         target_type = self.parse_type()
         trait_name = None
         if self.at(":"):
@@ -1014,9 +1063,10 @@ class Parser:
         token = self.tok()
         if token.kind == "STRING":
             path = ast.literal_eval(self.take().value)
-            if path.endswith(".p"):
+            suffix = Path(path).suffix
+            if suffix == ".p" or not suffix:
                 return "protea", path
-            if path.endswith((".asm", ".s", ".S")):
+            if suffix in (".asm", ".s", ".S"):
                 return "asm", path
             raise ProteaError(
                 f"{token.line}:{token.col}: quoted imports must end in .p, .asm, .s, or .S"
@@ -1365,6 +1415,15 @@ class Parser:
             )
 
     def parse(self) -> dict[str, Any]:
+        """Parse a program, attaching the current token when an error escapes."""
+        try:
+            return self._parse_program()
+        except ProteaError as exc:
+            token = self.toks[min(self.i, len(self.toks) - 1)]
+            exc.add_location(path=self.path, line=token.line, col=token.col)
+            raise
+
+    def _parse_program(self) -> dict[str, Any]:
         imports: list[dict[str, Any]] = []
         externs: list[dict[str, Any]] = []
         globals: list[dict[str, Any]] = []
@@ -1386,8 +1445,11 @@ class Parser:
                 token = self.tok()
                 raise ProteaError(
                     f"{token.line}:{token.col}: #[route(...)] is only valid on a "
-                    "function declaration"
-                )
+                    "function declaration"                )
+            public_declaration = False
+            if self.at("pub") and self.peek().value in ("type", "enum", "iface"):
+                self.take()
+                public_declaration = True
             lengths = (
                 (imports, len(imports)),
                 (externs, len(externs)),
@@ -1412,9 +1474,14 @@ class Parser:
                 raise ProteaError(
                     f"{token.line}:{token.col}: #[repr(C)] is only valid on a type declaration"
                 )
+            invalid_attributes = [
+                attribute for attribute in attributes if attribute != "unused"
+            ]
             if self.at("type"):
-                if attributes:
-                    raise ProteaError("function attributes are not valid on a type declaration")
+                if invalid_attributes:
+                    raise ProteaError(
+                        "only #[unused] is valid on a type declaration"
+                    )
                 declaration = self.parse_type_decl()
                 if "alias" in declaration:
                     if repr_c:
@@ -1426,8 +1493,12 @@ class Parser:
                     type_aliases.append({
                         "name": declaration["name"],
                         "target": declaration["alias"],
+                        "public": public_declaration,
+                        "attributes": list(attributes),
                     })
                 else:
+                    declaration["public"] = public_declaration
+                    declaration["attributes"] = list(attributes)
                     if repr_c:
                         declaration["repr_c"] = True
                     structs.append(declaration)
@@ -1435,21 +1506,36 @@ class Parser:
                         impls.append(self._derive_impl(declaration, derives))
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif self.at("enum"):
-                if attributes:
-                    raise ProteaError("function attributes are not valid on an enum declaration")
-                enums.append(self.parse_enum_decl())
+                if invalid_attributes:
+                    raise ProteaError(
+                        "only #[unused] is valid on an enum declaration"
+                    )
+                declaration = self.parse_enum_decl()
+                declaration["public"] = public_declaration
+                declaration["attributes"] = list(attributes)
+                enums.append(declaration)
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif self.at("iface"):
-                if attributes:
-                    raise ProteaError("function attributes are not valid on an interface declaration")
-                traits.append(self.parse_iface_decl())
+                if invalid_attributes:
+                    raise ProteaError(
+                        "only #[unused] is valid on an interface declaration"
+                    )
+                declaration = self.parse_iface_decl()
+                declaration["public"] = public_declaration
+                declaration["attributes"] = list(attributes)
+                traits.append(declaration)
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
-            elif self.at("trait"):
-                if attributes:
-                    raise ProteaError("function attributes are not valid on a trait block")
-                impls.append(self.parse_trait_block())
+            elif self.at("class"):
+                if invalid_attributes:
+                    raise ProteaError(
+                        "only #[unused] is valid on an implementation block"
+                    )
+                implementation = self.parse_trait_block()
+                implementation["attributes"] = list(attributes)
+                impls.append(implementation)
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif self.at("mod"):
+                mod_token = self.tok()
                 self.take()
                 name = self.ident()
                 if self.at("{"):
@@ -1477,18 +1563,24 @@ class Parser:
                         "alias": name,
                         "selected": [],
                         "selected_only": False,
+                        "wildcard": False,
                         "legacy_keyword": False,
                         "mod": True,
+                        "attributes": attributes,
+                        "line": mod_token.line,
+                        "col": mod_token.col,
                     }
                 )
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif self.at("use") or self.at("import"):
+                keyword_token = self.tok()
                 keyword = self.take().value
                 alias: str | None = None
                 selected: list[dict[str, str]] = []
                 symbols: list[dict[str, Any]] = []
                 asm_declaration_block = False
                 selected_only = False
+                wildcard = False
 
                 if self.tok().kind == "STRING":
                     kind, path = self._parse_import_path()
@@ -1500,6 +1592,15 @@ class Parser:
                             raise ProteaError(
                                 "nested import groups require a module path, not a quoted file"
                             )
+                    elif self.at("::") and self.peek().value == "*":
+                        self.take()
+                        self.take()
+                        wildcard = True
+                    elif kind == "protea" and self.at("{"):
+                        # Also accept the declaration-style spelling for quoted
+                        # source files: use "math.p" { double, LIMIT }.
+                        selected_only = True
+                        selected = self._parse_import_selection()
                     if self.at("as"):
                         self.take()
                         alias = self.ident()
@@ -1521,6 +1622,11 @@ class Parser:
                         self.take()
                         selected_only = True
                         selected = self._parse_import_selection()
+                        kind, path = "module", "::".join(parts)
+                    elif self.at("::") and self.peek().value == "*":
+                        self.take()
+                        self.take()
+                        wildcard = True
                         kind, path = "module", "::".join(parts)
                     elif self.at("as"):
                         self.take()
@@ -1555,6 +1661,12 @@ class Parser:
                             "path": path,
                             "alias": alias,
                             "symbols": symbols,
+                            "selected": [],
+                            "selected_only": False,
+                            "wildcard": False,
+                            "attributes": attributes,
+                            "line": keyword_token.line,
+                            "col": keyword_token.col,
                         }
                     )
                 elif selected:
@@ -1570,7 +1682,11 @@ class Parser:
                                 "alias": None,
                                 "selected": spec["selected"],
                                 "selected_only": True,
+                                "wildcard": False,
                                 "legacy_keyword": keyword == "import",
+                                "attributes": attributes,
+                                "line": keyword_token.line,
+                                "col": keyword_token.col,
                             }
                         )
                 else:
@@ -1581,7 +1697,11 @@ class Parser:
                             "alias": alias,
                             "selected": [],
                             "selected_only": selected_only,
+                            "wildcard": wildcard,
                             "legacy_keyword": keyword == "import",
+                            "attributes": attributes,
+                            "line": keyword_token.line,
+                            "col": keyword_token.col,
                         }
                     )
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
@@ -1637,7 +1757,7 @@ class Parser:
                         raise ProteaError("module constants currently require a literal initializer")
                     constants.append({
                         "name": name, "type": const_type, "value": value,
-                        "public": True,
+                        "public": True, "attributes": list(attributes),
                     })
                     self._rollback_item(enabled, lengths, struct_names, generated_before)
                     continue
@@ -1666,6 +1786,7 @@ class Parser:
                 globals.append({
                     "kind": "global", "name": name, "type": typ,
                     "value": init, "mutable": mutable, "public": True,
+                    "attributes": list(attributes),
                 })
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
                 continue
@@ -1684,7 +1805,7 @@ class Parser:
                     raise ProteaError("module constants currently require a literal initializer")
                 constants.append({
                     "name": name, "type": const_type, "value": value,
-                    "public": False,
+                    "public": False, "attributes": list(attributes),
                 })
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
                 continue
@@ -1713,6 +1834,7 @@ class Parser:
                 globals.append({
                     "kind": "global", "name": name, "type": typ,
                     "value": init, "mutable": mutable, "public": False,
+                    "attributes": list(attributes),
                 })
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
                 continue
@@ -1731,7 +1853,7 @@ class Parser:
                     raise ProteaError("module constants currently require a literal initializer")
                 constants.append({
                     "name": name, "type": const_type, "value": value,
-                    "public": False,
+                    "public": False, "attributes": list(attributes),
                 })
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif (
@@ -1784,7 +1906,7 @@ class Parser:
             else:
                 token = self.tok()
                 raise ProteaError(
-                    f"{token.line}:{token.col}: expected a type/enum/iface/trait declaration, mod, use/import, extern fn, inline/noinline fn, pub fn, or fn"
+                    f"{token.line}:{token.col}: expected a type/enum/iface/class declaration, mod, use/import, extern fn, inline/noinline fn, pub fn, or fn"
                 )
         funcs.extend(self.generated_functions)
         for implementation in impls:
@@ -2166,8 +2288,13 @@ class Parser:
                 }
             self.take()
 
-        cond = self.parse_expr()
-        self.expect(";")
+        if self.at(";"):
+            # Go-style empty condition: `for init; ; post` loops forever.
+            cond = {"kind": "bool", "value": True}
+            self.take()
+        else:
+            cond = self.parse_expr()
+            self.expect(";")
         post: list[dict[str, Any]] = []
         if not (self.at(")") if parenthesized else self.at("{")):
             post.append(self.parse_header_action())
@@ -2187,21 +2314,21 @@ class Parser:
     def _parse_statement_attributes(self) -> tuple[list[str], bool]:
         attributes: list[str] = []
         enabled = True
-        while self.tok().kind == "ATTRIBUTE_START":
-            self.take()
+        while self._at_attribute_start():
+            bracketed = self._consume_attribute_start()
             name = self.ident()
             if name == "cfg":
                 self.expect("(")
                 enabled = self._parse_cfg_expression() and enabled
                 self.expect(")")
-                self.expect("]")
+                self._finish_attribute(bracketed)
                 continue
             argument = None
             if self.at("("):
                 self.take()
                 argument = self.ident()
                 self.expect(")")
-            self.expect("]")
+            self._finish_attribute(bracketed)
             if name not in ("uninit", "unused") or argument is not None:
                 suffix = f"({argument})" if argument is not None else ""
                 raise ProteaError(
@@ -2217,13 +2344,14 @@ class Parser:
         return attributes, enabled
 
     def parse_stmt(self) -> dict[str, Any] | None:
+        start = self.tok()
         attributes, enabled = self._parse_statement_attributes()
         generated_before = len(self.generated_functions)
         statement = self._parse_stmt_body(attributes)
         if not enabled:
             del self.generated_functions[generated_before:]
             return None
-        return statement
+        return self._attach_location(statement, start)
 
     def _parse_stmt_body(self, attributes: list[str]) -> dict[str, Any]:
         if attributes:
@@ -2462,6 +2590,23 @@ class Parser:
             index += 1
         return False
 
+    def _looks_like_struct_literal(self) -> bool:
+        """Recognize `Type { field: ... }` for a type imported from another file.
+
+        The parser has not loaded imported modules yet, so it cannot know every
+        declared type name.  The first token inside the brace disambiguates a
+        literal from an `if`/`while`/`for` body without accepting arbitrary
+        expression statements.
+        """
+        if not self.at("{"):
+            return False
+        index = self.i + 1
+        return (
+            index + 1 < len(self.toks)
+            and self.toks[index].kind == "ID"
+            and self.toks[index + 1].value == ":"
+        )
+
     def parse_expr(self, min_prec: int = 0) -> dict[str, Any]:
         token = self.tok()
         if token.value in ("|", "||"):
@@ -2585,7 +2730,10 @@ class Parser:
             elif name == "if":
                 self.i -= 1
                 left = self.parse_if_expr()
-            elif (name in self.struct_names or qualified_atomic) and self.at("{"):
+            elif (
+                (name in self.struct_names or qualified_atomic or self._looks_like_struct_literal())
+                and self.at("{")
+            ):
                 self.take()
                 fields: list[tuple[str, dict[str, Any]]] = []
                 while not self.at("}"):
@@ -2768,4 +2916,4 @@ class Parser:
             # Exponentiation is right-associative: a ** b ** c == a ** (b ** c).
             right = self.parse_expr(prec if op == "**" else prec + 1)
             left = {"kind": "binary", "op": op, "left": left, "right": right}
-        return left
+        return self._attach_location(left, token)

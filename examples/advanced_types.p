@@ -1,8 +1,10 @@
 use std::io;
 
+type distance = i64;
+
 type Point {
-    x: i64,
-    y: i64,
+    x: distance,
+    y: distance,
 }
 
 enum Axis {
@@ -11,31 +13,31 @@ enum Axis {
 }
 
 iface Magnitude {
-    fn squared_length(self: &Self) -> i64;
+    fn squared_length(self: &Self) -> distance;
 }
 
-trait Point: Magnitude {
-    fn squared_length(self: &Point) -> i64 {
+class Point: Magnitude {
+    fn squared_length(self: &Point) -> distance {
         self.x * self.x + self.y * self.y
     }
 }
 
-trait Point {
-    fn translate(self: &mut Point, dx: i64, dy: i64) {
+class Point {
+    fn translate(self: &mut Point, dx: distance, dy: distance) {
         self.x = self.x + dx;
         self.y = self.y + dy;
     }
 }
 
-fn apply(function: fn(i64) -> i64, value: i64) -> i64 {
+fn apply(function: fn(distance) -> distance, value: distance) -> distance {
     function(value)
 }
 
-fn increment(value: i64) -> i64 {
+fn increment(value: distance) -> distance {
     value + 1
 }
 
-fn axis_code(axis: Axis) -> i64 {
+fn axis_code(axis: Axis) -> distance {
     match axis {
         Axis::Horizontal => 0,
         Axis::Vertical => 1,
@@ -46,11 +48,11 @@ fn main() {
     var point: Point = Point { x: 3, y: 4 };
     point.translate(2, -1);
 
-    let length_squared: i64 = point.squared_length();
-    let double: fn(i64) -> i64 = |value: i64| -> i64 { value * 2 };
-    let doubled_x: i64 = apply(double, point.x);
-    let next_y: i64 = apply(increment, point.y);
-    let orientation: i64 = axis_code(Axis::Vertical);
+    let length_squared: distance = point.squared_length();
+    let double: fn(distance) -> distance = |value: distance| -> distance { value * 2 };
+    let doubled_x: distance = apply(double, point.x);
+    let next_y: distance = apply(increment, point.y);
+    let orientation: distance = axis_code(Axis::Vertical);
 
     io::println("length squared: ", length_squared);
     io::println("doubled x: ", doubled_x);

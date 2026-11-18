@@ -64,7 +64,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         assembly, _imports, _ir = self.compile_text("""
             use std::array;
             iface Countable { fn count(self: Self) -> i64; }
-            trait i64[]: Countable {
+            class i64[]: Countable {
                 fn count(self: i64[]) -> i64 { len(self) }
             }
             fn main() {
@@ -778,8 +778,9 @@ class StandardConcurrencyTests(unittest.TestCase):
         # Both endpoints explicitly guard their raw handle before entering the
         # transfer loop. O3 must use that fact rather than repeat NULL tests
         # in each full/empty retry. The receive side recognizes that the bool
-        # result is used only to break and branches directly after publishing
-        # the consumer cursor, without materializing either tuple result.
+        # result is used only to break and falls straight through after
+        # publishing the consumer cursor, without materializing either tuple
+        # result or jumping over the cold retry block.
         self.assertNotIn("test r9, r9", producer_hot)
         self.assertNotIn("test r9, r9", main_hot)
         self.assertNotIn("mov ebx, 1", main_hot)
@@ -788,31 +789,38 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertNotIn("movzx rbx, bl", main_hot)
         self.assertNotIn("mov ebx, edx", main_hot)
         self.assertNotIn("mov r13, rax", main_hot)
+        # The cold retry helper is emitted after the function's RET. The hot
+        # success path falls through instead of jumping over it per value.
         self.assertRegex(
-            main_hot,
-            r"mov qword \[r9 \+ 128\], r15\n"
-            r"\s*jmp \.L_main_endwhile_\d+\n"
-            r"\.L_main_spsc_try_recv_empty_\d+:\n"
+            main,
+            r"\.L_main_spsc_try_recv_retry_fail_\d+:\n"
             r"\s*pause\n\s*jmp \.L_main_while_\d+",
+        )
+        self.assertNotRegex(main_hot, r"(?m)^\s*jmp \.L_main_while_\d+$")
+        self.assertRegex(
+            main,
+            r"mov qword \[r9 \+ 128\], r15\n"
+            r"\s*\.L_main_endwhile_\d+:",
         )
 
         # The producer condition is `while not spsc_try_send_unchecked(...)`.
-        # A successful send branches directly to the loop exit; a failed send
-        # falls through to PAUSE/retry. No boolean is materialized in EAX and
-        # tested again by the generic condition lowering.
+        # A successful send falls through to the loop exit; only a failed send
+        # jumps out of line to the cold PAUSE helper. No boolean is
+        # materialized in EAX and tested again by the generic condition
+        # lowering.
         self.assertNotIn("mov eax, 1", producer_hot)
         self.assertNotIn("test rax, rax", producer_hot)
+        self.assertNotIn("jmp .L_producer_endwhile_", producer_hot)
+        self.assertNotRegex(producer_hot, r"(?m)^\s*jmp \.L_producer_while_\d+$")
         self.assertRegex(
-            producer_hot,
-            r"mov qword \[r9 \+ 192\], r(?:12|13|14|15)\n"
-            r"\s+jmp \.L_producer_endwhile_\d+\n"
-            r"\.L_producer_spsc_try_send_fail_\d+:",
+            producer,
+            r"\.L_producer_spsc_try_send_retry_fail_\d+:\n"
+            r"\s*pause\n\s*jmp \.L_producer_while_\d+",
         )
         self.assertRegex(
             producer_hot,
-            r"\.L_producer_spsc_try_send_fail_\d+:\n"
-            r"(?:\.L_producer_spsc_try_send_done_\d+:\n)?"
-            r"\s*pause\n\s*jmp \.L_producer_while_\d+",
+            r"mov qword \[r9 \+ 192\], r(?:12|13|14|15)\n"
+            r"\s*\.L_producer_endwhile_\d+:",
         )
 
     def test_spsc_receive_break_fusion_retains_bool_when_used_after_loop(self):
@@ -1073,6 +1081,14 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov qword [rdx + rcx * 8], r8", producer)
         self.assertIn("xchg dword [r9 + 256], eax", producer)  # barrier + handoff
         self.assertNotIn("mfence", producer)
+        # A short full interval retries inline before the blocking fallback.
+        self.assertIn("mov r11d, 128", producer)
+        self.assertIn("spsc_send_fast", producer)
+        self.assertIn("spsc_send_full_retry", producer)
+        self.assertLess(producer.index("spsc_send_fast"),
+                        producer.index("spsc_send_full_retry"))
+        self.assertLess(producer.index("spsc_send_full_retry"),
+                        producer.index("jmp .L_producer_spsc_send_slow"))
         self.assertIn("call protea_channel_spsc_send", producer)
         self.assertIn("mov rdi, r9\n    mov rsi, r8\n    call protea_channel_spsc_send", producer)
 
@@ -1083,6 +1099,14 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov qword [r9 + 128], rax", main)
         self.assertIn("xchg dword [r9 + 320], eax", main)  # barrier + handoff
         self.assertNotIn("mfence", main)
+        # A short empty interval retries inline before the blocking fallback.
+        self.assertIn("mov r11d, 128", main)
+        self.assertIn("spsc_recv_fast", main)
+        self.assertIn("spsc_recv_empty_retry", main)
+        self.assertLess(main.index("spsc_recv_fast"),
+                        main.index("spsc_recv_empty_retry"))
+        self.assertLess(main.index("spsc_recv_empty_retry"),
+                        main.index("jmp .L_main_spsc_recv_slow"))
         self.assertIn("call protea_channel_spsc_recv", main)
         self.assertIn("mov rdi, r9\n    call protea_channel_spsc_recv", main)
 
@@ -1219,6 +1243,8 @@ class StandardConcurrencyTests(unittest.TestCase):
         )[0]
         self.assertIn("shr rax, 2", constructor)
         self.assertIn("cmp rcx, MPMC_PUB_BATCH_MAX", constructor)
+        self.assertEqual(defines["MPMC_PUB_BATCH_MAX"], 128)
+        self.assertIn("jae .new_pub_stride_dump", constructor)
         self.assertIn("mov qword [r13 + MPMC_PUB_MASK], rcx", constructor)
         # The wait budget is folded at construction so the empty path pays one
         # load, and it is zero exactly when the stride cannot batch.
@@ -1268,8 +1294,10 @@ class StandardConcurrencyTests(unittest.TestCase):
         source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
         self.assertIn("%ifndef MPSC_SEND_LOCK_PAUSES\n%define MPSC_SEND_LOCK_PAUSES 64\n%endif", source)
         self.assertIn("%ifndef MPSC_SEND_LOCK_POLL_INTERVAL\n%define MPSC_SEND_LOCK_POLL_INTERVAL MPSC_SEND_LOCK_PAUSES\n%endif", source)
-        self.assertIn("%ifndef MPSC_SEND_ADAPTIVE_SPINS\n%define MPSC_SEND_ADAPTIVE_SPINS 32\n%endif", source)
-        self.assertIn("%ifndef MPSC_RECV_ADAPTIVE_SPINS\n%define MPSC_RECV_ADAPTIVE_SPINS 32\n%endif", source)
+        self.assertIn("%ifndef MPSC_SEND_ADAPTIVE_SPINS\n%define MPSC_SEND_ADAPTIVE_SPINS 256\n%endif", source)
+        self.assertIn("%ifndef MPSC_RECV_ADAPTIVE_SPINS\n%define MPSC_RECV_ADAPTIVE_SPINS 256\n%endif", source)
+        self.assertIn("%ifndef MPSC_SEND_RETRY_PAUSES\n%define MPSC_SEND_RETRY_PAUSES 256\n%endif", source)
+        self.assertIn("%ifndef MPMC_RECV_ADAPTIVE_SPINS\n%define MPMC_RECV_ADAPTIVE_SPINS 512\n%endif", source)
 
     def test_mpsc_api_uses_measured_shared_ring_and_single_consumer_fast_path(self):
         source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
@@ -1277,11 +1305,15 @@ class StandardConcurrencyTests(unittest.TestCase):
             "protea_channel_spsc_new:", 1
         )[0]
         self.assertIn("call protea_channel_new", mpsc_new)
-        self.assertIn("mov qword [rax + CHANNEL_MODE], 2", mpsc_new)
-        self.assertNotIn("call protea_channel_alloc", mpsc_new)
+        self.assertIn("mov qword [rbx + CHANNEL_MODE], 2", mpsc_new)
+        self.assertIn("call protea_channel_alloc", mpsc_new)
+        self.assertIn("shl rdi, MPSC_SEQ_SHIFT_MPSC", mpsc_new)
+        self.assertIn("mov dword [rbx + CHANNEL_MPSC_SEQ_SHIFT], MPSC_SEQ_SHIFT_MPSC", mpsc_new)
+        self.assertIn("call protea_channel_release", mpsc_new)
 
-        # The shared constructor allocates the padded sequence mapping used by
-        # both lock-free layouts, so MPSC and MPMC do not duplicate it.
+        # The shared constructor allocates the 64-byte MPMC sequence mapping;
+        # mpsc_new replaces it with the 16-byte MPSC layout because the MPSC
+        # receiver does not recycle sequence words.
         constructor = source.split("protea_channel_new:", 1)[1].split(
             "protea_channel_mpsc_new:", 1
         )[0]
@@ -1293,16 +1325,21 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertNotIn("MPSC_SLOT_EPOCH", source)
         self.assertNotIn("MPSC_SLOT_WAITERS", source)
 
-        # Specialized MPSC reserves positions lock-free with CAS on TAIL and
-        # validates each cache-line-padded sequence slot before publication.
-        # RECV_LOCK is used only by the waiter handshake, not serialization of
-        # the producer fast path.
+        # Specialized MPSC reserves positions lock-free with CAS on TAIL. The
+        # mode-2 receiver never recycles sequences, and the default 64-slot
+        # mode-3 ring publishes HEAD only after loading the payload, so both
+        # skip the recycled-sequence probe. Larger mode-3 rings keep it because
+        # it measured faster there. RECV_LOCK is used only by the waiter
+        # handshake, not serialization of the producer fast path.
         mpsc_send = source.split("protea_channel_mpsc_send:", 1)[1].split(
             "protea_channel_spsc_send:", 1
         )[0]
         self.assertNotIn("jmp protea_channel_send", mpsc_send)
         self.assertIn("mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]", mpsc_send)
-        self.assertIn("shl rax, MPSC_SEQ_SHIFT", mpsc_send)
+        self.assertIn("mov ecx, dword [r9 + CHANNEL_MPSC_SEQ_SHIFT]", mpsc_send)
+        self.assertIn("shl rax, cl", mpsc_send)
+        self.assertIn("cmp qword [r9 + CHANNEL_MODE], 2", mpsc_send)
+        self.assertIn("cmp qword [r9], 64", mpsc_send)
         self.assertIn("cmp qword [rsi], r10", mpsc_send)
         self.assertIn("lock cmpxchg qword [r9 + MPMC_TAIL], rdx", mpsc_send)
         self.assertIn("mov qword [rsi], rax", mpsc_send)
@@ -1335,6 +1372,8 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov r10, qword [r9 + MPMC_HEAD]", mpsc_recv)
         self.assertIn("mov rsi, qword [r9 + CHANNEL_MPSC_SEQ]", mpsc_recv)
         self.assertIn("mov qword [r9 + MPMC_HEAD], rax", mpsc_recv)
+        self.assertIn("mov ecx, dword [r9 + CHANNEL_MPSC_SEQ_SHIFT]", mpsc_recv)
+        self.assertIn("shl rax, cl", mpsc_recv)
         self.assertIn("mov edi, MPSC_RECV_ADAPTIVE_SPINS", mpsc_recv)
         self.assertIn(".mpsc_recv_empty_spin:", mpsc_recv)
         self.assertIn("lock cmpxchg dword [r9 + MPMC_RECV_LOCK], edx", mpsc_recv)
@@ -1350,14 +1389,26 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertNotIn("mov qword [rsi], rax", common_dequeue)
         self.assertIn("MPSC_PARK_TIMEOUT_NS", mpsc_recv)
 
-        # Multiple consumers claim HEAD with CMPXCHG instead of owning it, and
-        # a slot is released only after its payload has been read.
+        # Multiple consumers claim HEAD with CMPXCHG instead of owning it. The
+        # default 64-slot path loads the payload before the claim and leaves the
+        # sequence producer-owned; larger rings keep the claim-then-recycle
+        # order. Both publish HEAD only after the payload was read.
         mc_recv = source.split("protea_channel_mc_recv:", 1)[1].split(
             "protea_channel_mc_try_recv:", 1
         )[0]
         self.assertIn("mov r10, qword [r9 + MPMC_HEAD]", mc_recv)
-        self.assertIn("lock cmpxchg qword [r9 + MPMC_HEAD], rdx", mc_recv)
-        self.assertIn("mov qword [rsi], rax", mc_recv)
+        self.assertIn("cmp qword [r9], 64", mc_recv)
+        mc_recv_64, mc_recv_large = mc_recv.split(".mc_recv_recycle_claim:", 1)
+        self.assertLess(
+            mc_recv_64.index("mov r8, qword [rsi + 8]"),
+            mc_recv_64.index("lock cmpxchg qword [r9 + MPMC_HEAD], rdx"),
+        )
+        self.assertNotIn("mov qword [rsi], rax", mc_recv_64)
+        self.assertLess(
+            mc_recv_large.index("lock cmpxchg qword [r9 + MPMC_HEAD], rdx"),
+            mc_recv_large.index("mov r8, qword [rsi + 8]"),
+        )
+        self.assertIn("mov qword [rsi], rax", mc_recv_large)
         self.assertIn("CHANNEL_MPSC_SEQ", mc_recv)
         self.assertIn("MPSC_PARK_TIMEOUT_NS", mc_recv)
 

@@ -27,6 +27,28 @@ _NON_NEGATIVE_VARS: set[str] = set()
 # as ``(i ^ 1) & 1`` in each unrolled half.
 _PARITY_VARS: dict[str, int] = {}
 
+_LOCATION_KEYS = frozenset({"_line", "_col", "_path"})
+
+
+def _strip_locations(value: Any) -> Any:
+    """Return a copy of an AST/IR value without diagnostic source metadata."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_locations(child)
+            for key, child in value.items()
+            if key not in _LOCATION_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_locations(child) for child in value]
+    if isinstance(value, tuple):
+        return tuple(_strip_locations(child) for child in value)
+    return value
+
+
+def _structural_repr(value: Any) -> str:
+    """Canonical repr for optimizer equality, ignoring source locations."""
+    return repr(_strip_locations(value))
+
 
 def _wrap_i64(value: int) -> int:
     value &= MASK64
@@ -2849,13 +2871,13 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
             # Iterate to a small fixed point: propagating a constant can expose
             # a constant branch, which in turn exposes more dead stores.
             for _ in range(4):
-                before = repr(fn.body)
+                before = _structural_repr(fn.body)
                 fn.body = propagate_constants(fn.body)
                 fn.body = optimize_block(fn.body)
                 fn.body = eliminate_dead_loop_accumulators(fn.body)
                 fn.body = eliminate_dead_stores(fn.body)
                 fn.body = optimize_block(fn.body)
-                if repr(fn.body) == before:
+                if _structural_repr(fn.body) == before:
                     break
             fn.body, affine_exponentiations = exponentiate_affine_recurrences(fn.body)
             affine_exponentiations_applied += affine_exponentiations
@@ -3502,7 +3524,7 @@ def loop_invariant_code_motion(
                 # A maximal invariant subtree is preferable to hoisting all of
                 # its children separately.
                 if _expr_names(value) and _licm_expression_cost(value) > 0:
-                    found.setdefault(repr(value), deepcopy(value))
+                    found.setdefault(_structural_repr(value), deepcopy(value))
                 return
             for child in value.values():
                 collect_candidates(child, written, declared, found)
@@ -3517,7 +3539,7 @@ def loop_invariant_code_motion(
             return tuple(replace_candidates(item, replacements) for item in value)
         if not isinstance(value, dict):
             return value
-        replacement = replacements.get(repr(value))
+        replacement = replacements.get(_structural_repr(value))
         if replacement is not None:
             return {
                 "kind": "var",
@@ -4471,7 +4493,7 @@ def eliminate_dead_stores(
             reversed_result.append(st)
             live |= _statement_reads(st)
         result = list(reversed(reversed_result))
-        if repr(result) == repr(current):
+        if _structural_repr(result) == _structural_repr(current):
             return result
         current = result
     return current
@@ -4548,7 +4570,7 @@ def _cse_key(node: dict[str, Any]) -> str:
                 tuple(_cse_key(item) for item in node.get("operands", [])),
             )
         )
-    return repr(node)
+    return _structural_repr(node)
 
 
 def common_subexpression_elimination(
@@ -5355,8 +5377,8 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                     continue
                 x1, y1 = xor_term["left"], xor_term["right"]
                 x2, y2 = and_term["left"], and_term["right"]
-                same_order = repr(x1) == repr(x2) and repr(y1) == repr(y2)
-                reverse_order = repr(x1) == repr(y2) and repr(y1) == repr(x2)
+                same_order = _structural_repr(x1) == _structural_repr(x2) and _structural_repr(y1) == _structural_repr(y2)
+                reverse_order = _structural_repr(x1) == _structural_repr(y2) and _structural_repr(y1) == _structural_repr(x2)
                 if not (same_order or reverse_order):
                     continue
                 add_terms[index] = {
@@ -5393,6 +5415,34 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
             return left
         if left_one and op == "*":
             return right
+        # Multiplication by -1 is exactly two's-complement negation for the
+        # signed integer widths, and the backend lowers a unary minus to NEG.
+        # Only apply it when the other operand is pure: this keeps evaluation
+        # side effects and traps intact.
+        if (
+            op == "*"
+            and node.get("_type") in {"i8", "i16", "i32", "i64"}
+            and left_minus_one
+            and _pure_expr(right)
+        ):
+            return {
+                "kind": "unary",
+                "op": "-",
+                "value": right,
+                "_type": node.get("_type", "i64"),
+            }
+        if (
+            op == "*"
+            and node.get("_type") in {"i8", "i16", "i32", "i64"}
+            and right_minus_one
+            and _pure_expr(left)
+        ):
+            return {
+                "kind": "unary",
+                "op": "-",
+                "value": left,
+                "_type": node.get("_type", "i64"),
+            }
         if right_minus_one and op == "&":
             return left
         if op == "*" and right_zero and _pure_expr(left):
@@ -5452,13 +5502,13 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 return {"kind": "bool", "value": True, "_type": "bool"}
         if (
             op in ("-", "^", "==", "!=", "<", "<=", ">", ">=")
-            and repr(left) == repr(right)
+            and _structural_repr(left) == _structural_repr(right)
             and _pure_expr(left)
         ):
             if op in ("-", "^"):
                 return {"kind": "int", "value": 0, "_type": node.get("_type", "i64")}
             return {"kind": "bool", "value": op in ("==", "<=", ">="), "_type": "bool"}
-        if op in ("&", "|") and repr(left) == repr(right) and _pure_expr(left):
+        if op in ("&", "|") and _structural_repr(left) == _structural_repr(right) and _pure_expr(left):
             return left
         # Strength reduction: modulo by a power of two. For unsigned types the
         # remainder is exactly the low bits, so the whole operation becomes a

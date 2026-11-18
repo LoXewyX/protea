@@ -22,6 +22,7 @@ _TOKEN_RE = re.compile(
     r"(?P<SPACE>[ \t\r]+)|"
     r"(?P<NEWLINE>\n)|"
     r"(?P<ATTRIBUTE_START>\#\[)|"
+    r"(?P<ATTRIBUTE_AT>@(?=[A-Za-z_]))|"
     r"(?P<COMMENT>//[^\n]*|\#[^\n]*)|"
     r"(?P<FLOAT>(?:[0-9](?:_?[0-9])*\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[0-9](?:_?[0-9])*[eE][+-]?[0-9](?:_?[0-9])*)" + _FLOAT_SUFFIX + r")|"
     r"(?P<NUMBER>0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*" + _INT_SUFFIX + r"|0[bB][01](?:_?[01])*" + _INT_SUFFIX + r"|0[oO][0-7](?:_?[0-7])*" + _INT_SUFFIX + r"|[0-9](?:_?[0-9])*" + _NUMERIC_SUFFIX + r")|"
@@ -41,7 +42,11 @@ def tokenize(source: str) -> list[Token]:
         match = _TOKEN_RE.match(source, pos)
         if not match:
             snippet = source[pos:pos + 20].split("\n", 1)[0]
-            raise ProteaError(f"{line}:{col}: unexpected character near {snippet!r}")
+            raise ProteaError(
+                f"unexpected character near {snippet!r}",
+                line=line,
+                col=col,
+            )
         kind = match.lastgroup or ""
         value = match.group()
         if kind not in ("SPACE", "NEWLINE", "COMMENT"):

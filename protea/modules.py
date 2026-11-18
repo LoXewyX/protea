@@ -11,12 +11,15 @@ from typing import Any
 import yaml
 
 from .cfg import CfgContext
-from .errors import ProteaError
+from .errors import ProteaError, suggest_name
 from .lexer import tokenize
 from .parser import Parser
+from .path_aliases import PathAlias, alias_target_paths, match_path_alias
+from .typesys import type_name
 
 ASSEMBLY_SUFFIXES = frozenset({".asm", ".s", ".S"})
 YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 @lru_cache(maxsize=128)
@@ -35,10 +38,24 @@ def resolve_assembly_path(
     base_dir: Path,
     *,
     project_root: Path | None = None,
+    path_aliases: tuple[PathAlias, ...] = (),
 ) -> Path:
-    """Resolve NASM or GNU Assembly from the importing directory or project root."""
+    """Resolve NASM or GNU Assembly from an alias, importing dir, or root."""
     path = Path(raw)
-    root = project_root or Path(__file__).resolve().parent.parent
+    root = project_root or _PROJECT_ROOT
+    if path_aliases and not path.is_absolute():
+        matched = match_path_alias(str(raw), path_aliases)
+        if matched is not None:
+            alias, capture = matched
+            candidates = alias_target_paths(alias, capture, root)
+            for candidate in candidates:
+                if candidate.is_file() and candidate.suffix in ASSEMBLY_SUFFIXES:
+                    return candidate.resolve()
+            searched = ", ".join(str(candidate) for candidate in candidates)
+            raise ProteaError(
+                f"cannot find imported assembly file {raw!r}; path alias "
+                f"{alias.pattern!r} matched but searched {searched}"
+            )
     candidates = (path,) if path.is_absolute() else (base_dir / path, root / path)
     for candidate in candidates:
         if candidate.is_file() and candidate.suffix in ASSEMBLY_SUFFIXES:
@@ -70,6 +87,8 @@ def _rewrite_ast(value: Any, visit: Callable[[dict[str, Any]], bool]) -> None:
 
 def _parse_manifest_signatures(
     declarations: list[tuple[str, dict[str, Any]]],
+    *,
+    path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Parse a batch of manifest signatures with the language parser.
 
@@ -89,7 +108,13 @@ def _parse_manifest_signatures(
         ret = spec.get("return", "void")
         source_lines.append(f"extern fn {name}({param_text}) -> {ret};")
 
-    parsed = Parser(tokenize("\n".join(source_lines))).parse()
+    try:
+        parsed = Parser(
+            tokenize("\n".join(source_lines)), path=path
+        ).parse()
+    except ProteaError as exc:
+        exc.add_location(path=path)
+        raise
     signatures = parsed["externs"]
     if len(signatures) != len(declarations):
         raise ProteaError("internal error while parsing standard-library signatures")
@@ -102,6 +127,8 @@ def expand_protea_modules(
     *,
     std_path: Path | None = None,
     cfg: CfgContext | None = None,
+    project_root: Path | None = None,
+    paths: tuple[PathAlias, ...] = (),
 ) -> dict[str, Any]:
     """Expand source imports and discover standard modules from manifest files.
 
@@ -110,15 +137,59 @@ def expand_protea_modules(
     sources, module dependencies, runtime features, and optional generic
     lowering metadata. The compiler contains no standard-module allow-list.
     """
-    project_root = Path(__file__).resolve().parent.parent
+    project_root = (project_root or _PROJECT_ROOT).resolve()
     configured_std = std_path or (
         Path(os.environ["PROTEA_STD_PATH"])
         if os.environ.get("PROTEA_STD_PATH")
         else None
     )
     std_root = (configured_std or (project_root / "lib")).resolve()
+    std_tree = (std_root / "std").resolve()
 
     all_funcs = list(program.get("funcs", []))
+    root_used_methods: set[str] = set()
+    root_used_types: set[str] = set()
+
+    def collect_root_methods(value: Any) -> None:
+        if isinstance(value, dict):
+            if value.get("kind") == "method_call":
+                method = value.get("method")
+                if isinstance(method, str):
+                    root_used_methods.add(method)
+            for child in value.values():
+                collect_root_methods(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                collect_root_methods(child)
+
+    collect_root_methods(program.get("funcs", []))
+    collect_root_methods(program.get("globals", []))
+    collect_root_methods(program.get("constants", []))
+
+    def collect_root_types(value: Any) -> None:
+        if isinstance(value, dict):
+            for key in ("type", "ret"):
+                typ = value.get(key)
+                if isinstance(typ, str):
+                    root_used_types.add(typ)
+                elif typ is not None:
+                    root_used_types.add(str(typ))
+            params = value.get("params")
+            if isinstance(params, list):
+                for param in params:
+                    if isinstance(param, (list, tuple)) and len(param) == 2:
+                        typ = param[1]
+                        root_used_types.add(typ if isinstance(typ, str) else str(typ))
+            for child in value.values():
+                collect_root_types(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                collect_root_types(child)
+
+    collect_root_types(program.get("funcs", []))
+    collect_root_types(program.get("globals", []))
+    collect_root_types(program.get("constants", []))
+
     all_externs = list(program.get("externs", []))
     all_traits = list(program.get("traits", []))
     all_impls = list(program.get("impls", []))
@@ -136,11 +207,102 @@ def expand_protea_modules(
     root_qualified: dict[str, str] = {}
     root_constants: dict[str, dict[str, Any]] = {}
     root_globals: dict[str, str] = {}
+    root_types: dict[str, str] = {}
     root_asm_modules: dict[str, dict[str, str]] = {}
+    import_records: list[dict[str, Any]] = []
+    # Which import introduced a name.  These maps are filled while the root
+    # imports are expanded and consulted by rewrite_root, so an import only
+    # counts as used when a resolved symbol is actually referenced.
+    qualified_import_owners: dict[str, set[int]] = {}
+    constant_import_owners: dict[str, set[int]] = {}
+    global_import_owners: dict[str, set[int]] = {}
+    type_import_owners: dict[str, set[int]] = {}
+    module_import_owners: dict[str, set[int]] = {}
+    asm_module_import_owners: dict[str, set[int]] = {}
+    used_imports: set[int] = set()
+
+    def own(owners: dict[str, set[int]], name: str, record_id: int) -> None:
+        owners.setdefault(name, set()).add(record_id)
+
+    # Root declarations and imported names share one lexical namespace.  Keep
+    # track of who owns each name so a selected or wildcard import cannot
+    # silently replace a local function/type/data declaration or another
+    # import.  Namespaced imports (`use "x.p";`) live in the module namespace
+    # and are checked separately below.
+    bound_import_names: dict[str, str] = {}
+    for fn in all_funcs:
+        if not fn.get("method_owner"):
+            bound_import_names.setdefault(fn["name"], f"local function {fn['name']!r}")
+    for extern in all_externs:
+        bound_import_names.setdefault(
+            extern["name"], f"external declaration {extern['name']!r}"
+        )
+    for key, description in (
+        ("structs", "local type"),
+        ("enums", "local type"),
+        ("type_aliases", "local type"),
+        ("traits", "local interface"),
+        ("globals", "local variable"),
+        ("constants", "local constant"),
+    ):
+        for declaration in program.get(key, []):
+            name = declaration.get("name")
+            if isinstance(name, str):
+                bound_import_names.setdefault(name, f"{description} {name!r}")
+
+    def reserve_imported_name(name: str, source: str) -> None:
+        previous = bound_import_names.get(name)
+        if previous is not None:
+            raise ProteaError(
+                f"imported name {name!r} from {source} conflicts with {previous}; "
+                "choose an import alias"
+            )
+        bound_import_names[name] = f"an imported name from {source}"
+
+    # Trait methods are reached through method syntax, so the import that
+    # installs the trait is used even when no `module::function` name appears.
+    trait_method_modules: dict[str, str] = {}
+    for method in (
+        "len", "capacity", "push", "get", "set", "pop", "insert", "remove",
+        "clear", "contains", "clone", "sort", "free",
+    ):
+        trait_method_modules[method] = "std::array"
+    for method in (
+        "as_str", "append_str", "append_i64", "append_bool", "append_char",
+        "append_error", "byte_len", "is_empty", "starts_with", "has_substring",
+        "ends_with", "strip_prefix", "strip_suffix", "trim_ascii",
+        "eq_ignore_ascii_case", "find_substring", "rfind_substring",
+        "count_substring", "is_ascii", "contains_ascii_whitespace",
+    ):
+        trait_method_modules[method] = "std::string"
+    for method in (
+        "load", "store", "compare_exchange", "fetch_add", "fetch_sub", "swap",
+        "fetch_and", "fetch_or", "fetch_xor", "fetch_nand",
+    ):
+        trait_method_modules[method] = "std::atomic"
+    for method in ("as_ptr", "as_ref", "deref"):
+        trait_method_modules[method] = "std::convert"
+    trait_method_modules["to_string"] = "std::display"
+
+    def import_is_implicitly_used(record: dict[str, Any]) -> bool:
+        path = str(record.get("path", ""))
+        for method in root_used_methods:
+            if trait_method_modules.get(method) == path:
+                return True
+        if path == "std::array":
+            # Dynamic arrays (including the owning String alias) need the array
+            # runtime for automatic cleanup even when no trait method is called.
+            return any(
+                "[]" in typ or "DynamicArrayType" in typ or "String" in typ
+                for typ in root_used_types
+            )
+        return False
+
     active_paths: list[Path] = []
     loaded_protea_modules: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
     loaded_protea_constants: dict[tuple[Path, tuple[str, ...]], dict[str, dict[str, Any]]] = {}
     loaded_protea_globals: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
+    loaded_protea_types: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
     loaded_std: dict[Path, dict[str, str]] = {}
     internal_std_manifests: set[Path] = set()
     active_std: list[Path] = []
@@ -159,21 +321,48 @@ def expand_protea_modules(
         if requester is None:
             return False
         try:
-            requester.resolve().relative_to((std_root / "std").resolve())
+            requester.resolve().relative_to(std_tree)
         except ValueError:
             return False
         return True
 
+    def source_relatives(relative: Path) -> list[Path]:
+        """Source candidates for a path with or without its .p suffix."""
+        if relative.suffix == ".p":
+            return [relative]
+        if relative.suffix == "":
+            return [relative.with_suffix(".p"), relative / "mod.p"]
+        return []
+
     def resolve_protea_path(import_item: dict[str, Any], base_dir: Path) -> Path:
         raw = import_item["path"]
+        raw_path = Path(raw)
+        aliased = False
+        if import_item["kind"] == "protea" and paths and not raw_path.is_absolute():
+            matched = match_path_alias(raw, paths)
+            if matched is not None:
+                aliased = True
+                alias, capture = matched
+                searched: list[Path] = []
+                for target in alias_target_paths(alias, capture, project_root):
+                    for relative in source_relatives(target):
+                        searched.append(relative)
+                        if relative.is_file() and relative.suffix == ".p":
+                            return relative.resolve()
+                joined = ", ".join(str(item) for item in searched)
+                raise ProteaError(
+                    f"cannot find Protea module {raw!r}; path alias "
+                    f"{alias.pattern!r} matched but searched {joined}"
+                )
         if import_item["kind"] == "protea":
-            relatives = [Path(raw)]
+            if raw_path.suffix == "" and not aliased:
+                raise ProteaError(
+                    f"cannot find Protea module {raw!r}; extensionless quoted "
+                    "imports require a matching [paths] alias"
+                )
+            relatives = source_relatives(raw_path)
         else:
-            relative = Path(*raw.split("::"))
-            if relative.suffix == "":
-                relative = relative.with_suffix(".p")
-            package = relative.with_suffix("") / "mod.p"
-            relatives = [relative, package]
+            relatives = source_relatives(Path(*raw.split("::")))
         candidates: list[Path] = []
         for relative in relatives:
             if relative.is_absolute():
@@ -214,9 +403,25 @@ def expand_protea_modules(
                 ) from exc
             if source_module.is_file():
                 return source_module
+            available: set[str] = set()
+            standard_tree = std_root / "std"
+            for candidate in standard_tree.rglob("*.pmod.yaml"):
+                parts = list(candidate.relative_to(standard_tree).parts)
+                parts[-1] = parts[-1][: -len(".pmod.yaml")]
+                available.add("std::" + "::".join(parts))
+            for candidate in standard_tree.rglob("*.p"):
+                parts = list(candidate.relative_to(standard_tree).parts)
+                if candidate.name != "mod.p":
+                    parts[-1] = candidate.stem
+                elif len(parts) == 1:
+                    continue
+                else:
+                    parts.pop()
+                available.add("std::" + "::".join(parts))
             raise ProteaError(
                 f"cannot find standard module {raw!r}; expected {manifest} or {source_module} "
-                f"(standard-library root: {std_root})"
+                f"(standard-library root: {std_root})",
+                hint=suggest_name(raw, available),
             )
         return manifest
 
@@ -252,7 +457,7 @@ def expand_protea_modules(
         item: dict[str, Any], base_dir: Path, namespace: list[str]
     ) -> tuple[Path, str, dict[str, str]]:
         asm_path = resolve_assembly_path(
-            item["path"], base_dir, project_root=project_root
+            item["path"], base_dir, project_root=project_root, path_aliases=paths
         )
         module_name = item.get("alias") or _module_name(asm_path)
         exports: dict[str, str] = {}
@@ -391,6 +596,14 @@ def expand_protea_modules(
                 runtime_path = resolve_assembly_path(
                     runtime_file, manifest_path.parent, project_root=project_root
                 )
+                try:
+                    runtime_path.relative_to(std_root)
+                except ValueError as exc:
+                    raise ProteaError(
+                        f"standard module {raw!r} imports assembly outside the "
+                        f"standard-library root: {runtime_path}",
+                        path=manifest_path,
+                    ) from exc
                 if str(runtime_path) not in assembly_imports:
                     assembly_imports.append(str(runtime_path))
                 std_assembly_imports.add(str(runtime_path))
@@ -452,7 +665,7 @@ def expand_protea_modules(
                     )
                 if trait["name"] in trait_names:
                     raise ProteaError(
-                        f"duplicate trait declaration {trait['name']!r} in {manifest_path}"
+                        f"duplicate class declaration {trait['name']!r} in {manifest_path}"
                     )
                 trait_names.add(trait["name"])
                 normalized_trait = deepcopy(trait)
@@ -465,7 +678,8 @@ def expand_protea_modules(
                             f"invalid method in trait {trait['name']!r} in {manifest_path}"
                         )
                 normalized_methods = _parse_manifest_signatures(
-                    [(method["name"], method) for method in raw_methods]
+                    [(method["name"], method) for method in raw_methods],
+                    path=manifest_path,
                 )
                 for parsed_method in normalized_methods:
                     parsed_method["declaration_only"] = True
@@ -530,7 +744,7 @@ def expand_protea_modules(
                     ]
                 )
                 for (method_name, raw_method), signature in zip(
-                    raw_methods, signatures
+                    raw_methods, signatures, strict=True
                 ):
                     symbol = raw_method["symbol"]
                     internal_name = mangle(namespace + ["impl", target], method_name)
@@ -624,10 +838,11 @@ def expand_protea_modules(
                 [
                     (function_name, spec)
                     for function_name, _, spec in signature_functions
-                ]
+                ],
+                path=manifest_path,
             )
             for (function_name, internal_name, spec), signature in zip(
-                signature_functions, parsed_signatures
+                signature_functions, parsed_signatures, strict=True
             ):
                 signature["name"] = internal_name
                 signature["link_name"] = spec["symbol"]
@@ -773,9 +988,19 @@ def expand_protea_modules(
         active_paths.append(resolved)
         trusted_uninit = requester_is_std(resolved)
         try:
-            parsed = Parser(
-                tokenize(resolved.read_text(encoding="utf-8")), cfg=cfg
-            ).parse()
+            try:
+                module_text = resolved.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise ProteaError(
+                    f"cannot read Protea module {resolved}: {exc}", path=resolved
+                ) from exc
+            try:
+                parsed = Parser(
+                    tokenize(module_text), cfg=cfg, path=resolved
+                ).parse()
+            except ProteaError as exc:
+                exc.add_location(path=resolved)
+                raise
             if any(fn["name"] == "main" for fn in parsed.get("funcs", [])):
                 raise ProteaError(
                     f"module {resolved} cannot define an entry-point function named main"
@@ -820,6 +1045,11 @@ def expand_protea_modules(
             # symbol and its own `name#arity` entry, so calls are resolved at
             # compile time by argument count and cost nothing at run time.
             parsed_functions = parsed.get("funcs", [])
+            method_function_ids = {
+                id(method)
+                for implementation in parsed.get("impls", [])
+                for method in implementation.get("methods", [])
+            }
             overload_arities: dict[str, set[int]] = {}
             for fn in parsed_functions:
                 overload_arities.setdefault(fn["name"], set()).add(
@@ -830,6 +1060,13 @@ def expand_protea_modules(
             for fn in parsed_functions:
                 original = fn["name"]
                 arity = len(fn.get("params", []))
+                # Methods keep their `Type__method` name: semantic analysis
+                # resolves them by `method_owner`, and mangling the owner would
+                # disconnect the method from its exported type declaration.
+                if id(fn) in method_function_ids:
+                    local_names.setdefault(original, original)
+                    symbols_by_function[id(fn)] = original
+                    continue
                 symbol = mangle(namespace, original)
                 if len(overload_arities[original]) > 1:
                     symbol = f"{symbol}__a{arity}"
@@ -946,7 +1183,7 @@ def expand_protea_modules(
             # so the nodes can be rewritten and transferred directly to all_funcs.
             exports: dict[str, str] = {}
             for fn in parsed_functions:
-                if not fn.get("public"):
+                if not fn.get("public") or fn.get("method_owner"):
                     continue
                 original = fn["name"]
                 symbol = symbols_by_function[id(fn)]
@@ -959,9 +1196,11 @@ def expand_protea_modules(
                     original = global_decl["name"]
                     exports[original] = local_globals[original]
             for fn in parsed_functions:
-                fn["name"] = symbols_by_function[id(fn)]
+                if id(fn) not in method_function_ids:
+                    fn["name"] = symbols_by_function[id(fn)]
                 fn["public"] = False
                 fn["_trusted_uninit"] = trusted_uninit
+                fn["_imported_module"] = True
                 rewrite_calls(
                     fn["body"], local_names, namespace_names,
                     local_constants, namespace_constants,
@@ -969,6 +1208,36 @@ def expand_protea_modules(
                     requester=resolved,
                 )
                 all_funcs.append(fn)
+
+            exported_type_names: dict[str, str] = {}
+            for declaration in parsed.get("structs", []):
+                declaration["_imported_module"] = True
+                declaration["_imported_path"] = str(resolved)
+                program.setdefault("structs", []).append(declaration)
+                if declaration.get("public"):
+                    exported_type_names[declaration["name"]] = "type"
+            for declaration in parsed.get("enums", []):
+                declaration["_imported_module"] = True
+                declaration["_imported_path"] = str(resolved)
+                program.setdefault("enums", []).append(declaration)
+                if declaration.get("public"):
+                    exported_type_names[declaration["name"]] = "enum"
+            for alias in parsed.get("type_aliases", []):
+                alias["_imported_module"] = True
+                alias["_imported_path"] = str(resolved)
+                program.setdefault("type_aliases", []).append(alias)
+                if alias.get("public"):
+                    exported_type_names[alias["name"]] = "alias"
+            for trait in parsed.get("traits", []):
+                trait["_imported_module"] = True
+                trait["_imported_path"] = str(resolved)
+                all_traits.append(trait)
+                if trait.get("public"):
+                    exported_type_names[trait["name"]] = "trait"
+            for implementation in parsed.get("impls", []):
+                implementation["_imported_module"] = True
+                implementation["_imported_path"] = str(resolved)
+                all_impls.append(implementation)
 
             public_constants = {
                 constant["name"]: local_constants[constant["name"]]
@@ -983,45 +1252,119 @@ def expand_protea_modules(
             loaded_protea_modules[cache_key] = exports
             loaded_protea_constants[cache_key] = public_constants
             loaded_protea_globals[cache_key] = public_globals
+            loaded_protea_types[cache_key] = exported_type_names
             return exports
         finally:
             active_paths.pop()
 
     for item in program.get("imports", []):
         kind = item["kind"]
+        record_id = len(import_records)
+        import_records.append(
+            {
+                "id": record_id,
+                "kind": kind,
+                "path": item.get("path", ""),
+                "alias": item.get("alias"),
+                "selected": list(item.get("selected", [])),
+                "selected_only": bool(item.get("selected_only")),
+                "wildcard": bool(item.get("wildcard")),
+                "attributes": list(item.get("attributes", [])),
+                "line": item.get("line"),
+                "col": item.get("col"),
+                "module_name": None,
+            }
+        )
+        record = import_records[record_id]
         if kind == "module" and item["path"].startswith("std::"):
             module_name = item.get("alias") or _module_name(item["path"])
+            record["module_name"] = module_name
+            hooks_before = len(process_exit_hooks)
             exports = add_std_module(item["path"], requester=source_path)
+            # A manifest with no callable exports can still be imported for its
+            # process-exit hook (for example a small runtime shim).  That is a
+            # real side effect, not an unused import.
+            if not exports and len(process_exit_hooks) > hooks_before:
+                used_imports.add(record_id)
             manifest_path = resolve_std_manifest(item["path"])
             module_constants: dict[str, Any] = {}
             module_globals: dict[str, str] = {}
+            module_types: dict[str, str] = {}
             if manifest_path.suffix == ".p":
                 module_namespace = ["std", *item["path"].split("::")[1:]]
                 module_key = (manifest_path.resolve(), tuple(module_namespace))
                 module_constants = loaded_protea_constants.get(module_key, {})
                 module_globals = loaded_protea_globals.get(module_key, {})
-            if not item.get("selected_only"):
+                module_types = loaded_protea_types.get(module_key, {})
+            if item.get("wildcard"):
+                wildcard_source = f"{item['path']}::*"
+                for exported_name, symbol in exports.items():
+                    reserve_imported_name(exported_name, wildcard_source)
+                    root_qualified[exported_name] = symbol
+                    own(qualified_import_owners, exported_name, record_id)
+                for exported_name, literal in module_constants.items():
+                    reserve_imported_name(exported_name, wildcard_source)
+                    root_constants[exported_name] = literal
+                    own(constant_import_owners, exported_name, record_id)
+                for exported_name, symbol in module_globals.items():
+                    reserve_imported_name(exported_name, wildcard_source)
+                    root_globals[exported_name] = symbol
+                    own(global_import_owners, exported_name, record_id)
+                for exported_name in module_types:
+                    reserve_imported_name(exported_name, wildcard_source)
+                    root_types[exported_name] = exported_name
+                    own(type_import_owners, exported_name, record_id)
+            elif not item.get("selected_only"):
                 check_name_available(
                     module_name, root_modules | root_asm_modules, str(source_path)
                 )
                 root_modules[module_name] = exports
+                own(module_import_owners, module_name, record_id)
                 imported_namespace_sources[module_name] = item["path"]
                 for exported_name, literal in module_constants.items():
-                    root_constants[f"{module_name}::{exported_name}"] = literal
+                    key = f"{module_name}::{exported_name}"
+                    root_constants[key] = literal
+                    own(constant_import_owners, key, record_id)
                 for exported_name, symbol in module_globals.items():
-                    root_globals[f"{module_name}::{exported_name}"] = symbol
+                    key = f"{module_name}::{exported_name}"
+                    root_globals[key] = symbol
+                    own(global_import_owners, key, record_id)
+                for exported_name in module_types:
+                    root_types[exported_name] = exported_name
+                    own(type_import_owners, exported_name, record_id)
             for exported_name, symbol in exports.items():
-                root_qualified[f"{item['path']}::{exported_name}"] = symbol
+                key = f"{item['path']}::{exported_name}"
+                root_qualified[key] = symbol
+                own(qualified_import_owners, key, record_id)
             for exported_name, symbol in module_globals.items():
-                root_globals[f"{item['path']}::{exported_name}"] = symbol
+                key = f"{item['path']}::{exported_name}"
+                root_globals[key] = symbol
+                own(global_import_owners, key, record_id)
             for selected in item.get("selected", []):
                 original, local = selected["name"], selected["alias"]
+                reserve_imported_name(local, item["path"])
                 if original in module_globals:
                     root_globals[local] = module_globals[original]
+                    own(global_import_owners, local, record_id)
                 elif original in module_constants:
                     root_constants[local] = module_constants[original]
+                    own(constant_import_owners, local, record_id)
+                elif original in module_types:
+                    root_types[local] = module_types[original]
+                    own(type_import_owners, local, record_id)
+                    if local != original:
+                        program.setdefault("type_aliases", []).append(
+                            {
+                                "name": local,
+                                "target": original,
+                                "public": False,
+                                "attributes": [],
+                                "_imported_module": True,
+                            }
+                        )
                 elif original in exports:
                     root_qualified[local] = exports[original]
+                    own(qualified_import_owners, local, record_id)
                 else:
                     raise ProteaError(
                         f"module symbol {item['path']}::{original} is not public or does not exist"
@@ -1030,28 +1373,81 @@ def expand_protea_modules(
         elif kind in ("module", "protea"):
             module_path = resolve_protea_path(item, source_path.parent)
             module_name = item.get("alias") or _module_name(module_path)
+            record["module_name"] = module_name
             module_namespace = [module_name if item.get("mod") else _module_name(module_path)]
             exports = load_module(module_path, module_namespace)
             module_key = (module_path.resolve(), tuple(module_namespace))
             module_constants = loaded_protea_constants.get(module_key, {})
             module_globals = loaded_protea_globals.get(module_key, {})
-            if not item.get("selected_only"):
+            module_types = loaded_protea_types.get(module_key, {})
+            exported_symbols = set(exports.values())
+            if any(
+                fn.get("route") and fn["name"] in exported_symbols
+                for fn in all_funcs
+            ):
+                # The imported route handlers are reached through the generated
+                # dispatcher rather than through a `module::` call in root code.
+                used_imports.add(record_id)
+            if item.get("wildcard"):
+                wildcard_source = f"{item['path']}::*"
+                for exported_name, symbol in exports.items():
+                    reserve_imported_name(exported_name, wildcard_source)
+                    root_qualified[exported_name] = symbol
+                    own(qualified_import_owners, exported_name, record_id)
+                for exported_name, literal in module_constants.items():
+                    reserve_imported_name(exported_name, wildcard_source)
+                    root_constants[exported_name] = literal
+                    own(constant_import_owners, exported_name, record_id)
+                for exported_name, symbol in module_globals.items():
+                    reserve_imported_name(exported_name, wildcard_source)
+                    root_globals[exported_name] = symbol
+                    own(global_import_owners, exported_name, record_id)
+                for exported_name in module_types:
+                    reserve_imported_name(exported_name, wildcard_source)
+                    root_types[exported_name] = exported_name
+                    own(type_import_owners, exported_name, record_id)
+            elif not item.get("selected_only"):
                 check_name_available(
                     module_name, root_modules | root_asm_modules, str(source_path)
                 )
                 root_modules[module_name] = exports
+                own(module_import_owners, module_name, record_id)
                 for exported_name, literal in module_constants.items():
-                    root_constants[f"{module_name}::{exported_name}"] = literal
+                    key = f"{module_name}::{exported_name}"
+                    root_constants[key] = literal
+                    own(constant_import_owners, key, record_id)
                 for exported_name, symbol in module_globals.items():
-                    root_globals[f"{module_name}::{exported_name}"] = symbol
+                    key = f"{module_name}::{exported_name}"
+                    root_globals[key] = symbol
+                    own(global_import_owners, key, record_id)
+                for exported_name in module_types:
+                    root_types[exported_name] = exported_name
+                    own(type_import_owners, exported_name, record_id)
             for selected in item.get("selected", []):
                 original, local = selected["name"], selected["alias"]
+                reserve_imported_name(local, item["path"])
                 if original in module_globals:
                     root_globals[local] = module_globals[original]
+                    own(global_import_owners, local, record_id)
                 elif original in module_constants:
                     root_constants[local] = module_constants[original]
+                    own(constant_import_owners, local, record_id)
+                elif original in module_types:
+                    root_types[local] = module_types[original]
+                    own(type_import_owners, local, record_id)
+                    if local != original:
+                        program.setdefault("type_aliases", []).append(
+                            {
+                                "name": local,
+                                "target": original,
+                                "public": False,
+                                "attributes": [],
+                                "_imported_module": True,
+                            }
+                        )
                 elif original in exports:
                     root_qualified[local] = exports[original]
+                    own(qualified_import_owners, local, record_id)
                 else:
                     raise ProteaError(
                         f"module symbol {original!r} is not public or does not exist"
@@ -1059,19 +1455,24 @@ def expand_protea_modules(
                     )
         elif kind == "inline":
             module_name = item.get("alias") or item["path"]
+            record["module_name"] = module_name
             check_name_available(
                 module_name, root_modules | root_asm_modules, str(source_path)
             )
             root_modules[module_name] = dict(item.get("exports", {}))
+            own(module_import_owners, module_name, record_id)
             imported_namespace_sources[module_name] = f"inline module {module_name}"
         elif kind == "asm":
             asm_path, module_name, exports = add_asm_import(
                 item, source_path.parent, []
             )
+            record["module_name"] = module_name
+            record["path"] = str(asm_path)
             check_name_available(
                 module_name, root_modules | root_asm_modules, str(source_path)
             )
             root_asm_modules[module_name] = exports
+            own(asm_module_import_owners, module_name, record_id)
             if str(asm_path) not in assembly_imports:
                 assembly_imports.append(str(asm_path))
             explicit_assembly_imports.add(str(asm_path))
@@ -1100,7 +1501,103 @@ def expand_protea_modules(
         }
         root_globals[original] = internal
 
+    def mark_type_usage(value: Any) -> None:
+        """Mark an imported type as used when root code names it.
+
+        Function/global/constant imports already record their owners while
+        rewriting calls.  Types need a separate pass because they appear in
+        annotations, struct literals, enum variants, and implementation
+        targets rather than in call nodes.
+        """
+
+        def mark_type(typ: Any) -> None:
+            if typ is None or isinstance(typ, (dict, list, tuple)):
+                return
+            if isinstance(typ, str):
+                name = typ
+                for prefix in ("&mut ", "&", "*"):
+                    if name.startswith(prefix):
+                        name = name[len(prefix):]
+                        break
+                while name.endswith("]"):
+                    start = name.rfind("[")
+                    if start < 0:
+                        break
+                    name = name[:start]
+                if name in root_types:
+                    used_imports.update(type_import_owners.get(name, ()))
+                return
+            if type(typ).__name__ in ("StructType", "EnumType"):
+                name = getattr(typ, "name", None)
+                if isinstance(name, str) and name in root_types:
+                    used_imports.update(type_import_owners.get(name, ()))
+                return
+            for attribute in ("element", "ret"):
+                mark_type(getattr(typ, attribute, None))
+            for item in getattr(typ, "items", ()) or ():
+                mark_type(item)
+            for item in getattr(typ, "params", ()) or ():
+                mark_type(item)
+
+        def walk(node: Any) -> None:
+            if isinstance(node, dict):
+                for key in ("type", "ret", "target", "trait"):
+                    if key in node:
+                        mark_type(node[key])
+                if node.get("kind") == "struct_lit":
+                    name = node.get("name")
+                    if isinstance(name, str) and name in root_types:
+                        used_imports.update(type_import_owners.get(name, ()))
+                if node.get("kind") == "var":
+                    name = node.get("name")
+                    if isinstance(name, str) and "::" in name:
+                        enum_name = name.rsplit("::", 1)[0]
+                        if enum_name in root_types:
+                            used_imports.update(
+                                type_import_owners.get(enum_name, ())
+                            )
+                for child_key, child in node.items():
+                    if child_key in ("type", "ret", "target"):
+                        continue
+                    if child_key == "params" and isinstance(child, list):
+                        for param in child:
+                            if isinstance(param, (list, tuple)) and len(param) == 2:
+                                mark_type(param[1])
+                        continue
+                    walk(child)
+            elif isinstance(node, (list, tuple)):
+                for child in node:
+                    walk(child)
+
+        for key in (
+            "funcs", "globals", "constants", "structs", "enums",
+            "type_aliases", "impls",
+        ):
+            for declaration in program.get(key, []):
+                if not declaration.get("_imported_module"):
+                    walk(declaration)
+
+    mark_type_usage(program.get("funcs", []))
+    mark_type_usage(program.get("globals", []))
+    mark_type_usage(program.get("constants", []))
+    mark_type_usage(program.get("structs", []))
+    mark_type_usage(program.get("enums", []))
+    mark_type_usage(program.get("type_aliases", []))
+    mark_type_usage(program.get("impls", []))
+
     def rewrite_root(value: Any) -> None:
+        def mark_owners(owners: dict[str, set[int]], name: str) -> None:
+            used_imports.update(owners.get(name, ()))
+
+        def mark_qualified(name: str) -> None:
+            mark_owners(qualified_import_owners, name)
+            mark_owners(constant_import_owners, name)
+            mark_owners(global_import_owners, name)
+            if "::" in name:
+                head = name.split("::", 1)[0]
+                mark_owners(module_import_owners, head)
+                mark_owners(asm_module_import_owners, head)
+
         def visit(node: dict[str, Any]) -> bool:
             if node.get("kind") == "unary" and node.get("op") in ("&", "&mut"):
                 operand = node.get("value", {})
@@ -1112,6 +1609,13 @@ def expand_protea_modules(
                         )
             if node.get("kind") == "var":
                 name = node.get("name", "")
+                # A declaration is not a reference to an imported name.  The
+                # expression form carries only kind/name at this stage.
+                if not any(key in node for key in ("type", "init", "mutable")):
+                    mark_qualified(name)
+                    if name in root_qualified:
+                        node["name"] = root_qualified[name]
+                        name = node["name"]
                 replacement = root_constants.get(name)
                 if replacement is not None:
                     node.clear()
@@ -1154,6 +1658,8 @@ def expand_protea_modules(
             elif node.get("kind") == "call":
                 name = node.get("name", "")
                 arity = len(node.get("args") or [])
+                mark_qualified(name)
+                mark_owners(qualified_import_owners, f"{name}#{arity}")
                 if f"{name}#{arity}" in root_qualified:
                     node["name"] = root_qualified[f"{name}#{arity}"]
                 elif name in root_qualified:
@@ -1182,12 +1688,69 @@ def expand_protea_modules(
                             )
                         node["name"] = exports[tail]
                 attach_native_metadata(node)
+            elif node.get("kind") == "fn_ref":
+                name = node.get("name", "")
+                mark_qualified(name)
+                if name in root_qualified:
+                    node["name"] = root_qualified[name]
+                elif "::" in name:
+                    head, tail = name.split("::", 1)
+                    if head in root_modules:
+                        symbol = root_modules[head].get(tail)
+                        if symbol is not None:
+                            node["name"] = symbol
+                    elif head in root_asm_modules:
+                        symbol = root_asm_modules[head].get(tail)
+                        if symbol is not None:
+                            node["name"] = symbol
             return False
 
         _rewrite_ast(value, visit)
 
     rewrite_root(program.get("funcs", []))
     merge_externs(program.get("externs", []))
+    def import_label(record: dict[str, Any]) -> str:
+        path = str(record.get("path", ""))
+        alias = record.get("alias")
+        if record["kind"] == "asm":
+            label = f'use "{path}"'
+        elif record.get("wildcard"):
+            label = f"use {path}::*"
+        elif record.get("selected"):
+            names = ", ".join(
+                selected["name"]
+                + (f" as {selected['alias']}" if selected["alias"] != selected["name"] else "")
+                for selected in record["selected"]
+            )
+            label = f"use {path}::{{{names}}}"
+        else:
+            label = f"use {path}"
+        if alias and record["kind"] != "asm":
+            label += f" as {alias}"
+        return label
+
+    unused_imports: list[dict[str, Any]] = []
+    for record in import_records:
+        if (
+            record["id"] in used_imports
+            or record["kind"] == "inline"
+            or "unused" in record["attributes"]
+            or import_is_implicitly_used(record)
+        ):
+            continue
+        unused_imports.append(
+            {
+                "path": record["path"],
+                "label": import_label(record),
+                "line": record.get("line"),
+                "col": record.get("col"),
+                "file": str(source_path),
+            }
+        )
+    # Report unused imports after semantic analysis so a more specific error in
+    # the importing code (an unknown function, for example) takes precedence.
+    program["_unused_imports"] = unused_imports
+
     program["funcs"] = all_funcs
     program["externs"] = all_externs
     program["traits"] = all_traits
@@ -1199,4 +1762,229 @@ def expand_protea_modules(
     program["_standard_library_root"] = str(std_root)
     program["_std_assembly_imports"] = sorted(std_assembly_imports)
     program["_explicit_assembly_imports"] = sorted(explicit_assembly_imports)
+    return program
+
+
+def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
+    """Drop declarations that are not reachable from the final program.
+
+    This pass runs after semantic analysis, when method calls have been lowered
+    to concrete function names.  Imported module functions, methods, and data
+    therefore need not survive just because a type or a public API was imported.
+    """
+    functions = program.get("funcs", [])
+    by_name = {fn["name"]: fn for fn in functions}
+
+    def is_imported(fn: dict[str, Any]) -> bool:
+        return bool(fn.get("_imported_module"))
+
+    roots: set[str] = set()
+    for fn in functions:
+        if not is_imported(fn) and not fn.get("method_owner"):
+            roots.add(fn["name"])
+        if fn.get("route") or "test" in (fn.get("attributes") or []):
+            roots.add(fn["name"])
+
+    def marked_types(value: Any, found: set[str]) -> None:
+        if value is None or isinstance(value, (dict, list, tuple)):
+            return
+        if isinstance(value, str):
+            name = value
+            for prefix in ("&mut ", "&", "*"):
+                if name.startswith(prefix):
+                    name = name[len(prefix):]
+                    break
+            while name.endswith("]"):
+                start = name.rfind("[")
+                if start < 0:
+                    break
+                name = name[:start]
+            found.add(name)
+            return
+        name = getattr(value, "name", None)
+        if isinstance(name, str):
+            found.add(name)
+        for attribute in ("element", "ret"):
+            child = getattr(value, attribute, None)
+            if child is not None:
+                marked_types(child, found)
+        for item in getattr(value, "items", ()) or ():
+            marked_types(item, found)
+        for item in getattr(value, "params", ()) or ():
+            marked_types(item, found)
+
+    def collect_references(value: Any, referenced: set[str], types: set[str]) -> None:
+        if isinstance(value, dict):
+            if value.get("kind") in ("call", "fn_ref", "var"):
+                name = value.get("name")
+                if isinstance(name, str):
+                    referenced.add(name)
+            for key in ("type", "ret", "target", "_type"):
+                if key in value:
+                    marked_types(value[key], types)
+            if value.get("kind") == "struct_lit":
+                name = value.get("name")
+                if isinstance(name, str):
+                    types.add(name)
+            if value.get("kind") == "var":
+                name = value.get("name")
+                if isinstance(name, str) and "::" in name:
+                    types.add(name.rsplit("::", 1)[0])
+            for child in value.values():
+                collect_references(child, referenced, types)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                collect_references(child, referenced, types)
+
+    referenced: set[str] = set()
+    used_types: set[str] = set()
+    for name in roots:
+        fn = by_name.get(name)
+        if fn is not None:
+            collect_references(fn, referenced, used_types)
+    for key in ("globals", "constants", "type_aliases"):
+        collect_references(program.get(key, []), referenced, used_types)
+
+    kept = set(roots)
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        fn = by_name.get(name)
+        if fn is None:
+            continue
+        collect_references(fn, referenced, used_types)
+        for target in list(referenced):
+            if target in by_name and target not in kept:
+                kept.add(target)
+                pending.append(target)
+
+    # Drop-managed values call their implementation implicitly at scope exit.
+    for fn in functions:
+        if (
+            fn.get("trait_name") == "Drop"
+            and fn.get("method_owner") in used_types
+            and fn["name"] not in kept
+        ):
+            kept.add(fn["name"])
+
+    program["funcs"] = [fn for fn in functions if fn["name"] in kept]
+
+    used_type_declarations = used_types | {
+        fn["method_owner"] for fn in program["funcs"] if fn.get("method_owner")
+    }
+    for key in ("structs", "enums", "type_aliases", "traits", "impls"):
+        declarations = program.get(key, [])
+        if key == "impls":
+            program[key] = [
+                item for item in declarations
+                if not item.get("_imported_module")
+                or type_name(item.get("_target_type", item.get("target")))
+                in used_type_declarations
+                or item.get("trait") == "Drop"
+                and type_name(item.get("_target_type", item.get("target")))
+                in used_type_declarations
+            ]
+        else:
+            program[key] = [
+                item for item in declarations
+                if not item.get("_imported_module")
+                or item.get("name") in used_type_declarations
+                or "unused" in (item.get("attributes") or [])
+            ]
+
+    # Imported data is emitted only when retained code actually names it.
+    # globals whose initializer is not needed by any reachable function are
+    # omitted from .data/.bss instead of becoming dead linker input.
+    program["_asm_globals"] = {
+        name: info
+        for name, info in program.get("_asm_globals", {}).items()
+        if name in referenced or info.get("link_name") in referenced
+    }
+    return program
+
+
+def prune_unused_module_functions(program: dict[str, Any]) -> dict[str, Any]:
+    """Remove imported functions that no root function can reach.
+
+    Importing a module (especially with ``use module::*``) should not put every
+    function in the generated assembly.  Root functions and synthesized
+    dispatchers are roots; imported functions are retained only when a call or
+    function reference reaches them.  Trait methods stay conservatively
+    reachable because method syntax is resolved later.
+    """
+    functions = program.get("funcs", [])
+    imported = {
+        fn["name"]: fn for fn in functions if fn.get("_imported_module")
+    }
+    if not imported:
+        return program
+
+    by_name = {fn["name"]: fn for fn in functions}
+    kept: set[str] = {
+        fn["name"] for fn in functions if not fn.get("_imported_module")
+    }
+    for fn in imported.values():
+        if (
+            fn.get("method_owner")
+            or fn.get("trait_name")
+            or "test" in (fn.get("attributes") or [])
+            or fn.get("route")
+        ):
+            kept.add(fn["name"])
+
+    def references(value: Any) -> set[str]:
+        found: set[str] = set()
+
+        def walk(node: Any) -> None:
+            if isinstance(node, dict):
+                if node.get("kind") in ("call", "fn_ref", "var"):
+                    name = node.get("name")
+                    if isinstance(name, str):
+                        found.add(name)
+                for child in node.values():
+                    walk(child)
+            elif isinstance(node, (list, tuple)):
+                for child in node:
+                    walk(child)
+
+        walk(value)
+        return found
+
+    pending = list(kept)
+    while pending:
+        name = pending.pop()
+        function = by_name.get(name)
+        if function is None:
+            continue
+        for referenced in references(function.get("body", [])):
+            if referenced in imported and referenced not in kept:
+                kept.add(referenced)
+                pending.append(referenced)
+
+    for root in (
+        program.get("globals", []),
+        program.get("constants", []),
+        program.get("type_aliases", []),
+    ):
+        for referenced in references(root):
+            if referenced in imported and referenced not in kept:
+                kept.add(referenced)
+                pending.append(referenced)
+
+    # Root globals/constants can reach further imported functions; process the
+    # newly discovered worklist to a fixed point.
+    while pending:
+        name = pending.pop()
+        function = by_name.get(name)
+        if function is None:
+            continue
+        for referenced in references(function.get("body", [])):
+            if referenced in imported and referenced not in kept:
+                kept.add(referenced)
+                pending.append(referenced)
+
+    program["funcs"] = [
+        fn for fn in functions
+        if not fn.get("_imported_module") or fn["name"] in kept
+    ]
     return program

@@ -1154,6 +1154,633 @@ ARRAY_CONTAINS f32, 2
 ARRAY_CONTAINS f64, 3
 ARRAY_CONTAINS error, 0
 
+; --------------------------------------------------------------------------
+; Array sorting
+;
+; RDI = handle, ESI = comparison mode:
+;   0 unsigned/bitwise, 1 signed integer, 2 f32, 3 f64, 4 f16, 5 bool
+; The generic entry point chooses by element count and type:
+;   - insertion sort for small arrays (n <= 24)
+;   - counting sort for bool elements
+;   - LSD radix sort for integer elements with n >= 64
+;   - in-place heapsort for the remaining large arrays
+; Sorting is not promised to be stable.
+; --------------------------------------------------------------------------
+global array_sort
+
+array_sort:
+    test rdi, rdi
+    jz .sort_null
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 2080
+    mov r12, rdi                    ; array handle
+    mov r13, qword [r12]            ; length
+    cmp r13, 1
+    jbe .sort_done
+    mov r14, qword [r12 + 16]       ; data pointer
+    mov r15, qword [r12 + 24]       ; element size
+    mov ebx, esi                    ; comparison mode
+
+    cmp ebx, 5
+    je .sort_bool
+    cmp r13, 24
+    jbe .sort_insertion
+
+    ; Radix sort is a good fit for large integer arrays. The runtime keeps
+    ; the generic heapsort as the fallback when scratch allocation fails.
+    cmp ebx, 1
+    ja .sort_heap
+    cmp r15, 1
+    jb .sort_heap
+    cmp r15, 8
+    ja .sort_heap
+    cmp r13, 64
+    jb .sort_heap
+    mov rdi, r14
+    mov rsi, r13
+    mov rdx, r15
+    mov rcx, rbx
+    call array_sort_radix
+    test eax, eax
+    jnz .sort_done
+
+.sort_heap:
+    mov rdi, r14
+    mov rsi, r13
+    mov rdx, r15
+    mov rcx, rbx
+    call array_sort_heap
+    jmp .sort_done
+
+.sort_insertion:
+    mov rdi, r14
+    mov rsi, r13
+    mov rdx, r15
+    mov rcx, rbx
+    call array_sort_insertion
+    jmp .sort_done
+
+.sort_bool:
+    cmp r15, 1
+    jne .sort_heap
+    xor r8, r8                     ; index
+    xor r9, r9                     ; number of true values
+.sort_bool_count:
+    cmp r8, r13
+    jae .sort_bool_write
+    movzx eax, byte [r14 + r8]
+    test eax, eax
+    setnz al
+    movzx eax, al
+    add r9, rax
+    inc r8
+    jmp .sort_bool_count
+.sort_bool_write:
+    mov r8, r13
+    sub r8, r9                     ; number of false values
+    xor ecx, ecx
+.sort_bool_zeros:
+    cmp rcx, r8
+    jae .sort_bool_ones
+    mov byte [r14 + rcx], 0
+    inc rcx
+    jmp .sort_bool_zeros
+.sort_bool_ones:
+    mov r10, r8
+.sort_bool_ones_loop:
+    cmp r10, r13
+    jae .sort_done
+    mov byte [r14 + r10], 1
+    inc r10
+    jmp .sort_bool_ones_loop
+
+.sort_done:
+    add rsp, 2080
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+.sort_null:
+    ret
+
+; Stable LSD radix sort. RDI=data, RSI=count, RDX=element size, RCX=mode.
+; Returns EAX=1 on success, 0 when the scratch allocation fails. The caller
+; falls back to heapsort in the latter case.
+array_sort_radix:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 2080
+    mov r12, rdi                    ; original data
+    mov r13, rsi                    ; count
+    mov r14, rdx                    ; element size
+    mov r15, rcx                    ; mode
+    mov rdi, r13
+    mov rsi, r14
+    call array_new_sized
+    test rax, rax
+    jz .radix_fail
+    mov qword [rsp + 2048], rax     ; scratch handle
+    mov rbx, qword [rax + 16]       ; scratch data
+    mov qword [rsp + 2056], r12     ; source
+    mov qword [rsp + 2064], rbx     ; destination
+    mov qword [rsp + 2072], 0       ; byte position
+
+.radix_pass:
+    lea rdi, [rsp]
+    xor eax, eax
+    mov ecx, 256
+    cld
+    rep stosq                       ; clear 256 counters
+
+    mov r8, qword [rsp + 2056]
+    xor ecx, ecx
+    mov rdx, qword [rsp + 2072]
+.radix_count_loop:
+    cmp rcx, r13
+    jae .radix_prefix
+    mov rax, rcx
+    imul rax, r14
+    add rax, r8
+    movzx eax, byte [rax + rdx]
+    mov r11, r14
+    dec r11
+    cmp rdx, r11
+    jne .radix_count_plain
+    cmp r15, 1
+    jne .radix_count_plain
+    xor al, 0x80                    ; signed two's-complement high byte
+.radix_count_plain:
+    inc qword [rsp + rax*8]
+    inc rcx
+    jmp .radix_count_loop
+
+.radix_prefix:
+    xor ecx, ecx
+    xor edx, edx
+.radix_prefix_loop:
+    mov rax, qword [rsp + rcx*8]
+    mov qword [rsp + rcx*8], rdx
+    add rdx, rax
+    inc rcx
+    cmp rcx, 256
+    jb .radix_prefix_loop
+
+    mov r8, qword [rsp + 2056]
+    mov r9, qword [rsp + 2064]
+    xor ecx, ecx
+    mov rdx, qword [rsp + 2072]
+.radix_distribute_loop:
+    cmp rcx, r13
+    jae .radix_pass_done
+    mov rax, rcx
+    imul rax, r14
+    add rax, r8
+    movzx eax, byte [rax + rdx]
+    mov r11, r14
+    dec r11
+    cmp rdx, r11
+    jne .radix_distribute_plain
+    cmp r15, 1
+    jne .radix_distribute_plain
+    xor al, 0x80
+.radix_distribute_plain:
+    mov r10, qword [rsp + rax*8]
+    inc qword [rsp + rax*8]
+    imul r10, r14
+    add r10, r9                    ; destination address
+    mov rax, rcx
+    imul rax, r14
+    add rax, r8                    ; source address
+    cmp r14, 1
+    je .radix_copy_byte
+    cmp r14, 2
+    je .radix_copy_word
+    cmp r14, 4
+    je .radix_copy_dword
+    mov r11, qword [rax]
+    mov qword [r10], r11
+    jmp .radix_next
+.radix_copy_byte:
+    mov r11b, byte [rax]
+    mov byte [r10], r11b
+    jmp .radix_next
+.radix_copy_word:
+    mov r11w, word [rax]
+    mov word [r10], r11w
+    jmp .radix_next
+.radix_copy_dword:
+    mov r11d, dword [rax]
+    mov dword [r10], r11d
+.radix_next:
+    inc rcx
+    jmp .radix_distribute_loop
+
+.radix_pass_done:
+    mov rax, qword [rsp + 2056]
+    mov rdx, qword [rsp + 2064]
+    mov qword [rsp + 2056], rdx
+    mov qword [rsp + 2064], rax
+    inc qword [rsp + 2072]
+    mov rax, qword [rsp + 2072]
+    cmp rax, r14
+    jb .radix_pass
+
+    mov rsi, qword [rsp + 2056]
+    cmp rsi, r12
+    je .radix_free
+    mov rdi, r12
+    mov rcx, r13
+    imul rcx, r14
+    cld
+    rep movsb
+.radix_free:
+    mov rdi, qword [rsp + 2048]
+    call array_free
+    mov eax, 1
+    jmp .radix_done
+.radix_fail:
+    xor eax, eax
+.radix_done:
+    add rsp, 2080
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; RDI=data, RSI=count, RDX=size, RCX=mode.
+array_sort_insertion:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    mov rbx, 1
+.insertion_outer:
+    cmp rbx, r13
+    jae .insertion_done
+    mov rbp, rbx
+.insertion_inner:
+    test rbp, rbp
+    jz .insertion_next
+    mov rdi, r12
+    mov rsi, rbp
+    lea rdx, [rbp - 1]
+    mov rcx, r14
+    mov r8, r15
+    call array_sort_less
+    test eax, eax
+    jz .insertion_next
+    mov rdi, r12
+    mov rsi, rbp
+    lea rdx, [rbp - 1]
+    mov rcx, r14
+    call array_sort_swap
+    dec rbp
+    jmp .insertion_inner
+.insertion_next:
+    inc rbx
+    jmp .insertion_outer
+.insertion_done:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; RDI=data, RSI=count, RDX=size, RCX=mode.
+array_sort_heap:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+    cmp r13, 1
+    jbe .heap_done
+    mov rbx, r13
+    shr rbx, 1
+    dec rbx
+.heap_build:
+    mov rdi, r12
+    mov rsi, rbx
+    mov rdx, r13
+    mov rcx, r14
+    mov r8, r15
+    call array_sort_sift_down
+    test rbx, rbx
+    jz .heap_build_done
+    dec rbx
+    jmp .heap_build
+.heap_build_done:
+    mov rbx, r13
+    dec rbx
+.heap_extract:
+    test rbx, rbx
+    jz .heap_done
+    mov rdi, r12
+    xor esi, esi
+    mov rdx, rbx
+    mov rcx, r14
+    call array_sort_swap
+    mov rdi, r12
+    xor esi, esi
+    mov rdx, rbx
+    mov rcx, r14
+    mov r8, r15
+    call array_sort_sift_down
+    dec rbx
+    jmp .heap_extract
+.heap_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; RDI=data, RSI=root, RDX=count, RCX=size, R8=mode.
+array_sort_sift_down:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov r12, rdi
+    mov r13, rdx
+    mov r14, rcx
+    mov r15, r8
+    mov rbx, rsi
+.sift_loop:
+    lea rbp, [rbx*2 + 1]
+    cmp rbp, r13
+    jae .sift_done
+    lea r10, [rbp + 1]
+    cmp r10, r13
+    jae .sift_compare_root
+    mov rdi, r12
+    mov rsi, rbp
+    mov rdx, r10
+    mov rcx, r14
+    mov r8, r15
+    call array_sort_less
+    test eax, eax
+    jz .sift_compare_root
+    inc rbp
+.sift_compare_root:
+    mov rdi, r12
+    mov rsi, rbx
+    mov rdx, rbp
+    mov rcx, r14
+    mov r8, r15
+    call array_sort_less
+    test eax, eax
+    jz .sift_done
+    mov rdi, r12
+    mov rsi, rbx
+    mov rdx, rbp
+    mov rcx, r14
+    call array_sort_swap
+    mov rbx, rbp
+    jmp .sift_loop
+.sift_done:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; RDI=data, RSI=i, RDX=j, RCX=size. Swaps two elements in place.
+array_sort_swap:
+    mov r8, rsi
+    imul r8, rcx
+    add r8, rdi
+    mov r9, rdx
+    imul r9, rcx
+    add r9, rdi
+    cmp rcx, 1
+    je .swap_byte
+    cmp rcx, 2
+    je .swap_word
+    cmp rcx, 4
+    je .swap_dword
+    mov r10, qword [r8]
+    mov r11, qword [r9]
+    mov qword [r8], r11
+    mov qword [r9], r10
+    ret
+.swap_byte:
+    mov r10b, byte [r8]
+    mov r11b, byte [r9]
+    mov byte [r8], r11b
+    mov byte [r9], r10b
+    ret
+.swap_word:
+    mov r10w, word [r8]
+    mov r11w, word [r9]
+    mov word [r8], r11w
+    mov word [r9], r10w
+    ret
+.swap_dword:
+    mov r10d, dword [r8]
+    mov r11d, dword [r9]
+    mov dword [r8], r11d
+    mov dword [r9], r10d
+    ret
+
+; RDI=data, RSI=i, RDX=j, RCX=size, R8=mode. EAX=1 when data[i] < data[j].
+array_sort_less:
+    mov r9, rsi
+    imul r9, rcx
+    add r9, rdi
+    mov r10, rdx
+    imul r10, rcx
+    add r10, rdi
+    cmp r8d, 4
+    je .less_f16
+    cmp r8d, 2
+    je .less_f32
+    cmp r8d, 3
+    je .less_f64
+    cmp rcx, 1
+    je .less_load_byte
+    cmp rcx, 2
+    je .less_load_word
+    cmp rcx, 4
+    je .less_load_dword
+    mov rax, qword [r9]
+    mov rdx, qword [r10]
+    cmp r8d, 1
+    je .less_signed_cmp
+    jmp .less_unsigned_cmp
+.less_load_byte:
+    cmp r8d, 1
+    je .less_load_byte_signed
+    movzx eax, byte [r9]
+    movzx edx, byte [r10]
+    jmp .less_unsigned_cmp
+.less_load_byte_signed:
+    movsx rax, byte [r9]
+    movsx rdx, byte [r10]
+    jmp .less_signed_cmp
+.less_load_word:
+    cmp r8d, 1
+    je .less_load_word_signed
+    movzx eax, word [r9]
+    movzx edx, word [r10]
+    jmp .less_unsigned_cmp
+.less_load_word_signed:
+    movsx rax, word [r9]
+    movsx rdx, word [r10]
+    jmp .less_signed_cmp
+.less_load_dword:
+    cmp r8d, 1
+    je .less_load_dword_signed
+    mov eax, dword [r9]
+    mov edx, dword [r10]
+    jmp .less_unsigned_cmp
+.less_load_dword_signed:
+    movsxd rax, dword [r9]
+    movsxd rdx, dword [r10]
+    jmp .less_signed_cmp
+.less_unsigned_cmp:
+    cmp rax, rdx
+    setb al
+    movzx eax, al
+    ret
+.less_signed_cmp:
+    cmp rax, rdx
+    setl al
+    movzx eax, al
+    ret
+.less_f32:
+    mov eax, dword [r9]
+    mov edx, dword [r10]
+    movd xmm0, eax
+    movd xmm1, edx
+    ucomiss xmm0, xmm1
+    jp .less_f32_nan
+    setb al
+    movzx eax, al
+    ret
+.less_f32_nan:
+    ucomiss xmm0, xmm0
+    jp .less_false
+    mov eax, 1
+    ret
+.less_f64:
+    mov rax, qword [r9]
+    mov rdx, qword [r10]
+    movq xmm0, rax
+    movq xmm1, rdx
+    ucomisd xmm0, xmm1
+    jp .less_f64_nan
+    setb al
+    movzx eax, al
+    ret
+.less_f64_nan:
+    ucomisd xmm0, xmm0
+    jp .less_false
+    mov eax, 1
+    ret
+.less_f16:
+    ; Map binary16 values to unsigned keys. Flipping the sign bit for
+    ; positive values and all bits for negative values gives numeric order;
+    ; NaNs are mapped to the end without calling the f32 conversion helper.
+    movzx eax, word [r9]
+    mov ecx, eax
+    and ecx, 0x7c00
+    cmp ecx, 0x7c00
+    jne .less_f16_left_numeric
+    mov ecx, eax
+    and ecx, 0x03ff
+    jz .less_f16_left_numeric
+    mov eax, 0xffff
+    jmp .less_f16_left_ready
+.less_f16_left_numeric:
+    test eax, 0x8000
+    jz .less_f16_left_positive
+    not eax
+    and eax, 0xffff
+    jmp .less_f16_left_ready
+.less_f16_left_positive:
+    or eax, 0x8000
+.less_f16_left_ready:
+    movzx edx, word [r10]
+    mov ecx, edx
+    and ecx, 0x7c00
+    cmp ecx, 0x7c00
+    jne .less_f16_right_numeric
+    mov ecx, edx
+    and ecx, 0x03ff
+    jz .less_f16_right_numeric
+    mov edx, 0xffff
+    jmp .less_f16_right_ready
+.less_f16_right_numeric:
+    test edx, 0x8000
+    jz .less_f16_right_positive
+    not edx
+    and edx, 0xffff
+    jmp .less_f16_right_ready
+.less_f16_right_positive:
+    or edx, 0x8000
+.less_f16_right_ready:
+    cmp eax, edx
+    setb al
+    movzx eax, al
+    ret
+.less_false:
+    xor eax, eax
+    ret
+
+%macro ARRAY_SORT_WRAPPER 2
+    global array_sort_%1
+    array_sort_%1:
+        mov esi, %2
+        jmp array_sort
+%endmacro
+
+ARRAY_SORT_WRAPPER i8, 1
+ARRAY_SORT_WRAPPER u8, 0
+ARRAY_SORT_WRAPPER i16, 1
+ARRAY_SORT_WRAPPER u16, 0
+ARRAY_SORT_WRAPPER i32, 1
+ARRAY_SORT_WRAPPER u32, 0
+ARRAY_SORT_WRAPPER i64, 1
+ARRAY_SORT_WRAPPER u64, 0
+ARRAY_SORT_WRAPPER f16, 4
+ARRAY_SORT_WRAPPER f32, 2
+ARRAY_SORT_WRAPPER f64, 3
+ARRAY_SORT_WRAPPER bool, 5
+ARRAY_SORT_WRAPPER char, 0
+ARRAY_SORT_WRAPPER error, 0
+
 section .note.GNU-stack noalloc noexec nowrite progbits
 
 

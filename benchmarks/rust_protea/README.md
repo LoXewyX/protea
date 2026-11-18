@@ -122,7 +122,7 @@ runner verifies that all runs produce the expected matching checksum.
   stride rather than only on the 64-slot default, where the derived stride
   matches the value the fixed-stride tuning already chose.
 - `channel-capped-throughput` sits on the boundary of the stride rule: a 512-slot
-  ring is the first capacity whose `capacity >> 3` equals the 64-value cap, and
+  ring is the first capacity whose `capacity / 4` equals the 128-value cap, and
   every larger ring is clamped to the same stride, so this workload pins the
   clamp rather than only its result.
 - `channel-small-throughput` covers the 128-slot point between the 64-slot
@@ -134,15 +134,19 @@ runner verifies that all runs produce the expected matching checksum.
   bracketed it without measuring inside it.
 - `channel-medium-throughput` places a 256-slot ring between the smaller rings
   and the capped stride. Its derived stride of 32 is double the 16 of
-  `channel-small-throughput` and half the 64 that `channel-capped-throughput`
+  `channel-small-throughput` and half the 128 that `channel-capped-throughput`
   and everything larger derive, so the three workloads together pin the
-  doubling sequence up to the clamp: a 1024-slot ring would already derive 64
-  and add nothing the large workload does not measure.
+  doubling sequence up to the clamp: a 1024-slot ring would already be clamped
+  to 128 and add nothing the large workload does not measure.
 
 ## Build and run
 
 Requirements: Linux x86-64, Python 3, Rust (`rustc`), NASM, and GNU `ld`.
 From the repository root:
+
+Each workload reports whole-process CPU utilization (CPU time divided by wall
+time; values above 100% use multiple threads) and sampled peak RSS for both
+binaries. The `all` run also prints geometric-mean CPU and peak-RSS ratios.
 
 ```sh
 # Repeated recurrence benchmark (longer timed interval for stable measurements)
@@ -258,14 +262,16 @@ metric.
   closed-state load and are suitable only for fixed-count transfers whose
   endpoints remain active until completion. Do not close/free the channel
   concurrently with either endpoint. Scalar SPSC calls use caller-saved
-  registers for the channel handle. The general MPMC producer-lock path retains
-  its fixed eight `PAUSE` instructions. The specialized MPSC producer-lock path
-  has its own `MPSC_SEND_LOCK_PAUSES` assembly-time setting (default `64`),
-  independent of `MPSC_SEND_ADAPTIVE_SPINS` for full-queue waiting and
-  `MPSC_RECV_ADAPTIVE_SPINS` for empty-receive waiting. A producer that loses
-  the `TAIL` reservation CMPXCHG backs off `MPSC_SEND_RETRY_PAUSES` `PAUSE`
-  instructions (default `8`, `0` disables) before retrying; the delay applies
-  only on the collision path. The lock matrix tests
+  registers for the channel handle. The general MPMC and specialized MPSC
+  senders share the `TAIL`-reservation collision backoff. A producer that
+  loses the `TAIL` reservation CMPXCHG backs off `MPSC_SEND_RETRY_PAUSES`
+  `PAUSE` instructions (default `256`, `0` disables) before retrying; the delay
+  applies only on the collision path. The backoff is independent of
+  `MPSC_SEND_ADAPTIVE_SPINS` for full-queue waiting and
+  `MPSC_RECV_ADAPTIVE_SPINS` for empty-receive waiting. A 2026-11-18 sweep on
+  this host moved the generic E-core pair from 1.83x behind Rust to 0.97x and
+  the specialized E-core pair from 0.85x to 0.61x; 512/1024 did not improve the
+  generic case further. The lock matrix tests
   `1, 2, 4, 8, 16, 32, 48, 64, 96, 128` pauses on P-core and E-core affinity
   placements. It runs two rounds by default and shuffles all pause/placement jobs
   within each round to reduce order-dependent thermal and load bias. Each case
@@ -439,6 +445,20 @@ occupies its own cache line so receiver waiter registration cannot invalidate
 the lock line polled by contending producers, and `MPMC_PUB_TAIL` owns a line
 of its own so a consumer polling it does not pull in the exact tail line that
 the producer rewrites on every send. The producer publishes that cursor once
-per stride, where the stride is the largest power of two not above an eighth of
-the ring's capacity (clamped to 1..64), so a large ring moves the line less
+per stride, where the stride is the largest power of two not above a quarter of
+the ring's capacity (clamped to 1..128), so a large ring moves the line less
 often than a small one.
+
+### MPSC sequence layout
+
+The generic MPMC ring keeps each per-slot sequence on its own 64-byte cache
+line because a consumer recycles the sequence after reading the payload and
+multiple consumers must not share a line. The specialized MPSC receiver does
+not recycle the sequence: publishing `HEAD` is enough to release the slot. Its
+constructor therefore replaces the generic mapping with 16-byte slots (payload
+at `+8`, sequence at `+0`), and the MPSC send/receive paths use the shift stored
+in the header. This keeps four MPSC slots per cache line and cuts a 64-slot
+sequence array from 4 KiB to 1 KiB. The `-O2`/`-O3` inline `channel::send` and
+`channel::recv` fast paths apply only to mode-3 MPMC handles; mode-2 calls use
+the runtime MPSC path so they cannot apply the 64-byte shift to the compact
+layout.

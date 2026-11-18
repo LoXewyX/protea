@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import dataclass
 import math
 import os
 import platform
+import resource
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -174,7 +177,7 @@ WORKLOADS = {
         "protea": HERE / "benchmark_channel_capped.p",
         "checksum": 339_998_300_000,
         "clock": "monotonic wall clock",
-        "description": "200,000 values through a bounded channel with a 512-slot ring, the smallest capacity whose derived tail publication stride reaches the 64-value cap",
+        "description": "200,000 values through a bounded channel with a 512-slot ring, the smallest capacity whose derived tail publication stride reaches the 128-value cap",
     },
     "channel-large-throughput": {
         "rust": HERE / "benchmark_channel_large.rs",
@@ -479,48 +482,102 @@ def resolve_pin(args: argparse.Namespace, config: dict[str, object]) -> str | No
     return ",".join(str(cpu) for cpu in fallback) if fallback else None
 
 
+@dataclass(frozen=True)
+class ProcessMetrics:
+    elapsed_ns: int
+    checksum: int
+    process_ns: int
+    cpu_ns: int
+    max_rss_kib: int
+
+
+def _read_vm_hwm_kib(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def run_child(
+    command: list[str], *, sample_rss: bool = False
+) -> tuple[subprocess.CompletedProcess[str], int, int]:
+    """Run a child, returning its output, CPU time, and peak RSS.
+
+    CPU time comes from ``wait4`` and includes every thread. ``ru_maxrss`` is
+    not usable directly: a forked child inherits the parent's high-water mark,
+    so even ``/bin/true`` reports the runner's resident set. RSS sampling is
+    opt-in so timed runs pay no sampler-thread overhead; memory runs enable it
+    and read VmHWM from /proc while the child lives.
+    """
+    baseline_rss_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    with tempfile.TemporaryFile(mode="w+") as stdout_file, tempfile.TemporaryFile(
+        mode="w+"
+    ) as stderr_file:
+        process = subprocess.Popen(
+            command, text=True, stdout=stdout_file, stderr=stderr_file
+        )
+        peak = 0
+        try:
+            if sample_rss:
+                # Poll from this thread: a Python sampler thread may not be
+                # scheduled before a 1-5 ms benchmark exits, which previously
+                # recorded taskset's tiny pre-exec RSS. WNOHANG lets us sample
+                # and reap without racing Popen's own wait.
+                while True:
+                    done, status, usage = os.wait4(process.pid, os.WNOHANG)
+                    if done:
+                        break
+                    peak = max(peak, _read_vm_hwm_kib(process.pid))
+                    time.sleep(0.0001)
+            else:
+                _, status, usage = os.wait4(process.pid, 0)
+        except BaseException:
+            process.kill()
+            process.wait()
+            raise
+        process.returncode = os.waitstatus_to_exitcode(status)
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        completed = subprocess.CompletedProcess(
+            command, process.returncode, stdout_file.read(), stderr_file.read()
+        )
+    if completed.returncode != 0:
+        raise subprocess.CalledProcessError(
+            completed.returncode, command, output=completed.stdout, stderr=completed.stderr
+        )
+    cpu_ns = int((usage.ru_utime + usage.ru_stime) * 1_000_000_000)
+    max_rss_kib = peak if sample_rss and peak else max(
+        0, int(usage.ru_maxrss) - baseline_rss_kib
+    )
+    return completed, cpu_ns, max_rss_kib
+
+
 def run_once(
     executable: Path, language: str, argv: list[str] | None = None,
     pin: str | None = None,
-) -> tuple[int, int, int]:
+) -> ProcessMetrics:
     before = time.perf_counter_ns()
-    completed = subprocess.run(
-        [*taskset_prefix(pin), str(executable), *(argv or [])], text=True,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    completed, cpu_ns, max_rss_kib = run_child(
+        [*taskset_prefix(pin), str(executable), *(argv or [])], sample_rss=False
     )
     process_ns = time.perf_counter_ns() - before
     elapsed_ns, checksum = parse_result(completed.stdout, language)
-    return elapsed_ns, checksum, process_ns
+    return ProcessMetrics(elapsed_ns, checksum, process_ns, cpu_ns, max_rss_kib)
 
 
 def measure_peak_rss_kib(
     executable: Path, language: str, argv: list[str], pin: str | None = None
 ) -> tuple[int, int]:
-    """Run in an isolated wrapper and ret child peak RSS in KiB and checksum."""
-    wrapper = (
-        "import resource, subprocess, sys; "
-        "p = subprocess.run(sys.argv[1:], text=True, stdout=subprocess.PIPE, "
-        "stderr=subprocess.PIPE); "
-        "sys.stdout.write(p.stdout); sys.stderr.write(p.stderr); "
-        "print('PROTEA_MAX_RSS_KIB=' + str(resource.getrusage(" 
-        "resource.RUSAGE_CHILDREN).ru_maxrss), file=sys.stderr); "
-        "sys.exit(p.returncode)"
-    )
-    completed = subprocess.run(
-        [*taskset_prefix(pin), sys.executable, "-c", wrapper, str(executable), *argv],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=True,
+    """Run once and return sampled peak RSS in KiB plus the checksum."""
+    completed, _cpu_ns, max_rss_kib = run_child(
+        [*taskset_prefix(pin), str(executable), *argv], sample_rss=True
     )
     _elapsed_ns, checksum = parse_result(completed.stdout, language)
-    rss_lines = [
-        line for line in completed.stderr.splitlines()
-        if line.startswith("PROTEA_MAX_RSS_KIB=")
-    ]
-    if not rss_lines:
-        raise RuntimeError(f"Could not parse peak RSS from GNU time: {completed.stderr!r}")
-    return int(rss_lines[-1].split("=", 1)[1]), checksum
+    return max_rss_kib, checksum
 
 
 def summarize(name: str, values: list[int]) -> None:
@@ -577,7 +634,7 @@ def run_workload(
     config: dict[str, object],
     rustc: str,
     args: argparse.Namespace,
-) -> tuple[float, float]:
+) -> tuple[float, float, float, float]:
     rust_source = Path(config["rust"])
     protea_source = Path(config["protea"])
     expected_checksum = int(config["checksum"])
@@ -611,23 +668,26 @@ def run_workload(
         samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
         checksums: dict[str, set[int]] = {"Rust": set(), "Protea": set()}
         process_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
+        cpu_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
+        rss_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
         executables = [("Rust", rust_exe, "rust"), ("Protea", protea_exe, "protea")]
 
         for _ in range(args.warmups):
             for label, exe, language in executables:
-                elapsed, checksum, _ = run_once(exe, language, run_args, pin=pin)
-                checksums[label].add(checksum)
+                sample = run_once(exe, language, run_args, pin=pin)
+                checksums[label].add(sample.checksum)
 
         paired_ratios: list[float] = []
         for run_index in range(args.runs):
             order = executables if run_index % 2 == 0 else list(reversed(executables))
             pair: dict[str, int] = {}
             for label, exe, language in order:
-                elapsed, checksum, process_ns = run_once(exe, language, run_args, pin=pin)
-                samples[label].append(elapsed)
-                process_samples[label].append(process_ns)
-                checksums[label].add(checksum)
-                pair[label] = elapsed
+                sample = run_once(exe, language, run_args, pin=pin)
+                samples[label].append(sample.elapsed_ns)
+                process_samples[label].append(sample.process_ns)
+                cpu_samples[label].append(sample.cpu_ns)
+                checksums[label].add(sample.checksum)
+                pair[label] = sample.elapsed_ns
             if pair.get("Rust", 0):
                 paired_ratios.append(pair["Protea"] / pair["Rust"])
 
@@ -660,23 +720,42 @@ def run_workload(
         )
         print(f"Matching checksum: {rust_checksum}")
 
+        # RSS sampling runs after timing so the sampler cannot steal time from
+        # the measured workload. One run is always collected; --memory-runs
+        # requests more samples.
+        for _ in range(1 + args.memory_runs):
+            for label, exe, language in executables:
+                rss_kib, checksum = measure_peak_rss_kib(exe, language, run_args, pin=pin)
+                if checksum != expected_checksum:
+                    raise SystemExit(
+                        f"Memory-run checksum mismatch for {name}/{label}: {checksum}"
+                    )
+                rss_samples[label].append(rss_kib)
+
+        print("\nResource usage (whole process; CPU can exceed 100% across threads):")
+        for label in ("Rust", "Protea"):
+            cpu_percent = statistics.median(
+                100.0 * cpu_ns / process_ns
+                for cpu_ns, process_ns in zip(cpu_samples[label], process_samples[label])
+                if process_ns
+            )
+            peak_rss_mib = max(rss_samples[label]) / 1024.0
+            print(f"{label:16} CPU {cpu_percent:6.1f}%  peak RSS {peak_rss_mib:8.2f} MiB")
+
         if args.memory_runs:
-            memory_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
-            for _ in range(args.memory_runs):
-                for label, exe, language in executables:
-                    rss_kib, checksum = measure_peak_rss_kib(exe, language, run_args, pin=pin)
-                    if checksum != expected_checksum:
-                        raise SystemExit(
-                            f"Memory-run checksum mismatch for {name}/{label}: {checksum}"
-                        )
-                    memory_samples[label].append(rss_kib)
-            print("\nPeak resident memory (isolated child process RSS):")
+            print("\nAdditional peak resident memory samples (sampled VmHWM):")
             for label in ("Rust", "Protea"):
                 print(
-                    f"{label:16} median {statistics.median(memory_samples[label]):8.0f} KiB  "
-                    f"min {min(memory_samples[label]):8d} KiB  max {max(memory_samples[label]):8d} KiB"
+                    f"{label:16} median {statistics.median(rss_samples[label]):8.0f} KiB  "
+                    f"min {min(rss_samples[label]):8d} KiB  max {max(rss_samples[label]):8d} KiB"
                 )
-        return protea_central / rust_central, wall_ratio
+        rust_cpu_ns = statistics.median(cpu_samples["Rust"])
+        protea_cpu_ns = statistics.median(cpu_samples["Protea"])
+        cpu_usage_ratio = protea_cpu_ns / rust_cpu_ns if rust_cpu_ns else 1.0
+        rust_rss = max(rss_samples["Rust"])
+        protea_rss = max(rss_samples["Protea"])
+        rss_ratio = protea_rss / rust_rss if rust_rss and protea_rss else 1.0
+        return protea_central / rust_central, wall_ratio, cpu_usage_ratio, rss_ratio
 
 
 def run_ab(
@@ -708,25 +787,26 @@ def run_ab(
     with isolated_siblings(pin, args.isolate):
         samples: dict[str, list[int]] = {label: [] for label in labels}
         process_samples: dict[str, list[int]] = {label: [] for label in labels}
+        cpu_samples: dict[str, list[int]] = {label: [] for label in labels}
+        rss_samples: dict[str, list[int]] = {label: [] for label in labels}
         checksums: dict[str, set[int]] = {label: set() for label in labels}
 
         for _ in range(args.warmups):
             for label, executable, language in executables:
-                _, checksum, _ = run_once(executable, language, run_args, pin=pin)
-                checksums[label].add(checksum)
+                sample = run_once(executable, language, run_args, pin=pin)
+                checksums[label].add(sample.checksum)
 
         paired_ratios: list[float] = []
         for run_index in range(args.runs):
             order = executables if run_index % 2 == 0 else list(reversed(executables))
             pair: dict[str, int] = {}
             for label, executable, language in order:
-                elapsed, checksum, process_ns = run_once(
-                    executable, language, run_args, pin=pin
-                )
-                samples[label].append(elapsed)
-                process_samples[label].append(process_ns)
-                checksums[label].add(checksum)
-                pair[label] = elapsed
+                sample = run_once(executable, language, run_args, pin=pin)
+                samples[label].append(sample.elapsed_ns)
+                process_samples[label].append(sample.process_ns)
+                cpu_samples[label].append(sample.cpu_ns)
+                checksums[label].add(sample.checksum)
+                pair[label] = sample.elapsed_ns
             if pair.get("A", 0):
                 paired_ratios.append(pair["B"] / pair["A"])
 
@@ -754,6 +834,25 @@ def run_ab(
         print(f"Ratio of {label} (B/A): {ratio:.3f}x (above 1.0 means B took longer)")
         print(f"Median paired ratio (B/A): {statistics.median(paired_ratios):.3f}x")
         print(f"Matching checksum: {expected_checksum}")
+        for _ in range(1 + args.memory_runs):
+            for label, executable, language in executables:
+                rss_kib, checksum = measure_peak_rss_kib(
+                    executable, language, run_args, pin=pin
+                )
+                if checksum != expected_checksum:
+                    raise SystemExit(
+                        f"Memory-run checksum mismatch for {name}/{label}: {checksum}"
+                    )
+                rss_samples[label].append(rss_kib)
+        print("\nResource usage (whole process; CPU can exceed 100% across threads):")
+        for label in labels:
+            cpu_percent = statistics.median(
+                100.0 * cpu_ns / process_ns
+                for cpu_ns, process_ns in zip(cpu_samples[label], process_samples[label])
+                if process_ns
+            )
+            peak_rss_mib = max(rss_samples[label]) / 1024.0
+            print(f"{label:16} CPU {cpu_percent:6.1f}%  peak RSS {peak_rss_mib:8.2f} MiB")
 
         first_process = central_value(process_samples["A"], args.stat)
         second_process = central_value(process_samples["B"], args.stat)
@@ -839,7 +938,7 @@ def main() -> int:
     }.get(args.pin, f"CPUs {args.pin}")
     print(f"CPU pinning: {pin_summary}")
     names = list(WORKLOADS) if args.workload == "all" else [args.workload]
-    ratios: list[tuple[float, float]] = []
+    ratios: list[tuple[float, float, float, float]] = []
     for name in names:
         config = WORKLOADS[name]
         if args.ab is not None:
@@ -851,16 +950,28 @@ def main() -> int:
         ratios.append(run_workload(name, config, tool_paths["rustc"], args))
 
     if len(ratios) > 1:
-        cpu_geomean = math.exp(sum(math.log(cpu) for cpu, _wall in ratios) / len(ratios))
-        wall_geomean = math.exp(sum(math.log(wall) for _cpu, wall in ratios) / len(ratios))
-        cpu_wins = sum(cpu <= 1.0 for cpu, _wall in ratios)
-        wall_wins = sum(wall <= 1.0 for _cpu, wall in ratios)
+        cpu_geomean = math.exp(sum(math.log(cpu) for cpu, _wall, _cpu_use, _rss in ratios) / len(ratios))
+        wall_geomean = math.exp(sum(math.log(wall) for _cpu, wall, _cpu_use, _rss in ratios) / len(ratios))
+        cpu_use_geomean = math.exp(
+            sum(math.log(cpu_use) for _cpu, _wall, cpu_use, _rss in ratios) / len(ratios)
+        )
+        rss_geomean = math.exp(
+            sum(math.log(rss) for _cpu, _wall, _cpu_use, rss in ratios) / len(ratios)
+        )
+        cpu_wins = sum(cpu <= 1.0 for cpu, _wall, _cpu_use, _rss in ratios)
+        wall_wins = sum(wall <= 1.0 for _cpu, wall, _cpu_use, _rss in ratios)
         print("\nAggregate efficiency (geometric mean; Protea/Rust):")
         print(f"CPU workload ratio: {cpu_geomean:.3f}x ({cpu_wins}/{len(ratios)} workloads <= Rust)")
         print(f"Whole-process ratio: {wall_geomean:.3f}x ({wall_wins}/{len(ratios)} workloads <= Rust)")
+        print("\nAggregate resource use (geometric mean; Protea/Rust):")
+        print(f"CPU utilization ratio: {cpu_use_geomean:.3f}x")
+        print(f"Peak RSS ratio: {rss_geomean:.3f}x")
 
     print("\nNote: these are targeted microbenchmarks, not a general language ranking.")
     print("MAD is median absolute deviation as a percentage of each median; lower is more stable.")
+    print("Resource usage is whole-process CPU time / wall time (can exceed 100%) "
+          "and sampled peak RSS (VmHWM; very short runs may under-sample, "
+          "with rusage fallback).")
     return 0
 
 

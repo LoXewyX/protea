@@ -1,0 +1,25 @@
+Built /home/loxewyx/Documentos/GitHub/protea/benchmarks/rust_protea/target/benchmark-channel-mpsc-affinity-p-balanced-mpsc-protea
+Assembly: /home/loxewyx/Documentos/GitHub/protea/benchmarks/rust_protea/target/benchmark-channel-mpsc-affinity-p-balanced-mpsc-protea.asm
+Host: Linux-7.3.4-1-cachyos-x86_64-with-glibc2.44 (x86_64)
+Measured runs: 5; warm-ups: 2
+CPU pinning: auto (one logical P-core for single-threaded workloads, 0,2 otherwise) except workloads that place their own threads
+
+=== channel-mpsc-affinity-p-balanced-mpsc ===
+P-core placement: producers on separate physical P-cores; consumer on CPU 1 (SMT sibling of CPU 0); specialized MPSC API
+Process CPU affinity: unmanaged
+Building Rust (optimized, x86-64 baseline)...
+Building Protea (-O3, x86-64 baseline)...
+
+Timed workload (monotonic wall clock):
+Rust             median      9.164 ms  min      8.755 ms  max     10.237 ms  MAD   4.5%
+Protea           median      4.232 ms  min      4.187 ms  max      4.270 ms  MAD   0.4%
+Ratio of medians: 0.462x (above 1.0 means Protea took longer)
+Median paired ratio: 0.466x
+
+Whole-process wall time (includes process startup and output):
+Rust             median      9.535 ms  min      9.121 ms  max     10.598 ms  MAD   4.3%
+Protea           median      4.372 ms  min      4.303 ms  max      4.472 ms  MAD   0.1%
+Matching checksum: 169998300000
+
+Note: these are targeted microbenchmarks, not a general language ranking.
+MAD is median absolute deviation as a percentage of each median; lower is more stable.

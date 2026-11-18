@@ -7,9 +7,9 @@
 // Build and run with `bash examples/interop/build.sh`.
 use std::io;
 
-// C layout shared with the Rust `#[repr(C)] struct Point`: i64 at offset 0,
+// C layout shared with the Rust `@repr(C) struct Point`: i64 at offset 0,
 // f64 at offset 8. Aggregates cross the ABI only through pointers.
-#[repr(C)]
+@repr(C)
 type Point {
     x: i64,
     y: f64,
@@ -40,7 +40,7 @@ use "native/preprocessed.S" {
 
 // Imported functions are an unsafe boundary: this body owns the layout of the
 // buffers it hands out.
-#[unsafe]
+@unsafe
 fn main() {
     io::println("rust  add(20, 22)    = ", interop_rust::rust_add(20, 22));
     io::println("rust  scale(2.5, 4)  = ", interop_rust::rust_scale(2.5, 4.0));
@@ -65,7 +65,7 @@ fn main() {
     io::println("buffers              = ", rust_written, " and ", c_written, " bytes");
     io::println("buffer[0]            = ", rust_buffer[0], " and ", c_buffer[0]);
 
-    // A `#[repr(C)]` struct passed by pointer: Rust edits Protea's storage...
+    // A `@repr(C)` struct passed by pointer: Rust edits Protea's storage...
     var point: Point = Point { x: 3, y: 2.5 };
     let scaled: i64 = interop_rust::rust_point_scale(&raw point, 2, 2.0);
     io::println("rust  point scale    = ", point.x, ", ", point.y, " (ok=", scaled, ")");

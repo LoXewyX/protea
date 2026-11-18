@@ -1,6 +1,6 @@
 use std::io;
 
-#[unsafe]
+@unsafe
 fn main() {
     var bytes: u8[3] = [65, 66, 67];
     var byte_ptr: *u8 = &raw bytes[1];

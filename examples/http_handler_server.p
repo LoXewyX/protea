@@ -3,7 +3,7 @@ use std::io;
 use std::string;
 use std::time;
 
-// Each #[route] function is called only when its method and path match.
+// Each @route function is called only when its method and path match.
 // The compiler generates a `routes` dispatcher with a static if-chain, so the
 // request path needs no routing table, allocation, or indirect call beyond the
 // existing http::serve callback.
@@ -17,17 +17,17 @@ use std::time;
 // path order. The route's method and path are already matched, so they are not
 // repeated as arguments.
 
-#[route(method: "GET", path: "/")]
+@route(method: "GET", path: "/")
 fn index() -> String {
     http::res("Hello, World!")
 }
 
-#[route(method: "GET", path: "/health")]
+@route(method: "GET", path: "/health")
 fn health() -> String {
     http::res("ok")
 }
 
-#[route(method: "GET", path: "/greet")]
+@route(method: "GET", path: "/greet")
 fn greet(query: &str) -> String {
     let name_owner: String = http::query_value(query, "name");
     let name: &str = name_owner.as_str();
@@ -37,7 +37,7 @@ fn greet(query: &str) -> String {
     http::res(string::fmt("Hello, {}!", name))
 }
 
-#[route(method: "GET", path: "/hello/:name")]
+@route(method: "GET", path: "/hello/:name")
 fn hello_name(query: &str, name: &str) -> String {
     let note: String = http::query_value(query, "note");
     if note.byte_len() == 0 {
@@ -46,18 +46,18 @@ fn hello_name(query: &str, name: &str) -> String {
     http::res(string::fmt("Hello, {}! ({})", name, note.as_str()))
 }
 
-#[route(method: "GET", path: "/files/*path")]
+@route(method: "GET", path: "/files/*path")
 fn file(path: &str) -> String {
-    ret http::res(string::fmt("file={}", path));
+    http::res(string::fmt("file={}", path))
 }
 
-#[route(method: "GET", path: "/query")]
+@route(method: "GET", path: "/query")
 fn query_route(query: &str) -> String {
     let decoded: String = http::decode_query(query);
     http::res(string::fmt("query={}", decoded.as_str()))
 }
 
-#[route(method: "POST", path: "/form")]
+@route(method: "POST", path: "/form")
 fn form(_query: &str, body: &str) -> String {
     let form_name_owner: String = http::query_value(body, "name");
     let form_name: &str = form_name_owner.as_str();
@@ -67,17 +67,17 @@ fn form(_query: &str, body: &str) -> String {
     http::res(string::fmt("Hello, {}!", form_name))
 }
 
-#[route(method: "POST", path: "/echo")]
+@route(method: "POST", path: "/echo")
 fn echo(query: &str, body: &str) -> String {
     http::res(string::fmt("query={} body={}", query, body))
 }
 
-#[route(method: "GET", path: "/json")]
+@route(method: "GET", path: "/json")
 fn json_route() -> String {
     http::json("[1,2,3]")
 }
 
-#[route(method: "GET", path: "/time")]
+@route(method: "GET", path: "/time")
 fn time_route() -> String {
     var now: i64;
     var now_error: error;
@@ -102,5 +102,4 @@ fn main() -> error {
     if status < 0 {
         ret server_error;
     }
-    server_error
 }

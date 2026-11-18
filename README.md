@@ -14,6 +14,7 @@ Scalar locals and fixed-size arrays live in function stack frames; string litera
 - The canonical compiler command is `proteac.py`, the Python package is `protea`, example/module sources use `.p`, and benchmark artifacts use Protea naming. `pebblec.py` and `.peb` source imports remain as deprecated migration compatibility paths.
 - Assembly-focused regression tests count static `CALL` sites and inspect backward loop spans. Scalar `while`, range, fixed-array, CSE and dynamic-array iteration loops are checked for unnecessary helper calls; explicit `noinline` calls are separately tested as intentional loop call sites.
 - Signed division and remainder by compile-time `i64` constants use exact magic-multiplier sequences instead of `IDIV` for non-power-of-two divisors. Dynamic divisors retain the checked division path.
+- At `-O1`, multiplying a pure signed integer expression by `-1` lowers to a single negation instead of an `IMUL`. The assembly peephole also removes redundant 64-bit self-moves written as `LEA reg, [reg]` or `LEA reg, [reg + 0]`.
 - At `-O3`, a vectorized dynamic-array XOR reduction whose traversal is the only accumulator user inside an enclosing loop keeps its four SSE2 accumulators packed for the whole loop and folds them once afterwards. Addition modulo 2^64 is associative, so the double sum is unchanged, and the serialized horizontal fold plus scalar accumulator update leave the loop-carried path. The transform is declined when the accumulator is read elsewhere in the loop or the loop contains `break`/`continue`.
 - At `-O3`, a vectorized fixed-array i64 sum whose traversal is the only accumulator user inside an enclosing loop keeps its eight SSE2 accumulators packed for the whole loop and folds them once afterwards, with the (at most fifteen element) scalar tail accumulating into the scalar accumulator on every traversal. The transform is declined when the accumulator is read elsewhere in the loop or the loop contains `break`/`continue`.
 - At `-O3`, large fixed-size `i64` array sum loops with a single pure accumulator update are vectorized using eight independent SSE2 accumulators and a memory-operand `PADDQ` reduction. Only arrays selected for this lowering are over-aligned to 16 bytes in the stack frame; all other fixed arrays retain natural element alignment. The transformation preserves modulo-2^64 arithmetic and emits a scalar tail for lengths not divisible by sixteen. Loops with extra statements, calls, or other side effects keep the scalar lowering.
@@ -23,7 +24,7 @@ Scalar locals and fixed-size arrays live in function stack frames; string litera
 - At `-O3`, a top-level null guard that dominates all accesses to a stable SPSC handle lets eligible inlined `try`/`spin` loops omit repeated per-item null branches. The optimization is declined for handles that are reassigned, aliased, address-taken, or passed to opaque calls. Native channel receive tuple results also use their documented canonical `EDX` boolean directly, and boolean-local conditions test their register/byte storage without materializing the value through `RAX`.
 - At `-O3`, a narrowly proven `state = state * A + C` counted recurrence is evaluated with binary exponentiation modulo 2^64, reducing its recurrence work from O(n) to O(log n). The transform is declined when state, counter, or bound addresses are taken, or when the counter is read after the loop.
 - At `-O3`, the exact scalar tail-recursive accumulator pattern `n <= 0 ? total : f(n - 1, total + n)` is replaced by a triangular-number formula. The even factor is divided before multiplication to preserve wrapping `i64` semantics, including at `i64::MAX`.
-- Scalar SPSC send/receive checks the waiter flag before using an atomic exchange. If no waiter is registered, the hot path avoids the locked operation; a waiter that registers afterward rechecks the queue condition before sleeping, preventing a lost wakeup.
+- Scalar SPSC send/receive checks the waiter flag before using an atomic exchange. If no waiter is registered, the hot path avoids the locked operation; a waiter that registers afterward rechecks the queue condition before sleeping, preventing a lost wakeup. A transient full/empty interval is retried inline for up to 128 `PAUSE` iterations before the blocking runtime is called; long waits, close/drain behavior, and the bounded futex protocol remain in the runtime.
 - At `-O2` and above, basic-block common-subexpression elimination reuses repeated pure scalar expressions, including `f16`/`f32`/`f64`, across straight-line statements. A per-variable version map invalidates a cached expression whenever one of its inputs changes. At `-O3`, CSE runs after counted-loop unrolling so its materialized temporaries do not prevent the unroller from recognizing canonical loops. CSE temporaries local to a loop iteration use lexical live intervals and can share a physical register when their uses do not overlap. Paired counted-loop reductions with affine state updates can keep one state register live, substitute the odd iteration's state expression, and update the next even state with one multiply plus `LEA`; a body that is exactly one affine recurrence plus the reduction that consumes it is unrolled four-way with the closed form for `state[i+4]` and one shared accumulator. Both are declined for address-taken state or accumulators. Control-flow joins are region boundaries; address-taken inputs, short-circuit expressions, memory reads, pointer operations, calls inside candidates, side effects, and potentially trapping arithmetic are excluded. Very small pure scalar leaf functions, including imported Protea-module helpers, are inlined automatically to a fixed point; `inline fn` opts larger bounded leaf functions in, while `noinline fn` prevents body inlining.
 - The backend uses conservative live intervals to reuse registers for non-overlapping scalar locals and parameters. Loop-carried values declared outside a loop body and `for` initializer variables remain live across the loop back edge; scalar locals declared inside the body keep lexical within-iteration intervals and can reuse registers when their uses do not overlap. Loop use remains strongly weighted, and address-taken values and compiler-generated match bindings remain stack-backed.
 - For commutative `i64`/`bool` expression trees, the backend uses Sethi-Ullman scheduling when both operands are pure eager scalar expressions: it evaluates the subtree with greater temporary pressure first, reducing simultaneously live values and stack spills. Calls, external globals, address-taken locals, short-circuit expressions, memory operations, division/remainder, exponentiation, and other potentially trapping or effectful expressions retain source evaluation order.
@@ -34,6 +35,12 @@ At `-O3`, independent register-resident `i64` products with `2^k ± 1` coefficie
 ```bash
 python benchmarks/rust_protea/run_benchmarks.py --workload all --runs 15 --warmups 3
 ```
+
+Each workload also reports whole-process CPU utilization (CPU time divided by
+wall time, so it can exceed 100% across threads) and sampled peak RSS for both
+binaries. `--workload all` adds geometric-mean CPU and peak-RSS ratios. Peak
+RSS is sampled from `VmHWM`; workloads shorter than a few milliseconds may
+under-sample it.
 
 ### Measuring a small change reliably
 
@@ -112,13 +119,13 @@ fn main() {
 }
 ```
 
-A Protea source module exports functions with `pub fn`; unmarked functions are private to that module. Separate modules can export functions with the same name because each module has its own namespace (`math::parse`, `json::parse`). A root module can also define its own `parse`. A source module may also overload one name by arity: `pub fn pick(label: &str)` and `pub fn pick(label: &str, weight: i64)` coexist, each gets its own symbol, and `pick(...)` calls are resolved at compile time by argument count. Two definitions with the same name and the same arity remain compile errors. Imports are resolved relative to the importing source file first, then the project directory. Cyclic imports and importing a second `main` entry point are rejected.
+A Protea source module exports `pub fn` functions, `pub type` structs and `type` aliases, `pub enum` enums, and `pub iface` interfaces; their class implementations and methods travel with them. Unmarked declarations are private to that module. Separate modules can export functions with the same name because each module has its own namespace (`math::parse`, `json::parse`). A root module can also define its own `parse`. A source module may also overload one name by arity: `pub fn pick(label: &str)` and `pub fn pick(label: &str, weight: i64)` coexist, each gets its own symbol, and `pick(...)` calls are resolved at compile time by argument count. Two definitions with the same name and the same arity remain compile errors. Imports are resolved relative to the importing source file first, then the project directory. Cyclic imports and importing a second `main` entry point are rejected.
 
 `use std::path::module;` resolves to `<lib-root>/std/path/module.pmod.yaml`, or to `<lib-root>/std/path/module.p` when no manifest exists. Fully qualified calls such as `std::io::println(...)` load the module automatically, without an import declaration. By default, `<lib-root>` is the bundled `lib/` directory. Set `PROTEA_STD_PATH` or pass `--std-path <directory>` to use another library root containing a `std/` folder. Module names are discovered from files, so a standard module can be written as ordinary Protea source without compiler changes. See [Standard-library modules](docs/stdlib-modules.md).
 
-Quoted `.asm`, `.s`, and `.S` imports declare external Assembly functions and scalar globals; quoted `.p` imports expose another Protea module's `pub fn` definitions. Import syntax, ABI rules, and the C-to-Assembly workflow are described in [Process termination and Assembly interoperability](#process-termination-and-assembly-interoperability). Assembly and source paths resolve relative to the importing file first, then the project directory. Selected functions use path-first braces: `use std::io::{println, print as write};` or `use "math.p"::{count_digits as count};`. Groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. A short unquoted source import such as `use math;` resolves `math.p` relative to the importing file (then the project root). `mod math;` is the Rust-style declaration form and also accepts `math/mod.p`; inline `mod math { ... }` bodies are not supported yet. If two imported modules would use the same namespace, assign distinct aliases.
+Quoted `.asm`, `.s`, and `.S` imports declare external Assembly functions and scalar globals; quoted `.p` imports expose another Protea module's public functions, types, enums, interfaces, constants, and globals. Import syntax, ABI rules, and the C-to-Assembly workflow are described in [Process termination and Assembly interoperability](#process-termination-and-assembly-interoperability). Assembly and source paths resolve relative to the importing file first, then the project directory. Selected functions use path-first braces: `use std::io::{println, print as write};` or `use "math.p"::{count_digits as count};`. A trailing `*` imports every public name from the module without a namespace: `use std::io::*;` or `use "math.p"::*;`. Groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. An import whose public names are never referenced is a compile error; write `@unused` on the import to keep it intentionally (for example for a side-effect-only module). A short unquoted source import such as `use math;` resolves `math.p` relative to the importing file (then the project root). `mod math;` is the Rust-style declaration form and also accepts `math/mod.p`; inline `mod math { ... }` bodies are not supported yet. If two imported modules would use the same namespace, assign distinct aliases.
 
-Protea source files and quoted source-module imports use `.p` exclusively. The retired `.protea` suffix is rejected.
+Quoted source imports normally use `.p`; an extensionless quoted import is accepted when a `[paths]` alias resolves it. The retired `.protea` suffix is rejected.
 
 
 
@@ -152,14 +159,14 @@ use "helper.s" {
 `extern "C"` declaration uses the Linux x86-64 System V ABI: integer/pointer
 arguments use GP registers and floating-point arguments use XMM registers.
 Every source-level external declaration is treated as `unsafe` automatically, so
-the function that calls it must be marked `#[unsafe]` (see `docs/unsafe.md`):
+the function that calls it must be marked `@unsafe` (see `docs/unsafe.md`):
 
 ```protea
-#[unsafe]
+@unsafe
 fn add(left: i32, right: i32) -> i32 { helper::c_add(left, right) }
 ```
 
-Scalar and pointer return values are supported. `#[repr(C)]` types may be
+Scalar and pointer return values are supported. `@repr(C)` types may be
 passed through raw pointers using the supported scalar, pointer, and nested
 C-layout field subset; aggregates are not passed by value. Protea does not compile `.c` files itself. For native C interoperability, compile C
 with GCC or Clang to GNU Assembly (`.s`), then import that assembly module.
@@ -210,7 +217,7 @@ Use `use std::fmt;` and write `fmt::format("value={}", value)` for the shorter R
 
 ### `std::array`
 
-Import with `use std::array;`. Construct an array with the generic constructor `array::new<T>(capacity)` (for example `array::new<i64>(capacity)`, `array::new<f32>(capacity)`, `array::new<u8>(capacity)`). The element-type-specific spellings `array::new_i64(capacity)` and friends are no longer public; use `array::new<T>(capacity)`. Then use the same `Array` interface methods for every supported element type: `values.len()`, `values.capacity()`, `values.push(value)`, `values.get(index)`, `values.set(index, value)`, `values.pop()`, `values.insert(index, value)`, `values.remove(index)`, `values.clear()`, `values.contains(value)`, `values.clone()`, and `values.free()`. Mutating methods require a `var` binding; `clone()` creates independent storage. The old suffixed utility functions (`push_i64`, `clone_i64`, etc.) are no longer public module functions; operation names are unsuffixed interface methods. Dynamic arrays support signed/unsigned integers, `f16`/`f32`/`f64`, `bool`, `char`, and `error` scalar elements.
+Import with `use std::array;`. Construct an array with the generic constructor `array::new<T>(capacity)` (for example `array::new<i64>(capacity)`, `array::new<f32>(capacity)`, `array::new<u8>(capacity)`). The element-type-specific spellings `array::new_i64(capacity)` and friends are no longer public; use `array::new<T>(capacity)`. Then use the same `Array` interface methods for every supported element type: `values.len()`, `values.capacity()`, `values.push(value)`, `values.get(index)`, `values.set(index, value)`, `values.pop()`, `values.insert(index, value)`, `values.remove(index)`, `values.clear()`, `values.contains(value)`, `values.clone()`, `values.sort()`, and `values.free()`. Mutating methods require a `var` binding; `clone()` creates independent storage. `sort()` orders scalar elements ascending in place; it uses insertion sort for small arrays, counting sort for `bool`, LSD radix sort for large integer arrays, and in-place heapsort otherwise. The old suffixed utility functions (`push_i64`, `clone_i64`, etc.) are no longer public module functions; operation names are unsuffixed interface methods. Dynamic arrays support signed/unsigned integers, `f16`/`f32`/`f64`, `bool`, `char`, and `error` scalar elements.
 
 ### Concurrency: `std::thread`, `std::async`, `std::task`, `std::channel`, `std::sync`, and `std::runtime`
 
@@ -367,6 +374,37 @@ cpu = "auto"
 `build.target-dir` changes the artifact directory and `build.std-path` selects
 a custom standard-library root. Command-line `-O` and `--cpu` options override
 the selected profile.
+
+### Project path aliases
+
+`Protea.toml` accepts TypeScript-style path aliases in a top-level `[paths]`
+table. Targets are resolved from the project root (the manifest directory),
+match one `*` wildcard, and may provide ordered fallback candidates:
+
+```toml
+[paths]
+"@/*" = ["src/utils/*"]
+"@" = ["src/utils/"]
+"~/*" = ["src/shared/*", "vendor/shared/*"]
+```
+
+Use a quoted import to opt in. The `.p` suffix may be omitted:
+
+```protea
+use "@/math";
+use "~/settings";
+
+fn main() {
+    #[unused] let value: i64 = math::answer();
+}
+```
+
+Exact keys are tried before wildcard keys, and the wildcard with the longest
+prefix wins. For each matching key, targets are tried in order; source targets
+resolve to a `.p` file or a directory containing `mod.p`. Targets are always
+resolved from the manifest directory, not from the importing file. Aliases
+apply to quoted source imports (including selected imports); unquoted module
+paths keep their existing relative resolution.
 
 More examples:
 
@@ -529,7 +567,7 @@ An explicit cast uses `value as Type`. Casts are available between fixed-width i
 |---|---|---:|
 | `i8`, `i16`, `i32`, `i64` | signed 8-, 16-, 32-, and 64-bit integers | 1, 2, 4, 8 bytes |
 | `u8`, `u16`, `u32`, `u64` | unsigned 8-, 16-, 32-, and 64-bit integers | 1, 2, 4, 8 bytes |
-| `f16` | IEEE-754 half-precision float (binary16); arithmetic widens to `f32` and rounds back to 16 bits; experimental, functions using it must opt in with `#[experimental_f16]` | 2 bytes |
+| `f16` | IEEE-754 half-precision float (binary16); arithmetic widens to `f32` and rounds back to 16 bits; experimental, functions using it must opt in with `@experimental_f16` | 2 bytes |
 | `f32`, `f64` | IEEE-754 single- and double-precision floats | 4, 8 bytes |
 | `bool` | boolean | 1 byte in memory |
 | `char` | Unicode scalar value | 4 bytes |
@@ -553,7 +591,7 @@ Numeric variables are not implicitly converted to one another, apart from the le
 
 ### User-defined types and function values
 
-Protea supports fixed-layout named-field types declared with `type`, fieldless enums, interfaces declared with `iface`, and method blocks declared with `trait`. Use `trait Type { ... }` for inherent methods and `trait Type: Iface { ... }` to implement an interface. Methods use static dispatch and are lowered to ordinary functions; an implementation must provide every declared method with a matching signature. The colon separates the target type from its interface; `for` remains the loop keyword.
+Protea supports fixed-layout named-field types and type aliases declared with `type` (`type Name { ... }` and `type Name = ...;`), fieldless enums, interfaces declared with `iface`, and method blocks declared with `class`. Use `class Type { ... }` for inherent methods and `class Type: Iface { ... }` to implement an interface. Methods use static dispatch and are lowered to ordinary functions; an implementation must provide every declared method with a matching signature. The colon separates the target type from its interface; `for` remains the loop keyword.
 
 ```protea
 type Point { x: i64, y: i64 }
@@ -563,48 +601,48 @@ iface Magnitude {
     fn magnitude(self: &Self) -> i64;
 }
 
-trait Point: Magnitude {
+class Point: Magnitude {
     fn magnitude(self: &Point) -> i64 {
         self.x * self.x + self.y * self.y
     }
 }
 
-trait Point {
+class Point {
     fn shift(self: &mut Point, dx: i64) {
         self.x = self.x + dx;
     }
 }
 ```
 
-Rust-style spellings cover these declarations: `#[derive(PartialEq, Eq)]` on a named-field type generates a field-wise `eq` method, `<Form as UsernameWidget>::get(&form)` and `Form::get(&form)` call a trait method by its declared name instead of through a receiver, and `#[test]` functions are compiled only with `--cfg test` (see [Conditional compilation](#conditional-compilation)). Explicit lifetimes such as `&'static str` are accepted on parameters and returns. `Clone`, `Debug`, and `Default` are not derivable because the compiler has no derive expansion for them (`io::print`/`io::println` already format named-field values with field labels), and `Box<dyn Trait>` is unavailable (there is no heap `Box`, generic type parameters, or vtable); use `iface` and `trait` static dispatch instead. Conversions follow the same model: implement a `from` method on a scalar target and a receiver-typed `into` method, as in `examples/rust_syntax.p`.
+Rust-style spellings cover these declarations: `@derive(PartialEq, Eq)` on a named-field type generates a field-wise `eq` method, `<Form as UsernameWidget>::get(&form)` and `Form::get(&form)` call a trait method by its declared name instead of through a receiver, and `@test` functions are compiled only with `--cfg test` (see [Conditional compilation](#conditional-compilation)). Explicit lifetimes such as `&'static str` are accepted on parameters and returns. `Clone`, `Debug`, and `Default` are not derivable because the compiler has no derive expansion for them (`io::print`/`io::println` already format named-field values with field labels), and `Box<dyn Trait>` is unavailable (there is no heap `Box`, generic type parameters, or vtable); use `iface` and `trait` static dispatch instead. Conversions follow the same model: implement a `from` method on a scalar target and a receiver-typed `into` method, as in `examples/rust_syntax.p`.
 
-Methods can declare type parameters with `fn name<T>(...)`; callers provide them explicitly with `value.name<i64>(...)`. Each distinct set of type arguments is monomorphized into a concrete function. Generic methods currently require an explicit return type and are limited to inherent method blocks (`trait Type { ... }`); generic free functions and generic interface implementations are not supported yet.
+Methods can declare type parameters with `fn name<T>(...)`; callers provide them explicitly with `value.name<i64>(...)`. Each distinct set of type arguments is monomorphized into a concrete function. Generic methods currently require an explicit return type and are limited to inherent method blocks (`class Type { ... }`); generic free functions and generic interface implementations are not supported yet.
 
 Named-field types can be declared as local values, initialized with `Point { x: 1, y: 2 }`, and accessed or mutated through fields. Values of these types can be passed to and returned from Protea functions by value, which copies the aggregate into the callee frame (or into caller-provided storage for a return); `extern` C functions still take and return them through pointers, because the C ABI has no portable aggregate convention here. Types that need `Drop` remain reference-only by value. Dynamic-array fields are supported as move-only owned fields and are released recursively with their containing value; fixed-size array fields and recursive by-value fields are not supported. Printing a named-field value uses field labels (`Point { x: 1, y: 2 }`), and a `&str` field is initialized from any string slice. Enums currently have unit variants only (no tuple or record payloads); matching an enum must cover all variants or include an unguarded wildcard/binding arm.
 
 Function values have an explicit `fn(ParamTypes...) -> ReturnType` type. Top-level functions can be used as values, and lambdas use `|name: Type| -> ReturnType { ... }` (or `|| -> ReturnType { ... }` for zero parameters). Lambdas are currently captureless: references to outer local variables are rejected. Function values use indirect calls and are not closures.
 
-Rust-style function attributes include `#[inline]`, `#[inline(always)]`, `#[inline(never)]`, and `#[noinline]`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `#[inline]` opts a larger bounded leaf function into call-site expansion; `#[inline(never)]` and `#[noinline]` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `#[uninit]` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `lib/std/http.p` uses it for its connection buffers. `#[unused]` marks a local that is never referenced, or a user function that nothing references; without it such a declaration is a compile error. A later read or plain write counts as a use. Names beginning with `_` are exempt, and destructuring plus `for`/`for-in` bindings have no attribute position. Public functions, `main`, methods, test functions, imported module functions, and trusted standard-library sources are not checked.
+Attributes use the `@name` form (legacy `#[name]` remains accepted). Function attributes include `@inline`, `@inline(always)`, `@inline(never)`, and `@noinline`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `@inline` opts a larger bounded leaf function into call-site expansion; `@inline(never)` and `@noinline` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `@uninit` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `lib/std/http.p` uses it for its connection buffers. `@unused` marks a local, function, public function, type, enum, variable, constant, or import that nothing references; without it such a declaration is a compile error. A later read or plain write counts as a use. Names beginning with `_` are exempt, and destructuring plus `for`/`for-in` bindings have no attribute position. `main`, test functions, trait methods, imported module internals, and trusted standard-library sources are not checked. Unreferenced imported declarations are also omitted from the generated Assembly.
 
 ### Conditional compilation
 
-`#[cfg(...)]` removes items and statements before semantic analysis, so disabled code creates no functions, imports, locals, or runtime branches. Conditions support flags, `key = "value"`, and the combinators `all`, `any`, and `not`:
+`@cfg(...)` removes items and statements before semantic analysis, so disabled code creates no functions, imports, locals, or runtime branches. Conditions support flags, `key = "value"`, and the combinators `all`, `any`, and `not`:
 
 ```protea
-#[cfg(linux)]
+@cfg(linux)
 fn platform_value() -> i64 { 11 }
 
-#[cfg(not(linux))]
+@cfg(not(linux))
 fn platform_value() -> i64 { 99 }
 
-#[cfg(all(unix, target_arch = "x86_64"))]
+@cfg(all(unix, target_arch = "x86_64"))
 fn portable_value() -> i64 { 22 }
 
 fn main() {
-    #[cfg(feature = "extra")]
+    @cfg(feature = "extra")
     io::println("extra build");
 
-    #[cfg(not(feature = "extra"))]
+    @cfg(not(feature = "extra"))
     io::println("standard build");
 }
 ```
@@ -615,9 +653,9 @@ The built-in flags are `linux`, `unix`, `protea`, and `x86_64`; built-in keys ar
 ./proteac.py app.p --cfg debug_assertions --cfg 'feature="extra"' -o app
 ```
 
-A disabled import is not resolved, so platform-specific imports can be guarded without requiring the file on every target. `#[cfg]` applies to item declarations and statements; it is not an expression form.
+A disabled import is not resolved, so platform-specific imports can be guarded without requiring the file on every target. `@cfg` applies to item declarations and statements; it is not an expression form.
 
-`#[test]` marks a function as test-only and implies `#[cfg(test)]`: the function is absent from ordinary builds and appears only when the `test` flag is enabled. Test functions must take no parameters and return no value. `./proteac.py tests.p --test -o tests` enables the flag, synthesizes a `main` that calls every top-level `#[test]` function in source order, builds the binary, and runs it; the command returns the binary's exit status. `--check --test` only verifies the file. Test mode requires at least one `#[test]` function and rejects sources that already define `main`. The synthesized runner is a single process with no isolation and no per-test reporting: tests run in source order, and a failed `assert` traps with exit status 104, which ends the run, so tests after the failing one do not execute and buffered `std::io` output from earlier tests is not flushed. Call the functions explicitly if you need a custom entry point or per-test reporting.
+`@test` marks a function as test-only and implies `@cfg(test)`: the function is absent from ordinary builds and appears only when the `test` flag is enabled. Test functions must take no parameters and return no value. `./proteac.py tests.p --test -o tests` enables the flag, synthesizes a `main` that calls every top-level `@test` function in source order, builds the binary, and runs it; the command returns the binary's exit status. `--check --test` only verifies the file. Test mode requires at least one `@test` function and rejects sources that already define `main`. The synthesized runner is a single process with no isolation and no per-test reporting: tests run in source order, and a failed `assert` traps with exit status 104, which ends the run, so tests after the failing one do not execute and buffered `std::io` output from earlier tests is not flushed. Call the functions explicitly if you need a custom entry point or per-test reporting.
 
 ### Variables and initialization
 
@@ -826,14 +864,14 @@ fn main() {
 }
 ```
 
-`let` dynamic-array bindings are immutable: their elements cannot be assigned and they cannot be passed to mutating utilities. `var` bindings permit indexed writes and mutating operations. Assignment transfers ownership rather than copying the handle; use `values.clone()` to create an independent copy. The `Array` interface exposes the receiver methods `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, and `free`. `array::new<T>` constructs typed storage; normal array operations use interface methods rather than namespace functions. Low-level native symbols remain in the assembly runtime but are not the recommended source-level API. `get`, `set`, `pop`, and `remove` report expected failures through an `error` result; `push` and `insert` return a boolean success value. Owners are automatically released when their function exits; call `values.free()` for earlier deterministic release. Do not use a handle after moving or freeing it. There is no garbage collector.
+`let` dynamic-array bindings are immutable: their elements cannot be assigned and they cannot be passed to mutating utilities. `var` bindings permit indexed writes and mutating operations. Assignment transfers ownership rather than copying the handle; use `values.clone()` to create an independent copy. The `Array` interface exposes the receiver methods `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, `sort`, and `free`. `array::new<T>` constructs typed storage; normal array operations use interface methods rather than namespace functions. Low-level native symbols remain in the assembly runtime but are not the recommended source-level API. `get`, `set`, `pop`, and `remove` report expected failures through an `error` result; `push` and `insert` return a boolean success value. Owners are automatically released when their function exits; call `values.free()` for earlier deterministic release. Do not use a handle after moving or freeing it. There is no garbage collector.
 
 ### Raw pointers
 
 Raw pointers intentionally use explicit address-of syntax:
 
 ```protea
-#[unsafe]
+@unsafe
 fn store_thirty_nine(pointer: *i64) {
     *pointer = 39;
 }
@@ -854,13 +892,13 @@ if pointer == null {
     pointer = &raw value;
 }
 if pointer != null {   // null checks stay safe
-    *pointer = 99;     // inside a #[unsafe] function
+    *pointer = 99;     // inside a @unsafe function
 }
 ```
 
-Dereferencing (`*pointer`) or indexing (`pointer[i]`) a raw pointer is allowed only inside a function marked `#[unsafe]`, so the unchecked access is visible at the declaration. Creating, storing, passing, comparing, and null-checking raw pointers remains safe code; standard-library sources are trusted and do not need the attribute. `#[unsafe]` emits no code and does not relax any other check.
+Dereferencing (`*pointer`) or indexing (`pointer[i]`) a raw pointer is allowed only inside a function marked `@unsafe`, so the unchecked access is visible at the declaration. Creating, storing, passing, comparing, and null-checking raw pointers remains safe code; standard-library sources are trusted and do not need the attribute. `@unsafe` emits no code and does not relax any other check.
 
-`f16` is experimental: a function that mentions it in a signature, local type, literal (`1.5_f16`), cast (`as f16`), or an inferred type coming from an `f16` call such as `array::new<f16>` must be marked `#[experimental_f16]`. Like `#[unsafe]`, the attribute emits no code; it makes the opt-in visible at the declaration so accidental half-precision use does not slip into ordinary code.
+`f16` is experimental: a function that mentions it in a signature, local type, literal (`1.5_f16`), cast (`as f16`), or an inferred type coming from an `f16` call such as `array::new<f16>` must be marked `@experimental_f16`. Like `@unsafe`, the attribute emits no code; it makes the opt-in visible at the declaration so accidental half-precision use does not slip into ordinary code.
 
 Protea inserts a run-time null guard before every raw-pointer dereference and raw-pointer index operation. SIMD intrinsics also check all three pointer arguments before reading or writing. A null dereference exits the process with status 102; it does not continue into a CPU page fault. Null can only coerce to a raw-pointer type when an explicit type provides context; `let p = null` is rejected. `null` cannot initialize `&T` or `&mut T`: safe references are non-null and must be created from a real place with `&` or `&mut`. Protea also rejects creating a safe reference from a raw-pointer dereference or raw-pointer index; keep such accesses raw rather than laundering an unchecked address into a safe reference.
 
@@ -891,7 +929,7 @@ use std::arena;
 use std::io;
 
 type Scratch { handle: *u8 }
-trait Scratch: Drop {
+class Scratch: Drop {
     fn drop(self: &mut Self) { arena::free(self.handle); }
 }
 
@@ -939,7 +977,7 @@ A `T[]` dynamic array and a named-field type that implements `Drop` have one own
 use std::io;
 
 type Guard { id: i64 }
-trait Guard: Drop {
+class Guard: Drop {
     fn drop(self: &mut Self) { io::print(self.id); }
 }
 
@@ -1148,7 +1186,7 @@ Protea's internal function ABI uses up to six general-purpose argument-register 
 
 ## Current limitations
 
-Protea is an experimental learning compiler. It has no general allocator injection into language-owned containers, garbage collector, globals, general-purpose generics, or debugger. The low-level `std::arena` module provides explicit bump arenas, but its raw-pointer allocations remain outside automatic ownership and lifetime tracking. Dynamic arrays and Drop-managed named-field types, including types with dynamic-array fields, have move-only local ownership with deterministic cleanup at function and nested lexical-scope exits. Named-field type parameters and return values are passed by value unless the type needs `Drop`, in which case they stay reference-only; the owning `String` name is currently an alias for `i8[]`, not a distinct nominal type, and Rust-style `&String`-to-`&str` coercion is not implemented. The borrow checker supports direct shared/exclusive local borrows, basic reborrowing, explicit lifetime annotations, last-use-based loan expiry, and disjoint direct places for named-field type fields and constant indices, but it is not a complete path-sensitive CFG/lifetime analysis and does not implement full Rust-style reborrowing. Enum variants are fieldless; lambda functions cannot capture local variables. Namespaces are provided by imported modules rather than arbitrary inline namespace declarations. The standard array constructor remains in the canonical `array::` module path, while normal array operations use the `Array` interface methods. Its assembly runtime provides dynamic arrays for scalar integer, unsigned, floating-point, boolean, character, and error elements; the immutable borrowed `&str[]` command-line argument slice is not an owner. Raw pointers and imported assembly remain unsafe escape hatches. Concurrency currently uses bounded 1:1 Linux OS threads, not an M:N goroutine scheduler. Imported assembly is trusted and can violate Protea's safe-reference assumptions. Integer division by zero and signed division overflow use a controlled arithmetic trap. Range values can be accepted as Protea function parameters but cannot yet be returned by value, stored in named-field types, or used in `extern` function signatures. The backend uses a conservative live-interval allocator to reuse up to five ABI-preserved registers for frequently reused scalar numeric and boolean parameters/locals when estimated expression pressure permits; non-overlapping straight-line lifetimes may share a register, while values referenced inside loops are conservatively live for the whole loop. It is not a full CFG-aware graph-coloring or SSA allocator. Address-taken values and compiler-generated match bindings remain stack-backed. Fixed-array range indices/items and short-lived CSE values can be prioritized. Simple scalar comparisons use direct branches, and register-local arithmetic updates can be emitted in place. At `-O2` and above, basic-block common-subexpression elimination reuses repeated pure scalar expressions, including `f32` and `f64`, across straight-line statements with input-version tracking; control-flow joins, address-taken inputs, memory reads, pointer operations, short-circuit boundaries, side effects, and potentially trapping operations are excluded. The optimizer automatically inlines very small pure scalar leaf functions, including helpers from imported Protea modules, to a fixed point. Rust-style `#[inline]`/`#[inline(always)]` and `inline fn` allow larger bounded bodies; `#[noinline]`, `#[inline(never)]`, and `noinline fn` keep selected calls intact. At `-O3`, loop-invariant code motion hoists safe scalar expressions from loop bodies when all inputs are unchanged and non-address-taken; trapping and memory-dependent expressions are excluded. A separate guarded affine-recurrence pass recognizes a narrow counted-loop form (`state = state * A + C`, with a zero-based incrementing counter) and evaluates the repeated transform with binary exponentiation modulo 2^64. Eligible loops therefore take O(log n) recurrence steps instead of O(n); nonpositive trip counts preserve the original zero-iteration behavior. The pass declines counters that are read after the loop and any recurrence whose state, counter, or bound has its address taken; loops outside the proven pattern are unchanged. For commutative `i64` expressions, the backend can also evaluate a pure RHS first and consume a register/stack-local LHS directly, avoiding temporary-register copies introduced by the generic expression path. Remaining `R12`-`R15` registers serve as expression temporaries with stack spills; safe call-free scalar leaves can also use otherwise-free `R8`/`R9`, while call-containing and scratch-heavy functions keep the conservative preserved-register pool. The compiler also emits width-aware integer arithmetic, SSE scalar floating-point operations, direct `LEA` address arithmetic for register-local integer offsets, immediate arithmetic, power-of-two multiply/divide/remainder sequences, magic-multiplier division and remainder for other nontrivial `i64` constant divisors, and exponentiation-by-squaring for runtime integer powers. Simple scalar function-call arguments are placed directly into safe System V argument registers; nested calls, complex expressions, strings, and potentially clobbered argument slots retain conservative stack staging. A global/SSA register allocator is not implemented. Safe-reference analysis is intentionally limited and should not be treated as a complete Rust-equivalent safety proof.
+Protea is an experimental learning compiler. It has no general allocator injection into language-owned containers, garbage collector, globals, general-purpose generics, or debugger. The low-level `std::arena` module provides explicit bump arenas, but its raw-pointer allocations remain outside automatic ownership and lifetime tracking. Dynamic arrays and Drop-managed named-field types, including types with dynamic-array fields, have move-only local ownership with deterministic cleanup at function and nested lexical-scope exits. Named-field type parameters and return values are passed by value unless the type needs `Drop`, in which case they stay reference-only; the owning `String` name is currently an alias for `i8[]`, not a distinct nominal type, and Rust-style `&String`-to-`&str` coercion is not implemented. The borrow checker supports direct shared/exclusive local borrows, basic reborrowing, explicit lifetime annotations, last-use-based loan expiry, and disjoint direct places for named-field type fields and constant indices, but it is not a complete path-sensitive CFG/lifetime analysis and does not implement full Rust-style reborrowing. Enum variants are fieldless; lambda functions cannot capture local variables. Namespaces are provided by imported modules rather than arbitrary inline namespace declarations. The standard array constructor remains in the canonical `array::` module path, while normal array operations use the `Array` interface methods. Its assembly runtime provides dynamic arrays for scalar integer, unsigned, floating-point, boolean, character, and error elements; the immutable borrowed `&str[]` command-line argument slice is not an owner. Raw pointers and imported assembly remain unsafe escape hatches. Concurrency currently uses bounded 1:1 Linux OS threads, not an M:N goroutine scheduler. Imported assembly is trusted and can violate Protea's safe-reference assumptions. Integer division by zero and signed division overflow use a controlled arithmetic trap. Range values can be accepted as Protea function parameters but cannot yet be returned by value, stored in named-field types, or used in `extern` function signatures. The backend uses a conservative live-interval allocator to reuse up to five ABI-preserved registers for frequently reused scalar numeric and boolean parameters/locals when estimated expression pressure permits; non-overlapping straight-line lifetimes may share a register, while values referenced inside loops are conservatively live for the whole loop. It is not a full CFG-aware graph-coloring or SSA allocator. Address-taken values and compiler-generated match bindings remain stack-backed. Fixed-array range indices/items and short-lived CSE values can be prioritized. Simple scalar comparisons use direct branches, and register-local arithmetic updates can be emitted in place. At `-O2` and above, basic-block common-subexpression elimination reuses repeated pure scalar expressions, including `f32` and `f64`, across straight-line statements with input-version tracking; control-flow joins, address-taken inputs, memory reads, pointer operations, short-circuit boundaries, side effects, and potentially trapping operations are excluded. The optimizer automatically inlines very small pure scalar leaf functions, including helpers from imported Protea modules, to a fixed point. Rust-style `@inline`/`@inline(always)` and `inline fn` allow larger bounded bodies; `@noinline`, `@inline(never)`, and `noinline fn` keep selected calls intact. At `-O3`, loop-invariant code motion hoists safe scalar expressions from loop bodies when all inputs are unchanged and non-address-taken; trapping and memory-dependent expressions are excluded. A separate guarded affine-recurrence pass recognizes a narrow counted-loop form (`state = state * A + C`, with a zero-based incrementing counter) and evaluates the repeated transform with binary exponentiation modulo 2^64. Eligible loops therefore take O(log n) recurrence steps instead of O(n); nonpositive trip counts preserve the original zero-iteration behavior. The pass declines counters that are read after the loop and any recurrence whose state, counter, or bound has its address taken; loops outside the proven pattern are unchanged. For commutative `i64` expressions, the backend can also evaluate a pure RHS first and consume a register/stack-local LHS directly, avoiding temporary-register copies introduced by the generic expression path. Remaining `R12`-`R15` registers serve as expression temporaries with stack spills; safe call-free scalar leaves can also use otherwise-free `R8`/`R9`, while call-containing and scratch-heavy functions keep the conservative preserved-register pool. The compiler also emits width-aware integer arithmetic, SSE scalar floating-point operations, direct `LEA` address arithmetic for register-local integer offsets, immediate arithmetic, power-of-two multiply/divide/remainder sequences, magic-multiplier division and remainder for other nontrivial `i64` constant divisors, and exponentiation-by-squaring for runtime integer powers. Simple scalar function-call arguments are placed directly into safe System V argument registers; nested calls, complex expressions, strings, and potentially clobbered argument slots retain conservative stack staging. A global/SSA register allocator is not implemented. Safe-reference analysis is intentionally limited and should not be treated as a complete Rust-equivalent safety proof.
 
 ## Benchmarks
 
@@ -1262,6 +1300,10 @@ CPU placement from the outer process affinity mask.
 The MPSC runtime exposes separate compile-time producer and consumer bounded
 spin budgets in `lib/std/channel.asm`:
 
+- `MPSC_SEND_RETRY_PAUSES`: collision-only backoff after a lost `TAIL`
+  CMPXCHG (default `256`). It gives the winning producer time to publish and
+  the consumer time to advance `HEAD`; the uncontended path is unchanged. It is
+  independent of the full-queue and empty-receive spin budgets.
 - `MPSC_SEND_LOCK_POLL_INTERVAL`: read-only polling cadence within the
   producer-lock backoff window. By default it follows
   `MPSC_SEND_LOCK_PAUSES` (64 in the measured configuration), preserving the

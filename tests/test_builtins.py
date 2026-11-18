@@ -589,6 +589,165 @@ class NativeBuiltinTests(unittest.TestCase):
             ["2", "1.5", "true", "true", "0.5 1.5!"],
         )
 
+    def test_dynamic_array_sort_orders_supported_scalar_types(self):
+        result = self.compile_and_run(
+            """
+            use std::array;
+            use std::io;
+
+            fn check_i64() {
+                var values: i64[] = array::new<i64>(0);
+                var i: i64 = 0;
+                while i < 100 {
+                    values.push((i * 37) % 101 - 50);
+                    i += 1;
+                }
+                values.sort();
+                var sorted: bool = true;
+                i = 0;
+                while i + 1 < values.len() {
+                    if values[i] > values[i + 1] { sorted = false; }
+                    i += 1;
+                }
+                io::println("i64:", sorted, values[0], values[values.len() - 1]);
+                values.free();
+            }
+
+            fn check_i8() {
+                var values: i8[] = array::new<i8>(0);
+                values.push(5); values.push(-3); values.push(9); values.push(0); values.push(-8);
+                values.sort();
+                io::println("i8:", values[0], values[4]);
+                values.free();
+            }
+
+            fn check_u8() {
+                var values: u8[] = array::new<u8>(0);
+                values.push(5_u8); values.push(1_u8); values.push(255_u8); values.push(0_u8);
+                values.sort();
+                io::println("u8:", values[0], values[3]);
+                values.free();
+            }
+
+            fn check_i16() {
+                var values: i16[] = array::new<i16>(0);
+                values.push(5_i16); values.push(-3_i16); values.push(9_i16); values.push(0_i16);
+                values.sort();
+                io::println("i16:", values[0], values[3]);
+                values.free();
+            }
+
+            fn check_u16() {
+                var values: u16[] = array::new<u16>(0);
+                values.push(5_u16); values.push(1_u16); values.push(255_u16); values.push(0_u16);
+                values.sort();
+                io::println("u16:", values[0], values[3]);
+                values.free();
+            }
+
+            fn check_i32() {
+                var values: i32[] = array::new<i32>(0);
+                values.push(5_i32); values.push(-3_i32); values.push(9_i32); values.push(0_i32);
+                values.sort();
+                io::println("i32:", values[0], values[3]);
+                values.free();
+            }
+
+            fn check_u32() {
+                var values: u32[] = array::new<u32>(0);
+                values.push(5_u32); values.push(1_u32); values.push(255_u32); values.push(0_u32);
+                values.sort();
+                io::println("u32:", values[0], values[3]);
+                values.free();
+            }
+
+            fn check_u64() {
+                var values: u64[] = array::new<u64>(0);
+                var i: i64 = 0;
+                while i < 70 { values.push((i * 13) as u64); i += 1; }
+                values.sort();
+                io::println("u64:", values[0], values[values.len() - 1]);
+                values.free();
+            }
+
+            fn check_f32() {
+                var values: f32[] = array::new<f32>(0);
+                values.push(3.5); values.push(-1.25); values.push(2.0); values.push(0.0);
+                values.sort();
+                io::println("f32:", values[0], values[3]);
+                values.free();
+            }
+
+            fn check_f64() {
+                var values: f64[] = array::new<f64>(0);
+                values.push(3.5); values.push(-1.25); values.push(2.0); values.push(0.0);
+                values.sort();
+                io::println("f64:", values[0], values[3]);
+                values.free();
+            }
+
+            #[experimental_f16]
+            fn check_f16() {
+                var values: f16[] = array::new<f16>(0);
+                values.push(3.5_f16); values.push(-1.25_f16);
+                values.push(2.0_f16); values.push(0.0_f16);
+                values.sort();
+                io::println("f16:", values[0], values[3]);
+                values.free();
+            }
+
+            fn check_bool() {
+                var values: bool[] = array::new<bool>(0);
+                values.push(true); values.push(false); values.push(true); values.push(false);
+                values.sort();
+                io::println("bool:", values[0], values[1], values[2], values[3]);
+                values.free();
+            }
+
+            fn check_char() {
+                var values: char[] = array::new<char>(0);
+                values.push('z'); values.push('a'); values.push('m'); values.push('b');
+                values.sort();
+                io::println("char:", values[0], values[3]);
+                values.free();
+            }
+
+            fn main() {
+                check_i64();
+                check_i8();
+                check_u8();
+                check_i16();
+                check_u16();
+                check_i32();
+                check_u32();
+                check_u64();
+                check_f32();
+                check_f64();
+                check_f16();
+                check_bool();
+                check_char();
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [
+                "i64:true-5050",
+                "i8:-89",
+                "u8:0255",
+                "i16:-39",
+                "u16:0255",
+                "i32:-39",
+                "u32:0255",
+                "u64:0897",
+                "f32:-1.253.5",
+                "f64:-1.253.5",
+                "f16:-1.253.5",
+                "bool:falsefalsetruetrue",
+                "char:az",
+            ],
+        )
+
     def test_f16_conversion_edge_cases(self):
         cases = [
             (0x00000000, 0x00000000),

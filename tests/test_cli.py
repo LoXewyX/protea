@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +12,37 @@ from protea.cli import main
 
 
 @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
+class ProteaProjectPathAliasTests(unittest.TestCase):
+    def test_check_resolves_paths_from_manifest(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-aliases-") as temp:
+            root = Path(temp)
+            (root / "src" / "utils").mkdir(parents=True)
+            (root / "src" / "utils" / "math.p").write_text(
+                "pub fn double(value: i64) -> i64 { value * 2 }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "main.p").write_text(
+                'use "@/math";\nfn main() { #[unused] let value: i64 = math::double(21); }\n',
+                encoding="utf-8",
+            )
+            manifest = root / "Protea.toml"
+            manifest.write_text(
+                '''[package]
+name = "alias-project"
+version = "0.1.0"
+edition = "2025"
+
+[paths]
+"@/*" = ["src/utils/*"]
+"@" = ["src/utils/"]
+''',
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = main(["check", "--manifest-path", str(manifest)])
+            self.assertEqual(result, 0)
+
+
 class ProteaProjectCliTests(unittest.TestCase):
     def test_new_creates_manifest_and_source(self):
         with tempfile.TemporaryDirectory(prefix="protea-cli-new-") as temp:

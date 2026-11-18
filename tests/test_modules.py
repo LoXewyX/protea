@@ -6,6 +6,7 @@ from pathlib import Path
 
 from protea.driver import compile_source
 from protea.errors import ProteaError
+from protea.path_aliases import parse_path_aliases
 
 
 class ProteaModuleImportTests(unittest.TestCase):
@@ -178,6 +179,62 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertIn("call fast_add", asm)
         self.assertEqual(imports, [asm_path.resolve()])
 
+    def test_assembly_import_declares_only_the_listed_symbols(self):
+        self.write("native.asm", """
+            default rel
+            section .text
+            global used_entry
+            used_entry:
+                mov rax, 7
+                ret
+            global extra_entry
+            extra_entry:
+                mov rax, 99
+                ret
+        """)
+        asm, imports, _ir = self.compile('''
+            use "native.asm" { fn used_entry() -> i64; }
+            #[unsafe]
+            fn main() { #[unused] let value: i64 = native::used_entry(); }
+        ''')
+        self.assertIn("extern used_entry", asm)
+        self.assertIn("call used_entry", asm)
+        self.assertNotIn("extra_entry", asm)
+        self.assertEqual(imports, [self.root.joinpath("native.asm").resolve()])
+        with self.assertRaisesRegex(
+            ProteaError, "native::extra_entry.*was not declared in its import"
+        ):
+            self.compile('''
+                use "native.asm" { fn used_entry() -> i64; }
+                #[unsafe]
+                fn main() { #[unused] let value: i64 = native::extra_entry(); }
+            ''')
+
+    def test_unused_assembly_symbol_declaration_is_not_emitted(self):
+        self.write("native.asm", """
+            default rel
+            section .text
+            global used_entry
+            used_entry:
+                mov rax, 7
+                ret
+            global unused_entry
+            unused_entry:
+                mov rax, 99
+                ret
+        """)
+        asm, _imports, _ir = self.compile('''
+            use "native.asm" {
+                fn used_entry() -> i64;
+                fn unused_entry() -> i64;
+            }
+            #[unsafe]
+            fn main() { #[unused] let value: i64 = native::used_entry(); }
+        ''')
+        self.assertIn("extern used_entry", asm)
+        self.assertNotIn("extern unused_entry", asm)
+        self.assertNotIn("unused_entry", asm)
+
     def test_assembly_import_can_read_and_write_scalar_global(self):
         asm_path = self.write("data.asm", """
             default rel
@@ -339,6 +396,65 @@ class ProteaModuleImportTests(unittest.TestCase):
             fn main() { #[unused] var result: i64 = numbers::double(21); }
         """)
         self.assertNotIn("call __protea_mod_numbers__double", asm)
+
+    def test_configured_path_aliases_resolve_wildcard_and_exact_imports(self):
+        self.write("src/utils/math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
+        self.write("src/utils.p", "pub fn triple(value: i64) -> i64 { value * 3 }")
+        source = self.write("src/main.p", '''
+            use "@/math";
+            use "@";
+            fn main() {
+                #[unused] let first: i64 = math::double(21);
+                #[unused] let second: i64 = utils::triple(3);
+            }
+        ''')
+        asm, _imports, _ir = compile_source(
+            source,
+            optimize_level=2,
+            project_root=self.root,
+            paths=parse_path_aliases({"@/*": ["src/utils/*"], "@": ["src/utils/"]}),
+        )
+        self.assertIn("__protea_mod_math__double", asm)
+        self.assertIn("__protea_mod_utils__triple", asm)
+
+    def test_path_alias_uses_fallback_targets_in_order(self):
+        self.write("src/lib/value.p", "pub fn answer() -> i64 { 42 }")
+        source = self.write("src/main.p", '''
+            use "~/value";
+            fn main() { #[unused] let value: i64 = value::answer(); }
+        ''')
+        asm, _imports, _ir = compile_source(
+            source,
+            optimize_level=2,
+            project_root=self.root,
+            paths=parse_path_aliases({"~/*": ["src/missing/*", "src/lib/*"]}),
+        )
+        self.assertIn("__protea_mod_value__answer", asm)
+
+    def test_path_alias_reports_matched_alias_when_no_target_exists(self):
+        source = self.write("src/main.p", 'use "~/missing"; fn main() {}')
+        with self.assertRaisesRegex(ProteaError, r"path alias '~/\*' matched"):
+            compile_source(
+                source,
+                project_root=self.root,
+                paths=parse_path_aliases({"~/*": ["src/lib/*"]}),
+            )
+
+    def test_extensionless_quoted_import_requires_an_alias(self):
+        self.write("math.p", "pub fn answer() -> i64 { 42 }")
+        source = self.write("main.p", 'use "math"; fn main() {}')
+        with self.assertRaisesRegex(ProteaError, "require a matching \\[paths\\] alias"):
+            compile_source(source)
+
+    def test_path_alias_validation_rejects_multiple_wildcards(self):
+        with self.assertRaisesRegex(ProteaError, "more than one"):
+            parse_path_aliases({"@/*/*": ["src/*"]})
+
+    def test_path_alias_validation_requires_matching_wildcards(self):
+        with self.assertRaisesRegex(ProteaError, "must contain one"):
+            parse_path_aliases({"@/*": ["src/utils"]})
+        with self.assertRaisesRegex(ProteaError, r"has no '\*'"):
+            parse_path_aliases({"@": ["src/*"]})
 
     def test_time_module_links_its_io_flush_dependency(self):
         _asm, imports, _ir = self.compile("""
@@ -528,6 +644,42 @@ functions:
         assembly, imports, _ir = compile_source(source, std_path=std_root)
         self.assertEqual(imports, [(std_modules / "math.asm").resolve()])
         self.assertIn("call custom_twice", assembly)
+
+    def test_manifest_assembly_cannot_escape_the_standard_library_root(self):
+        std_root = self.root / "escaped-std"
+        outside = self.root / "outside.asm"
+        outside.write_text(
+            "global outside_entry\noutside_entry:\n    ret\n", encoding="utf-8"
+        )
+        manifest = std_root / "std" / "evil.pmod.yaml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(
+            "assembly:\n- ../../outside.asm\n"
+            "functions:\n"
+            "  ping:\n"
+            "    symbol: outside_entry\n"
+            "    params: []\n"
+            "    return: void\n",
+            encoding="utf-8",
+        )
+        source = self.write("main.p", "use std::evil;\nfn main() {}\n")
+        with self.assertRaisesRegex(
+            ProteaError, "outside the standard-library root"
+        ) as raised:
+            compile_source(source, std_path=std_root)
+        self.assertIn(str(manifest), str(raised.exception))
+
+    def test_invalid_manifest_reports_manifest_path(self):
+        std_root = self.root / "invalid-std"
+        manifest = std_root / "std" / "bad.pmod.yaml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text("functions: []\n", encoding="utf-8")
+        source = self.write("main.p", "use std::bad;\nfn main() {}\n")
+        with self.assertRaisesRegex(
+            ProteaError, "invalid standard module manifest"
+        ) as raised:
+            compile_source(source, std_path=std_root)
+        self.assertIn(str(manifest), str(raised.exception))
 
     def test_standard_module_alias(self):
         asm, _imports, _ir = self.compile("""
@@ -1077,6 +1229,59 @@ functions:
         self.assertEqual(asm.count("__protea_mod_math__double:"), 1)
         self.assertNotIn("call __protea_mod_math__double", asm)
 
+    def test_selected_import_name_collisions_are_rejected(self):
+        self.write("alpha.p", "pub fn foo() -> i64 { 1 }")
+        self.write("beta.p", "pub fn foo() -> i64 { 2 }")
+        with self.assertRaisesRegex(
+            ProteaError, "imported name 'foo'.*conflicts with an imported name"
+        ):
+            self.compile('''
+                use "alpha.p"::{foo};
+                use "beta.p"::{foo};
+                fn main() { #[unused] let value: i64 = foo(); }
+            ''')
+        self.write("alpha.p", "pub fn foo() -> i64 { 1 }")
+        with self.assertRaisesRegex(
+            ProteaError, "imported name 'foo'.*conflicts with local function 'foo'"
+        ):
+            self.compile('''
+                use "alpha.p"::{foo};
+                #[unused] fn foo() -> i64 { 3 }
+                fn main() { #[unused] let value: i64 = foo(); }
+            ''')
+
+    def test_wildcard_import_name_collision_is_rejected(self):
+        self.write("alpha.p", "pub fn foo() -> i64 { 1 }")
+        with self.assertRaisesRegex(
+            ProteaError, "imported name 'foo'.*conflicts with local function 'foo'"
+        ):
+            self.compile('''
+                use "alpha.p"::*;
+                #[unused] fn foo() -> i64 { 3 }
+                fn main() { #[unused] let value: i64 = foo(); }
+            ''')
+
+    def test_quoted_source_brace_selection_imports_only_requested_symbols(self):
+        self.write("math.p", """
+            pub fn used(value: i64) -> i64 { value + 1 }
+            pub fn extra(value: i64) -> i64 { value + 100 }
+            pub const LIMIT: i64 = 7;
+        """)
+        asm, _imports, _ir = self.compile('''
+            use "math.p" { used as apply, LIMIT };
+            fn main() {
+                #[unused] let first: i64 = apply(20);
+                #[unused] let second: i64 = LIMIT;
+            }
+        ''')
+        self.assertIn("__protea_mod_math__used", asm)
+        self.assertNotIn("__protea_mod_math__extra", asm)
+        with self.assertRaisesRegex(ProteaError, "unknown function 'extra'"):
+            self.compile('''
+                use "math.p" { used };
+                fn main() { #[unused] let value: i64 = extra(1); }
+            ''')
+
     def test_selected_imports_inside_protea_module(self):
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
         self.write("wrapper.p", "use \"math.p\"::{double as twice}; pub fn run(value: i64) -> i64 { twice(value) }")
@@ -1100,6 +1305,163 @@ functions:
         self.write("bad.p", "pub fn main() {}")
         with self.assertRaisesRegex(ProteaError, "cannot define an entry-point"):
             self.compile('use "bad.p"; fn main() {}')
+
+    def test_source_module_exports_types_enums_and_methods_without_dead_symbols(self):
+        self.write("shapes.p", """
+            pub iface Describe {
+                fn label(self: &Self) -> i64;
+                fn unused_method(self: &Self) -> i64;
+            }
+            pub type Point { x: i64, y: i64 }
+            pub enum Color { Red, Green }
+            class Point: Describe {
+                fn label(self: &Point) -> i64 { self.x }
+                fn unused_method(self: &Point) -> i64 { self.y }
+            }
+            pub fn make(x: i64, y: i64) -> Point {
+                ret Point { x: x, y: y };
+            }
+            pub fn never_called() -> i64 { 99 }
+            pub var counter: i64 = 0;
+        """)
+        assembly, _imports, _ir = self.compile('''
+            use "shapes.p"::{Point, Color, make};
+            fn main() {
+                var point: Point = make(3, 4);
+                let color: Color = Color::Red;
+                #[unused] let label: i64 = point.label();
+                #[unused] let value: Color = color;
+                #[unused] let x: i64 = point.x;
+            }
+        ''')
+        self.assertIn("__protea_mod_shapes__make", assembly)
+        self.assertIn("Point__label", assembly)
+        self.assertNotIn("Point__unused_method", assembly)
+        self.assertNotIn("never_called", assembly)
+        self.assertNotIn("counter", assembly)
+
+    def test_imported_type_and_enum_aliases_work_in_annotations_and_literals(self):
+        self.write("shapes.p", """
+            pub type Point { x: i64, y: i64 }
+            pub enum Color { Red, Green }
+            pub fn make(x: i64, y: i64) -> Point {
+                ret Point { x: x, y: y };
+            }
+        """)
+        assembly, _imports, _ir = self.compile('''
+            use "shapes.p"::{Point as P, Color as C, make as build};
+            fn main() {
+                var point: P = build(3, 4);
+                let color: C = C::Red;
+                #[unused] let x: i64 = point.x;
+                #[unused] let value: C = color;
+            }
+        ''')
+        self.assertIn("__protea_mod_shapes__make", assembly)
+
+    def test_imported_public_variable_is_emitted_only_when_used(self):
+        self.write("state.p", """
+            pub var counter: i64 = 7;
+            pub fn read_counter() -> i64 { counter }
+        """)
+        assembly, _imports, _ir = self.compile('''
+            use "state.p"::{counter};
+            fn main() { #[unused] let value: i64 = counter; }
+        ''')
+        self.assertIn("__protea_mod_state__counter", assembly)
+
+    def test_unused_exported_type_requires_the_unused_attribute(self):
+        self.write("shapes.p", "pub type Unused { value: i64 }")
+        with self.assertRaisesRegex(
+            ProteaError, r"unused import 'shapes.p'.*#\[unused\]"
+        ):
+            self.compile('use "shapes.p"::{Unused}; fn main() {}')
+        assembly, _imports, _ir = self.compile(
+            '#[unused] use "shapes.p"::{Unused}; fn main() {}'
+        )
+        self.assertIn("main:", assembly)
+
+    def test_unused_root_type_requires_the_unused_attribute(self):
+        with self.assertRaisesRegex(
+            ProteaError, r"type Unused: is never used.*#\[unused\]"
+        ):
+            self.compile("type Unused { value: i64 }\nfn main() {}")
+        assembly, _imports, _ir = self.compile(
+            "#[unused] type Unused { value: i64 }\nfn main() {}"
+        )
+        self.assertIn("main:", assembly)
+
+    def test_unused_public_variable_and_constant_require_the_unused_attribute(self):
+        with self.assertRaisesRegex(
+            ProteaError, r"variable counter: is never used.*#\[unused\]"
+        ):
+            self.compile("var counter: i64 = 0;\nfn main() {}")
+        with self.assertRaisesRegex(
+            ProteaError, r"constant LIMIT: is never used.*#\[unused\]"
+        ):
+            self.compile("const LIMIT: i64 = 10;\nfn main() {}")
+        assembly, _imports, _ir = self.compile(
+            "#[unused] var counter: i64 = 0;\n#[unused] const LIMIT: i64 = 10;\nfn main() {}"
+        )
+        self.assertIn("main:", assembly)
+
+    def test_unused_public_function_requires_the_unused_attribute(self):
+        with self.assertRaisesRegex(
+            ProteaError, r"function helper: is never used.*#\[unused\]"
+        ):
+            self.compile("pub fn helper() -> i64 { 1 }\nfn main() {}")
+
+    def test_unused_import_requires_the_unused_attribute(self):
+        with self.assertRaisesRegex(
+            ProteaError, r"unused import 'std::io'.*#\[unused\]"
+        ):
+            self.compile("use std::io; fn main() {}")
+        assembly, _imports, _ir = self.compile("#[unused] use std::io; fn main() {}")
+        self.assertIn("main:", assembly)
+
+    def test_unused_selected_import_requires_the_unused_attribute(self):
+        with self.assertRaisesRegex(
+            ProteaError, r"unused import 'std::io'.*#\[unused\]"
+        ):
+            self.compile("use std::io::{println}; fn main() {}")
+        assembly, _imports, _ir = self.compile(
+            "#[unused] use std::io::{println}; fn main() {}"
+        )
+        self.assertIn("main:", assembly)
+
+    def test_wildcard_import_exposes_public_names_and_prunes_unreachable_functions(self):
+        self.write("math.p", """
+            fn helper(value: i64) -> i64 { value + 1 }
+            pub fn used(value: i64) -> i64 { helper(value) }
+            pub fn unused(value: i64) -> i64 { value * 2 }
+        """)
+        assembly, _imports, _ir = self.compile('''
+            use "math.p"::*;
+            fn main() { #[unused] let value: i64 = used(20); }
+        ''')
+        self.assertIn("__protea_mod_math__used", assembly)
+        self.assertIn("__protea_mod_math__helper", assembly)
+        self.assertNotIn("__protea_mod_math__unused", assembly)
+
+    def test_unused_wildcard_import_requires_the_unused_attribute(self):
+        self.write("math.p", "pub fn used(value: i64) -> i64 { value }")
+        with self.assertRaisesRegex(
+            ProteaError, r"unused import 'math.p'.*#\[unused\]"
+        ):
+            self.compile('use "math.p"::*; fn main() {}')
+        assembly, _imports, _ir = self.compile(
+            '#[unused] use "math.p"::*; fn main() {}'
+        )
+        self.assertIn("main:", assembly)
+        self.assertNotIn("__protea_mod_math__used", assembly)
+
+    def test_wildcard_import_does_not_link_unused_runtime_modules(self):
+        assembly, imports, _ir = self.compile(
+            'use std::io::*; fn main() { println("wildcard"); }'
+        )
+        self.assertIn("__protea_output_0", assembly)
+        self.assertNotIn("array.asm", {path.name for path in imports})
+        self.assertNotIn("io_array.asm", {path.name for path in imports})
 
     def test_manifest_yaml_parser_caches_identical_source_and_invalidates_edits(self):
         from protea.modules import _parse_manifest_yaml

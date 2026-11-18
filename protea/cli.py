@@ -13,7 +13,8 @@ from typing import Any
 import tomllib
 
 from .driver import main as compiler_main
-from .errors import ProteaError
+from .errors import ProteaError, render_error, render_json
+from .path_aliases import PathAlias, parse_path_aliases
 
 MANIFEST_NAME = "Protea.toml"
 _PROJECT_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -27,6 +28,7 @@ class Project:
     source: Path
     target_dir: Path
     std_path: Path | None
+    paths: tuple[PathAlias, ...]
     profiles: dict[str, dict[str, Any]]
 
     @classmethod
@@ -66,6 +68,11 @@ class Project:
         else:
             raise ProteaError("build.std-path must be a non-empty string")
 
+        try:
+            paths = parse_path_aliases(data.get("paths", {}), source="paths")
+        except ProteaError as exc:
+            raise ProteaError(f"{manifest}: {exc}") from exc
+
         profiles: dict[str, dict[str, Any]] = {}
         raw_profiles = data.get("profile", {})
         if not isinstance(raw_profiles, dict):
@@ -99,6 +106,7 @@ class Project:
             source=source,
             target_dir=target_dir,
             std_path=std_path,
+            paths=paths,
             profiles=profiles,
         )
 
@@ -153,6 +161,12 @@ def _compiler_args(
     command = [str(project.source), f"-O{optimization}", "--cpu", cpu]
     if project.std_path is not None:
         command.extend(["--std-path", str(project.std_path)])
+    if project.paths:
+        command.extend(["--project-root", str(project.root)])
+        for alias in project.paths:
+            for target in alias.targets:
+                command.extend(["--path-alias", f"{alias.pattern}={target}"])
+    command.extend(["--color", args.color, "--diagnostics", args.diagnostics])
     if check:
         command.append("--check")
     else:
@@ -232,6 +246,18 @@ def _add_build_options(parser: argparse.ArgumentParser) -> None:
         choices=("auto", "baseline"),
         help="override the profile CPU mode",
     )
+    parser.add_argument(
+        "--color",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="color diagnostics: auto (TTY only), always, or never",
+    )
+    parser.add_argument(
+        "--diagnostics",
+        choices=("text", "json"),
+        default="text",
+        help="diagnostic output format (default: text)",
+    )
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -264,8 +290,16 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    color: bool | None = None
+    diagnostics = "text"
     try:
         args = _parse(argv)
+        diagnostics = getattr(args, "diagnostics", "text")
+        color = {
+            "auto": None,
+            "always": True,
+            "never": False,
+        }[getattr(args, "color", "auto")]
         if args.command == "new":
             return _create_project(args.path, name=None, init=False)
         if args.command == "init":
@@ -297,7 +331,10 @@ def main(argv: list[str] | None = None) -> int:
             return completed.returncode
         raise ProteaError(f"unknown command: {args.command}")
     except (ProteaError, OSError, subprocess.SubprocessError, ValueError) as exc:
-        print(f"protea: error: {exc}", file=sys.stderr)
+        if diagnostics == "json":
+            print(render_json(exc), file=sys.stderr)
+        else:
+            print(f"protea: {render_error(exc, color=color)}", file=sys.stderr)
         return 1
 
 

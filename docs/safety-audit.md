@@ -15,7 +15,7 @@ Two concrete holes were fixed in this change:
 | ID | Surface | Impact | Status |
 |---|---|---|---|
 | SA-1 | `std::os_native` was a public module | Any program could pass a small buffer with a large capacity to a syscall wrapper and overflow the stack | **Fixed**: manifest is `internal: true`; user imports and fully-qualified calls are rejected |
-| SA-2 | `#[uninit]` was accepted in user code | Reading an element before writing it disclosed uninitialized stack data | **Fixed**: requires a `#[unsafe]` function; standard-library sources remain trusted |
+| SA-2 | `@uninit` was accepted in user code | Reading an element before writing it disclosed uninitialized stack data | **Fixed**: requires a `@unsafe` function; standard-library sources remain trusted |
 
 The remaining findings are API-design problems. They cannot be fixed by adding
 a check inside each assembly routine, because a raw `(pointer, length)` pair
@@ -28,13 +28,13 @@ only runs at scope exit.
 
 | ID | Surface | Impact | Status |
 |---|---|---|---|
-| SA-3 | Public pointer + length APIs (`array`, `net`, `io`, `channel`) | Out-of-bounds read or write when the caller supplies a length larger than the real object | **Mitigated**: first-class `&[T]`/`&mut [T]` views and slice-taking wrappers exist; raw pointer + length manifest functions are marked `unsafe` and require a `#[unsafe]` caller |
+| SA-3 | Public pointer + length APIs (`array`, `net`, `io`, `channel`) | Out-of-bounds read or write when the caller supplies a length larger than the real object | **Mitigated**: first-class `&[T]`/`&mut [T]` views and slice-taking wrappers exist; raw pointer + length manifest functions are marked `unsafe` and require a `@unsafe` caller |
 | SA-4 | Raw file descriptors and handles (`net`, `thread`, `task`, `channel`, `arena`) | Double close/free, use-after-close, use-after-free | Open; wrap in move-only `Drop` owners |
 | SA-5 | Manual pointer scans in `std::json` | A missed bound check would read past the input | Open; keep bounds checks and add differential fuzzing |
-| SA-6 | `#[uninit]` HTTP buffers | Unwritten bytes are uninitialized; reading them would expose stack data | Mitigated by reviewed bounds and stdlib trust; fuzz malformed requests |
+| SA-6 | `@uninit` HTTP buffers | Unwritten bytes are uninitialized; reading them would expose stack data | Mitigated by reviewed bounds and stdlib trust; fuzz malformed requests |
 | SA-7 | `std::process::exit` / `std::os::exit` | Skips `Drop`, buffered I/O flush, and exit hooks | Documented; return an error instead when cleanup matters |
 | SA-8 | `String` is an alias for `i8[]` | Arbitrary bytes can be appended, so a `&str` view can contain invalid UTF-8 | Open; validate once at the string boundary or make `String` nominal |
-| SA-9 | Raw pointers and `extern` assembly generally | Null checks only: no bounds, liveness, alignment, or aliasing proof | **Mitigated**: raw dereference/indexing and imported extern/assembly calls require a `#[unsafe]` function; no liveness, alignment, or aliasing proof yet |
+| SA-9 | Raw pointers and `extern` assembly generally | Null checks only: no bounds, liveness, alignment, or aliasing proof | **Mitigated**: raw dereference/indexing and imported extern/assembly calls require a `@unsafe` function; no liveness, alignment, or aliasing proof yet |
 
 ## SA-1: public `std::os_native` (fixed)
 
@@ -84,34 +84,34 @@ Residual risk: this is module privacy, not a sandbox. A program can still
 name the linked symbol through an explicit `extern fn os_getcwd(...)` or import
 `lib/std/os_native.asm` directly. Those are the documented trusted-FFI and
 assembly escape hatches; they are not hidden by the manifest check. The same
-applies to any user-marked `#[unsafe]` function.
+applies to any user-marked `@unsafe` function.
 
-## SA-2: `#[uninit]` in user code (fixed)
+## SA-2: `@uninit` in user code (fixed)
 
-`protea/sema.py` only checked that `#[uninit]` was attached to an
+`protea/sema.py` only checked that `@uninit` was attached to an
 uninitialized fixed-size array. Code generation then skipped the zero-fill:
 
 ```protea
 fn main() -> i64 {
-    #[uninit]
+    @uninit
     var leak: u8[8];
     ret leak[0] as i64; // reads whatever was on the stack
 }
 ```
 
-`#[uninit]` is useful for the HTTP server's per-connection buffers, where the
+`@uninit` is useful for the HTTP server's per-connection buffers, where the
 kernel fills exactly the bytes that are later scanned. It is not a safe
 general-purpose feature: the compiler cannot know that every byte was written
 before a read.
 
 The rule is now:
 
-- A function marked `#[unsafe]` may use `#[uninit]`.
+- A function marked `@unsafe` may use `@uninit`.
 - Functions loaded from the standard-library source tree may use it without
   the attribute; this preserves the existing `lib/std/http.p` buffers.
 - Every other use is rejected during semantic analysis.
 
-`#[unsafe]` is a promise by the programmer, not a proof. It emits no code and
+`@unsafe` is a promise by the programmer, not a proof. It emits no code and
 does not disable any existing checks. The error text points to the safe
 alternative: use a zero-initialized array when the write-before-read invariant
 is not obvious.
@@ -152,7 +152,7 @@ ejecución fuera de rango; `&[T]` rechaza escrituras en compilación.
 puntero y longitud en dos registros, igual que `&str`.
 
 Las funciones antiguas que todavía aceptan `(puntero, count)` requieren un
-llamador `#[unsafe]`; las variantes slice siguen siendo la opción segura
+llamador `@unsafe`; las variantes slice siguen siendo la opción segura
 para compatibilidad: un slice elimina el error de longitud en las rutas nuevas,
 no en las antiguas. `std::buffer` añade `recv_slice`, `send_slice`,
 `write_file_slice` y `poll_fds`, que derivan o validan las longitudes antes de
@@ -192,7 +192,7 @@ use std::net;
 
 type Socket { fd: i64 }
 
-trait Socket: Drop {
+class Socket: Drop {
     fn drop(self: &mut Self) {
         net::close(self.fd);
     }
@@ -202,7 +202,7 @@ trait Socket: Drop {
 A `Socket` value cannot be copied, is closed exactly once at scope exit, and
 adds no reference count. Methods that need the descriptor take `&Socket` or
 `&mut Socket`. The raw `net::*` functions can then become internal, like
-`os_native`, or be marked `#[unsafe]`.
+`os_native`, or be marked `@unsafe`.
 
 The same treatment applies to `Arena`, `Thread`, `TaskPool`, `Sender`, and
 `Receiver`. It is a type-system change, not a run-time check.
@@ -227,9 +227,9 @@ and compares the result with Python's `json` parser. A guard-page allocation
 around the input would turn any missed bound into a fault instead of a silent
 read. Keep the existing benchmark checksum to detect performance regressions.
 
-## SA-6: `#[uninit]` HTTP buffers (mitigated, still fuzz)
+## SA-6: `@uninit` HTTP buffers (mitigated, still fuzz)
 
-`lib/std/http.p` uses `#[uninit]` for `buffers` and `body_buffers` at lines
+`lib/std/http.p` uses `@uninit` for `buffers` and `body_buffers` at lines
 156, 756, 1175, and 1180. The scans use `while scan + 3 < total`, so the
 four-byte CRLF check stays inside the bytes reported by `recv`. Body copies
 are bounded by `content_length <= MAX_BODY_BYTES` and by `body_counts` against
@@ -276,24 +276,24 @@ signature. `README.md` and `docs/api-reference.md` already say this.
 
 The zero-cost direction is an explicit unsafe context, as Rust does:
 
-- Raw pointer dereference, raw indexing, and calls to `#[unsafe]` functions
-  are allowed only inside a `#[unsafe]` function (or a future `unsafe { ... }`
+- Raw pointer dereference, raw indexing, and calls to `@unsafe` functions
+  are allowed only inside a `@unsafe` function (or a future `unsafe { ... }`
   block).
 - Safe code can still hold and compare raw pointers; it just cannot
   dereference them.
-- Imported assembly declarations are marked `#[unsafe]` automatically.
+- Imported assembly declarations are marked `@unsafe` automatically.
 - No run-time check is added; the boundary becomes visible in source review.
 
 Implementado: la primera mitad de esa dirección. `protea/sema.py` rechaza
 ahora una desreferencia (`*pointer`) o una indexación (`pointer[i]`) de un
-puntero crudo cuando la función que la contiene no está marcada `#[unsafe]`.
+puntero crudo cuando la función que la contiene no está marcada `@unsafe`.
 El chequeo es puramente semántico y no emite código: el IR y el ensamblado de
 los programas ya válidos no cambian.
 
 ```protea
 fn peek(pointer: *i64) -> bool { pointer != null }  // permitido
 
-#[unsafe]
+@unsafe
 fn load(pointer: *i64) -> i64 { *pointer }           // límite explícito
 ```
 
@@ -301,10 +301,10 @@ Crear, guardar, pasar, comparar y comprobar contra `null` sigue siendo seguro:
 la restricción alcanza solo a las operaciones que acceden a memoria. Las
 funciones de los módulos fuente de la biblioteca estándar se consideran
 trusted (`_trusted_uninit`) y no necesitan el atributo, igual que con
-`#[uninit]`. Además, toda declaración externa escrita en código Protea
+`@uninit`. Además, toda declaración externa escrita en código Protea
 (`extern "C" fn ...;` o `import "x.asm" { fn ...; }`) se marca `unsafe`
 automáticamente: el compilador no puede comprobar su cuerpo, así que cada
-llamada exige un llamador `#[unsafe]`. Las funciones de los manifiestos
+llamada exige un llamador `@unsafe`. Las funciones de los manifiestos
 `.pmod.yaml` conservan su flag `unsafe` explícito (por defecto `false`),
 porque son la superficie curada de la biblioteca estándar. El atributo no
 aporta ninguna prueba de vida, alineación o aliasing.
@@ -316,7 +316,7 @@ Regression coverage:
 `tests/test_modules.py::test_imported_extern_call_requires_unsafe_caller`,
 `test_imported_assembly_call_requires_unsafe_caller`,
 `test_unsafe_caller_can_call_imported_assembly`. El resto de la suite usa
-`#[unsafe]` en los ejemplos y benchmarks que acceden a memoria cruda o
+`@unsafe` en los ejemplos y benchmarks que acceden a memoria cruda o
 llaman a ensamblado importado.
 
 ## Verification
@@ -324,7 +324,7 @@ llaman a ensamblado importado.
 The fixes are covered by the tests listed above. The full suite passes:
 **708 tests OK** (`PYTHONPATH=.:tests python3 -m unittest discover -s tests`).
 Neither fix changes generated code for existing safe programs: the
-internal-module check runs during module expansion, and the `#[uninit]` check
+internal-module check runs during module expansion, and the `@uninit` check
 runs during semantic analysis.
 
 The JSON benchmark was rebuilt and run pinned to CPU 0:
@@ -338,4 +338,4 @@ The `benchmarks/json/RESULTS.md` reference is 751 ms, so the change is within
 run-to-run noise. The HTTP benchmark was not rerun; its generated server code
 is not touched by either compile-time check.
 
-See [`unsafe.md`](unsafe.md) for the complete `#[unsafe]` boundary rules.
+See [`unsafe.md`](unsafe.md) for the complete `@unsafe` boundary rules.

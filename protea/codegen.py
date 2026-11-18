@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import copy
+import functools
 import re
 import struct
 from typing import Any
 
-from .errors import ProteaError
+from .errors import ProteaError, suggest_name
 from .intrinsics import (
     BUILTIN_NAMES,
     FEATURE_FLAGS,
@@ -147,6 +148,31 @@ def signed_division_magic(divisor: int) -> tuple[int, int]:
     return multiplier, p - 64
 
 
+def _trace_errors(method):
+    """Attach the active AST node's source location to nested codegen errors."""
+
+    @functools.wraps(method)
+    def wrapper(self, node, *args, **kwargs):
+        try:
+            return method(self, node, *args, **kwargs)
+        except ProteaError as exc:
+            if isinstance(node, dict):
+                exc.add_location(
+                    path=node.get("_path") or self.fn.get("path"),
+                    line=node.get("_line") or self.fn.get("line"),
+                    col=node.get("_col") or self.fn.get("col"),
+                )
+            else:
+                exc.add_location(
+                    path=self.fn.get("path"),
+                    line=self.fn.get("line"),
+                    col=self.fn.get("col"),
+                )
+            raise
+
+    return wrapper
+
+
 class FunctionCompiler:
     ARG_REGS = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
     ARG_LOW_REGS = ["dil", "sil", "dl", "cl", "r8b", "r9b"]
@@ -167,6 +193,9 @@ class FunctionCompiler:
         self.fn = fn
         self.name = fn["name"]
         self.lines: list[str] = []
+        # Cold loop-failure helpers are emitted after the function's RET so the
+        # hot path can fall through on success without an unconditional jump.
+        self.deferred_cold_blocks: list[tuple[str, str]] = []
         self.vars: dict[str, dict[str, Any]] = {}
         self.frame_size = 0
         self.stack_depth = 0
@@ -2644,7 +2673,10 @@ class FunctionCompiler:
 
     def lookup(self, name: str) -> dict[str, Any]:
         if name not in self.vars:
-            raise ProteaError(f"function {self.name}: unknown variable {name!r}")
+            raise ProteaError(
+                f"function {self.name}: unknown variable {name!r}",
+                hint=suggest_name(name, self.vars),
+            )
         return self.vars[name]
 
     def direct_i64_source_register(self, node: dict[str, Any]) -> str | None:
@@ -2699,11 +2731,24 @@ class FunctionCompiler:
         publish is followed by a single locked XCHG on RECV_WAITERS, which is
         both the Store->Load barrier and the waiter handoff: publishing with
         MOV + MFENCE and then loading the waiter count costs measurably more
-        than one RMW. Full, closed, or null channels fall back to the runtime
-        implementation, which owns the spin/FUTEX and close semantics.
+        than one RMW. A transient full interval is retried inline; closed,
+        null, or persistently full channels fall back to the runtime
+        implementation, which owns the long spin/FUTEX and close semantics.
         """
         slow = self.label("spsc_send_slow")
+        fast = self.label("spsc_send_fast")
         done = self.label("spsc_send_done")
+
+        # Reached only through a failure branch from the fast path. Keeping it
+        # before the fast path lets a successful send fall through instead of
+        # jumping over the cold call.
+        self.emit(f"jmp {fast}")
+        self.emit(slow + ":")
+        self.emit("mov rdi, r9")
+        self.emit("mov rsi, r8")
+        self.call(name)
+        self.emit(f"jmp {done}")
+        self.emit(fast + ":")
 
         # ABI inputs: RDI=channel, RSI=value. Keep both across the fast path so
         # the cold fallback can call the existing blocking runtime function.
@@ -2724,7 +2769,25 @@ class FunctionCompiler:
         self.emit("mov rax, r10")
         self.emit("sub rax, rcx")
         self.emit("cmp rax, qword [r9 + 88]")
-        self.emit(f"jae {slow}")
+        # A short full/empty interval is common when both endpoints run on
+        # separate cores. Retry it here before paying the runtime call; the
+        # fallback still owns long spins, close, and FUTEX wakeups. Keep this
+        # below the runtime's own full-spin budget so blocking latency is not
+        # materially extended.
+        full_retry = self.label("spsc_send_full_retry")
+        self.emit(f"jb {has_space}")
+        self.emit("mov r11d, 128")
+        self.emit(full_retry + ":")
+        self.emit("pause")
+        self.emit("mov rcx, qword [r9 + 128]")
+        self.emit("mov qword [r9 + 384], rcx")
+        self.emit("mov rax, r10")
+        self.emit("sub rax, rcx")
+        self.emit("cmp rax, qword [r9 + 88]")
+        self.emit(f"jb {has_space}")
+        self.emit("dec r11d")
+        self.emit(f"jnz {full_retry}")
+        self.emit(f"jmp {slow}")
         self.emit(has_space + ":")
         self.emit("mov rcx, r10")
         self.emit("and rcx, qword [r9 + 96]")  # ring mask
@@ -2750,11 +2813,6 @@ class FunctionCompiler:
         self.emit("syscall")
         self.emit(no_waiter + ":")
         self.emit("mov eax, 1")
-        self.emit(f"jmp {done}")
-        self.emit(slow + ":")
-        self.emit("mov rdi, r9")
-        self.emit("mov rsi, r8")
-        self.call(name)
         self.emit(done + ":")
 
     def _emit_spsc_recv_inline(self, name: str) -> None:
@@ -2762,11 +2820,22 @@ class FunctionCompiler:
 
         As on the send side, HEAD is published and then a single locked XCHG on
         SEND_WAITERS supplies both the Store->Load barrier and the waiter
-        handoff. Empty, closed, or null channels fall back to the runtime.
+        handoff. A transient empty interval is retried inline; closed, null, or
+        persistently empty channels fall back to the runtime.
         """
         slow = self.label("spsc_recv_slow")
+        fast = self.label("spsc_recv_fast")
         done = self.label("spsc_recv_done")
         no_waiter = self.label("spsc_recv_no_waiter")
+
+        # The runtime fallback lives ahead of the hot path so a successful
+        # receive falls through without jumping over the cold call.
+        self.emit(f"jmp {fast}")
+        self.emit(slow + ":")
+        self.emit("mov rdi, r9")
+        self.call(name)
+        self.emit(f"jmp {done}")
+        self.emit(fast + ":")
 
         # ABI input: RDI=channel. A null or empty handle uses the runtime path.
         self.emit("mov r9, rdi")
@@ -2780,7 +2849,20 @@ class FunctionCompiler:
         self.emit("mov r10, qword [r9 + 192]")  # refresh producer TAIL
         self.emit("mov qword [r9 + 448], r10")
         self.emit("cmp rax, r10")
-        self.emit(f"je {slow}")
+        self.emit(f"jne {has_data}")
+        # Match the send-side short retry: absorb a transient empty interval
+        # inline and leave long waits, close, and FUTEX handling to runtime.
+        empty_retry = self.label("spsc_recv_empty_retry")
+        self.emit("mov r11d, 128")
+        self.emit(empty_retry + ":")
+        self.emit("pause")
+        self.emit("mov r10, qword [r9 + 192]")
+        self.emit("mov qword [r9 + 448], r10")
+        self.emit("cmp rax, r10")
+        self.emit(f"jne {has_data}")
+        self.emit("dec r11d")
+        self.emit(f"jnz {empty_retry}")
+        self.emit(f"jmp {slow}")
         self.emit(has_data + ":")
         self.emit("mov rcx, rax")
         self.emit("and rcx, qword [r9 + 96]")
@@ -2805,10 +2887,6 @@ class FunctionCompiler:
         self.emit(no_waiter + ":")
         self.emit("mov rax, r8")
         self.emit("mov edx, 1")
-        self.emit(f"jmp {done}")
-        self.emit(slow + ":")
-        self.emit("mov rdi, r9")
-        self.call(name)
         self.emit(done + ":")
 
     def _emit_mpmc_send_inline(self, name: str) -> None:
@@ -2822,6 +2900,7 @@ class FunctionCompiler:
         slow = self.label("mpmc_send_slow")
         done = self.label("mpmc_send_done")
         space = self.label("mpmc_send_space")
+        slot_ready = self.label("mpmc_send_slot_ready")
         wake = self.label("mpmc_send_wake")
         lock_retry = self.label("mpmc_send_lock_retry")
         lock_spin = self.label("mpmc_send_lock_spin")
@@ -2833,8 +2912,8 @@ class FunctionCompiler:
         self.emit("mov r8, rsi")
         self.emit("test r9, r9")
         self.emit(f"jz {slow}")
-        self.emit("cmp qword [r9 + 80], 2")   # CHANNEL_MODE; SPSC keeps its runtime
-        self.emit(f"jb {slow}")
+        self.emit("cmp qword [r9 + 80], 3")   # CHANNEL_MODE; only MPMC inlines here
+        self.emit(f"jne {slow}")               # SPSC/MPSC/locked use the runtime
         self.emit("mov r10, qword [r9 + 192]")  # producer-owned TAIL
         self.emit("bt r10, 63")
         self.emit(f"jc {slow}")               # closed: runtime returns false
@@ -2855,8 +2934,16 @@ class FunctionCompiler:
         self.emit("mov rax, rcx")
         self.emit("shl rax, 6")
         self.emit("add r11, rax")
+        # The default 64-slot ring uses the producer-owned sequence variant:
+        # consumers publish HEAD only after reading the payload, so the
+        # capacity check is sufficient. Larger rings keep the recycled-
+        # sequence handshake, which measured faster once the producer runs
+        # far ahead.
+        self.emit("cmp qword [r9 + 0], 64")
+        self.emit(f"je {slot_ready}")
         self.emit("cmp qword [r11], r10")
-        self.emit(f"jne {slow}")              # unrecycled slot: runtime retries
+        self.emit(f"jne {slow}")
+        self.emit(slot_ready + ":")
         self.emit("lea rdx, [r10 + 1]")
         self.emit("mov rax, r10")
         self.emit("lock cmpxchg qword [r9 + 192], rdx")
@@ -2904,14 +2991,18 @@ class FunctionCompiler:
     def _emit_mpmc_recv_inline(self, name: str, *, cas_claim: bool = True) -> None:
         """Inline the uncontended MPMC/MPSC receive fast path.
 
-        Mirrors protea_channel_mc_recv: claim HEAD with CAS when the slot
-        sequence is ready, read the packed payload, recycle the slot, and wake
-        a registered sender. The MPSC specialization owns HEAD, so it advances
-        it with a plain store. Empty, null, mode-1, or lost claims fall back to
-        the runtime, which blocks and retries with its futex protocol.
+        Mirrors protea_channel_mc_recv: load the packed payload when the slot
+        sequence is ready, then claim HEAD with CAS and wake a registered
+        sender. The default 64-slot ring does not recycle the sequence back to
+        the producer; larger rings keep the recycled-sequence claim path. The
+        MPSC specialization owns HEAD, so it advances it with a plain store.
+        Empty, null, mode-1, or lost claims fall back to the runtime, which
+        blocks and retries with its futex protocol.
         """
         slow = self.label("mpmc_recv_slow")
         done = self.label("mpmc_recv_done")
+        recycle_claim = self.label("mpmc_recv_recycle_claim")
+        claimed = self.label("mpmc_recv_claimed")
         wake = self.label("mpmc_recv_wake")
         lock_retry = self.label("mpmc_recv_lock_retry")
         lock_spin = self.label("mpmc_recv_lock_spin")
@@ -2922,8 +3013,8 @@ class FunctionCompiler:
         self.emit("mov r9, rdi")
         self.emit("test r9, r9")
         self.emit(f"jz {slow}")
-        self.emit("cmp qword [r9 + 80], 2")   # CHANNEL_MODE; SPSC keeps its runtime
-        self.emit(f"jb {slow}")
+        self.emit("cmp qword [r9 + 80], 3")   # CHANNEL_MODE; only MPMC inlines here
+        self.emit(f"jne {slow}")               # SPSC/MPSC/locked use the runtime
         self.emit("mov rax, qword [r9 + 128]")  # consumer-claimed HEAD
         self.emit("mov rcx, rax")
         self.emit("and rcx, qword [r9 + 96]")
@@ -2934,15 +3025,29 @@ class FunctionCompiler:
         self.emit("lea rdx, [rax + 1]")
         self.emit("cmp qword [r11], rdx")
         self.emit(f"jne {slow}")              # empty: runtime blocks
+        self.emit("cmp qword [r9 + 0], 64")
+        self.emit(f"jne {recycle_claim}")
+        # 64-slot fast path: load before claiming HEAD so a published HEAD
+        # implies the payload was read; the sequence stays producer-owned.
+        self.emit("mov r8, qword [r11 + 8]")
+        if cas_claim:
+            self.emit("lock cmpxchg qword [r9 + 128], rdx")
+            self.emit(f"jne {slow}")          # lost claim: runtime retries
+        else:
+            self.emit("mov qword [r9 + 128], rdx")  # sole consumer owns HEAD
+        self.emit(f"jmp {claimed}")
+        self.emit(recycle_claim + ":")
+        # Larger rings keep the original claim order and recycle the sequence
+        # word for the producer's slot-ownership check.
         if cas_claim:
             self.emit("lock cmpxchg qword [r9 + 128], rdx")
             self.emit(f"jne {slow}")          # lost claim: runtime retries
         else:
             self.emit("mov qword [r9 + 128], rdx")  # sole consumer owns HEAD
         self.emit("mov r8, qword [r11 + 8]")
-        self.emit("mov rcx, qword [r9 + 88]")  # physical ring capacity
-        self.emit("add rcx, rax")
-        self.emit("mov qword [r11], rcx")
+        self.emit("add rax, qword [r9 + 88]")  # physical ring capacity
+        self.emit("mov qword [r11], rax")
+        self.emit(claimed + ":")
         self.emit("cmp dword [r9 + 320], 0")  # RECV_LOCK
         self.emit(f"jne {wake}")
         self.emit("cmp dword [r9 + 324], 0")  # SEND_WAITERS
@@ -2980,14 +3085,14 @@ class FunctionCompiler:
         self.call(name)
         self.emit(done + ":")
 
-    def _emit_spsc_try_send_inline(self, cursor_reg: str | None = None, peer_cursor_reg: str | None = None, *, channel_preloaded: bool = False, mask_reg: str | None = None, capacity_reg: str | None = None, check_closed: bool = True, check_null: bool = True, value_reg: str | None = None, branch_target: str | None = None, branch_on_success: bool = True) -> None:
+    def _emit_spsc_try_send_inline(self, cursor_reg: str | None = None, peer_cursor_reg: str | None = None, *, channel_preloaded: bool = False, mask_reg: str | None = None, capacity_reg: str | None = None, check_closed: bool = True, check_null: bool = True, value_reg: str | None = None, branch_target: str | None = None, branch_on_success: bool = True, failure_target: str | None = None) -> None:
         """Inline nonblocking SPSC send; full/closed/null returns false.
 
         No waiter protocol is needed because this API never sleeps and never
         promises to wake the peer. Aligned MOV operations provide x86-64 TSO
         release ordering for the slot-before-TAIL publication.
         """
-        fail = self.label("spsc_try_send_fail")
+        fail = failure_target or self.label("spsc_try_send_fail")
         has_space = self.label("spsc_try_send_has_space")
         done = self.label("spsc_try_send_done")
         if not channel_preloaded:
@@ -3029,6 +3134,11 @@ class FunctionCompiler:
             self.emit(f"mov qword [rdx + rcx * 8], {payload_reg}")
         self.emit(f"inc {cursor_value_reg}")
         self.emit(f"mov qword [r9 + 192], {cursor_value_reg}")
+        if failure_target is not None:
+            # Every failure branch targets the caller's cold retry block. The
+            # success path falls through without materializing a result, which
+            # removes one unconditional branch from the hot loop.
+            return
         if branch_target is not None and branch_on_success:
             # In a condition such as `while not spsc_try_send(...)`, success
             # exits the retry loop. Branch directly instead of materializing
@@ -3051,7 +3161,7 @@ class FunctionCompiler:
         self.emit("xor eax, eax")
         self.emit(done + ":")
 
-    def _emit_spsc_try_recv_inline(self, cursor_reg: str | None = None, peer_cursor_reg: str | None = None, *, channel_preloaded: bool = False, mask_reg: str | None = None, check_null: bool = True, value_dest_reg: str | None = None, available_dest_reg: str | None = None, branch_on_success: str | None = None) -> None:
+    def _emit_spsc_try_recv_inline(self, cursor_reg: str | None = None, peer_cursor_reg: str | None = None, *, channel_preloaded: bool = False, mask_reg: str | None = None, check_null: bool = True, value_dest_reg: str | None = None, available_dest_reg: str | None = None, branch_on_success: str | None = None, failure_target: str | None = None) -> None:
         """Inline nonblocking SPSC receive; empty/null returns (0, false).
 
         ``branch_on_success`` is reserved for a proven fixed-count polling
@@ -3059,7 +3169,7 @@ class FunctionCompiler:
         form, a successful receive branches directly to the loop exit and an
         empty receive falls through to the caller's PAUSE/retry sequence.
         """
-        empty = self.label("spsc_try_recv_empty")
+        empty = failure_target or self.label("spsc_try_recv_empty")
         has_data = self.label("spsc_try_recv_has_data")
         done = self.label("spsc_try_recv_done")
         if not channel_preloaded:
@@ -3101,6 +3211,10 @@ class FunctionCompiler:
             self.emit("mov r8, qword [rdx + rcx * 8]")
         self.emit(f"inc {cursor_value_reg}")
         self.emit(f"mov qword [r9 + 128], {cursor_value_reg}")
+        if failure_target is not None:
+            # The caller owns the cold empty/retry block. A successful receive
+            # falls through so the hot loop needs no result or branch.
+            return
         if branch_on_success is not None:
             # The only consumer of the availability result is a break from
             # the retry loop.  Publish the cursor, then branch straight to the
@@ -4803,6 +4917,11 @@ class FunctionCompiler:
         if payload_reg in reserved:
             return False
 
+        fail = self.label("spsc_try_recv_retry_fail")
+        # The cold empty/null block is emitted after the function's RET. A
+        # successful receive therefore falls straight through to the loop exit,
+        # while only the rare empty case jumps out of line and back.
+        self.deferred_cold_blocks.append((fail, start))
         self.emit(start + ":")
         self._emit_spsc_try_recv_inline(
             self._spsc_cursor_for_call(call, "recv"),
@@ -4811,16 +4930,72 @@ class FunctionCompiler:
             mask_reg=plan.get("mask_reg"),
             check_null=not bool(plan.get("channel_nonnull")),
             value_dest_reg=payload_reg,
-            branch_on_success=end,
+            failure_target=fail,
         )
-        # The receive emitter falls through here only when empty/null. The
-        # intrinsic lowers to PAUSE and does not clobber the reserved locals.
-        self.gen_stmt(pause)
-        self.emit(f"jmp {start}")
         self.emit(end + ":")
         return True
 
-    def _emit_spsc_try_send_condition(self, node: dict[str, Any], target: str, branch_when_success: bool) -> bool:
+    def _emit_spsc_try_send_retry_while(
+        self, statement: dict[str, Any], start: str, end: str
+    ) -> bool:
+        """Fuse `while not try_send(...) { pause; }` into a branchy poll.
+
+        The successful send falls through to the loop exit; only a failed send
+        jumps to an out-of-line PAUSE helper emitted after the function's RET.
+        This avoids an unconditional success branch per value in the
+        fixed-count SPSC ring.
+        """
+        if int(self.compiler.program.get("_opt_level", 1)) < 2:
+            return False
+        if statement.get("kind") != "while":
+            return False
+        condition = statement.get("cond", {})
+        if condition.get("kind") != "unary" or condition.get("op") != "!":
+            return False
+        call = condition.get("value", {})
+        if call.get("kind") != "call":
+            return False
+        link_name = self._external_link_name(call)
+        if link_name not in {
+            "protea_channel_spsc_try_send",
+            "protea_channel_spsc_try_send_unchecked",
+        }:
+            return False
+        args = call.get("args", [])
+        if (len(args) != 2 or args[0].get("kind") != "var"
+                or not self._spsc_channel_preloaded_for_call(call)):
+            return False
+        plan = self.spsc_cursor_plan or {}
+        if plan.get("direction") != "send":
+            return False
+        value_reg = self.direct_i64_source_register(args[1])
+        if value_reg not in CALLEE_SAVED_TEMP_REGS:
+            return False
+        if value_reg in {plan.get("reg"), plan.get("peer_reg")}:
+            return False
+        body = statement.get("body", [])
+        if len(body) != 1 or body[0].get("kind") != "expr":
+            return False
+        pause = body[0]
+        pause_call = pause.get("value", {})
+        if (pause_call.get("kind") != "call"
+                or self._external_link_name(pause_call) != "protea_thread_spin_loop"
+                or pause_call.get("args")):
+            return False
+
+        fail = self.label("spsc_try_send_retry_fail")
+        # Keep the full-ring PAUSE helper out of line as well. The success path
+        # falls through to the loop exit with no per-value branch.
+        self.deferred_cold_blocks.append((fail, start))
+        self.emit(start + ":")
+        if not self._emit_spsc_try_send_condition(call, end, True, failure_target=fail):
+            raise ProteaError(
+                "internal compiler error: validated SPSC try-send condition became ineligible"
+            )
+        self.emit(end + ":")
+        return True
+
+    def _emit_spsc_try_send_condition(self, node: dict[str, Any], target: str, branch_when_success: bool, failure_target: str | None = None) -> bool:
         """Branch directly from a preloaded SPSC try-send condition.
 
         Only a simple local payload and the exact channel handle proven by the
@@ -4862,6 +5037,7 @@ class FunctionCompiler:
             value_reg=value_reg,
             branch_target=target,
             branch_on_success=branch_when_success,
+            failure_target=failure_target,
         )
         return True
 
@@ -5447,6 +5623,7 @@ class FunctionCompiler:
                 self.emit("mov eax, 1")
             self.emit(done + ":")
 
+    @_trace_errors
     def gen_expr(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         if node.get("_string_to_str_view"):
             # Evaluate the owning String once, then turn its array handle into
@@ -6208,7 +6385,12 @@ class FunctionCompiler:
         else:
             sig = self.compiler.functions.get(name) or self.compiler.externs.get(name)
         if sig is None:
-            raise ProteaError(f"function {self.name}: unknown function {name!r}")
+            raise ProteaError(
+                f"function {self.name}: unknown function {name!r}",
+                hint=suggest_name(
+                    name, set(self.compiler.functions) | set(self.compiler.externs)
+                ),
+            )
         if len(args) != len(sig["params"]):
             raise ProteaError(f"function {self.name}: {name} expects {len(sig['params'])} arguments, got {len(args)}")
         slot_types: list[Any] = []
@@ -8701,6 +8883,7 @@ class FunctionCompiler:
                 else:
                     self._store_rax_at_local_offset(absolute, field_type)
 
+    @_trace_errors
     def gen_stmt(self, st: dict[str, Any]) -> None:
         k = st["kind"]
         if k == "var":
@@ -9477,16 +9660,17 @@ class FunctionCompiler:
                     self.gen_cond_jump(st["cond"], start, True)
                 self.emit(end + ":")
             else:
-                if not self._emit_spsc_try_recv_break_retry_loop(st, start, end):
-                    self.emit(start + ":")
-                    self.gen_cond_jump(st["cond"], end, False)
-                    self._push_loop(end, start, st.get("label"))
-                    self.loop_scope_depths.append(len(self.scope_cleanup_stack))
-                    self._gen_scoped_statements(st["body"])
-                    self.loop_scope_depths.pop()
-                    self._pop_loop()
-                    self.emit(f"jmp {start}")
-                    self.emit(end + ":")
+                if not self._emit_spsc_try_send_retry_while(st, start, end):
+                    if not self._emit_spsc_try_recv_break_retry_loop(st, start, end):
+                        self.emit(start + ":")
+                        self.gen_cond_jump(st["cond"], end, False)
+                        self._push_loop(end, start, st.get("label"))
+                        self.loop_scope_depths.append(len(self.scope_cleanup_stack))
+                        self._gen_scoped_statements(st["body"])
+                        self.loop_scope_depths.pop()
+                        self._pop_loop()
+                        self.emit(f"jmp {start}")
+                        self.emit(end + ":")
         if hoisted_reduction:
             self._emit_hoisted_dynamic_simd_epilogue(
                 hoisted_reduction["accumulator"]
@@ -9553,11 +9737,156 @@ class FunctionCompiler:
         else:
             self.emit(f"add qword [rbp - {info['offset']}], rax")
 
+    def _counted_for_step(self, st: dict[str, Any]) -> tuple[str, int] | None:
+        """Recognize a single `i++` / `i += k` post clause on an i64 counter."""
+        post = st.get("post") or []
+        if len(post) != 1:
+            return None
+        update = post[0]
+        if update.get("kind") == "assign" and update.get("op", "=") == "=":
+            target = update.get("target", {})
+            value = update.get("value", {})
+            if (
+                target.get("kind") == "var"
+                and value.get("kind") == "binary"
+                and value.get("op") in ("+", "-")
+                and value.get("left", {}).get("kind") == "var"
+                and value["left"].get("name") == target.get("name")
+                and value.get("right", {}).get("kind") == "int"
+            ):
+                step = int(value["right"]["value"])
+                if value["op"] == "-":
+                    step = -step
+                if step:
+                    return target["name"], step
+        elif update.get("kind") == "expr":
+            value = update.get("value", {})
+            if value.get("kind") == "postfix" and value.get("op") in ("++", "--"):
+                target = value.get("target", {})
+                if target.get("kind") == "var":
+                    return target["name"], 1 if value["op"] == "++" else -1
+        return None
+
+    @staticmethod
+    def _counted_for_condition(
+        condition: dict[str, Any],
+    ) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
+        if condition.get("kind") == "binary":
+            op = condition.get("op")
+            induction = condition.get("left", {})
+            bound = condition.get("right", {})
+        elif (
+            condition.get("kind") == "compare_chain"
+            and len(condition.get("ops", [])) == 1
+            and len(condition.get("operands", [])) == 2
+        ):
+            op = condition["ops"][0]
+            induction, bound = condition["operands"]
+        else:
+            return None
+        if op not in ("<", "<=", ">", ">="):
+            return None
+        return op, induction, bound
+
+    @staticmethod
+    def _local_operand(info: dict[str, Any]) -> str:
+        return info.get("reg") or info.get("arg_reg") or f"qword [rbp - {info['offset']}]"
+
+    def _counted_for_bound_operand(self, bound: dict[str, Any]) -> str | None:
+        if bound.get("kind") == "int":
+            return str(int(bound["value"]))
+        if bound.get("kind") != "var":
+            return None
+        info = self.vars.get(bound["name"])
+        if info is None:
+            return None
+        return self._local_operand(info)
+
+    def _gen_counted_for(self, st: dict[str, Any], init_resources: list[str]) -> bool:
+        """Emit a counted `for` loop with the condition in the latch.
+
+        The generic lowering always emits a top test plus an unconditional
+        `jmp` back to it. For a canonical `i < bound` loop whose post clause is
+        a simple increment, the increment can feed a single conditional back
+        edge instead, saving one instruction per iteration.
+        """
+        step_info = self._counted_for_step(st)
+        condition_info = self._counted_for_condition(st.get("cond", {}))
+        if step_info is None or condition_info is None:
+            return False
+        name, step = step_info
+        op, induction, bound = condition_info
+        if induction.get("kind") != "var" or induction.get("name") != name:
+            return False
+        if not self._simple_scalar_operand(bound):
+            return False
+        info = self.vars.get(name)
+        if info is None or info.get("type") != "i64":
+            return False
+        if name in self.address_taken_names or not (-(1 << 31) < step < (1 << 31)):
+            return False
+        bound_name = bound.get("name") if bound.get("kind") == "var" else None
+        if bound_name and bound_name in self.address_taken_names:
+            return False
+        if bound_name and self._writes_local(st.get("body", []), bound_name):
+            return False
+        if self._writes_local(st.get("body", []), name):
+            return False
+        if op in ("<", "<=") and step <= 0:
+            return False
+        if op in (">", ">=") and step >= 0:
+            return False
+        left = self._local_operand(info)
+        right = self._counted_for_bound_operand(bound)
+        if right is None:
+            return False
+        if bound.get("kind") == "int" and not (-(1 << 31) <= int(bound["value"]) < (1 << 31)):
+            return False
+        # x86 has no memory-to-memory compare; leave those rare loops to the
+        # generic path, which materializes operands safely.
+        if left.startswith("qword [") and right.startswith("qword ["):
+            return False
+
+        start = self.label("for")
+        post_label = self.label("for_post")
+        end = self.label("endfor")
+        self.gen_cond_jump(st["cond"], end, False)
+        self.emit(start + ":")
+        self._push_loop(end, post_label, st.get("label"))
+        self.loop_scope_depths.append(len(self.scope_cleanup_stack))
+        self._gen_scoped_statements(st["body"])
+        self.loop_scope_depths.pop()
+        self._pop_loop()
+        self.emit(post_label + ":")
+        if step == 1:
+            self.emit(f"inc {left}")
+        elif step == -1:
+            self.emit(f"dec {left}")
+        elif step > 0:
+            self.emit(f"add {left}, {step}")
+        else:
+            self.emit(f"sub {left}, {-step}")
+        used_equality_latch = False
+        if step == 1 and op == "<":
+            used_equality_latch = self._emit_counted_while_backedge(
+                st["cond"], start, st
+            )
+        if not used_equality_latch:
+            jump = {"<": "jl", "<=": "jle", ">": "jg", ">=": "jge"}[op]
+            self.emit(f"cmp {left}, {right}")
+            self.emit(f"{jump} {start}")
+        self.emit(end + ":")
+        self._emit_scope_cleanup(init_resources)
+        self.scope_cleanup_stack.pop()
+        return True
+
     def gen_stmt_for(self, st: dict[str, Any]) -> None:
         init_resources = self._resource_names_in(st.get("init", []))
         self.scope_cleanup_stack.append(init_resources)
         for item in st.get("init", []):
             self.gen_stmt(item)
+        if self._gen_counted_for(st, init_resources):
+            return
         start = self.label("for")
         post_label = self.label("for_post")
         end = self.label("endfor")
@@ -9600,17 +9929,27 @@ class FunctionCompiler:
                 self.gen_expr(array_node["end"])
                 self._store_register_to_local(end_info, "rax")
                 inclusive = bool(array_node["inclusive"])
+                if not inclusive:
+                    # A literal exclusive range has a fixed end; check it once
+                    # on entry and keep the per-iteration compare in the latch.
+                    if item_info.get("reg") and end_info.get("reg"):
+                        self.emit(f"cmp {item_info['reg']}, {end_info['reg']}")
+                    else:
+                        self._load_local_to_register(item_info, "rax")
+                        self._load_local_to_register(end_info, "r11")
+                        self.emit("cmp rax, r11")
+                    self.emit(
+                        f"{'jae' if is_unsigned_integer(item_type) else 'jge'} {end_label}"
+                    )
                 self.emit(start_label + ":")
-                if item_info.get("reg") and end_info.get("reg"):
-                    self.emit(f"cmp {item_info['reg']}, {end_info['reg']}")
-                else:
-                    self._load_local_to_register(item_info, "rax")
-                    self._load_local_to_register(end_info, "r11")
-                    self.emit("cmp rax, r11")
                 if inclusive:
+                    if item_info.get("reg") and end_info.get("reg"):
+                        self.emit(f"cmp {item_info['reg']}, {end_info['reg']}")
+                    else:
+                        self._load_local_to_register(item_info, "rax")
+                        self._load_local_to_register(end_info, "r11")
+                        self.emit("cmp rax, r11")
                     self.emit(f"{'ja' if is_unsigned_integer(item_type) else 'jg'} {end_label}")
-                else:
-                    self.emit(f"{'jae' if is_unsigned_integer(item_type) else 'jge'} {end_label}")
                 self._push_loop(end_label, step_label, st.get("label"))
                 self.loop_scope_depths.append(len(self.scope_cleanup_stack))
                 self._gen_scoped_statements(st["body"])
@@ -9637,7 +9976,18 @@ class FunctionCompiler:
                     self.emit("add rax, 1")
                     self._normalize_register("rax", item_type)
                     self._store_register_to_local(item_info, "rax")
-                self.emit(f"jmp {start_label}")
+                if inclusive:
+                    self.emit(f"jmp {start_label}")
+                else:
+                    if item_info.get("reg") and end_info.get("reg"):
+                        self.emit(f"cmp {item_info['reg']}, {end_info['reg']}")
+                    else:
+                        self._load_local_to_register(item_info, "rax")
+                        self._load_local_to_register(end_info, "r11")
+                        self.emit("cmp rax, r11")
+                    self.emit(
+                        f"{'jb' if is_unsigned_integer(item_type) else 'jl'} {start_label}"
+                    )
                 self.emit(end_label + ":")
                 return
 
@@ -9699,12 +10049,22 @@ class FunctionCompiler:
         end = self.label("end_for_in")
         index_reg = index_info.get("reg")
         item_reg = item_info.get("reg")
+        fixed_array = isinstance(array_type, ArrayType)
         if index_reg:
             index_dword = {"rbx": "ebx", "r12": "r12d", "r13": "r13d",
                            "r14": "r14d", "r15": "r15d"}[index_reg]
             self.emit(f"xor {index_dword}, {index_dword}")
         else:
             self.emit(f"mov qword [rbp - {index_info['offset']}], 0")
+        if fixed_array:
+            # A fixed array's length is constant, so a single entry guard is
+            # enough; the bound check moves into the latch below.
+            if index_reg:
+                self.emit(f"cmp {index_reg}, {array_type.count}")
+            else:
+                self.emit(f"mov rax, qword [rbp - {index_info['offset']}]")
+                self.emit(f"cmp rax, {array_type.count}")
+            self.emit(f"jae {end}")
         self.emit(start + ":")
         if isinstance(array_type, DynamicArrayType):
             if array_info.get("reg"):
@@ -9732,12 +10092,8 @@ class FunctionCompiler:
             else:
                 self.emit(f"mov rax, qword [rbp - {index_info['offset']}]")
                 self.emit("cmp rax, r10")
-        elif index_reg:
-            self.emit(f"cmp {index_reg}, {array_type.count}")
-        else:
-            self.emit(f"mov rax, qword [rbp - {index_info['offset']}]")
-            self.emit(f"cmp rax, {array_type.count}")
-        self.emit(f"jae {end}")
+        if not fixed_array:
+            self.emit(f"jae {end}")
         element_type = array_type.element
         aggregate_element = isinstance(element_type, ArrayType)
         width = type_size(element_type) if isinstance(array_type, ArrayType) else scalar_size(element_type)
@@ -9840,7 +10196,15 @@ class FunctionCompiler:
             self.emit(f"inc {index_reg}")
         else:
             self.emit(f"inc qword [rbp - {index_info['offset']}]")
-        self.emit(f"jmp {start}")
+        if fixed_array:
+            if index_reg:
+                self.emit(f"cmp {index_reg}, {array_type.count}")
+            else:
+                self.emit(f"mov rax, qword [rbp - {index_info['offset']}]")
+                self.emit(f"cmp rax, {array_type.count}")
+            self.emit(f"jb {start}")
+        else:
+            self.emit(f"jmp {start}")
         self.emit(end + ":")
 
     def _push_loop(
@@ -10139,6 +10503,10 @@ class FunctionCompiler:
         self._emit_ownership_cleanup()
         self._emit_frame_teardown()
         self.emit("ret")
+        for fail, start in self.deferred_cold_blocks:
+            self.emit(fail + ":")
+            self.emit("pause")
+            self.emit(f"jmp {start}")
         if self.bounds_fail_used:
             self.emit(self.bounds_fail_label + ":")
             self.emit("mov edi, 101")
@@ -10343,6 +10711,20 @@ def peephole_assembly(text: str) -> str:
                 # EAX/EBX/etc. clears the upper half of the corresponding GPR.
                 # The compiler deliberately uses this for u32/char normalization.
                 if destination == source_operand and destination not in dword_gprs:
+                    i += 1
+                    continue
+
+        # A 64-bit LEA with no displacement and the same base/destination is
+        # just a self-move. It has no flag effects and is safe to drop. Keep
+        # 32-bit forms because they zero-extend the destination.
+        if stripped.lower().startswith("lea "):
+            operands = stripped[4:].split(",", 1)
+            if len(operands) == 2:
+                destination = operands[0].strip().lower()
+                source_operand = operands[1].strip().lower().replace(" ", "")
+                if destination in _PEEPHOLE_GPRS and source_operand in (
+                    f"[{destination}]", f"[{destination}+0]"
+                ):
                     i += 1
                     continue
 
@@ -11063,7 +11445,15 @@ class Compiler:
         if self.inline_standalone_main:
             main_compiler = FunctionCompiler(self, main_fn)
             if main_compiler.frameless:
-                generated_main = main_compiler.compile().splitlines()
+                try:
+                    generated_main = main_compiler.compile().splitlines()
+                except ProteaError as exc:
+                    exc.add_location(
+                        path=main_fn.get("path"),
+                        line=main_fn.get("line"),
+                        col=main_fn.get("col"),
+                    )
+                    raise
                 return_label = main_compiler.return_label + ":"
                 if return_label in generated_main:
                     body_end = generated_main.index(return_label)
@@ -11076,7 +11466,13 @@ class Compiler:
                 self.inline_standalone_main = False
 
         for fn in program["funcs"]:
-            FunctionCompiler(self, fn)._param_slots()
+            try:
+                FunctionCompiler(self, fn)._param_slots()
+            except ProteaError as exc:
+                exc.add_location(
+                    path=fn.get("path"), line=fn.get("line"), col=fn.get("col")
+                )
+                raise
         for fn in program["externs"]:
             slots = sum(2 if is_str_type(t) else 1 for _, t in fn["params"])
             if slots > 6:
@@ -11848,7 +12244,14 @@ class Compiler:
             # called leaf functions otherwise inherit arbitrary padding from
             # the preceding function and can straddle a decode boundary.
             lines.append("align 16")
-            lines.append(FunctionCompiler(self, fn).compile())
+            try:
+                compiled_fn = FunctionCompiler(self, fn).compile()
+            except ProteaError as exc:
+                exc.add_location(
+                    path=fn.get("path"), line=fn.get("line"), col=fn.get("col")
+                )
+                raise
+            lines.append(compiled_fn)
             lines.append("")
         generated_code = "\n".join(
             line for line in lines

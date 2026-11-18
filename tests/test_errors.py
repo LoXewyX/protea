@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from protea.driver import compile_source
+from protea.driver import main as compiler_main
 from protea.errors import ProteaError
+from protea.lexer import tokenize
+from protea.parser import Parser
 from source_compat import normalize_legacy_main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +75,217 @@ class GoStyleErrorTests(unittest.TestCase):
             }
         """)
         self.assertIn("cmp", asm)
+
+    def test_parse_errors_include_file_line_and_help(self):
+        with tempfile.TemporaryDirectory(prefix="protea-errors-") as temp:
+            path = Path(temp) / "broken.p"
+            path.write_text("fn main() {\n    let value = ;\n}\n", encoding="utf-8")
+            with self.assertRaises(ProteaError) as raised:
+                compile_source(path)
+        rendered = str(raised.exception)
+        self.assertIn(str(path), rendered)
+        self.assertIn(":2:", rendered)
+        self.assertIn("error:", rendered)
+        self.assertIn("help:", rendered)
+
+    def test_lexer_error_reports_line_and_column(self):
+        with tempfile.TemporaryDirectory(prefix="protea-errors-") as temp:
+            path = Path(temp) / "lexer.p"
+            path.write_text("fn main() {\n    let value = @;\n}\n", encoding="utf-8")
+            with self.assertRaises(ProteaError) as raised:
+                compile_source(path)
+        rendered = str(raised.exception)
+        self.assertIn(str(path), rendered)
+        self.assertIn(":2:", rendered)
+        self.assertIn("unexpected character", rendered)
+
+    def test_semantic_errors_suggest_a_fix(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text("fn main() -> i64 { missing }")
+        rendered = str(raised.exception)
+        self.assertIn(":1:", rendered)
+        self.assertIn("help: declare the variable", rendered)
+
+    def test_error_renders_a_rust_style_source_frame(self):
+        error = ProteaError(
+            "expected an expression",
+            path="demo.p",
+            line=2,
+            col=5,
+            hint="write an expression here",
+            source="fn main() {\n    \n}\n",
+        )
+        rendered = str(error)
+        self.assertIn("error: expected an expression", rendered)
+        self.assertIn("--> demo.p:2:5", rendered)
+        self.assertIn("2 |", rendered)
+        self.assertIn("^", rendered)
+        self.assertIn("help: write an expression here", rendered)
+
+    def test_parser_attaches_line_and_column_to_nodes(self):
+        parsed = Parser(
+            tokenize("fn main() {\n    let x = 1 + 2;\n}\n"), path="demo.p"
+        ).parse()
+        body = parsed["funcs"][0]["body"]
+        self.assertEqual(body[0]["_line"], 2)
+        self.assertEqual(body[0]["_col"], 5)
+        self.assertEqual(body[0]["init"]["_line"], 2)
+        self.assertEqual(body[0]["init"]["_path"], "demo.p")
+
+    def test_unknown_variable_suggests_a_close_name(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text("fn main() -> i64 { let value: i64 = 1; valu }")
+        self.assertIn("did you mean `value`", str(raised.exception))
+
+    def test_unknown_function_suggests_a_close_name(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text(
+                "fn helper() -> i64 { 1 } fn main() -> i64 { helpr() }"
+            )
+        self.assertIn("did you mean `helper`", str(raised.exception))
+
+    def test_unknown_standard_module_suggests_a_close_name(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text("use std::strng; fn main() {}")
+        self.assertIn("did you mean `std::string`", str(raised.exception))
+
+    def test_unknown_struct_field_suggests_a_close_name(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text("""
+                type Point { x: i64, y: i64 }
+                fn main() {
+                    let point: Point = Point { x: 1, y: 2 };
+                    #[unused] let bad: i64 = point.yy;
+                }
+            """)
+        self.assertIn("did you mean `y`", str(raised.exception))
+
+    def test_unknown_enum_variant_suggests_a_close_name(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text("""
+                enum Color { Red, Green, Blue }
+                fn main() { let color: Color = Color::Gren; }
+            """)
+        self.assertIn("did you mean `Color::Green`", str(raised.exception))
+
+    def test_unknown_method_suggests_a_close_name(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text("""
+                type Box { value: i64 }
+                class Box {
+                    fn read(self: &Box) -> i64 { self.value }
+                }
+                fn main() {
+                    let box: Box = Box { value: 1 };
+                    #[unused] let value: i64 = box.reed();
+                }
+            """)
+        self.assertIn("did you mean `read`", str(raised.exception))
+
+    def test_missing_struct_fields_are_listed(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text("""
+                type Point { x: i64, y: i64 }
+                fn main() { #[unused] let p: Point = Point { x: 1 }; }
+            """)
+        self.assertIn("add the missing field(s): y", str(raised.exception))
+
+    def test_nonexhaustive_enum_match_lists_missing_variants(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text("""
+                enum E { A, B }
+                fn choose(value: E) -> i64 {
+                    match value { E::A => 1 }
+                }
+                fn main() { #[unused] let value: E = E::A; }
+            """)
+        self.assertIn("add arms for: E::B", str(raised.exception))
+
+    def test_function_arity_error_shows_the_signature(self):
+        with self.assertRaises(ProteaError) as raised:
+            self.compile_text("""
+                fn add(a: i64, b: i64) -> i64 { a + b }
+                fn main() -> i64 { add(1) }
+            """)
+        self.assertIn(
+            "signature: fn add(a: i64, b: i64) -> i64",
+            str(raised.exception),
+        )
+
+    def test_error_to_dict_is_structured(self):
+        error = ProteaError(
+            "boom", path="demo.p", line=2, col=3, hint="fix it"
+        )
+        self.assertEqual(
+            error.to_dict(),
+            {
+                "severity": "error",
+                "message": "boom",
+                "path": "demo.p",
+                "line": 2,
+                "column": 3,
+                "hint": "fix it",
+            },
+        )
+
+    def test_error_render_json_is_machine_readable(self):
+        from protea.errors import render_json
+
+        error = ProteaError("boom", path="demo.p", line=2, col=3)
+        payload = json.loads(render_json(error))
+        self.assertEqual(payload["severity"], "error")
+        self.assertEqual(payload["line"], 2)
+        self.assertEqual(payload["column"], 3)
+
+    def test_compiler_json_diagnostics_flag(self):
+        with tempfile.TemporaryDirectory(prefix="protea-errors-") as temp:
+            path = Path(temp) / "broken.p"
+            path.write_text("fn main() { let value = ; }\n", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = compiler_main([str(path), "--diagnostics", "json"])
+        self.assertEqual(result, 1)
+        payload = json.loads(stderr.getvalue())
+        self.assertEqual(payload["severity"], "error")
+        self.assertIn("expected an expression", payload["message"])
+
+    def test_error_render_can_use_ansi_color(self):
+        error = ProteaError(
+            "boom",
+            path="demo.p",
+            line=1,
+            col=1,
+            hint="fix it",
+            source="bad\n",
+        )
+        plain = error.render(color=False)
+        colored = error.render(color=True)
+        self.assertNotIn("\x1b[", plain)
+        self.assertIn("\x1b[1;31m", colored)
+        self.assertIn("\x1b[1;32m", colored)
+
+    def test_render_error_respects_explicit_color(self):
+        from protea.errors import render_error
+
+        error = ProteaError("boom")
+        self.assertIn("\x1b[", render_error(error, color=True))
+        self.assertNotIn("\x1b[", render_error(error, color=False))
+
+    def test_codegen_errors_include_the_active_function_line(self):
+        from protea import codegen
+
+        original = codegen.FunctionCompiler.compile
+
+        def fail(self):
+            raise ProteaError("synthetic codegen failure")
+
+        codegen.FunctionCompiler.compile = fail
+        try:
+            with self.assertRaises(ProteaError) as raised:
+                self.compile_text("fn main() -> i64 {\n    0\n}")
+        finally:
+            codegen.FunctionCompiler.compile = original
+        self.assertIn(":1:", str(raised.exception))
 
     def test_nil_is_not_a_null_literal(self):
         with self.assertRaisesRegex(ProteaError, "unknown variable 'nil'"):

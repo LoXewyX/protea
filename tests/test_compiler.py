@@ -71,7 +71,7 @@ class ProteaCompilerTests(unittest.TestCase):
         source_text = """
             use std::array;
             use std::string;
-            use std::arena;
+            #[unused] use std::arena;
             use std::io;
             fn main() {
                 #[unused] var values: i64[] = array::new<i64>(2);
@@ -377,6 +377,18 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("jmp .L_next", optimized)
         self.assertNotIn("mov rax, rax", optimized)
 
+
+    def test_peephole_removes_64_bit_self_lea_but_keeps_dword_lea(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    lea rax, [rax]
+    lea r9, [r9 + 0]
+    lea eax, [eax]
+    ret
+""")
+        self.assertNotIn("lea rax, [rax]", optimized)
+        self.assertNotIn("lea r9, [r9 + 0]", optimized)
+        self.assertIn("lea eax, [eax]", optimized)
 
     def test_peephole_preserves_dword_self_move_zero_extension(self):
         from protea.codegen import peephole_assembly
@@ -1843,7 +1855,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             type Box { value: i64 }
 
-            trait Box {
+            class Box {
                 fn identity<T>(self: &Box, value: T) -> T {
                     ret value;
                 }
@@ -1861,7 +1873,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             type Box { value: i64 }
 
-            trait Box {
+            class Box {
                 fn copy<T>(self: &Box, value: T) -> T {
                     let local: T = value;
                     ret local;
@@ -1879,7 +1891,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             type Box { value: i64 }
 
-            trait Box {
+            class Box {
                 fn identity<T>(self: &Box, value: T) -> T {
                     ret value;
                 }
@@ -1900,7 +1912,7 @@ class ProteaCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "requires explicit type arguments"):
             self.compile_text("""
                 type Box { value: i64 }
-                trait Box {
+                class Box {
                     fn identity<T>(self: &Box, value: T) -> T { ret value; }
                 }
                 fn main() {
@@ -1913,7 +1925,7 @@ class ProteaCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "expects 1 type argument"):
             self.compile_text("""
                 type Box { value: i64 }
-                trait Box {
+                class Box {
                     fn identity<T>(self: &Box, value: T) -> T { ret value; }
                 }
                 fn main() {
@@ -1965,12 +1977,12 @@ class ProteaCompilerTests(unittest.TestCase):
             iface Scaled {
                 fn scale(self: &Self, factor: i64) -> i64;
             }
-            trait Point: Scaled {
+            class Point: Scaled {
                 fn scale(self: &Point, factor: i64) -> i64 {
                     self.x * factor + self.y
                 }
             }
-            trait Point {
+            class Point {
                 fn shift(self: &mut Point, dx: i64) {
                     self.x = self.x + dx;
                 }
@@ -2025,15 +2037,13 @@ class ProteaCompilerTests(unittest.TestCase):
             self.compile_text("""
                 type S { value: i64 }
                 iface Runnable { fn run(self: &Self) -> i64; }
-                trait S: Runnable { }
+                class S: Runnable { }
                 fn main() {}
             """)
 
     def test_legacy_struct_iface_and_impl_forms_are_rejected(self):
         for source in (
-            "struct Point { x: i64 } fn main() {}",
-            "trait Runnable { fn run(self: &Self); } fn main() {}",
-            "interface Runnable { fn run(self: &Self); } fn main() {}",
+            "class Runnable { fn run(self: &Self); } fn main() {}",
             "type Point { x: i64 } iface Runnable { fn run(self: &Self); } impl Runnable for Point { fn run(self: &Point) {} } fn main() {}",
         ):
             with self.subTest(source=source):
@@ -2071,7 +2081,7 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _imports, _ir = self.compile_text("""
             type Form { name: i64 }
             iface UsernameWidget { fn get(self: &Self) -> i64; }
-            trait Form: UsernameWidget {
+            class Form: UsernameWidget {
                 fn get(self: &Form) -> i64 { self.name }
             }
             fn main() {
@@ -2090,7 +2100,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 type Form { name: i64 }
                 iface UsernameWidget { fn get(self: &Self) -> i64; }
                 iface Other { fn other(self: &Self) -> i64; }
-                trait Form: UsernameWidget { fn get(self: &Form) -> i64 { self.name } }
+                class Form: UsernameWidget { fn get(self: &Form) -> i64 { self.name } }
                 fn main() {
                     var form: Form = Form { name: 7 };
                     #[unused] let value: i64 = <Form as Other>::get(&form);
@@ -2148,6 +2158,25 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("call r10", asm)
         self.assertIn("__protea_lambda_1", asm)
         self.assertIn("fn(i64) -> i64", ir)
+
+    def test_function_values_can_return_lambdas_and_lambdas_can_return_functions(self):
+        _asm, _imports, ir = self.compile_text("""
+            fn make_adder() -> fn(i64) -> i64 {
+                |value: i64| -> i64 { value + 1 }
+            }
+            fn make_maker() -> fn() -> fn(i64) -> i64 {
+                || -> fn(i64) -> i64 { |value: i64| -> i64 { value + 1 } }
+            }
+            fn main() {
+                #[unused] let adder: fn(i64) -> i64 = make_adder();
+                #[unused] let maker: fn() -> fn(i64) -> i64 = make_maker();
+                #[unused] let inner: fn(i64) -> i64 = maker();
+                #[unused] let first: i64 = adder(1);
+                #[unused] let second: i64 = inner(2);
+            }
+        """)
+        self.assertIn("fn() -> fn(i64) -> i64", ir)
+        self.assertIn("__protea_lambda_", ir)
 
     def test_captureless_lambda_rejects_implicit_capture(self):
         with self.assertRaisesRegex(ProteaError, "unknown variable 'outer'"):
@@ -2211,8 +2240,8 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("call larger", asm)
         self.assertIn("call preserve", asm)
         self.assertIn("call preserve_again", asm)
-        self.assertIn("#[inline(always)] fn larger", ir)
-        self.assertIn("#[inline(never)] fn preserve_again", ir)
+        self.assertIn("@inline(always) fn larger", ir)
+        self.assertIn("@inline(never) fn preserve_again", ir)
 
     def test_uninit_statement_attribute_skips_fixed_array_zero_fill(self):
         plain, _imports, _ir = self.compile_text("""
@@ -2256,6 +2285,39 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_uninit_requires_explicit_unsafe_function_attribute(self):
         with self.assertRaisesRegex(ProteaError, "mark the function #\\[unsafe\\]"):
             self.compile_text("fn main() { #[uninit] var buffer: u8[4]; }")
+
+    def test_at_attribute_syntax_covers_functions_items_and_statements(self):
+        asm, _imports, ir = self.compile_text('''
+            @unused fn helper() -> i64 { 1 }
+            @unused type Scratch { value: i64 }
+            @unused enum Mode { A, B }
+            @unused const LIMIT: i64 = 9;
+
+            @derive(PartialEq, Eq)
+            @repr(C)
+            type Point { x: i64 }
+
+            @cfg(not(linux))
+            fn platform_only() { }
+
+            @unsafe
+            fn main() {
+                let point: Point = Point { x: 4 };
+                @unused let x: i64 = point.x;
+                @unused let value: i64 = helper();
+            }
+        ''')
+        self.assertIn("@unused", ir)
+        self.assertNotIn("platform_only", asm)
+
+    def test_multiplication_by_minus_one_uses_negation(self):
+        asm, _imports, _ir = self.compile_text('''
+            fn negate(value: i64) -> i64 { value * -1 }
+            fn main() { @unused let value: i64 = negate(7); }
+        ''', optimize_level=1)
+        function = asm.split("negate:", 1)[1].split("main:", 1)[0]
+        self.assertIn("neg rax", function)
+        self.assertNotIn("imul", function)
 
     def test_function_attributes_reject_unknown_and_conflicting_hints(self):
         for source, message in (
@@ -2682,6 +2744,25 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_bitwise_and_shift_operators(self):
         asm, _, _ = self.compile_text("fn main() -> i64 { ((5 | 2) ^ 1) << 2 }", optimize_ir=False)
         self.assertIn("shl rax, 2", asm)
+
+    def test_counted_for_uses_conditional_backedge(self):
+        asm, _, _ = self.compile_text("""
+            fn workload(n: i64) -> i64 {
+                var total: i64 = 0;
+                for i = 0; i < n; i++ { total += i; }
+                total
+            }
+            fn main() -> i64 { workload(10) }
+        """, optimize_ir=False)
+        function = asm.split("workload:", 1)[1].split("main:", 1)[0]
+        self.assertIn(".L_workload_for_post_", function)
+        self.assertNotIn("jmp .L_workload_for_", function)
+        self.assertRegex(function, r"jne \.L_workload_for_")
+
+    def test_empty_for_condition_is_an_infinite_loop(self):
+        asm, _, _ = self.compile_text("fn main() { for ;; { break; } }")
+        self.assertIn(".L_main_for_", asm)
+        self.assertIn(".L_main_endfor_", asm)
 
     def test_compound_assignment_and_postfix_for(self):
         asm, _, _ = self.compile_text("""
@@ -3475,6 +3556,30 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn(".L_main_for_in_", asm)
         self.assertRegex(asm, r"cmp (?:rbx|r12|r13|r14|r15), 3")
         self.assertRegex(asm, r"inc (?:rbx|r12|r13|r14|r15)")
+
+    def test_literal_exclusive_range_uses_conditional_backedge(self):
+        asm, _, _ = self.compile_text("""
+            fn main() -> i64 {
+                #[unused] var total: i64 = 0;
+                for index in 0..8 { total += index; }
+                total
+            }
+        """, optimize_ir=False)
+        self.assertNotIn("jmp .L_main_range_for_", asm)
+        self.assertRegex(asm, r"jl \.L_main_range_for_")
+
+    def test_go_style_for_in_uses_conditional_backedge(self):
+        asm, _, _ = self.compile_text("""
+            fn main() -> i64 {
+                #[unused] var values: i64[3] = [10, 20, 30];
+                #[unused] var total: i64 = 0;
+                for value in values { total += value; }
+                total
+            }
+        """, optimize_ir=False)
+        function = asm.split("main:", 1)[1]
+        self.assertNotIn("jmp .L_main_for_in_", function)
+        self.assertRegex(function, r"jb \.L_main_for_in_")
 
     def test_array_range_loop_uses_register_induction_and_item_values(self):
         asm, _, _ = self.compile_text("""
@@ -4958,7 +5063,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_O2_unrolls_constant_range_of_static_array_displays_into_one_write(self):
         asm, imports, ir = self.compile_text("""
-            use std::io::{println};
+            use std::io;
             fn main() {
                 #[unused] let n: i64 = 1;
                 let m: i64 = 3;
@@ -5617,7 +5722,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_str_slice_exposes_as_ptr(self):
         asm, _imports, _ir = self.compile_text("""
-            use std::string;
+            #[unused] use std::string;
             fn main() {
                 #[unused] let value: &str = "protea";
                 #[unused] let ptr: *i8 = value.as_ptr();
@@ -5764,7 +5869,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_builtin_drop_trait_runs_at_nested_scope_exit(self):
         asm, _imports, _ir = self.compile_text("""
             type Guard { value: i64 }
-            trait Guard: Drop {
+            class Guard: Drop {
                 fn drop(self: &mut Self) {
                     self.value = 0;
                 }
@@ -5781,7 +5886,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_drop_resource_prevents_tail_jump_from_skipping_cleanup(self):
         asm, _imports, _ir = self.compile_text("""
             type Guard { value: i64 }
-            trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+            class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
             noinline fn callee(value: i64) -> i64 { value + 1 }
             fn caller(value: i64) -> i64 {
                 #[unused] var guard: Guard = Guard { value: value };
@@ -5798,7 +5903,7 @@ class ProteaCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "incompatible parameter signature"):
             self.compile_text("""
                 type Guard { value: i64 }
-                trait Guard: Drop {
+                class Guard: Drop {
                     fn drop(self: &Guard) { }
                 }
                 fn main() { }
@@ -6131,7 +6236,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_unused_drop_value_survives_o3_dead_store_elimination(self):
         asm, _imports, _ir = self.compile_text("""
             type Guard { value: i64 }
-            trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+            class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
             fn main() { #[unused] var guard: Guard = Guard { value: 1 }; }
         """, optimize_level=3, cpu_mode="baseline")
         main_body = asm.split("\nmain:\n", 1)[1].split("\nGuard__drop:", 1)[0]
@@ -6140,9 +6245,9 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_nested_drop_calls_outer_then_nested_field_destructor(self):
         asm, _imports, _ir = self.compile_text("""
             type Inner { value: i64 }
-            trait Inner: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+            class Inner: Drop { fn drop(self: &mut Self) { self.value = 0; } }
             type Outer { inner: Inner, value: i64 }
-            trait Outer: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+            class Outer: Drop { fn drop(self: &mut Self) { self.value = 0; } }
             fn main() {
                 {
                     #[unused] var outer: Outer = Outer { inner: Inner { value: 1 }, value: 2 };
@@ -6155,7 +6260,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_drop_struct_move_transfers_ownership_between_locals(self):
         asm, _imports, _ir = self.compile_text("""
             type Guard { value: i64 }
-            trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+            class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
             fn main() {
                 var original: Guard = Guard { value: 7 };
                 #[unused] let moved: Guard = original;
@@ -6173,7 +6278,7 @@ class ProteaCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "after it was moved or freed"):
             self.compile_text("""
                 type Guard { value: i64 }
-                trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+                class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
                 fn main() {
                     var original: Guard = Guard { value: 7 };
                     #[unused] let moved: Guard = original;
@@ -6184,7 +6289,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_drop_struct_assignment_moves_source_and_drops_old_destination(self):
         asm, _imports, _ir = self.compile_text("""
             type Guard { value: i64 }
-            trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+            class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
             fn main() {
                 var source: Guard = Guard { value: 1 };
                 var destination: Guard = Guard { value: 2 };
@@ -6202,7 +6307,7 @@ class ProteaCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "cannot transfer a borrowed Drop-managed value"):
             self.compile_text("""
                 type Guard { value: i64 }
-                trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+                class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
                 fn main() {
                     var original: Guard = Guard { value: 7 };
                     let borrowed: &Guard = &original;
@@ -6214,7 +6319,7 @@ class ProteaCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "moving a Drop-managed field"):
             self.compile_text("""
                 type Guard { value: i64 }
-                trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+                class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
                 type Owner { guard: Guard, value: i64 }
                 fn main() {
                     var owner: Owner = Owner { guard: Guard { value: 7 }, value: 1 };
@@ -6225,7 +6330,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_drop_struct_local_in_loop_is_destroyed_each_iteration(self):
         asm, _imports, _ir = self.compile_text("""
             type Guard { value: i64 }
-            trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+            class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
             fn main() {
                 var i: i64 = 0;
                 while i < 3 {
@@ -6241,7 +6346,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_drop_struct_continue_runs_destructor_before_backedge(self):
         asm, _imports, _ir = self.compile_text("""
             type Guard { value: i64 }
-            trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+            class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
             fn main() {
                 var i: i64 = 0;
                 while i < 3 {
@@ -6257,7 +6362,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_drop_struct_break_runs_destructor_before_loop_exit(self):
         asm, _imports, _ir = self.compile_text("""
             type Guard { value: i64 }
-            trait Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
+            class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
             fn main() {
                 var i: i64 = 0;
                 while i < 3 {

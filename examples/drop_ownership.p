@@ -4,7 +4,7 @@ type Guard {
     id: i64
 }
 
-trait Guard: Drop {
+class Guard: Drop {
     fn drop(self: &mut Self) {
         io::print(self.id);
     }

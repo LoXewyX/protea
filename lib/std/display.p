@@ -174,74 +174,74 @@ fn float_text(value: f64) -> String {
     ret result;
 }
 
-trait i8: ToString {
+class i8: ToString {
     fn to_string(self: i8) -> String {
         ret signed_text(self as i64);
     }
 }
 
-trait i16: ToString {
+class i16: ToString {
     fn to_string(self: i16) -> String {
         ret signed_text(self as i64);
     }
 }
 
-trait i32: ToString {
+class i32: ToString {
     fn to_string(self: i32) -> String {
         ret signed_text(self as i64);
     }
 }
 
-trait i64: ToString {
+class i64: ToString {
     fn to_string(self: i64) -> String {
         ret signed_text(self);
     }
 }
 
-trait u8: ToString {
+class u8: ToString {
     fn to_string(self: u8) -> String {
         ret unsigned_text(self as u64);
     }
 }
 
-trait u16: ToString {
+class u16: ToString {
     fn to_string(self: u16) -> String {
         ret unsigned_text(self as u64);
     }
 }
 
-trait u32: ToString {
+class u32: ToString {
     fn to_string(self: u32) -> String {
         ret unsigned_text(self as u64);
     }
 }
 
-trait u64: ToString {
+class u64: ToString {
     fn to_string(self: u64) -> String {
         ret unsigned_text(self);
     }
 }
 
-trait f16: ToString {
+class f16: ToString {
     #[experimental_f16]
     fn to_string(self: f16) -> String {
         ret float_text(self as f64);
     }
 }
 
-trait f32: ToString {
+class f32: ToString {
     fn to_string(self: f32) -> String {
         ret float_text(self as f64);
     }
 }
 
-trait f64: ToString {
+class f64: ToString {
     fn to_string(self: f64) -> String {
         ret float_text(self);
     }
 }
 
-trait bool: ToString {
+class bool: ToString {
     fn to_string(self: bool) -> String {
         if self {
             ret string::from_str("true");
@@ -250,7 +250,7 @@ trait bool: ToString {
     }
 }
 
-trait char: ToString {
+class char: ToString {
     fn to_string(self: char) -> String {
         var output: String = string::new(4);
         output.append_char(self);
@@ -258,7 +258,7 @@ trait char: ToString {
     }
 }
 
-trait error: ToString {
+class error: ToString {
     fn to_string(self: error) -> String {
         var output: String = string::new(32);
         output.append_error(self);
@@ -266,7 +266,7 @@ trait error: ToString {
     }
 }
 
-trait &str: ToString {
+class &str: ToString {
     fn to_string(self: &str) -> String {
         ret string::from_str(self);
     }

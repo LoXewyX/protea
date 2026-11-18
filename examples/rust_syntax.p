@@ -1,10 +1,10 @@
 // Rust-style spellings that Protea lowers onto its static-dispatch model:
 //
-//   #[derive(PartialEq, Eq)]              field-wise `eq` method
+//   @derive(PartialEq, Eq)              field-wise `eq` method
 //   &'static                              explicit lifetime annotation
 //   <Form as UsernameWidget>::get(&form)  fully qualified method call
 //   Form::get(&form)                      associated-function call
-//   #[cfg(test)] / #[test]                functions compiled with --cfg test
+//   @cfg(test) / @test                functions compiled with --cfg test
 //   From/Into                             trait methods and `.into()`
 //
 // `Box<dyn Trait>` is not available: Protea has no heap Box, generic type
@@ -18,7 +18,7 @@ iface UsernameWidget {
 
 type Form { name: i64 }
 
-trait Form: UsernameWidget {
+class Form: UsernameWidget {
     fn get(self: &Form) -> i64 { self.name }
 }
 
@@ -26,23 +26,23 @@ fn borrowed(name: &'static str) -> &'static str { name }
 
 iface FromI32 { fn from(value: i32) -> u8; }
 
-trait u8: FromI32 {
+class u8: FromI32 {
     fn from(value: i32) -> u8 { value as u8 }
 }
 
 iface IntoU8 { fn into(self: i64) -> u8; }
 
-trait i64: IntoU8 {
+class i64: IntoU8 {
     fn into(self: i64) -> u8 { self as u8 }
 }
 
-#[derive(PartialEq, Eq)]
+@derive(PartialEq, Eq)
 type Pair { left: i64, right: i64 }
 
-#[cfg(test)]
+@cfg(test)
 fn test_helper() -> i64 { 40 }
 
-#[test]
+@test
 fn pair_equality() {
     let first: Pair = Pair { left: 1, right: 2 };
     let second: Pair = Pair { left: 1, right: 2 };

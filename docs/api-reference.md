@@ -18,11 +18,12 @@ fn main() {
 }
 ```
 
-Module aliases can appear after the path (`use std::io as console;`) or before it (`use std::io as console;`). Selected functions use path-first braces. Groups may nest, so `use dir1::{mod1::{fn1, var1}, fn2};` selects `fn1` and `var1` from `dir1::mod1` and `fn2` from `dir1`. Fully qualified standard-library calls such as `std::io::println(...)` also load their module automatically:
+Module aliases can appear after the path (`use std::io as console;`) or before it (`use std::io as console;`). Selected public items use path-first braces. Groups may nest, so `use dir1::{mod1::{fn1, var1}, fn2};` selects `fn1` and `var1` from `dir1::mod1` and `fn2` from `dir1`. Fully qualified standard-library calls such as `std::io::println(...)` also load their module automatically:
 
 ```protea
 use std::io as console;
 use std::io::{println, print as write};
+use std::io::*;
 
 fn main() {
     println("ready");
@@ -33,12 +34,17 @@ fn main() {
 
 `mod math;` is the Rust-style file-module declaration. It resolves `math.p`, then `math/mod.p`, relative to the importing file and project root. Inline `mod math { ... }` bodies are not supported yet.
 
-The same forms work with Protea source files. A quoted `.p` path imports a module namespace, while braces select public functions directly:
+The same forms work with Protea source files. A quoted `.p` path imports a module namespace, while braces select public items directly, including types, enums, interfaces, constants, and globals:
 
 ```protea
 use "lib/math.p" as math;
-use "lib/math.p"::{double as twice};
+use "lib/shapes.p"::{Point, Color, double as twice};
+use "lib/shapes.p" { Point, Color, double as twice };
 ```
+
+Both brace spellings are selective: they bind only the listed public names, and unlisted names are not available in the importing file. An imported name that conflicts with a local declaration or another import is rejected; use `as` to rename it.
+
+Public source-module types are declared with `pub type`, enums with `pub enum`, and interfaces with `pub iface`. Their class implementations are available to the importing file, so methods on an imported value work normally.
 
 A source module can also overload one function name by argument count:
 
@@ -62,7 +68,7 @@ Assembly files remain explicit about their ABI declarations and also accept name
 use "native.asm" as native { fn native_add(a: i64, b: i64) -> i64; };
 ```
 
-Existing syntax such as `use std::io as console;`, `use std::io::{println};`, and `use "math.p" as math;` remains valid.
+Only the functions and data symbols declared inside an Assembly import block are bound; an undeclared symbol cannot be called, and declared symbols that are never referenced are omitted from the generated program. Existing syntax such as `use std::io as console;`, `use std::io::{println};`, and `use "math.p" as math;` remains valid.
 
 A standard module is resolved from the configured library root at `std/<module>.pmod.yaml`; if no manifest exists, `std/<module>.p` is loaded as a Protea source module. A manifest takes precedence when both files exist. Fully qualified calls such as `std::io::println(...)` load their module automatically; `use` remains available for a local module name or selected functions. The default root is the bundled `lib/` directory. Override it with `PROTEA_STD_PATH` or `--std-path <directory>`; the selected root must contain a `std/` folder. See [Standard-library modules](stdlib-modules.md) for adding custom modules.
 
@@ -94,7 +100,7 @@ A standard module is resolved from the configured library root at `std/<module>.
 
 Protea does not provide numeric aliases such as `int`, `float`, or `double`. Numeric literals may use `_` digit separators and an optional `_type` suffix (`0_u64`, `255_u8`, `1.5_f32`) that sets the literal's type directly; suffixed values are range-checked against that type. Numeric values are not implicitly converted between different numeric types (except the legacy `u8`-to-`i64` widening conversion); representable literals can be contextually typed. Explicit scalar conversions use `value as Type` and support integer widths, `char`, `bool`, `f16`, `f32`, and `f64`. Named-field types, enums, pointers, references, ranges, and function values are not castable.
 
-`f16` is a real 2-byte binary16 type, but x86-64 has no scalar binary16 arithmetic in the baseline ISA. Protea widens both operands to `f32`, performs one SSE operation, and rounds the result back to binary16. This is portable and keeps the storage width at 16 bits, but it is not a promise of native half-precision throughput and it may differ from a direct correctly-rounded binary16 operation in rare double-rounding cases. The type is useful for compact storage and low-precision data, not for replacing `f32` in hot arithmetic loops. It is experimental: functions that use `f16` in a signature, local type, literal, cast, or inferred type must be marked `#[experimental_f16]`, which emits no code and mirrors the `#[unsafe]` opt-in.
+`f16` is a real 2-byte binary16 type, but x86-64 has no scalar binary16 arithmetic in the baseline ISA. Protea widens both operands to `f32`, performs one SSE operation, and rounds the result back to binary16. This is portable and keeps the storage width at 16 bits, but it is not a promise of native half-precision throughput and it may differ from a direct correctly-rounded binary16 operation in rare double-rounding cases. The type is useful for compact storage and low-precision data, not for replacing `f32` in hot arithmetic loops. It is experimental: functions that use `f16` in a signature, local type, literal, cast, or inferred type must be marked `@experimental_f16`, which emits no code and mirrors the `@unsafe` opt-in.
 
 `f128` is not implemented, and it is not an alias for `f64`. A real binary128 primitive needs 16-byte values with 16-byte alignment, a second register/stack representation beyond the existing one-GPR `f32`/`f64` path, and software arithmetic from libgcc (`__addtf3`, `__multf3`, `__divtf3`, conversion and comparison helpers). `std::io` formatting and literal parsing would need additional quad-precision code. Use `f64` for the ordinary case, or an external quad-precision library through the assembly/C ABI when 113-bit precision is required.
 
@@ -169,7 +175,7 @@ registers, so the callee cannot receive a count larger than the view.
 
 ### Named-field types and interfaces
 
-Declare a fixed-layout named-field type with `type`, an interface with `iface`, and methods with `trait`. An inherent method block uses `trait Type { ... }`; an interface implementation uses `trait Type: Iface { ... }`.
+Declare a fixed-layout named-field type or a type alias with `type`: `type Name { ... }` defines a struct, while `type Name = ...;` defines an alias. Interfaces use `iface`, and method blocks use `class` (`class Type { ... }` or `class Type: Iface { ... }`).
 
 ```protea
 type Point { x: i64, y: i64 }
@@ -178,11 +184,11 @@ iface Magnitude {
     fn magnitude(self: &Self) -> i64;
 }
 
-trait Point: Magnitude {
+class Point: Magnitude {
     fn magnitude(self: &Point) -> i64 { self.x * self.x + self.y * self.y }
 }
 
-trait Point {
+class Point {
     fn shift(self: &mut Point, dx: i64) { self.x = self.x + dx; }
 }
 ```
@@ -192,7 +198,7 @@ Named-field values can also be passed and returned by value. Protea copies the a
 Inherent methods can declare type parameters. The caller supplies concrete types explicitly, and the compiler emits one specialized function per distinct argument set:
 
 ```protea
-trait Point {
+class Point {
     fn identity<T>(self: &Point, value: T) -> T {
         ret value;
     }
@@ -204,9 +210,9 @@ fn main() {
 }
 ```
 
-Generic methods currently require an explicit return type and are limited to inherent `trait Type { ... }` blocks. Generic free functions and generic interface implementations are not supported yet.
+Generic methods currently require an explicit return type and are limited to inherent `class Type { ... }` blocks. Generic free functions and generic interface implementations are not supported yet.
 
-The old `struct` declaration and `impl Iface for Type` form are not accepted. Interface declarations use `iface` with method signatures ending in `;`; `trait` introduces method bodies. Only interface implementations use `:`; loop syntax still uses `for`.
+Interface declarations use `iface` with method signatures ending in `;`; `class` introduces method bodies. Only interface implementations use `:`; loop syntax still uses `for`.
 
 ## 3. Compiler-provided functions
 
@@ -427,9 +433,10 @@ The `Array` interface supplies the same receiver methods for every supported dyn
 | `values.clear()` | `void` | Set the length to zero while retaining capacity |
 | `values.contains(value)` | `bool` | Linear membership check |
 | `values.clone()` | `Item[]` | Create an independent copy |
+| `values.sort()` | `void` | Sort scalar elements ascending in place |
 | `values.free()` | `void` | Release the array allocation |
 
-Mutating methods (`push`, `set`, `pop`, `insert`, `remove`, and `clear`) require a `var` array binding. `clone` creates separately owned storage; call `free` on dynamic arrays when they are no longer needed. The immutable command-line `&str[]` slice is not a dynamic array and is not managed through these constructors.
+`sort()` uses insertion sort for small arrays, counting sort for `bool`, LSD radix sort for large integer arrays, and in-place heapsort otherwise. Mutating methods (`push`, `set`, `pop`, `insert`, `remove`, `clear`, and `sort`) require a `var` array binding. `clone` creates separately owned storage; call `free` on dynamic arrays when they are no longer needed. The immutable command-line `&str[]` slice is not a dynamic array and is not managed through these constructors.
 
 ### Example
 
@@ -463,13 +470,13 @@ Dynamic arrays (`T[]`, except the borrowed `&str[]` command-line argument slice)
 
 Named-field types that implement `Drop`, or contain another type that implements `Drop`, are also move-only local values. Whole-value moves between local bindings are supported. The source's Drop flag is cleared and the destination's flag is activated. Replacing an existing destination first runs its destructor. Partial moves from a Drop-managed value's fields are rejected, as are moves through borrowed references. Drop-managed named-field types are also unsupported as by-value parameters and returns; pass these values by reference instead.
 
-A user-defined destructor has the form `trait Type: Drop { fn drop(self: &mut Self) { ... } }`. The destructor runs at function exit and nested lexical-scope exit, in reverse local declaration order. Resources declared in loop bodies are cleaned on each iteration, including `break` and `continue` paths. For a type containing nested Drop-managed fields, the outer `drop` method runs first, followed by recursive field destruction. Reassignment drops the previous value before storing its replacement. Dead-store elimination preserves locals whose destructors have observable effects.
+A user-defined destructor has the form `class Type: Drop { fn drop(self: &mut Self) { ... } }`. The destructor runs at function exit and nested lexical-scope exit, in reverse local declaration order. Resources declared in loop bodies are cleaned on each iteration, including `break` and `continue` paths. For a type containing nested Drop-managed fields, the outer `drop` method runs first, followed by recursive field destruction. Reassignment drops the previous value before storing its replacement. Dead-store elimination preserves locals whose destructors have observable effects.
 
 ```protea
 use std::io;
 
 type Guard { value: i64 }
-trait Guard: Drop {
+class Guard: Drop {
     fn drop(self: &mut Self) { io::print(self.value); }
 }
 
@@ -496,43 +503,43 @@ fn main() {
 
 Multiple shared borrows may coexist. A mutable borrow is exclusive. The checker rejects mutation, movement, or freeing while conflicting local borrows remain live. Named-field type fields and constant array indices are tracked as separate places; dynamic indices and whole-root accesses remain conservative. Mutable reborrows such as `&mut *parent` suspend the parent loan until the child is no longer used. Local loans expire after their last statically observed use. References created in nested blocks cannot outlive the block. Moving a Drop-managed value through a borrowed reference, partially moving a field, or replacing an owning resource through an indirect place is rejected. The checker supports a conservative subset of borrowing; it is not yet a complete path-sensitive CFG or lifetime proof.
 
-**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; those `Drop`-managed structs stay reference-only when passed or returned, and full Rust-style reborrowing and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees; dereferencing or indexing a raw pointer requires an enclosing `#[unsafe]` function or an `unsafe { ... }` block. Protea supports a Rust-style `?` operator: `expr?` evaluates `expr` and, if it is non-null, returns it immediately from the enclosing function. On a `(T, error)` result it yields `T` and propagates the error half, so it works in functions returning `error` and in functions returning `(T, error)`. Fixed arrays can be initialized with a repeat literal `[value; count]`, and `let (value, err) = f();` binds both results of a two-result call in one declaration. Numeric literals accept `_` digit separators and optional type suffixes such as `0_u64`; `for _ in values` and `for _ in 0..n` discard the yielded value. A declaration can discard explicitly too: `let _ = expr;` or `let _: Type = expr;` evaluates the initializer, checks an explicit type, and creates no binding. See `examples/concise_features.p`. There is no garbage collector.
+**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; those `Drop`-managed structs stay reference-only when passed or returned, and full Rust-style reborrowing and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees; dereferencing or indexing a raw pointer requires an enclosing `@unsafe` function or an `unsafe { ... }` block. Protea supports a Rust-style `?` operator: `expr?` evaluates `expr` and, if it is non-null, returns it immediately from the enclosing function. On a `(T, error)` result it yields `T` and propagates the error half, so it works in functions returning `error` and in functions returning `(T, error)`. Fixed arrays can be initialized with a repeat literal `[value; count]`, and `let (value, err) = f();` binds both results of a two-result call in one declaration. Numeric literals accept `_` digit separators and optional type suffixes such as `0_u64`; `for _ in values` and `for _ in 0..n` discard the yielded value. A declaration can discard explicitly too: `let _ = expr;` or `let _: Type = expr;` evaluates the initializer, checks an explicit type, and creates no binding. See `examples/concise_features.p`. There is no garbage collector.
 
-### `#[cfg]`
+### `@cfg`
 
-`#[cfg(...)]` is compile-time conditional inclusion. Disabled items and statements are removed before semantic analysis and code generation, so they cannot create symbols, imports, or runtime branches. Conditions support flags, `key = "value"`, and `all`, `any`, and `not`:
+`@cfg(...)` is compile-time conditional inclusion. Disabled items and statements are removed before semantic analysis and code generation, so they cannot create symbols, imports, or runtime branches. Conditions support flags, `key = "value"`, and `all`, `any`, and `not`:
 
 ```protea
-#[cfg(linux)]
+@cfg(linux)
 fn platform_value() -> i64 { 11 }
 
-#[cfg(not(linux))]
+@cfg(not(linux))
 fn platform_value() -> i64 { 99 }
 
 fn main() {
-    #[cfg(feature = "extra")]
+    @cfg(feature = "extra")
     io::println("extra");
 }
 ```
 
-Built-in flags are `linux`, `unix`, `protea`, and `x86_64`; built-in keys are `target_os`, `target_arch`, `target_family`, `target_pointer_width`, `target_endian`, and `endian`. Add flags or features with `--cfg NAME` and `--cfg 'feature="name"'`. A disabled import is not resolved. `#[cfg]` applies to item declarations and statements, not to arbitrary expressions.
+Built-in flags are `linux`, `unix`, `protea`, and `x86_64`; built-in keys are `target_os`, `target_arch`, `target_family`, `target_pointer_width`, `target_endian`, and `endian`. Add flags or features with `--cfg NAME` and `--cfg 'feature="name"'`. A disabled import is not resolved. `@cfg` applies to item declarations and statements, not to arbitrary expressions.
 
-### Attributes, imports, and `#[route(...)]`
+### Attributes, imports, and `@route(...)`
 
 Attributes are compiler built-ins. Protea has no user-defined attribute or
 macro system, and attributes are not importable items: `use`/`import` loads
-`.p` modules and `.asm`/`.s`/`.S` assembly, not attributes. A `#[route(...)]`
+`.p` modules and `.asm`/`.s`/`.S` assembly, not attributes. A `@route(...)`
 written on a function inside an imported `.p` module is retained by module
 expansion, so that route is still registered in the root dispatcher.
 
-`#[route(method: "GET", path: "/query")]` marks a free function as an HTTP
+`@route(method: "GET", path: "/query")` marks a free function as an HTTP
 route. The compiler generates one ordinary `routes` function with a static
 method/path if-chain and passes it to `http::serve`:
 
 ```protea
 use std::http;
 
-#[route(method: "GET", path: "/query")]
+@route(method: "GET", path: "/query")
 fn query_route(query: &str) -> String {
     let decoded: String = http::decode_query(query);
     ret http::res(decoded.as_str());
@@ -564,12 +571,12 @@ must be the last segment). Captures are passed after the optional `query` and
 `body` parameters as `&str`, in path order:
 
 ```protea
-#[route(method: "GET", path: "/users/:id")]
+@route(method: "GET", path: "/users/:id")
 fn user(query: &str, id: &str) -> String {
     ret http::res(string::fmt("id={} q={}", id, query));
 }
 
-#[route(method: "GET", path: "/files/*path")]
+@route(method: "GET", path: "/files/*path")
 fn file(path: &str) -> String {
     ret http::res(string::fmt("file={}", path));
 }
@@ -584,51 +591,55 @@ as duplicates. `http::match_path(pattern, path)` and
 `http::path_param(pattern, path, name)` expose the same matching and capture
 rules to ordinary code.
 
-### `#[unsafe]` and `#[uninit]`
+### Attributes
 
-`#[uninit]` skips the zero-fill of a fixed-size array local. The program must write every element before reading it; the compiler cannot prove that a native call filled the whole buffer. A function must therefore be marked `#[unsafe]` to use `#[uninit]`:
+Attributes use the canonical `@name` or `@name(...)` spelling. They may be attached to declarations and statements; the older `#[name]` form is still accepted for source compatibility. This includes `@unsafe`, `@unused`, `@test`, `@uninit`, `@inline`, `@noinline`, `@experimental_f16`, `@repr(C)`, `@derive(...)`, `@cfg(...)`, and `@route(...)`.
+
+### `@unsafe` and `@uninit`
+
+`@uninit` skips the zero-fill of a fixed-size array local. The program must write every element before reading it; the compiler cannot prove that a native call filled the whole buffer. A function must therefore be marked `@unsafe` to use `@uninit`:
 
 ```protea
-#[unsafe]
+@unsafe
 fn receive(buffer: *u8) {
-    #[uninit]
+    @uninit
     var scratch: u8[4096];
     // A native call fills scratch before it is read.
 }
 ```
 
-The attribute is a promise, not a run-time check. Standard-library source modules are trusted and may use `#[uninit]` without the attribute; user code cannot. Safe code should use a zero-initialized array when the write-before-read invariant is not obvious. `#[unsafe]` emits no code.
+The attribute is a promise, not a run-time check. Standard-library source modules are trusted and may use `@uninit` without the attribute; user code cannot. Safe code should use a zero-initialized array when the write-before-read invariant is not obvious. `@unsafe` emits no code.
 
-### `#[unused]`
+### `@unused`
 
-A local declaration whose name is never referenced again, or a user function that no call or function reference names, is a compile error. Mark the item `#[unused]` to state that it is intentionally kept:
+A local declaration whose name is never referenced again, a function (including a public one), type, enum, variable, constant, or import that nothing references is a compile error. Mark the item `@unused` to state that it is intentionally kept:
 
 ```protea
-#[unused]
+@unused
 fn future_helper() { }
 
 fn main() {
-    #[unused]
+    @unused
     let scratch: i64 = 40 + 2;
 }
 ```
 
-A later read or plain write counts as a use, so `var x: i64; x = f();` is fine. Names beginning with `_` are exempt, and destructuring declarations plus `for`/`for-in` bindings have no attribute position. Public functions, `main`, methods, trait methods, test functions, imported module functions, and trusted standard-library sources are not checked. `#[unused]` emits no code.
+A later read or plain write counts as a use, so `var x: i64; x = f();` is fine. Names beginning with `_` are exempt, and destructuring declarations plus `for`/`for-in` bindings have no attribute position. `main`, test functions, trait methods, imported module internals, and trusted standard-library sources are not checked. `@unused` emits no code. Imported declarations that are not referenced are pruned before Assembly generation.
 
-Raw pointer *operations* are gated the same way. Dereferencing a raw pointer (`*pointer`) and indexing one (`pointer[i]`) are allowed only inside a function marked `#[unsafe]`; safe code can still create, store, pass, compare, and null-check raw pointers:
+Raw pointer *operations* are gated the same way. Dereferencing a raw pointer (`*pointer`) and indexing one (`pointer[i]`) are allowed only inside a function marked `@unsafe`; safe code can still create, store, pass, compare, and null-check raw pointers:
 
 ```protea
 fn peek_safe(pointer: *i64) -> bool { pointer != null }  // fine: no dereference
 
-#[unsafe]
+@unsafe
 fn load(pointer: *i64) -> i64 { *pointer }               // explicit boundary
 ```
 
-Every `extern "C" fn` declaration and every function declared inside an `import "x.asm" { ... }` block is treated as `unsafe` automatically: the compiler cannot inspect a foreign body, so calling one requires the caller to be marked `#[unsafe]`. Standard-library manifest functions that combine a raw pointer with a caller-supplied length are marked `unsafe` explicitly; calling them also requires a `#[unsafe]` caller. Standard-library source modules are trusted and do not need the attribute. The raw operations are still unchecked after the null guard described in section 13: the attribute makes the boundary visible, it does not make the access safe. Treat every raw dereference, raw index, and imported assembly call as an unsafe boundary. See [`unsafe.md`](unsafe.md) for the complete boundary rules.
+Every `extern "C" fn` declaration and every function declared inside an `import "x.asm" { ... }` block is treated as `unsafe` automatically: the compiler cannot inspect a foreign body, so calling one requires the caller to be marked `@unsafe`. Standard-library manifest functions that combine a raw pointer with a caller-supplied length are marked `unsafe` explicitly; calling them also requires a `@unsafe` caller. Standard-library source modules are trusted and do not need the attribute. The raw operations are still unchecked after the null guard described in section 13: the attribute makes the boundary visible, it does not make the access safe. Treat every raw dereference, raw index, and imported assembly call as an unsafe boundary. See [`unsafe.md`](unsafe.md) for the complete boundary rules.
 
 ### Loop call minimization
 
-At `-O3`, Protea hoists the read-only dynamic-array methods `len()` and `capacity()` out of a loop when their receiver is not modified or address-taken in the loop. Mutating Array methods (`push`, `set`, `pop`, `insert`, `remove`, `clear`, and `free`) invalidate this optimization for that owner. Range and fixed-array iteration are lowered without per-iteration runtime helper calls; dynamic-array `for-in` caches its length before entering the loop. Assembly regression tests inspect backward branches and count static `CALL` sites so that a newly introduced helper call in a hot loop is detected.
+At `-O3`, Protea hoists the read-only dynamic-array methods `len()` and `capacity()` out of a loop when their receiver is not modified or address-taken in the loop. Mutating Array methods (`push`, `set`, `pop`, `insert`, `remove`, `clear`, `sort`, and `free`) invalidate this optimization for that owner. Range and fixed-array iteration are lowered without per-iteration runtime helper calls; dynamic-array `for-in` caches its length before entering the loop. Assembly regression tests inspect backward branches and count static `CALL` sites so that a newly introduced helper call in a hot loop is detected.
 
 ## 6.1. `std::arena`
 
@@ -1087,7 +1098,7 @@ The following are not part of the 0.12.0 API: using `Range<T>` as a named-field 
 
 ### Call optimization
 
-At `-O2` and `-O3`, Protea automatically inlines small pure scalar functions, including eligible functions from imported Protea source modules. Rust-style `#[inline]` and `#[inline(always)]` permit a larger bounded pure expression to be expanded; `#[noinline]` and `#[inline(never)]` prevent body inlining. The existing `inline fn` and `noinline fn` spellings remain valid. A no-inline hint does not disable a safe tail-call jump.
+At `-O2` and `-O3`, Protea automatically inlines small pure scalar functions, including eligible functions from imported Protea source modules. Rust-style `@inline` and `@inline(always)` permit a larger bounded pure expression to be expanded; `@noinline` and `@inline(never)` prevent body inlining. The existing `inline fn` and `noinline fn` spellings remain valid. A no-inline hint does not disable a safe tail-call jump.
 
 A scalar `return other_function(arguments)` in tail position can be lowered to a direct jump after restoring the caller's frame. Eligible calls require a matching scalar return type and scalar by-value parameters. This includes eligible scalar tail recursion, which does not grow the call stack. Indirect calls and calls involving pointers/references, strings, ranges, aggregates, or incompatible return ABIs keep the normal call/return sequence.
 
@@ -1143,8 +1154,8 @@ imports support `bool` and integer scalar types up to 64 bits. The assembly
 source must export the named symbol (`global` in NASM or `.globl` in GNU AS).
 
 C-compatible structs can be referenced through raw pointers when their Protea
-declaration uses `#[repr(C)]`; the supported field subset is integer, boolean,
-floating-point, raw-pointer, and nested `#[repr(C)]` struct fields. Layout uses
+declaration uses `@repr(C)`; the supported field subset is integer, boolean,
+floating-point, raw-pointer, and nested `@repr(C)` struct fields. Layout uses
 natural System V field alignment and trailing struct padding. Protea passes
 these structs by pointer only, leaving allocation and lifetime management to
 the caller. C source can be compiled independently with GCC or Clang to GNU Assembly (`.s`) and imported through the native assembly interface; Protea does not translate C source.

@@ -1,0 +1,25 @@
+Built /home/loxewyx/Documentos/GitHub/protea/benchmarks/rust_protea/target/benchmark-channel-medium-throughput-protea
+Assembly: /home/loxewyx/Documentos/GitHub/protea/benchmarks/rust_protea/target/benchmark-channel-medium-throughput-protea.asm
+Host: Linux-7.3.4-1-cachyos-x86_64-with-glibc2.44 (x86_64)
+Measured runs: 7; warm-ups: 2
+CPU pinning: auto (one logical P-core for single-threaded workloads, 0,2 otherwise) except workloads that place their own threads
+
+=== channel-medium-throughput ===
+200,000 values through a bounded channel with a 256-slot ring, where the derived tail publication stride is 32 and still below its cap
+Process CPU affinity: 0,2
+Building Rust (optimized, x86-64 baseline)...
+Building Protea (-O3, x86-64 baseline)...
+
+Timed workload (monotonic wall clock):
+Rust             median      2.509 ms  min      2.200 ms  max      4.878 ms  MAD   3.3%
+Protea           median      2.328 ms  min      2.263 ms  max      2.586 ms  MAD   2.8%
+Ratio of mins: 1.028x (above 1.0 means Protea took longer)
+Median paired ratio: 0.969x
+
+Whole-process wall time (includes process startup and output):
+Rust             median      3.323 ms  min      3.018 ms  max      6.117 ms  MAD   1.1%
+Protea           median      2.886 ms  min      2.814 ms  max      3.085 ms  MAD   2.5%
+Matching checksum: 339998300000
+
+Note: these are targeted microbenchmarks, not a general language ranking.
+MAD is median absolute deviation as a percentage of each median; lower is more stable.

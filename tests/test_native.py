@@ -176,7 +176,7 @@ class NativeProteaTests(unittest.TestCase):
             use std::arena;
             use std::io;
             type ArenaOwner { handle: *u8 }
-            trait ArenaOwner: Drop {
+            class ArenaOwner: Drop {
                 fn drop(self: &mut Self) { arena::free(self.handle); }
             }
             #[unsafe]
@@ -627,7 +627,7 @@ class NativeProteaTests(unittest.TestCase):
         source_text = """
             use std::io;
             type Guard { value: i64 }
-            trait Guard: Drop {
+            class Guard: Drop {
                 fn drop(self: &mut Self) { io::print(self.value); }
             }
             fn main() {
@@ -684,7 +684,7 @@ class NativeProteaTests(unittest.TestCase):
             use std::arena;
             use std::io;
             type ArenaOwner { handle: *u8 }
-            trait ArenaOwner: Drop {
+            class ArenaOwner: Drop {
                 fn drop(self: &mut Self) { arena::free(self.handle); }
             }
             #[unsafe]
@@ -1287,7 +1287,7 @@ class NativeProteaTests(unittest.TestCase):
             }
             fn ident<T>(value: T) -> T { value }
             fn tail(v: Vec2) -> Vec2 { make(v.x + 1, v.y + 1) }
-            trait Vec2 {
+            class Vec2 {
                 fn total(self: Vec2) -> i64 { self.x + self.y }
                 fn negated(self: Vec2) -> Vec2 { Vec2 { x: 0 - self.x, y: 0 - self.y } }
             }

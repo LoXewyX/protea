@@ -22,6 +22,9 @@ class IRFunction:
     source_name: str | None = None
     trait_name: str | None = None
     attributes: tuple[str, ...] = ()
+    line: int | None = None
+    col: int | None = None
+    path: str | None = None
 
 
 @dataclass
@@ -47,6 +50,9 @@ class IRProgram:
                 "source_name": fn.source_name,
                 "trait_name": fn.trait_name,
                 "attributes": list(fn.attributes),
+                "line": fn.line,
+                "col": fn.col,
+                "path": fn.path,
             }
             for fn in self.functions
         ]
@@ -90,6 +96,9 @@ def lower_to_ir(program: dict[str, Any], *, take_ownership: bool = False) -> IRP
                 fn.get("source_name"),
                 fn.get("trait_name"),
                 tuple(fn.get("attributes", ())),
+                line=fn.get("line"),
+                col=fn.get("col"),
+                path=fn.get("path"),
             )
         )
     imports = list(source["imports"]) if take_ownership else source["imports"]
@@ -144,7 +153,7 @@ def format_ir(program: IRProgram) -> str:
     lines.append("Functions:")
     for fn in program.functions:
         params = ", ".join(f"{name}: {typ}" for name, typ in fn.params)
-        attributes = " ".join(f"#[{attribute}]" for attribute in fn.attributes)
+        attributes = " ".join(f"@{attribute}" for attribute in fn.attributes)
         prefix = f"{attributes} " if attributes else ""
         lines.append(
             f"  {prefix}fn {fn.name}({params}) -> {type_name(fn.return_type)}"

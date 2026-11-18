@@ -38,12 +38,12 @@ implementations can choose an unsized target such as `str` without encoding
 the reference into the associated type itself:
 
 ```rust
-trait AsRef {
+class AsRef {
     type Target;
     fn as_ref(self: Self) -> &Target;
 }
 
-trait Deref {
+class Deref {
     type Target;
     fn deref(self: Self) -> &Target;
 }

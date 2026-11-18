@@ -4,7 +4,7 @@ import math
 from copy import deepcopy
 from typing import Any
 
-from .errors import ProteaError
+from .errors import ProteaError, suggest_name
 from .intrinsics import BUILTIN_NAMES, FLOAT_INTRINSICS, INTRINSICS, SIMD_INTRINSICS
 from .typesys import (
     FLOAT_TYPES,
@@ -151,6 +151,8 @@ class SemanticAnalyzer:
             if key in self.generic_methods:
                 raise ProteaError(f"duplicate generic method {key[0]}.{key[1]}")
             self.generic_methods[key] = fn
+        self._raw_declared_type_names: set[str] = set()
+        self._collect_raw_type_names(program)
         program["funcs"] = concrete_funcs
         self.method_signatures: dict[tuple[str, str], dict[str, Any]] = {}
         self._build_user_types()
@@ -198,6 +200,67 @@ class SemanticAnalyzer:
             raise ProteaError(
                 "main accepts either no parameters or one immutable `&str[]` command-line argument slice"
             )
+
+    def _collect_raw_type_names(self, program: dict[str, Any]) -> None:
+        """Capture type references before aliases are resolved into ABI types."""
+
+        def mark_type(typ: Any) -> None:
+            if typ is None or isinstance(typ, (dict, list, tuple)):
+                return
+            if isinstance(typ, str):
+                name = typ
+                for prefix in ("&mut ", "&", "*"):
+                    if name.startswith(prefix):
+                        name = name[len(prefix):]
+                        break
+                while name.endswith("]"):
+                    start = name.rfind("[")
+                    if start < 0:
+                        break
+                    name = name[:start]
+                self._raw_declared_type_names.add(name)
+                return
+            name = getattr(typ, "name", None)
+            if isinstance(name, str):
+                self._raw_declared_type_names.add(name)
+            for attribute in ("element", "ret"):
+                child = getattr(typ, attribute, None)
+                if child is not None:
+                    mark_type(child)
+            for item in getattr(typ, "items", ()) or ():
+                mark_type(item)
+            for item in getattr(typ, "params", ()) or ():
+                mark_type(item)
+
+        def walk(value: Any) -> None:
+            if isinstance(value, dict):
+                for key in ("type", "ret", "target"):
+                    if key in value:
+                        mark_type(value[key])
+                if value.get("kind") == "struct_lit":
+                    self._raw_declared_type_names.add(value.get("name", ""))
+                if value.get("kind") == "var":
+                    name = value.get("name", "")
+                    if "::" in name:
+                        self._raw_declared_type_names.add(name.rsplit("::", 1)[0])
+                for child_key, child in value.items():
+                    if child_key in ("type", "ret", "target"):
+                        continue
+                    if child_key == "params" and isinstance(child, list):
+                        for param in child:
+                            if isinstance(param, (list, tuple)) and len(param) == 2:
+                                mark_type(param[1])
+                        continue
+                    walk(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    walk(child)
+
+        for key in (
+            "funcs", "externs", "globals", "constants", "structs", "enums",
+            "type_aliases", "impls",
+        ):
+            walk(program.get(key, []))
 
     def _validate_lifetimes(self) -> None:
         """Validate explicit lifetime names and reference-ret provenance."""
@@ -338,7 +401,10 @@ class SemanticAnalyzer:
             "&str",
         ):
             return typ
-        raise ProteaError(f"unknown type {typ!r}")
+        candidates = (
+            set(self.struct_types) | set(self.enum_types) | set(self.type_aliases)
+        )
+        raise ProteaError(f"unknown type {typ!r}", hint=suggest_name(typ, candidates))
 
     def _substitute_generic_type(
         self, typ: Any, substitutions: dict[str, Any]
@@ -557,7 +623,15 @@ class SemanticAnalyzer:
                 )
             declaration = raw_structs.get(name)
             if declaration is None:
-                raise ProteaError(f"unknown type {name!r}")
+                candidates = (
+                    set(raw_structs)
+                    | set(self.enum_types)
+                    | set(self.struct_types)
+                    | set(self.type_aliases)
+                )
+                raise ProteaError(
+                    f"unknown type {name!r}", hint=suggest_name(name, candidates)
+                )
             building.add(name)
             fields: list[tuple[str, Any, int]] = []
             cursor = 0
@@ -679,7 +753,7 @@ class SemanticAnalyzer:
                 and resolved_target not in SCALAR_TRAIT_TARGETS
             ):
                 raise ProteaError(
-                    f"trait target {type_name(resolved_target)!r} must be a declared type, supported dynamic array, built-in scalar, or built-in string slice"
+                    f"class target {type_name(resolved_target)!r} must be a declared type, supported dynamic array, built-in scalar, or built-in string slice"
                 )
             implementation["_target_type"] = resolved_target
             if (
@@ -838,8 +912,16 @@ class SemanticAnalyzer:
     def run(self) -> dict[str, Any]:
         self._infer_returns()
         for fn in self.program["funcs"]:
-            FunctionSemantics(self, fn).run()
+            try:
+                FunctionSemantics(self, fn).run()
+            except ProteaError as exc:
+                exc.add_location(
+                    path=fn.get("path"), line=fn.get("line"), col=fn.get("col")
+                )
+                raise
         self._check_unused_functions()
+        self._check_unused_declarations()
+        self._check_unused_imports()
         self.program["_struct_types"] = dict(self.struct_types)
         main_ret = self.functions["main"]["ret"]
         if main_ret not in ("void", "error"):
@@ -847,6 +929,124 @@ class SemanticAnalyzer:
                 "main must not ret a value; use `fn main()` or `fn main() -> error`"
             )
         return self.program
+
+    def _check_unused_declarations(self) -> None:
+        """Require `#[unused]` on a root type/global/constant nothing references."""
+        names: set[str] = set(self._raw_declared_type_names)
+
+        def mark_type(typ: Any) -> None:
+            if typ is None or isinstance(typ, (dict, list, tuple)):
+                return
+            if isinstance(typ, str):
+                name = typ
+                for prefix in ("&mut ", "&", "*"):
+                    if name.startswith(prefix):
+                        name = name[len(prefix):]
+                        break
+                while name.endswith("]"):
+                    start = name.rfind("[")
+                    if start < 0:
+                        break
+                    name = name[:start]
+                names.add(name)
+                return
+            name = getattr(typ, "name", None)
+            if isinstance(name, str):
+                names.add(name)
+            for attribute in ("element", "ret"):
+                child = getattr(typ, attribute, None)
+                if child is not None:
+                    mark_type(child)
+            for item in getattr(typ, "items", ()) or ():
+                mark_type(item)
+            for item in getattr(typ, "params", ()) or ():
+                mark_type(item)
+
+        def walk(value: Any) -> None:
+            if isinstance(value, dict):
+                for key in ("type", "ret", "target"):
+                    if key in value:
+                        mark_type(value[key])
+                if value.get("kind") == "struct_lit":
+                    names.add(value.get("name", ""))
+                if value.get("kind") == "var":
+                    name = value.get("name", "")
+                    if "::" in name:
+                        names.add(name.rsplit("::", 1)[0])
+                for child_key, child in value.items():
+                    if child_key in ("type", "ret", "target"):
+                        continue
+                    if child_key == "params" and isinstance(child, list):
+                        for param in child:
+                            if isinstance(param, (list, tuple)) and len(param) == 2:
+                                mark_type(param[1])
+                        continue
+                    walk(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    walk(child)
+
+        for key in (
+            "funcs", "externs", "globals", "constants", "structs", "enums",
+            "type_aliases", "impls",
+        ):
+            walk(self.program.get(key, []))
+        declared_types = {
+            item["name"]: item
+            for key in ("structs", "enums", "type_aliases")
+            for item in self.program.get(key, [])
+            if not item.get("_imported_module")
+        }
+        for name, declaration in declared_types.items():
+            if (
+                name in names
+                or name.startswith("__protea_inline_")
+                or "unused" in (declaration.get("attributes") or [])
+            ):
+                continue
+            raise ProteaError(
+                f"type {name}: is never used; mark it #[unused] to keep an unused type",
+                path=declaration.get("path"),
+            )
+
+        referenced: set[str] = set()
+        for fn in self.program["funcs"]:
+            walk(fn.get("body", []))
+        for key in ("globals", "constants"):
+            walk(self.program.get(key, []))
+        for key, kind in (("globals", "variable"), ("constants", "constant")):
+            for declaration in self.program.get(key, []):
+                if declaration.get("_imported_module"):
+                    continue
+                name = declaration["name"]
+                if (
+                    name in referenced
+                    or "unused" in (declaration.get("attributes") or [])
+                ):
+                    continue
+                raise ProteaError(
+                    f"{kind} {name}: is never used; mark it #[unused] to keep an unused {kind}",
+                    path=declaration.get("path"),
+                )
+
+    def _check_unused_imports(self) -> None:
+        """Raise for an import whose symbols were never resolved.
+
+        Module expansion records the candidates; doing the failure here lets
+        more specific errors in the importing function win, while still making
+        an unused import a hard error unless it is marked `#[unused]`.
+        """
+        unused = self.program.get("_unused_imports", [])
+        if not unused:
+            return
+        record = unused[0]
+        raise ProteaError(
+            f"unused import {record['path']!r}: {record['label']} is never used; "
+            "mark it #[unused] to keep an unused import",
+            path=record.get("file"),
+            line=record.get("line"),
+            col=record.get("col"),
+        )
 
     def _check_unused_functions(self) -> None:
         """Require `#[unused]` on a user function that nothing references.
@@ -879,7 +1079,6 @@ class SemanticAnalyzer:
             if (
                 name == "main"
                 or name in self.native_call_specs
-                or fn.get("public")
                 or fn.get("method_owner")
                 or fn.get("trait_name")
                 or fn.get("_trusted_uninit")
@@ -892,7 +1091,10 @@ class SemanticAnalyzer:
             if name not in referenced:
                 raise ProteaError(
                     f"function {name}: is never used; mark it #[unused] to keep an "
-                    "unused function"
+                    "unused function",
+                    path=fn.get("path"),
+                    line=fn.get("line"),
+                    col=fn.get("col"),
                 )
 
     def _infer_returns(self) -> None:
@@ -1435,7 +1637,11 @@ class FunctionSemantics:
             signature = self.owner.signature(node["name"])
             if signature is None:
                 raise ProteaError(
-                    f"function {self.name}: unknown function reference {node['name']!r}"
+                    f"function {self.name}: unknown function reference {node['name']!r}",
+                    hint=suggest_name(
+                        node["name"],
+                        set(self.owner.functions) | set(self.owner.externs),
+                    ),
                 )
             self._check_unsafe_signature(signature, "reference to")
             typ = FunctionType(
@@ -1445,8 +1651,13 @@ class FunctionSemantics:
         elif kind == "struct_lit":
             struct_type = self.owner.struct_types.get(node["name"])
             if struct_type is None:
+                resolved_alias = self.owner._resolve_type(node["name"])
+                if isinstance(resolved_alias, StructType):
+                    struct_type = resolved_alias
+            if struct_type is None:
                 raise ProteaError(
-                    f"function {self.name}: unknown declared type {node['name']!r}"
+                    f"function {self.name}: unknown declared type {node['name']!r}",
+                    hint=suggest_name(node["name"], self.owner.struct_types),
                 )
             supplied: dict[str, dict[str, Any]] = {}
             for field_name, value in node["fields"]:
@@ -1457,7 +1668,11 @@ class FunctionSemantics:
                 field_info = struct_type.field(field_name)
                 if field_info is None:
                     raise ProteaError(
-                        f"function {self.name}: type {node['name']} has no field {field_name!r}"
+                        f"function {self.name}: type {node['name']} has no field {field_name!r}",
+                        hint=suggest_name(
+                            field_name,
+                            [field[0] for field in struct_type.fields],
+                        ),
                     )
                 field_type, _offset = field_info
                 self.check_expected(
@@ -1474,7 +1689,8 @@ class FunctionSemantics:
             ]
             if missing:
                 raise ProteaError(
-                    f"function {self.name}: missing fields for type {node['name']}: {', '.join(missing)}"
+                    f"function {self.name}: missing fields for type {node['name']}: {', '.join(missing)}",
+                    hint="add the missing field(s): " + ", ".join(missing),
                 )
             node["_field_values"] = [
                 supplied[field_name]
@@ -1498,7 +1714,11 @@ class FunctionSemantics:
                     else f"type {base_type.name}"
                 )
                 raise ProteaError(
-                    f"function {self.name}: {owner_name} has no field {node['name']!r}"
+                    f"function {self.name}: {owner_name} has no field {node['name']!r}",
+                    hint=suggest_name(
+                        node["name"],
+                        [field[0] for field in base_type.fields],
+                    ),
                 )
             typ, node["_field_offset"] = field
             node["_struct_type"] = base_type
@@ -1597,8 +1817,23 @@ class FunctionSemantics:
                     None,
                 )
             if signature is None:
+                methods = {
+                    method
+                    for owner, method in self.owner.method_signatures
+                    if owner
+                    in (
+                        receiver_name,
+                        f"&{receiver_name}",
+                        f"&mut {receiver_name}",
+                    )
+                }
+                if not methods:
+                    methods = {
+                        method for _owner, method in self.owner.method_signatures
+                    }
                 raise ProteaError(
-                    f"function {self.name}: no method {node['method']!r} for {receiver_name}"
+                    f"function {self.name}: no method {node['method']!r} for {receiver_name}",
+                    hint=suggest_name(node["method"], methods),
                 )
             args = list(node["args"])
             if not signature["params"]:
@@ -1764,9 +1999,7 @@ class FunctionSemantics:
                         "use an explicit two-value assignment"
                     )
                 declared = self.fn["ret"]
-                if declared == "error":
-                    pass
-                elif (
+                if declared == "error" or (
                     isinstance(declared, MultiReturnType)
                     and len(declared.items) == 2
                     and declared.items[1] == "error"
@@ -1850,13 +2083,27 @@ class FunctionSemantics:
             if "::" in node["name"]:
                 enum_name, variant_name = node["name"].split("::", 1)
                 enum_type = self.owner.enum_types.get(enum_name)
+                if enum_type is None:
+                    resolved_alias = self.owner._resolve_type(enum_name)
+                    if isinstance(resolved_alias, EnumType):
+                        enum_type = resolved_alias
                 if enum_type is not None and variant_name in enum_type.variants:
                     node["_enum_type"] = enum_type
                     node["_enum_value"] = enum_type.variants.index(variant_name)
                     typ = enum_type
                 else:
+                    candidates = (
+                        [f"{enum_name}::{variant}" for variant in enum_type.variants]
+                        if enum_type is not None
+                        else [
+                            f"{name}::{variant}"
+                            for name, typ in self.owner.enum_types.items()
+                            for variant in typ.variants
+                        ]
+                    )
                     raise ProteaError(
-                        f"function {self.name}: unknown enum variant {node['name']!r}"
+                        f"function {self.name}: unknown enum variant {node['name']!r}",
+                        hint=suggest_name(node["name"], candidates),
                     )
             else:
                 info = self.symbols.get(node["name"])
@@ -1874,7 +2121,8 @@ class FunctionSemantics:
                     signature = self.owner.signature(node["name"])
                     if signature is None:
                         raise ProteaError(
-                            f"function {self.name}: unknown variable {node['name']!r}"
+                            f"function {self.name}: unknown variable {node['name']!r}",
+                            hint=suggest_name(node["name"], self.symbols),
                         )
                     self._check_unsafe_signature(signature, "reference to")
                     node["kind"] = "fn_ref"
@@ -2071,8 +2319,15 @@ class FunctionSemantics:
             ):
                 function_type = indirect_info["type"]
                 if len(node["args"]) != len(function_type.params):
+                    params = ", ".join(
+                        type_name(param) for param in function_type.params
+                    )
                     raise ProteaError(
-                        f"function {self.name}: function value expects {len(function_type.params)} arguments, got {len(node['args'])}"
+                        f"function {self.name}: function value expects {len(function_type.params)} arguments, got {len(node['args'])}",
+                        hint=(
+                            f"signature: fn({params}) -> "
+                            f"{type_name(function_type.ret)}"
+                        ),
                     )
                 for arg, param_type in zip(node["args"], function_type.params):
                     self.check_expected(
@@ -2285,7 +2540,11 @@ class FunctionSemantics:
                 field_info = layout_type.field(field_node["value"])
                 if field_info is None:
                     raise ProteaError(
-                        f"function {self.name}: type {type_name(layout_type)} has no field {field_node['value']!r}"
+                        f"function {self.name}: type {type_name(layout_type)} has no field {field_node['value']!r}",
+                        hint=suggest_name(
+                            field_node["value"],
+                            [field[0] for field in layout_type.fields],
+                        ),
                     )
                 node["_layout_value"] = field_info[1]
                 typ = "i64"
@@ -2300,7 +2559,9 @@ class FunctionSemantics:
                 param_types, typ, _feature = INTRINSICS[node["name"]]
                 if len(node["args"]) != len(param_types):
                     raise ProteaError(
-                        f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}"
+                        f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}",
+                        hint="expected parameter types: "
+                        + ", ".join(type_name(param) for param in param_types),
                     )
                 for arg, param_type in zip(node["args"], param_types):
                     self.check_expected(
@@ -2314,7 +2575,9 @@ class FunctionSemantics:
                 param_types = spec["params"]
                 if len(node["args"]) != len(param_types):
                     raise ProteaError(
-                        f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}"
+                        f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}",
+                        hint="expected parameter types: "
+                        + ", ".join(type_name(param) for param in param_types),
                     )
                 for arg, param_type in zip(node["args"], param_types):
                     self.check_expected(
@@ -2378,7 +2641,11 @@ class FunctionSemantics:
                             f"store {element} values in a fixed array or a struct field instead"
                         )
                     raise ProteaError(
-                        f"function {self.name}: unknown function {node['name']!r}"
+                        f"function {self.name}: unknown function {node['name']!r}",
+                        hint=suggest_name(
+                            node["name"],
+                            set(self.owner.functions) | set(self.owner.externs),
+                        ),
                     )
                 if node.get("_ufcs_trait"):
                     declared = (
@@ -2394,8 +2661,16 @@ class FunctionSemantics:
                             f"{node['_ufcs_trait']}"
                         )
                 if len(node["args"]) != len(sig["params"]):
+                    params = ", ".join(
+                        f"{param_name}: {type_name(param_type)}"
+                        for param_name, param_type in sig["params"]
+                    )
                     raise ProteaError(
-                        f"function {self.name}: {node['name']} expects {len(sig['params'])} arguments, got {len(node['args'])}"
+                        f"function {self.name}: {node['name']} expects {len(sig['params'])} arguments, got {len(node['args'])}",
+                        hint=(
+                            f"signature: fn {node['name']}({params}) -> "
+                            f"{type_name(sig['ret'])}"
+                        ),
                     )
                 for arg, (_param_name, param_type) in zip(node["args"], sig["params"]):
                     got = self.expr_type(arg)
@@ -2783,7 +3058,14 @@ class FunctionSemantics:
                                 or variant_name not in value_type.variants
                             ):
                                 raise ProteaError(
-                                    f"function {self.name}: enum pattern {pattern['name']!r} does not match {type_name(value_type)}"
+                                    f"function {self.name}: enum pattern {pattern['name']!r} does not match {type_name(value_type)}",
+                                    hint=suggest_name(
+                                        pattern["name"],
+                                        [
+                                            f"{value_type.name}::{variant}"
+                                            for variant in value_type.variants
+                                        ],
+                                    ),
                                 )
                             pattern["value"] = value_type.variants.index(variant_name)
                             key = (pk, pattern["value"])
@@ -2854,8 +3136,11 @@ class FunctionSemantics:
                     if binding_name is not None:
                         self.symbols.pop(binding_name, None)
             if value_type == "bool" and not wildcard and bool_values != {True, False}:
+                missing_values = sorted({True, False} - bool_values)
                 raise ProteaError(
-                    f"function {self.name}: non-exhaustive bool match; add the missing value or '_' arm"
+                    f"function {self.name}: non-exhaustive bool match; add the missing value or '_' arm",
+                    hint="add the missing arm for "
+                    + ", ".join(str(value).lower() for value in missing_values),
                 )
             if isinstance(value_type, EnumType) and not wildcard:
                 matched = {
@@ -2866,8 +3151,18 @@ class FunctionSemantics:
                     if pattern.get("pattern_kind") == "enum_variant"
                 }
                 if matched != set(range(len(value_type.variants))):
+                    missing_variants = [
+                        value_type.variants[index]
+                        for index in range(len(value_type.variants))
+                        if index not in matched
+                    ]
                     raise ProteaError(
-                        f"function {self.name}: non-exhaustive {value_type.name} match; cover every variant or add '_'"
+                        f"function {self.name}: non-exhaustive {value_type.name} match; cover every variant or add '_'",
+                        hint="add arms for: "
+                        + ", ".join(
+                            f"{value_type.name}::{variant}"
+                            for variant in missing_variants
+                        ),
                     )
             if (
                 value_type != "bool"
@@ -2910,7 +3205,10 @@ class FunctionSemantics:
 
     def lookup(self, name: str) -> dict[str, Any]:
         if name not in self.symbols:
-            raise ProteaError(f"function {self.name}: unknown variable {name!r}")
+            raise ProteaError(
+                f"function {self.name}: unknown variable {name!r}",
+                hint=suggest_name(name, self.symbols),
+            )
         return self.symbols[name]
 
     def check_expected(
@@ -3100,7 +3398,13 @@ class FunctionSemantics:
                 self.check_expected(
                     self.expr_type(init), typ, f"initializer for {st['name']}", init
                 )
-            if is_ref_type(typ) and (
+            # A reference with a 'static lifetime is not tied to a borrow of a
+            # local place: it may name a string/byte literal or another value
+            # whose storage lives for the whole program.  Such references can
+            # therefore be produced by calls and expressions, not only by a
+            # direct `&place`/`&mut place`, without creating a tracked loan.
+            ref_lifetime = getattr(typ, "lifetime", None)
+            if is_ref_type(typ) and ref_lifetime != "static" and (
                 init is None
                 or init["kind"] != "unary"
                 or init["op"] not in ("&", "&mut")

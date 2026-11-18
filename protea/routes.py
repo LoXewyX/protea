@@ -202,7 +202,7 @@ def synthesize_http_routes(program: dict[str, Any]) -> dict[str, Any]:
         path_param = _std_http_symbol(program, "path_param")
 
     lines = [
-        "#[unused]",
+        "@unused",
         f"fn {DISPATCHER_NAME}(method: String, path: String, query: String, body: String) -> String {{",
         "    let method_text: &str = method.as_str();",
         "    let path_text: &str = path.as_str();",

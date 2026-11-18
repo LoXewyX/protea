@@ -125,7 +125,7 @@ use "$OUT/serde_probe.s" {
 }
 
 // {"a":20,"b":22} as a Protea-owned byte buffer, parsed by serde_json.
-#[unsafe]
+@unsafe
 fn main() {
     var json: u8[15] = [123, 34, 97, 34, 58, 50, 48, 44, 34, 98, 34, 58, 50, 50, 125];
     let sum: i64 = serde_probe::serde_probe_sum(&raw json[0], 15);

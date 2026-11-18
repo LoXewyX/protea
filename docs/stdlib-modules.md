@@ -24,7 +24,7 @@ The YAML manifest wins when both files exist. A source module exports its
 `pub fn` declarations and can contain private helpers and imports like any
 other Protea module.
 
-For a nested path such as `use std::net::tcp;`, it loads `<lib-root>/std/net/tcp.pmod.yaml`. The final path component is the local module namespace (`tcp::...`); the full `std::net::tcp::...` path is also accepted. Fully qualified calls such as `std::io::println(...)` load their module automatically. Module aliases are supported with `as`, and selected imports use Rust-style path-first braces: `use std::io::{println, print as write};`. Selected groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. The Rust-style `mod math;` declaration resolves `math.p` or `math/mod.p`; inline module bodies are not implemented.
+For a nested path such as `use std::net::tcp;`, it loads `<lib-root>/std/net/tcp.pmod.yaml`. The final path component is the local module namespace (`tcp::...`); the full `std::net::tcp::...` path is also accepted. Fully qualified calls such as `std::io::println(...)` load their module automatically. Module aliases are supported with `as`, and selected imports use Rust-style path-first braces: `use std::io::{println, print as write};`. A trailing wildcard imports every public name directly: `use std::io::*;`. Selected groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. Imports whose names are never referenced are rejected unless marked `@unused`; wildcard imports still link only the runtime symbols and module functions that are actually reached. The Rust-style `mod math;` declaration resolves `math.p` or `math/mod.p`; inline module bodies are not implemented.
 
 The default library root is the bundled `lib/` directory, which contains the `std/` namespace folder. It can be overridden using `PROTEA_STD_PATH` or the compiler's `--std-path <directory>` option; custom roots must also contain a `std/` folder.
 
@@ -53,7 +53,7 @@ functions:
 ```
 
 - `internal` (optional, default `false`) marks a module as callable only from the standard-library source tree or from another standard-module dependency. User imports and fully-qualified `std::...` calls receive a compile-time error. Use it for raw-pointer or syscall helpers that trust a caller-supplied buffer extent, such as `std::os_native`; expose a checked public wrapper instead.
-- `unsafe` (optional, default `false`) on a function declaration requires the caller to be marked `#[unsafe]`. Standard-library sources are trusted and may call these functions directly. Use it for pointer + length entry points such as `net::recv` and `channel::send_batch`; prefer the slice-taking wrapper when one exists. Note that source-level externs declared directly in Protea (`extern "C" fn ...;` and functions inside `import "x.asm" { ... }`) are marked `unsafe` automatically, so a manifest function is the way to expose a vetted safe wrapper.
+- `unsafe` (optional, default `false`) on a function declaration requires the caller to be marked `@unsafe`. Standard-library sources are trusted and may call these functions directly. Use it for pointer + length entry points such as `net::recv` and `channel::send_batch`; prefer the slice-taking wrapper when one exists. Note that source-level externs declared directly in Protea (`extern "C" fn ...;` and functions inside `import "x.asm" { ... }`) are marked `unsafe` automatically, so a manifest function is the way to expose a vetted safe wrapper.
 - `assembly` lists NASM files relative to the manifest. They are linked only when the module is imported.
 - `dependencies` lists other standard modules whose assembly sources and process-exit hooks are needed by this module. Dependencies are not implicitly re-exported.
 - `process_exit` lists generic finalizer calls made after `main` returns. Each entry names an assembly `symbol`; optional `error_register` (`rax` or `rdx`) makes a nonzero result set the process exit status to `error_exit_status` (default `1`). Dependencies are loaded before their dependants, and hooks are de-duplicated by symbol.
@@ -106,7 +106,7 @@ No edits to `modules.py`, `sema.py`, `driver.py`, or the code generator should b
 
 ## Native interface implementations
 
-A manifest can expose methods on a language type without requiring source-level wrapper functions. In Protea source, these methods belong to an `iface` and are implemented with `trait Type: Iface`. The YAML schema keeps its existing `traits` and `impls` keys: declare the interface and its required method signatures in `traits`, then bind each method in an `impls` entry to an assembly symbol.
+A manifest can expose methods on a language type without requiring source-level wrapper functions. In Protea source, these methods belong to an `iface` and are implemented with `class Type: Iface`. The YAML schema keeps its existing `traits` and `impls` keys: declare the interface and its required method signatures in `traits`, then bind each method in an `impls` entry to an assembly symbol.
 
 ```yaml
 traits:
@@ -139,7 +139,7 @@ impls:
 
 Interface method signatures use `return` as the return-type key and may use `Self` in parameters or return types. Interfaces may declare `associated_types`; each native implementation binds them through an `associated_types` mapping. Native implementation methods use the same ordinary native-function signature fields (`symbol`, `params`, and `return`), plus optional `mutates_first_arg`. Mutating native methods therefore retain Protea's regular dynamic-array `var` check. A method call such as `values.push(10)` is type-checked against the selected `(target type, method name)` implementation and lowered to the assembly symbol. Manifest targets currently support named-field types and supported scalar dynamic-array types. Protea-source trait implementations additionally support built-in integer and floating-point scalar types, `bool`, `char`, `error`, dynamic arrays, and `&str`.
 
-The standard `std::array` module declares an `Array` interface with associated type `Item` and implements it for supported scalar dynamic arrays (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `bool`, `char`, and `error`). It supplies unsuffixed receiver methods `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, and `free`. Constructors use the generic spelling `array::new<T>` (the suffixed `array::new_i64` forms are no longer public). Internal native symbols may retain type suffixes where the result ABI needs type-specific sign extension; those symbols are not public namespace utilities.
+The standard `std::array` module declares an `Array` interface with associated type `Item` and implements it for supported scalar dynamic arrays (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `bool`, `char`, and `error`). It supplies unsuffixed receiver methods `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, `sort`, and `free`. Constructors use the generic spelling `array::new<T>` (the suffixed `array::new_i64` forms are no longer public). Internal native symbols may retain type suffixes where the result ABI needs type-specific sign extension; those symbols are not public namespace utilities.
 
 The standard `std::string` module builds on `i8[]` dynamic arrays. It provides exact-size two-slice concatenation, UTF-8 append methods, and compile-time-checked `string::fmt` templates. Templates accept borrowed `&str` slices and shared `&i8[]` references to owned strings. The `format` lowering is a compiler-assisted operation declared by the manifest; when nested directly in the generic `std::io::print` or `println` lowering, it writes each piece to the shared output buffer without constructing a temporary array.
 
@@ -228,11 +228,12 @@ well as declared types, dynamic arrays, and `&str`. See `examples/display.p`.
 
 ## Rust-style imports
 
-Protea supports module aliases and path-first selected imports:
+Protea supports module aliases, path-first selected imports, and trailing wildcards:
 
 ```protea
 use std::io as console;
 use std::io::{println, print as write};
+use std::io::*;
 
 fn main() {
     println("hello");
@@ -243,15 +244,37 @@ fn main() {
 
 TOML `.pmod.yaml` manifests are the standard format. Legacy `.pmod.yaml` manifests are accepted temporarily for compatibility with external projects.
 
+### Project path aliases
+
+A project manifest may define TypeScript-style aliases in `[paths]`:
+
+```toml
+[paths]
+"@/*" = ["src/utils/*"]
+"@" = ["src/utils/"]
+```
+
+They are available to quoted imports, with or without the `.p` suffix:
+
+```protea
+use "@/math";
+```
+
+Targets are relative to the project root. Exact patterns take precedence over
+wildcards, the wildcard with the longest prefix wins, and multiple targets are
+tried in order. A target resolves to a `.p` file or a directory containing
+`mod.p`.
+
 
 ## Protea source modules
 
 A standard module can be implemented directly in Protea instead of a YAML
 manifest. For `std::math`, the resolver first checks
 `<lib-root>/std/math.pmod.yaml`; if no manifest exists, it loads
-`<lib-root>/std/math.p`. Only `pub fn` declarations are exported. Private
-helpers remain available to functions in that source module. Source modules
-can import other standard modules and ordinary `.p` modules.
+`<lib-root>/std/math.p`. `pub fn`, `pub type`, `pub type`, `pub enum`, and `pub iface`
+declarations are exported together with their trait implementations and
+methods. Private helpers remain available to functions in that source module.
+Source modules can import other standard modules and ordinary `.p` modules.
 
 The bundled `lib/std/math.p` is a small example. Its `square`, `min`, and
 `max` functions are ordinary Protea code, not compiler intrinsics.
