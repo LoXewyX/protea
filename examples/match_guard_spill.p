@@ -21,5 +21,4 @@ fn main() {
     }))));
 
     io::println(result);
-    0
 }

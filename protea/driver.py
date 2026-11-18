@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .accel import fnv1a_64, split_lines, scan_nasm_files
 from .cfg import CfgContext
 from .codegen import Compiler as AssemblyCompiler
 from .errors import ProteaError, render_error, render_json
@@ -56,15 +57,24 @@ def _nasm_symbols_from_declaration(line: str, directive: str) -> set[str]:
     return symbols
 
 
+_NASM_SYMBOLS_CACHE: dict[tuple[str, str, int], set[str]] = {}
+
+
 def _nasm_declared_symbols(path: Path, directive: str) -> set[str]:
     """Read simple NASM ``global``/``extern`` declarations from a module."""
     try:
+        stat = path.stat()
         source = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return set()
+    cache_key = (str(path), directive, stat.st_size, fnv1a_64(source))
+    cached = _NASM_SYMBOLS_CACHE.get(cache_key)
+    if cached is not None:
+        return set(cached)
     symbols: set[str] = set()
-    for line in source.splitlines():
+    for line in split_lines(source):
         symbols.update(_nasm_symbols_from_declaration(line, directive))
+    _NASM_SYMBOLS_CACHE[cache_key] = set(symbols)
     return symbols
 
 def prune_unused_std_assembly(
@@ -91,9 +101,12 @@ def prune_unused_std_assembly(
     macro_providers: list[tuple[re.Pattern[str], Path]] = []
     module_externs: dict[Path, set[str]] = {}
     modules_without_exports: set[Path] = set()
-    for path in candidates:
-        exports = _nasm_declared_symbols(path, "global")
-        module_externs[path] = _nasm_declared_symbols(path, "extern")
+    # Parallel scan of all candidate modules (rayon-backed when available).
+    global_lists = scan_nasm_files([str(p) for p in candidates], "global")
+    extern_lists = scan_nasm_files([str(p) for p in candidates], "extern")
+    for path, exports_raw, externs_raw in zip(candidates, global_lists, extern_lists):
+        exports = set(exports_raw)
+        module_externs[path] = set(externs_raw)
         if not exports:
             # A standard assembly import with no exported entry points may
             # contain initialization/data side effects; keep it conservatively.
@@ -177,7 +190,7 @@ def compile_source(
             if "test" in function.get("attributes", [])
         ]
         if not tests:
-            raise ProteaError("--test: no #[test] functions found")
+            raise ProteaError("--test: no @test functions found")
         if any(function["name"] == "main" for function in parsed.get("funcs", [])):
             raise ProteaError(
                 "--test: source already defines main; remove it so the test runner "
@@ -371,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
         "--test",
         action="store_true",
         help=(
-            "compile with --cfg test, synthesize main from the #[test] functions, "
+            "compile with --cfg test, synthesize main from the @test functions, "
             "and run the resulting binary"
         ),
     )

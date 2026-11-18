@@ -1,7 +1,8 @@
 // Value-to-string traits for built-in types.
 //
 // Import with `use std::display;` and call `value.to_string()`. The trait is
-// implemented for every integer width, f16/f32/f64, bool, char, error, and &str;
+// implemented for every integer width, f16/f32/f64, bool, char, error, error?,
+// and &str;
 // owning String values reach the &str implementation through Deref, so the
 // original buffer is not moved.
 
@@ -223,7 +224,7 @@ class u64: ToString {
 }
 
 class f16: ToString {
-    #[experimental_f16]
+    @experimental_f16
     fn to_string(self: f16) -> String {
         ret float_text(self as f64);
     }
@@ -260,6 +261,14 @@ class char: ToString {
 
 class error: ToString {
     fn to_string(self: error) -> String {
+        var output: String = string::new(32);
+        output.append_error(self);
+        ret output;
+    }
+}
+
+class error?: ToString {
+    fn to_string(self: error?) -> String {
         var output: String = string::new(32);
         output.append_error(self);
         ret output;

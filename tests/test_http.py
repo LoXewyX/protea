@@ -72,17 +72,17 @@ class HttpRouteAttributeTests(unittest.TestCase):
         assembly = self.compile_text("""
             use std::http;
 
-            #[route(method: "GET", path: "/hello")]
+            @route(method: "GET", path: "/hello")
             fn hello() -> String {
                 ret http::res("hi");
             }
 
-            #[route(method: "POST", path: "/items")]
+            @route(method: "POST", path: "/items")
             fn create(query: &str, body: &str) -> String {
                 ret http::res(body);
             }
 
-            fn main() -> error {
+            fn main() -> error? {
                 let (status, server_error) = http::serve(9000, routes);
                 if status < 0 { ret server_error; }
                 ret server_error;
@@ -100,7 +100,7 @@ class HttpRouteAttributeTests(unittest.TestCase):
                 """
                 use std::http;
 
-                #[route(method: "GET", path: "/imported")]
+                @route(method: "GET", path: "/imported")
                 pub fn imported() -> String {
                     ret http::res("imported");
                 }
@@ -113,7 +113,7 @@ class HttpRouteAttributeTests(unittest.TestCase):
                 use "routes.p";
                 use std::http;
 
-                fn main() -> error {
+                fn main() -> error? {
                     let (status, server_error) = http::serve(9001, routes);
                     if status < 0 { ret server_error; }
                     ret server_error;
@@ -125,14 +125,14 @@ class HttpRouteAttributeTests(unittest.TestCase):
         self.assertIn(string_bytes("/imported"), assembly)
 
     def test_duplicate_method_and_path_are_rejected(self):
-        with self.assertRaisesRegex(ProteaError, r"duplicate #\[route\]"):
+        with self.assertRaisesRegex(ProteaError, r"duplicate @route"):
             self.compile_text("""
                 use std::http;
 
-                #[route(method: "GET", path: "/same")]
+                @route(method: "GET", path: "/same")
                 fn first() -> String { ret http::res("one"); }
 
-                #[route(method: "GET", path: "/same")]
+                @route(method: "GET", path: "/same")
                 fn second() -> String { ret http::res("two"); }
 
                 fn main() {
@@ -146,7 +146,7 @@ class HttpRouteAttributeTests(unittest.TestCase):
             self.compile_text("""
                 use std::http;
 
-                #[route(method: "GET", path: "/bad")]
+                @route(method: "GET", path: "/bad")
                 fn bad(method: &str, query: &str, body: &str) -> String {
                     ret http::res(method);
                 }
@@ -160,7 +160,7 @@ class HttpRouteAttributeTests(unittest.TestCase):
     def test_route_requires_std_http(self):
         with self.assertRaisesRegex(ProteaError, "requires `use std::http;`"):
             self.compile_text("""
-                #[route(method: "GET", path: "/plain")]
+                @route(method: "GET", path: "/plain")
                 fn plain() -> String { ret "plain"; }
 
                 fn main() {}
@@ -171,17 +171,17 @@ class HttpRouteAttributeTests(unittest.TestCase):
             use std::http;
             use std::string;
 
-            #[route(method: "GET", path: "/users/:id")]
+            @route(method: "GET", path: "/users/:id")
             fn user(query: &str, id: &str) -> String {
                 ret http::res(string::fmt("{} {}", id, query));
             }
 
-            #[route(method: "GET", path: "/files/*path")]
+            @route(method: "GET", path: "/files/*path")
             fn file(path: &str) -> String {
                 ret http::res(path);
             }
 
-            fn main() -> error {
+            fn main() -> error? {
                 let (status, server_error) = http::serve(9004, routes);
                 if status < 0 { ret server_error; }
                 ret server_error;
@@ -198,7 +198,7 @@ class HttpRouteAttributeTests(unittest.TestCase):
                 use std::http;
                 use std::string;
 
-                #[route(method: "GET", path: "/users/:id")]
+                @route(method: "GET", path: "/users/:id")
                 fn user(a: &str, b: &str, c: &str, d: &str) -> String {
                     ret http::res(string::fmt("{} {} {} {}", a, b, c, d));
                 }
@@ -211,7 +211,7 @@ class HttpRouteAttributeTests(unittest.TestCase):
             self.compile_text("""
                 use std::http;
 
-                #[route(method: "GET", path: "/files/*rest/edit")]
+                @route(method: "GET", path: "/files/*rest/edit")
                 fn bad(rest: &str) -> String { ret http::res(rest); }
 
                 fn main() {}
@@ -222,21 +222,21 @@ class HttpRouteAttributeTests(unittest.TestCase):
             self.compile_text("""
                 use std::http;
 
-                #[route(method: "GET", path: "/users/:1id")]
+                @route(method: "GET", path: "/users/:1id")
                 fn bad(id: &str) -> String { ret http::res(id); }
 
                 fn main() {}
             """)
 
     def test_same_shape_capture_patterns_are_duplicates(self):
-        with self.assertRaisesRegex(ProteaError, r"duplicate #\[route\]"):
+        with self.assertRaisesRegex(ProteaError, r"duplicate @route"):
             self.compile_text("""
                 use std::http;
 
-                #[route(method: "GET", path: "/users/:id")]
+                @route(method: "GET", path: "/users/:id")
                 fn by_id(id: &str) -> String { ret http::res(id); }
 
-                #[route(method: "GET", path: "/users/:name")]
+                @route(method: "GET", path: "/users/:name")
                 fn by_name(name: &str) -> String { ret http::res(name); }
 
                 fn main() {}
@@ -245,7 +245,7 @@ class HttpRouteAttributeTests(unittest.TestCase):
     def test_route_keys_and_values_are_validated(self):
         with self.assertRaisesRegex(ProteaError, "method must be a string literal"):
             self.compile_text("""
-                #[route(method: GET, path: "/bad")]
+                @route(method: GET, path: "/bad")
                 fn bad() -> String { ret "bad"; }
 
                 fn main() {}
@@ -361,12 +361,12 @@ class NativeHttpQueryTests(unittest.TestCase):
             use std::io;
             use std::string;
 
-            #[route(method: "GET", path: "/hello")]
+            @route(method: "GET", path: "/hello")
             fn hello() -> String {
                 ret http::res("hi");
             }
 
-            #[route(method: "POST", path: "/echo")]
+            @route(method: "POST", path: "/echo")
             fn echo(query: &str, body: &str) -> String {
                 ret http::res(string::fmt("q={} b={}", query, body));
             }
@@ -405,17 +405,17 @@ class NativeHttpQueryTests(unittest.TestCase):
             use std::io;
             use std::string;
 
-            #[route(method: "GET", path: "/users/me")]
+            @route(method: "GET", path: "/users/me")
             fn me() -> String {
                 ret http::res("me");
             }
 
-            #[route(method: "GET", path: "/users/:id")]
+            @route(method: "GET", path: "/users/:id")
             fn user(query: &str, id: &str) -> String {
                 ret http::res(string::fmt("user={} q={}", id, query));
             }
 
-            #[route(method: "GET", path: "/files/*rest")]
+            @route(method: "GET", path: "/files/*rest")
             fn files(rest: &str) -> String {
                 ret http::res(string::fmt("files={}", rest));
             }

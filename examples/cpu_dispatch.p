@@ -42,5 +42,4 @@ fn main() {
     // Signed division and remainder preserve truncation-toward-zero semantics.
     io::println(divide_eight(-9));
     io::println(remainder_eight(-9));
-    0
 }

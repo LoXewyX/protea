@@ -80,7 +80,7 @@ fn json_route() -> String {
 @route(method: "GET", path: "/time")
 fn time_route() -> String {
     var now: i64;
-    var now_error: error;
+    var now_error: error?;
     now, now_error = time::unix_ns();
     if now_error != null {
         ret http::res(500, "clock unavailable");
@@ -88,7 +88,7 @@ fn time_route() -> String {
     http::res(string::fmt("unix_ns={}", now))
 }
 
-fn main() -> error {
+fn main() -> error? {
     var (written, write_error) = io::write(b"http server listening on http://127.0.0.1:8082\n");
     if write_error != null {
         ret write_error;

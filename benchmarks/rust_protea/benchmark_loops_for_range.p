@@ -2,7 +2,7 @@ use std::io;
 use std::time;
 // Loop-construct benchmark: identical body to `loops-while`, written as a
 // `for index in 0..1024` range instead of a hand-written `while`.
-fn main() -> error {
+fn main() -> error? {
     var values: i64[1024];
     var setup: i64 = 0;
     while setup < 1024 {
@@ -14,7 +14,7 @@ fn main() -> error {
     var finished: i64;
     var total: i64 = 0;
     var repeat: i64 = 0;
-    var err: error;
+    var err: error?;
 
     started, err = time::thread_ns();
     if err != null {

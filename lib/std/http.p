@@ -113,7 +113,7 @@ pub fn serve_connection(connection: i64, response_text: &str) {
             open = false;
         } else {
             var received: i64;
-            var receive_error: error;
+            var receive_error: error?;
             received, receive_error = net::recv(
                 connection,
                 &raw buffer[buffered],
@@ -143,7 +143,7 @@ pub fn serve_connection(connection: i64, response_text: &str) {
 
                 if header_end > 0 {
                     var sent: i64;
-                    var send_error: error;
+                    var send_error: error?;
                     sent, send_error = net::send(connection, response_text);
                     if send_error != null || sent <= 0 {
                         open = false;
@@ -521,9 +521,9 @@ fn read_chunked(
 // per-request path only parses the request line, finds a route, and writes the
 // stored bytes. Routes beyond the table limits (16 routes, 16 method bytes,
 // 128 path bytes, or a response over 1024 bytes) are skipped.
-fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
+fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
     var listener: i64;
-    var listen_error: error;
+    var listen_error: error?;
     listener, listen_error = net::listen(port);
     if listen_error != null {
         ret -1, listen_error;
@@ -644,7 +644,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
     // Poll slot 0 is the listener; slots 1..=MAX_CONNECTIONS are clients.
     var fds: i64[63];
     var counts: i64[63];
-    #[uninit] var buffers: u8[63][2048];
+    @uninit var buffers: u8[63][2048];
     var ready: u8[63];
     var chunk_states: i64[63];
     var chunk_remaining: i64[63];
@@ -659,7 +659,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
 
     while true {
         var ready_count: i64;
-        var poll_error: error;
+        var poll_error: error?;
         ready_count, poll_error = net::poll_fds(&raw fds[0], 63, -1, &raw ready[0]);
         if poll_error != null {
             net::close(listener);
@@ -673,7 +673,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
 
             if slot == 0 {
                 var accepted_connection: i64;
-                var accept_error: error;
+                var accept_error: error?;
                 accepted_connection, accept_error = net::accept(listener);
 
                 if accept_error == null {
@@ -707,7 +707,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
                     // Discard the rest of a chunked request body before treating new bytes
                     // as a request.
                     var body_received: i64;
-                    var body_error: error;
+                    var body_error: error?;
                     body_received, body_error = net::recv(
                         client,
                         &raw buffers[slot][0],
@@ -742,7 +742,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
                     counts[slot] = 0;
                 } else {
                     var received: i64;
-                    var receive_error: error;
+                    var receive_error: error?;
                     received, receive_error = net::recv(
                         client,
                         &raw buffers[slot][used],
@@ -836,7 +836,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error) {
                             }
 
                             var sent: i64;
-                            var send_error: error;
+                            var send_error: error?;
                             if matched >= 0 {
                                 sent, send_error = net::send_bytes(
                                     client,
@@ -1141,7 +1141,7 @@ fn route_match(pattern: &str, path: &str, name: &str) -> (i64, i64) {
 
 // Whether the route `pattern` matches `path`. `:name` matches one non-empty
 // segment and `*name` matches the rest of the path, slashes included. Both are
-// used by the dispatcher generated for `#[route(...)]` functions, and can also
+// used by the dispatcher generated for `@route(...)` functions, and can also
 // be called directly.
 pub fn match_path(pattern: &str, path: &str) -> bool {
     var start: i64;
@@ -1198,9 +1198,9 @@ pub fn path_param(pattern: &str, path: &str, name: &str) -> String {
 //
 // Like `serve` and `serve_routes`, this multiplexes up to 62 keep-alive
 // connections with poll(2). Pipelined requests are not split.
-fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error) {
+fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error?) {
     var listener: i64;
-    var listen_error: error;
+    var listen_error: error?;
     listener, listen_error = net::listen(port);
     if listen_error != null {
         ret -1, listen_error;
@@ -1211,12 +1211,12 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
 
     var fds: i64[63];
     var counts: i64[63];
-    #[uninit] var buffers: u8[63][2048];
+    @uninit var buffers: u8[63][2048];
     var ready: u8[63];
     var body_active: i64[63];
     var body_expected: i64[63];
     var body_counts: i64[63];
-    #[uninit] var body_buffers: u8[63][8192];
+    @uninit var body_buffers: u8[63][8192];
     var chunk_states: i64[63];
     var chunk_values: i64[63];
 
@@ -1229,7 +1229,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
 
     while true {
         var ready_count: i64;
-        var poll_error: error;
+        var poll_error: error?;
         ready_count, poll_error = net::poll_fds(&raw fds[0], 63, -1, &raw ready[0]);
         if poll_error != null {
             net::close(listener);
@@ -1243,7 +1243,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
 
             if slot == 0 {
                 var accepted_connection: i64;
-                var accept_error: error;
+                var accept_error: error?;
                 accepted_connection, accept_error = net::accept(listener);
 
                 if accept_error == null {
@@ -1280,7 +1280,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
 
                 if body_active[slot] == 1 {
                     var content_received: i64;
-                    var content_error: error;
+                    var content_error: error?;
                     content_received, content_error = net::recv(
                         client,
                         &raw body_buffers[slot][body_counts[slot]],
@@ -1296,7 +1296,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
                     }
                 } else if body_active[slot] == 2 {
                     var chunk_bytes: i64;
-                    var chunk_error: error;
+                    var chunk_error: error?;
                     chunk_bytes, chunk_error = net::recv(
                         client,
                         &raw buffers[slot][used],
@@ -1325,7 +1325,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
                     connection_closed = true;
                 } else {
                     var header_received: i64;
-                    var header_error: error;
+                    var header_error: error?;
                     header_received, header_error = net::recv(
                         client,
                         &raw buffers[slot][used],
@@ -1418,7 +1418,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
 
                 if too_large {
                     var ignore_count: i64;
-                    var ignore_error: error;
+                    var ignore_error: error?;
                     ignore_count, ignore_error = net::send(client, too_large_text);
                     net::close(client);
                     fds[slot] = -1;
@@ -1506,7 +1506,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
                         let response_text: &str = response_owner.as_str();
 
                         var sent: i64;
-                        var send_error: error;
+                        var send_error: error?;
                         sent, send_error = net::send(client, response_text);
                         if send_error != null || sent <= 0 {
                             net::close(client);
@@ -1526,7 +1526,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
     ret 0, null;
 }
 
-#[unsafe]
+@unsafe
 fn serve_routes_worker_entry(payload: *u8) -> void {
     let slots: *i64 = payload as *i64;
     let port: i64 = slots[0];
@@ -1536,11 +1536,11 @@ fn serve_routes_worker_entry(payload: *u8) -> void {
     array::append_bytes(routes_owner, routes_ptr, routes_len);
     let routes_str: &str = routes_owner.as_str();
     var _s: i64;
-    var _e: error;
+    var _e: error?;
     _s, _e = serve_routes_raw(port, routes_str);
 }
 
-pub fn serve_routes(port: i64, routes: &str) -> (i64, error) {
+pub fn serve_routes(port: i64, routes: &str) -> (i64, error?) {
     let routes_ptr: *u8 = routes.as_ptr() as *u8;
     let routes_len: i64 = routes.byte_len();
     let workers: i64 = runtime::num_cpus();
@@ -1571,7 +1571,7 @@ pub fn serve_routes(port: i64, routes: &str) -> (i64, error) {
     }
 
     var status: i64;
-    var server_error: error;
+    var server_error: error?;
     status, server_error = serve_routes_raw(port, routes);
 
     var join_index: i64 = 0;
@@ -1585,7 +1585,7 @@ pub fn serve_routes(port: i64, routes: &str) -> (i64, error) {
     ret status, server_error;
 }
 
-#[unsafe]
+@unsafe
 fn serve_worker_entry(payload: *u8) -> void {
     let slots: *i64 = payload as *i64;
     let port: i64 = slots[0];
@@ -1593,11 +1593,11 @@ fn serve_worker_entry(payload: *u8) -> void {
     let handler: fn(i8[], i8[], i8[], i8[]) -> i8[] =
         handler_ptr as fn(i8[], i8[], i8[], i8[]) -> i8[];
     var _s: i64;
-    var _e: error;
+    var _e: error?;
     _s, _e = serve_loop(port, handler);
 }
 
-pub fn serve(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error) {
+pub fn serve(port: i64, handler: fn(String, String, String, String) -> String) -> (i64, error?) {
     let workers: i64 = runtime::num_cpus();
     if workers <= 1 {
         ret serve_loop(port, handler);
@@ -1625,7 +1625,7 @@ pub fn serve(port: i64, handler: fn(String, String, String, String) -> String) -
     }
 
     var status: i64;
-    var server_error: error;
+    var server_error: error?;
     status, server_error = serve_loop(port, handler);
 
     var join_index: i64 = 0;

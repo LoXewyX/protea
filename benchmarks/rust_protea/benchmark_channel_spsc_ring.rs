@@ -10,7 +10,7 @@ const CAPACITY: usize = 64;
 const MASK: usize = CAPACITY - 1;
 const COUNT: usize = 200_000;
 
-#[repr(align(64))]
+@repr(align(64))
 struct CachePadded<T>(T);
 
 struct Slot(UnsafeCell<MaybeUninit<i64>>);
@@ -38,7 +38,7 @@ impl SpscRing {
         }
     }
 
-    #[inline(always)]
+    @inline(always)
     fn try_send(&self, tail: &mut usize, cached_head: &mut usize, value: i64) -> bool {
         if (*tail).wrapping_sub(*cached_head) >= CAPACITY {
             *cached_head = self.head.0.load(Ordering::Acquire);
@@ -57,7 +57,7 @@ impl SpscRing {
         true
     }
 
-    #[inline(always)]
+    @inline(always)
     fn try_recv(&self, head: &mut usize, cached_tail: &mut usize) -> Option<i64> {
         if *head == *cached_tail {
             *cached_tail = self.tail.0.load(Ordering::Acquire);

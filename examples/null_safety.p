@@ -16,5 +16,4 @@ fn main() {
     }
 
     assert(value == 99);
-    0
 }

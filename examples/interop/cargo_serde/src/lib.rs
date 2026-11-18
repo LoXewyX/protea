@@ -6,7 +6,7 @@
 //!
 //! - `#![no_std]` plus a `GlobalAlloc` implemented on the `mmap` syscall, so
 //!   `alloc::String`/`Vec` (which `serde_json` needs) have an allocator.
-//! - a `#[panic_handler]` that aborts by spinning, so no unwinder is linked.
+//! - a `@panic_handler` that aborts by spinning, so no unwinder is linked.
 //!
 //! Everything remains `extern "C"` at the boundary: scalars and raw pointers.
 
@@ -44,15 +44,15 @@ unsafe impl GlobalAlloc for MmapAlloc {
     unsafe fn dealloc(&self, _pointer: *mut u8, _layout: Layout) {}
 }
 
-#[global_allocator]
+@global_allocator
 static ALLOCATOR: MmapAlloc = MmapAlloc;
 
-#[panic_handler]
+@panic_handler
 fn panic(_info: &PanicInfo) -> ! {
     loop {}
 }
 
-#[derive(serde::Deserialize)]
+@derive(serde::Deserialize)
 struct Pair {
     a: i64,
     b: i64,
@@ -60,7 +60,7 @@ struct Pair {
 
 /// Parse `{"a": ..., "b": ...}` with serde_json and return `a + b` (`-2` on a
 /// parse error). The buffer stays owned by the Protea caller.
-#[no_mangle]
+@no_mangle
 pub extern "C" fn serde_probe_sum(data: *const u8, length: usize) -> i64 {
     let bytes = unsafe { core::slice::from_raw_parts(data, length) };
     match serde_json::from_slice::<Pair>(bytes) {

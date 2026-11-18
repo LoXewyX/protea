@@ -22,7 +22,7 @@ class ProteaProjectPathAliasTests(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "src" / "main.p").write_text(
-                'use "@/math";\nfn main() { #[unused] let value: i64 = math::double(21); }\n',
+                'use "@/math";\nfn main() { @unused let value: i64 = math::double(21); }\n',
                 encoding="utf-8",
             )
             manifest = root / "Protea.toml"

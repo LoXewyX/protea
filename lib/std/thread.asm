@@ -61,7 +61,7 @@ default rel
 
 %ifdef PROTEA_NO_HEAP
 section .bss
-align 16
+alignb 16
 protea_thread_contexts: resb THREAD_STATIC_COUNT * 64
 protea_thread_stacks:   resb THREAD_STATIC_COUNT * THREAD_STACK_SIZE
 protea_thread_payloads: resb THREAD_STATIC_COUNT * THREAD_PAYLOAD_PAGE
@@ -71,7 +71,7 @@ protea_task_pool_area:  resb TASK_POOL_STATIC_SIZE
 
 %ifndef PROTEA_NO_HEAP
 section .bss
-align 64
+alignb 64
 protea_thread_map_cache_head:  resq 1
 protea_thread_map_cache_count: resq 1
 protea_thread_map_cache_lock:  resd 1

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 
 class CfgContext:
-    """Built-in and command-line configuration predicates for ``#[cfg]``.
+    """Built-in and command-line configuration predicates for ``@cfg``.
 
     Protea targets Linux x86-64, so the target predicates are fixed.  Callers
     may add custom flags (for example ``debug_assertions``) and feature values

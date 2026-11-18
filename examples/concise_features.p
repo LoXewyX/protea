@@ -1,24 +1,24 @@
 use std::io;
 
-fn twice(value: i64) -> (i64, error) {
+fn twice(value: i64) -> (i64, error?) {
     ret value * 2, null;
 }
 
-fn checked(value: i64) -> (i64, error) {
+fn checked(value: i64) -> (i64, error?) {
     if value < 0 {
         ret 0, error("negative value");
     }
     ret value + 1, null;
 }
 
-// `?` propagates the error half of a (T, error) result and yields T.
+// `?` propagates the error half of a (T, error?) result and yields T.
 // Inside a pair-returning function the propagation keeps the same ABI.
-fn forwarded(value: i64) -> (i64, error) {
+fn forwarded(value: i64) -> (i64, error?) {
     let result = checked(value)?;
     ret result * 10, null;
 }
 
-fn main() -> error {
+fn main() -> error? {
     // Repeat count must be a compile-time integer; the element is evaluated once.
     var zeros: i64[8] = [0; 8];
     var flags: bool[4] = [false; 4];
@@ -33,7 +33,7 @@ fn main() -> error {
         ret first_error;
     }
 
-    // In `main() -> error`, `?` yields the value and returns the error half.
+    // In `main() -> error?`, `?` yields the value and returns the error half.
     let b = twice(5)?;
 
     // Arrays and slices can yield their position as well as their value.
@@ -69,5 +69,4 @@ fn main() -> error {
     let (failed, failed_error) = forwarded(-1);
     io::println(failed);
     io::println(failed_error != null);
-    ret null;
 }

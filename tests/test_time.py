@@ -42,7 +42,7 @@ class TimeLibraryTests(unittest.TestCase):
 
     def test_time_print_utc_pulls_in_io_and_flushes_before_direct_stdout_write(self):
         source = ROOT / "tests" / "_generated_time_print_only.p"
-        source.write_text("use std::time; fn main() { var n: i64; var e: error; n, e = time::print_utc(); }", encoding="utf-8")
+        source.write_text("use std::time; fn main() { var n: i64; var e: error?; n, e = time::print_utc(); }", encoding="utf-8")
         try:
             assembly, imports, _ir = compile_source(source, optimize_level=2)
         finally:

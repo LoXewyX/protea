@@ -39,18 +39,18 @@ extern __protea_f16_to_f32
 extern protea_thread_stacks:weak
 
 section .bss
-align 16
+alignb 16
 array_static_heap:   resb ARRAY_STATIC_HEAP_SIZE
 array_static_used:   resq 1
 alignb 16
 array_thread_heap:   resb ARRAY_THREAD_SHARDS * ARRAY_THREAD_SHARD_SIZE
 array_thread_used:   resq ARRAY_THREAD_SHARDS
-align 4
+alignb 4
 array_static_lock:   resd 1
 %endif
 
 section .bss
-align 8
+alignb 8
 array_allocations: resq 1
 array_grows: resq 1
 

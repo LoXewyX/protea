@@ -18,5 +18,4 @@ fn fib(pos: i64) {
 
 fn main() {
     io::println(fib(6));
-    0
 }

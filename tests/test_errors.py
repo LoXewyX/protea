@@ -26,25 +26,25 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_two_value_function_uses_rax_and_rdx(self):
         asm, _imports, ir = self.compile_text("""
-            fn split(value: i64) -> (i64, error) {
+            fn split(value: i64) -> (i64, error?) {
                 ret value, null;
             }
             fn main() -> i64 {
                 var result: i64;
-                var err: error;
+                var err: error?;
                 result, err = split(7);
                 result
             }
         """)
-        self.assertIn("fn split(value: i64) -> (i64, error)", ir)
+        self.assertIn("fn split(value: i64) -> (i64, error?)", ir)
         self.assertIn("mov rdx, rax", asm)
         self.assertIn("mov qword [rbp -", asm)
 
     def test_error_literal_uses_nonlocal_rodata_symbol_across_functions(self):
         asm, _imports, _ir = self.compile_text("""
-            fn fail() -> error { error("bad input") }
+            fn fail() -> error? { error("bad input") }
             fn main() -> i64 {
-                var err: error = fail();
+                var err: error? = fail();
                 if err != null { 1 } else { 0 }
             }
         """)
@@ -55,10 +55,10 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_error_literal_from_function_after_other_global_labels_uses_global_symbol(self):
         asm, _imports, _ir = self.compile_text("""
-            #[unused] fn first() -> error { error("first error") }
-            fn second() -> error { error("second error") }
+            @unused fn first() -> error? { error("first error") }
+            fn second() -> error? { error("second error") }
             fn main() -> i64 {
-                var err: error = second();
+                var err: error? = second();
                 if err != null { 1 } else { 0 }
             }
         """)
@@ -70,7 +70,7 @@ class GoStyleErrorTests(unittest.TestCase):
     def test_null_keyword_compares_with_error(self):
         asm, _imports, _ir = self.compile_text("""
             fn main() -> i64 {
-                var err: error = null;
+                var err: error? = null;
                 if err == null { 1 } else { 0 }
             }
         """)
@@ -155,7 +155,7 @@ class GoStyleErrorTests(unittest.TestCase):
                 type Point { x: i64, y: i64 }
                 fn main() {
                     let point: Point = Point { x: 1, y: 2 };
-                    #[unused] let bad: i64 = point.yy;
+                    @unused let bad: i64 = point.yy;
                 }
             """)
         self.assertIn("did you mean `y`", str(raised.exception))
@@ -177,7 +177,7 @@ class GoStyleErrorTests(unittest.TestCase):
                 }
                 fn main() {
                     let box: Box = Box { value: 1 };
-                    #[unused] let value: i64 = box.reed();
+                    @unused let value: i64 = box.reed();
                 }
             """)
         self.assertIn("did you mean `read`", str(raised.exception))
@@ -186,7 +186,7 @@ class GoStyleErrorTests(unittest.TestCase):
         with self.assertRaises(ProteaError) as raised:
             self.compile_text("""
                 type Point { x: i64, y: i64 }
-                fn main() { #[unused] let p: Point = Point { x: 1 }; }
+                fn main() { @unused let p: Point = Point { x: 1 }; }
             """)
         self.assertIn("add the missing field(s): y", str(raised.exception))
 
@@ -197,7 +197,7 @@ class GoStyleErrorTests(unittest.TestCase):
                 fn choose(value: E) -> i64 {
                     match value { E::A => 1 }
                 }
-                fn main() { #[unused] let value: E = E::A; }
+                fn main() { @unused let value: E = E::A; }
             """)
         self.assertIn("add arms for: E::B", str(raised.exception))
 
@@ -289,20 +289,74 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_nil_is_not_a_null_literal(self):
         with self.assertRaisesRegex(ProteaError, "unknown variable 'nil'"):
-            self.compile_text("fn main() { let value: error = nil; }")
+            self.compile_text("fn main() { let value: error? = nil; }")
 
-    def test_error_returning_main_accepts_null_as_success(self):
-        asm, _imports, _ir = self.compile_text('fn main() -> error { null }')
+    def test_optional_error_main_accepts_null_as_success(self):
+        asm, _imports, _ir = self.compile_text('fn main() -> error? { null }')
         self.assertIn("test r12, r12", asm)
         self.assertIn(".L_protea_main_success:", asm)
 
+    def test_non_optional_error_type_rejects_null(self):
+        with self.assertRaisesRegex(ProteaError, "expects error, got null"):
+            self.compile_text("fn main() -> error { null }")
+        with self.assertRaisesRegex(ProteaError, "expects error, got null"):
+            self.compile_text(
+                "fn main() -> i64 { var err: error = null; if err == null { 1 } else { 0 } }"
+            )
+
+    def test_non_optional_error_cannot_fall_through_without_a_value(self):
+        with self.assertRaisesRegex(
+            ProteaError, "return needs an error value on every path"
+        ):
+            self.compile_text("fn fail() -> error {} fn main() -> error? { fail()?; ret null; }")
+        asm, _imports, _ir = self.compile_text('fn main() -> error { error("tail") }')
+        self.assertIn("test r12, r12", asm)
+
+    def test_non_optional_error_cannot_be_compared_with_null(self):
+        with self.assertRaisesRegex(ProteaError, "cannot compare error with null"):
+            self.compile_text(
+                """
+                fn fail() -> error { ret error("boom"); }
+                fn main() -> i64 {
+                    var err: error = fail();
+                    if err == null { 1 } else { 0 }
+                }
+                """
+            )
+
+    def test_union_with_null_is_optional_error(self):
+        asm, _imports, _ir = self.compile_text(
+            "fn main() -> error | null { null }"
+        )
+        self.assertIn("test r12, r12", asm)
+        asm2, _imports2, _ir2 = self.compile_text(
+            """
+            fn fail() -> error | null { ret error("boom"); }
+            fn main() -> i64 {
+                var err: error | null = fail();
+                if err != null { 1 } else { 0 }
+            }
+            """
+        )
+        self.assertIn("cmp qword", asm2)
+
+    def test_optional_error_propagates_with_question_mark(self):
+        asm, _imports, _ir = self.compile_text("""
+            fn fail() -> error? { ret error("boom"); }
+            fn main() -> error? {
+                fail()?;
+                ret null;
+            }
+        """)
+        self.assertIn("test r12, r12", asm)
+
     def test_multi_return_error_propagation(self):
         asm, _imports, _ir = self.compile_text("""
-            fn inner() -> (i64, error) { ret 3, error("failed"); }
-            fn outer() -> (i64, error) { ret inner(); }
+            fn inner() -> (i64, error?) { ret 3, error("failed"); }
+            fn outer() -> (i64, error?) { ret inner(); }
             fn main() -> i64 {
                 var result: i64;
-                var err: error;
+                var err: error?;
                 result, err = outer();
                 if err != null { ret 1; }
                 result
@@ -314,9 +368,9 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_blank_identifier_discards_a_result(self):
         asm, _imports, _ir = self.compile_text("""
-            fn pair() -> (i64, error) { ret 9, null; }
+            fn pair() -> (i64, error?) { ret 9, null; }
             fn main() -> i64 {
-                var err: error;
+                var err: error?;
                 _, err = pair();
                 if err == null { 1 } else { 0 }
             }
@@ -326,12 +380,12 @@ class GoStyleErrorTests(unittest.TestCase):
     def test_external_function_can_use_two_register_return_convention(self):
         asm, imports, _ir = self.compile_text("""
             import "lib/std/io.asm" {
-                fn write_str(value: &str) -> (i64, error);
+                fn write_str(value: &str) -> (i64, error?);
             }
-            #[unsafe]
+            @unsafe
             fn main() -> i64 {
                 var written: i64;
-                var err: error;
+                var err: error?;
                 written, err = io::write_str("ok");
                 if err != null { 1 } else { written }
             }
@@ -343,7 +397,7 @@ class GoStyleErrorTests(unittest.TestCase):
     def test_multiple_return_call_cannot_be_used_as_scalar(self):
         with self.assertRaisesRegex(ProteaError, "multi-ret call must be assigned"):
             self.compile_text("""
-                fn pair() -> (i64, error) { ret 1, null; }
+                fn pair() -> (i64, error?) { ret 1, null; }
                 fn main() -> i64 { let value = pair(); value }
             """)
 
@@ -353,19 +407,19 @@ class GoStyleErrorTests(unittest.TestCase):
                 fn scalar() -> i64 { 1 }
                 fn main() -> i64 {
                     var x: i64;
-                    var err: error;
+                    var err: error?;
                     x, err = scalar();
                     x
                 }
             """)
 
     def test_multiassignment_type_mismatch_is_rejected(self):
-        with self.assertRaisesRegex(ProteaError, "expects error, got i64"):
+        with self.assertRaisesRegex(ProteaError, r"expects error\?, got i64"):
             self.compile_text("""
                 fn pair() -> (i64, i64) { ret 1, 2; }
                 fn main() -> i64 {
                     var x: i64;
-                    var err: error;
+                    var err: error?;
                     x, err = pair();
                     x
                 }
@@ -378,14 +432,14 @@ class GoStyleErrorTests(unittest.TestCase):
     def test_error_constructor_requires_static_string_literal(self):
         with self.assertRaisesRegex(ProteaError, "exactly one string literal"):
             self.compile_text("""
-                fn make(message: &str) -> error { error(message) }
+                fn make(message: &str) -> error? { error(message) }
                 fn main() -> i64 { 0 }
             """)
 
     def test_one_value_return_not_allowed_for_pair_signature(self):
         with self.assertRaisesRegex(ProteaError, "returning one expression requires"):
             self.compile_text("""
-                fn pair() -> (i64, error) { ret 1; }
+                fn pair() -> (i64, error?) { ret 1; }
                 fn main() -> i64 { 0 }
             """)
 
@@ -402,30 +456,30 @@ class GoStyleErrorTests(unittest.TestCase):
     def test_error_literal_rejects_embedded_nul(self):
         with self.assertRaisesRegex(ProteaError, "cannot contain a NUL byte"):
             self.compile_text("""
-                fn fail() -> error { error("prefix\\0suffix") }
+                fn fail() -> error? { error("prefix\\0suffix") }
                 fn main() -> i64 { 0 }
             """)
 
     def test_implicit_pair_return_forwards_both_registers(self):
         asm, _imports, ir = self.compile_text("""
-            fn inner() -> (i64, error) { ret 5, null; }
-            fn outer() -> (i64, error) { inner() }
+            fn inner() -> (i64, error?) { ret 5, null; }
+            fn outer() -> (i64, error?) { inner() }
             fn main() -> i64 {
                 var value: i64;
-                var err: error;
+                var err: error?;
                 value, err = outer();
                 if err != null { ret 1; }
                 value
             }
         """)
-        self.assertIn("fn outer() -> (i64, error)", ir)
+        self.assertIn("fn outer() -> (i64, error?)", ir)
         self.assertIn("call inner", asm)
 
     def test_error_return_is_compatible_with_static_error_value(self):
         asm, _imports, _ir = self.compile_text("""
-            fn fail() -> error { error("invalid") }
+            fn fail() -> error? { error("invalid") }
             fn main() -> i64 {
-                var err: error = fail();
+                var err: error? = fail();
                 if err != null { 1 } else { 0 }
             }
         """)
@@ -434,11 +488,11 @@ class GoStyleErrorTests(unittest.TestCase):
     def test_multi_assignment_borrowed_owner_cannot_be_overwritten(self):
         with self.assertRaisesRegex(ProteaError, "cannot modify.*borrowed|borrow.*cannot be modified|borrowed owner"):
             self.compile_text("""
-                fn pair() -> (i64, error) { ret 1, null; }
+                fn pair() -> (i64, error?) { ret 1, null; }
                 fn main() -> i64 {
                     var owner: i64 = 7;
                     let borrowed: &i64 = &owner;
-                    var err: error;
+                    var err: error?;
                     owner, err = pair();
                     *borrowed
                 }
@@ -446,10 +500,10 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_O2_discards_unused_multi_return_destination_storage(self):
         _asm, _imports, ir = self.compile_text("""
-            fn pair() -> (i64, error) { ret 1, null; }
+            fn pair() -> (i64, error?) { ret 1, null; }
             fn main() -> i64 {
                 var unused: i64;
-                var err: error;
+                var err: error?;
                 unused, err = pair();
                 if err != null { ret 1; }
                 0
@@ -478,15 +532,15 @@ class GoStyleErrorTests(unittest.TestCase):
     def test_write_apis_return_byte_count_and_error(self):
         asm, imports, _ir = self.compile_text("""
             import "lib/std/io.asm" {
-                fn write_i64(value: i64) -> (i64, error);
-                fn write_char(value: char) -> (i64, error);
-                fn write_str(value: &str) -> (i64, error);
-                fn write_newline() -> (i64, error);
+                fn write_i64(value: i64) -> (i64, error?);
+                fn write_char(value: char) -> (i64, error?);
+                fn write_str(value: &str) -> (i64, error?);
+                fn write_newline() -> (i64, error?);
             }
-            #[unsafe]
+            @unsafe
             fn main() -> i64 {
                 var count: i64;
-                var err: error;
+                var err: error?;
                 count, err = io::write_i64(42);
                 if err != null { ret 1; }
                 count, err = io::write_char('λ');
@@ -512,7 +566,7 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_error_in_string_literal_is_utf8_static_data(self):
         asm, _imports, _ir = self.compile_text("""
-            fn fail() -> error { error("falló") }
+            fn fail() -> error? { error("falló") }
             fn main() -> i64 { if fail() != null { 1 } else { 0 } }
         """)
         encoded = ", ".join(str(byte) for byte in "falló".encode("utf-8"))

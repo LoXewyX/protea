@@ -13,5 +13,4 @@ fn main() {
     }
 
     io::println(total);
-    ret;
 }

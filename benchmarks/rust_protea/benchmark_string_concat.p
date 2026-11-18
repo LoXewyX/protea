@@ -2,13 +2,13 @@ use std::io;
 use std::string;
 use std::time;
 
-fn main() -> error {
+fn main() -> error? {
     var value: i8[] = string::new(0);
     var started: i64;
     var finished: i64;
     var checksum: i64;
     var index: i64 = 0;
-    var err: error;
+    var err: error?;
 
     started, err = time::thread_ns();
     if err != null { ret err; }

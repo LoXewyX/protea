@@ -1,0 +1,435 @@
+"""Optional Rust acceleration backend (pyo3 + rayon).
+
+The compiler works entirely in pure Python. When the optional compiled
+``protea_accel`` extension is importable, hot helpers delegate to it for
+speed; otherwise transparent pure-Python fallbacks are used. Build the
+extension with ``cd rust/protea_accel && cargo build --release`` and copy
+``target/release/libprotea_accel.so`` to ``protea_accel*.so`` on ``sys.path``.
+"""
+
+from __future__ import annotations
+
+try:  # pragma: no cover - depends on optional native build
+    import protea_accel as _native
+except Exception:  # pragma: no cover
+    _native = None
+
+
+def available() -> bool:
+    return _native is not None
+
+
+def parallel_sum(values):
+    if _native is not None:
+        return _native.parallel_sum(list(values))
+    return sum(values)
+
+
+def parallel_sum_f64(values):
+    if _native is not None:
+        return _native.parallel_sum_f64(list(values))
+    return sum(values)
+
+
+def fast_count_lines(text: str) -> int:
+    if _native is not None:
+        return _native.fast_count_lines(text)
+    return text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+
+
+def count_byte(text: str, needle: int) -> int:
+    if _native is not None:
+        return _native.count_byte(text, needle)
+    return text.encode("utf-8", "replace").count(bytes([needle]))
+
+
+def fnv1a_64(text: str) -> int:
+    if _native is not None:
+        return _native.fnv1a_64(text)
+    h = 0xCBF29CE484222325
+    for b in text.encode("utf-8", "replace"):
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def parallel_map_add(values, delta):
+    if _native is not None:
+        return _native.parallel_map_add(list(values), delta)
+    return [v + delta for v in values]
+
+
+def parse_integer(text: str):
+    if _native is not None:
+        return _native.parse_integer(text)
+    try:
+        return int(text.strip())
+    except (ValueError, AttributeError):
+        return None
+
+
+def split_lines(text: str):
+    if _native is not None:
+        return _native.split_lines(text)
+    return text.splitlines()
+
+
+def is_identifier(text: str) -> bool:
+    if _native is not None:
+        return _native.is_identifier(text)
+    if not text:
+        return False
+    if not (text[0].isalpha() or text[0] == "_"):
+        return False
+    return all(c.isalnum() or c == "_" for c in text[1:])
+
+
+def find_substring(text: str, needle: str):
+    if _native is not None:
+        return _native.find_substring(text, needle)
+    idx = text.find(needle)
+    return None if idx < 0 else idx
+
+
+def constant_int_value(node):
+    if _native is not None:
+        try:
+            result = _native.constant_int_value(node)
+            if result is not None:
+                return int(result)
+        except Exception:
+            pass
+    # pure-python fallback
+    if not isinstance(node, dict):
+        return None
+    kind = node.get("kind")
+    if kind in ("int", "char"):
+        try:
+            return int(node["value"])
+        except (TypeError, ValueError, KeyError):
+            return None
+    if kind == "unary" and node.get("op") in ("+", "-"):
+        value = constant_int_value(node.get("value"))
+        if value is not None:
+            return value if node.get("op") == "+" else -value
+    return None
+
+
+def pure_expr(node):
+    if _native is not None:
+        try:
+            return bool(_native.pure_expr(node))
+        except Exception:
+            pass
+    return None  # fallback handled by optimizer
+
+
+def expr_parity(node, parity):
+    if _native is not None:
+        try:
+            return _native.expr_parity(node, list(parity.items()))
+        except Exception:
+            pass
+    # pure-python fallback: not implemented in accel; callers (optimizer) run
+    # their own Python body when native is unavailable.
+    return None
+
+
+def expr_names(node):
+    if _native is not None:
+        try:
+            return set(_native.expr_names(node))
+        except Exception:
+            pass
+    # pure-python fallback
+    names = set()
+    if isinstance(node, dict):
+        if node.get("kind") == "var":
+            names.add(node["name"])
+        if node.get("kind") == "call" and node.get("_indirect"):
+            names.add(node["name"])
+        for key, value in node.items():
+            if key not in ("name", "_type", "type", "mutable"):
+                names |= expr_names(value)
+    elif isinstance(node, list):
+        for item in node:
+            names |= expr_names(item)
+    return names
+
+
+def address_taken(statements):
+    if _native is not None:
+        try:
+            return set(_native.address_taken(statements))
+        except Exception:
+            pass
+    # pure-python fallback
+    result = set()
+
+    def walk(value):
+        if isinstance(value, dict):
+            if value.get("kind") == "unary" and value.get("op") in ("&", "&mut", "&raw"):
+                target = value.get("value", {})
+                while isinstance(target, dict) and target.get("kind") == "index":
+                    target = target.get("base", {})
+                if isinstance(target, dict) and target.get("kind") == "var":
+                    result.add(target["name"])
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                walk(child)
+
+    walk(statements)
+    return result
+
+
+def replace_constants(node, constants):
+    if _native is not None:
+        try:
+            return _native.replace_constants(node, constants)
+        except Exception:
+            pass
+    # pure-python fallback
+    if isinstance(node, list):
+        return [replace_constants(item, constants) for item in node]
+    if not isinstance(node, dict):
+        return node
+    kind = node.get("kind")
+    if kind == "var" and node.get("name") in constants:
+        import copy
+
+        replacement = copy.deepcopy(constants[node["name"]])
+        replacement["_type"] = node.get("_type", replacement.get("_type", "i64"))
+        return replacement
+    if kind in ("if_expr", "match", "postfix"):
+        return dict(node)
+    if kind == "unary" and node.get("op") in ("&", "&mut", "&raw"):
+        copied = dict(node)
+        copied["value"] = node["value"]
+        return copied
+    copied = dict(node)
+    for key, value in node.items():
+        if key not in ("_type", "name", "type", "mutable"):
+            copied[key] = replace_constants(value, constants)
+    return copied
+
+
+def is_literal(node):
+    if _native is not None:
+        try:
+            return bool(_native.is_literal(node))
+        except Exception:
+            pass
+    # pure-python fallback
+    if not isinstance(node, dict):
+        return False
+    if node.get("kind") in ("int", "bool", "char", "null", "string", "bytes"):
+        return True
+    if node.get("kind") == "range":
+        from .optimizer import _constant_int_value
+
+        return _constant_int_value(node.get("start")) is not None and _constant_int_value(node.get("end")) is not None
+    return False
+
+
+def is_non_negative_expr(node, non_negative):
+    if _native is not None:
+        try:
+            return bool(_native.is_non_negative_expr(node, list(non_negative)))
+        except Exception:
+            pass
+    # pure-python fallback
+    if not isinstance(node, dict):
+        return False
+    kind = node.get("kind")
+    if kind == "int":
+        v = node.get("value")
+        return isinstance(v, int) and v >= 0
+    if kind == "var":
+        return node.get("name") in non_negative
+    if kind == "unary" and node.get("op") in ("+",):
+        return is_non_negative_expr(node.get("value"), non_negative)
+    if kind != "binary":
+        return False
+    op = node.get("op")
+    left, right = node.get("left"), node.get("right")
+    if op == "+":
+        return is_non_negative_expr(left, non_negative) and is_non_negative_expr(right, non_negative)
+    if op == "&":
+        return (isinstance(right, dict) and right.get("kind") == "int" and right.get("value", -1) >= 0) or (
+            isinstance(left, dict) and left.get("kind") == "int" and left.get("value", -1) >= 0
+        )
+    if op == ">>":
+        return is_non_negative_expr(left, non_negative)
+    return False
+
+
+def try_fold_binary(op, left, right, type_hint):
+    if _native is not None:
+        try:
+            result = _native.try_fold_binary(op, left, right, type_hint)
+            if result is not None:
+                return result
+        except Exception:
+            pass
+    # pure-python fallback: only basic constant folding
+    if isinstance(left, dict) and isinstance(right, dict):
+        lk, rk = left.get("kind"), right.get("kind")
+        if lk == "int" and rk == "int":
+            try:
+                a, b = int(left["value"]), int(right["value"])
+            except (TypeError, ValueError, KeyError):
+                return None
+            from protea.optimizer import _wrap_i64
+
+            res = None
+            if op == "+":
+                res = _wrap_i64(a + b)
+            elif op == "-":
+                res = _wrap_i64(a - b)
+            elif op == "*":
+                res = _wrap_i64(a * b)
+            elif op == "/" and b != 0 and not (a == -(1 << 63) and b == -1):
+                q = abs(a) // abs(b)
+                res = _wrap_i64(-q if (a < 0) != (b < 0) else q)
+            elif op == "%" and b != 0 and not (a == -(1 << 63) and b == -1):
+                q = abs(a) // abs(b)
+                q = -q if (a < 0) != (b < 0) else q
+                res = _wrap_i64(a - q * b)
+            elif op == "&":
+                res = a & b
+            elif op == "|":
+                res = a | b
+            elif op == "^":
+                res = a ^ b
+            elif op == "<<":
+                res = _wrap_i64(a << (b & 63))
+            elif op == ">>":
+                res = _wrap_i64(a >> (b & 63))
+            elif op in ("==", "!=", "<", "<=", ">", ">="):
+                val = {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}[op]
+                return {"kind": "bool", "value": val, "_type": "bool"}
+            if res is not None:
+                return {"kind": "int", "value": res, "_type": type_hint}
+        if lk == "bool" and rk == "bool":
+            a, b = bool(left.get("value")), bool(right.get("value"))
+            if op in ("&&", "and"):
+                return {"kind": "bool", "value": a and b, "_type": "bool"}
+            if op in ("||", "or"):
+                return {"kind": "bool", "value": a or b, "_type": "bool"}
+    return None
+
+
+def try_fold_unary(op, inner, type_hint):
+    if _native is not None:
+        try:
+            result = _native.try_fold_unary(op, inner, type_hint)
+            if result is not None:
+                return result
+        except Exception:
+            pass
+    # pure-python fallback
+    if not isinstance(inner, dict):
+        return None
+    kind = inner.get("kind")
+    if kind == "int" and op in ("-", "+", "~"):
+        try:
+            v = int(inner["value"])
+        except (TypeError, ValueError, KeyError):
+            return None
+        from protea.optimizer import _wrap_i64
+
+        if op == "-":
+            return {"kind": "int", "value": _wrap_i64(-v), "_type": type_hint}
+        if op == "+":
+            return {"kind": "int", "value": _wrap_i64(v), "_type": type_hint}
+        if op == "~":
+            return {"kind": "int", "value": _wrap_i64(~v), "_type": type_hint}
+    if kind == "bool" and op == "!":
+        return {"kind": "bool", "value": not inner.get("value"), "_type": "bool"}
+    return None
+
+
+def scan_nasm_file(path: str, directive: str):
+    if _native is not None:
+        return _native.scan_nasm_file(path, directive)
+    # pure-python fallback
+    out = []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for raw in f:
+                code = raw.split(";", 1)[0].strip()
+                import re
+
+                m = re.match(rf"^{directive}\s+(.+)$", code)
+                if not m:
+                    continue
+                for item in m.group(1).split(","):
+                    item = item.strip()
+                    if not item:
+                        continue
+                    token = item.split()[0] if item.split() else ""
+                    symbol = token.split(":", 1)[0]
+                    if symbol:
+                        out.append(symbol)
+    except OSError:
+        pass
+    return out
+
+
+def scan_nasm_files(paths, directive: str):
+    if _native is not None:
+        return _native.scan_nasm_files(list(paths), directive)
+    return [scan_nasm_file(str(p), directive) for p in paths]
+
+
+def eliminate_dead_stores(statements, live_out=None):
+    if _native is not None:
+        try:
+            lo = None if live_out is None else list(live_out)
+            return _native.eliminate_dead_stores(statements, lo)
+        except Exception:
+            pass
+    # pure-python fallback: delegate to optimizer implementation, but disable
+    # the native delegation there to avoid infinite recursion.
+    import protea.optimizer as _opt
+
+    _prev = getattr(_opt, "_accel_disabled", False)
+    _opt._accel_disabled = True
+    try:
+        return _opt.eliminate_dead_stores(statements, set() if live_out is None else set(live_out))
+    finally:
+        _opt._accel_disabled = _prev
+
+
+def propagate_constants(statements):
+    if _native is not None:
+        try:
+            return _native.propagate_constants(statements)
+        except Exception:
+            pass
+    import protea.optimizer as _opt
+
+    _prev = getattr(_opt, "_accel_disabled", False)
+    _opt._accel_disabled = True
+    try:
+        return _opt.propagate_constants(statements)
+    finally:
+        _opt._accel_disabled = _prev
+
+
+def eliminate_dead_loop_accumulators(statements):
+    if _native is not None:
+        try:
+            return _native.eliminate_dead_loop_accumulators(statements)
+        except Exception:
+            pass
+    import protea.optimizer as _opt
+
+    _prev = getattr(_opt, "_accel_disabled", False)
+    _opt._accel_disabled = True
+    try:
+        return _opt.eliminate_dead_loop_accumulators(statements)
+    finally:
+        _opt._accel_disabled = _prev

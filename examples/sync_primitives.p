@@ -9,14 +9,14 @@ fn worker_counter(m: *u8) {
         var v: i64 = sync::mutex_i64_get(m);
         sync::mutex_i64_set(m, v + 1);
         sync::mutex_i64_unlock(m);
-        i = i + 1;
+        i++;
     }
 }
 
 fn init_once() {
 }
 
-fn main() -> error {
+fn main() -> error? {
     // Mutex over i64.
     var m: *u8 = sync::mutex_i64_new(0);
     var t1: *u8 = thread::spawn_ptr(worker_counter, m);
@@ -52,5 +52,4 @@ fn main() -> error {
     sync::barrier_free(b);
 
     io::println("sync example done");
-    ret null;
 }

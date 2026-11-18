@@ -112,7 +112,7 @@ functions:
     params:
     - - capacity
       - i64
-    return: error[]
+    return: error?[]
   append_bytes:
     symbol: array_append_bytes
     unsafe: true
@@ -162,7 +162,7 @@ traits:
       - Self
     - - index
       - i64
-    return: (Item, error)
+    return: (Item, error?)
   - name: set
     params:
     - - self
@@ -171,12 +171,12 @@ traits:
       - i64
     - - value
       - Item
-    return: error
+    return: error?
   - name: pop
     params:
     - - self
       - Self
-    return: (Item, error)
+    return: (Item, error?)
   - name: insert
     params:
     - - self
@@ -192,7 +192,7 @@ traits:
       - Self
     - - index
       - i64
-    return: (Item, error)
+    return: (Item, error?)
   - name: clear
     params:
     - - self
@@ -254,7 +254,7 @@ impls:
         - i8[]
       - - index
         - i64
-      return: (i8, error)
+      return: (i8, error?)
     set:
       symbol: array_set
       params:
@@ -264,14 +264,14 @@ impls:
         - i64
       - - value
         - i8
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_i8
       params:
       - - self
         - i8[]
-      return: (i8, error)
+      return: (i8, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -291,7 +291,7 @@ impls:
         - i8[]
       - - index
         - i64
-      return: (i8, error)
+      return: (i8, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -360,7 +360,7 @@ impls:
         - u8[]
       - - index
         - i64
-      return: (u8, error)
+      return: (u8, error?)
     set:
       symbol: array_set
       params:
@@ -370,14 +370,14 @@ impls:
         - i64
       - - value
         - u8
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_u8
       params:
       - - self
         - u8[]
-      return: (u8, error)
+      return: (u8, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -397,7 +397,7 @@ impls:
         - u8[]
       - - index
         - i64
-      return: (u8, error)
+      return: (u8, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -466,7 +466,7 @@ impls:
         - i16[]
       - - index
         - i64
-      return: (i16, error)
+      return: (i16, error?)
     set:
       symbol: array_set
       params:
@@ -476,14 +476,14 @@ impls:
         - i64
       - - value
         - i16
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_i16
       params:
       - - self
         - i16[]
-      return: (i16, error)
+      return: (i16, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -503,7 +503,7 @@ impls:
         - i16[]
       - - index
         - i64
-      return: (i16, error)
+      return: (i16, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -572,7 +572,7 @@ impls:
         - u16[]
       - - index
         - i64
-      return: (u16, error)
+      return: (u16, error?)
     set:
       symbol: array_set
       params:
@@ -582,14 +582,14 @@ impls:
         - i64
       - - value
         - u16
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_u16
       params:
       - - self
         - u16[]
-      return: (u16, error)
+      return: (u16, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -609,7 +609,7 @@ impls:
         - u16[]
       - - index
         - i64
-      return: (u16, error)
+      return: (u16, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -678,7 +678,7 @@ impls:
         - i32[]
       - - index
         - i64
-      return: (i32, error)
+      return: (i32, error?)
     set:
       symbol: array_set
       params:
@@ -688,14 +688,14 @@ impls:
         - i64
       - - value
         - i32
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_i32
       params:
       - - self
         - i32[]
-      return: (i32, error)
+      return: (i32, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -715,7 +715,7 @@ impls:
         - i32[]
       - - index
         - i64
-      return: (i32, error)
+      return: (i32, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -784,7 +784,7 @@ impls:
         - u32[]
       - - index
         - i64
-      return: (u32, error)
+      return: (u32, error?)
     set:
       symbol: array_set
       params:
@@ -794,14 +794,14 @@ impls:
         - i64
       - - value
         - u32
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_u32
       params:
       - - self
         - u32[]
-      return: (u32, error)
+      return: (u32, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -821,7 +821,7 @@ impls:
         - u32[]
       - - index
         - i64
-      return: (u32, error)
+      return: (u32, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -890,7 +890,7 @@ impls:
         - i64[]
       - - index
         - i64
-      return: (i64, error)
+      return: (i64, error?)
     set:
       symbol: array_set
       params:
@@ -900,14 +900,14 @@ impls:
         - i64
       - - value
         - i64
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_i64
       params:
       - - self
         - i64[]
-      return: (i64, error)
+      return: (i64, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -927,7 +927,7 @@ impls:
         - i64[]
       - - index
         - i64
-      return: (i64, error)
+      return: (i64, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -996,7 +996,7 @@ impls:
         - u64[]
       - - index
         - i64
-      return: (u64, error)
+      return: (u64, error?)
     set:
       symbol: array_set
       params:
@@ -1006,14 +1006,14 @@ impls:
         - i64
       - - value
         - u64
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_u64
       params:
       - - self
         - u64[]
-      return: (u64, error)
+      return: (u64, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -1033,7 +1033,7 @@ impls:
         - u64[]
       - - index
         - i64
-      return: (u64, error)
+      return: (u64, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -1102,7 +1102,7 @@ impls:
         - f16[]
       - - index
         - i64
-      return: (f16, error)
+      return: (f16, error?)
     set:
       symbol: array_set
       params:
@@ -1112,14 +1112,14 @@ impls:
         - i64
       - - value
         - f16
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_f16
       params:
       - - self
         - f16[]
-      return: (f16, error)
+      return: (f16, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -1139,7 +1139,7 @@ impls:
         - f16[]
       - - index
         - i64
-      return: (f16, error)
+      return: (f16, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -1208,7 +1208,7 @@ impls:
         - f32[]
       - - index
         - i64
-      return: (f32, error)
+      return: (f32, error?)
     set:
       symbol: array_set
       params:
@@ -1218,14 +1218,14 @@ impls:
         - i64
       - - value
         - f32
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_f32
       params:
       - - self
         - f32[]
-      return: (f32, error)
+      return: (f32, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -1245,7 +1245,7 @@ impls:
         - f32[]
       - - index
         - i64
-      return: (f32, error)
+      return: (f32, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -1314,7 +1314,7 @@ impls:
         - f64[]
       - - index
         - i64
-      return: (f64, error)
+      return: (f64, error?)
     set:
       symbol: array_set
       params:
@@ -1324,14 +1324,14 @@ impls:
         - i64
       - - value
         - f64
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_f64
       params:
       - - self
         - f64[]
-      return: (f64, error)
+      return: (f64, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -1351,7 +1351,7 @@ impls:
         - f64[]
       - - index
         - i64
-      return: (f64, error)
+      return: (f64, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -1420,7 +1420,7 @@ impls:
         - bool[]
       - - index
         - i64
-      return: (bool, error)
+      return: (bool, error?)
     set:
       symbol: array_set
       params:
@@ -1430,14 +1430,14 @@ impls:
         - i64
       - - value
         - bool
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_bool
       params:
       - - self
         - bool[]
-      return: (bool, error)
+      return: (bool, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -1457,7 +1457,7 @@ impls:
         - bool[]
       - - index
         - i64
-      return: (bool, error)
+      return: (bool, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -1526,7 +1526,7 @@ impls:
         - char[]
       - - index
         - i64
-      return: (char, error)
+      return: (char, error?)
     set:
       symbol: array_set
       params:
@@ -1536,14 +1536,14 @@ impls:
         - i64
       - - value
         - char
-      return: error
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_char
       params:
       - - self
         - char[]
-      return: (char, error)
+      return: (char, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
@@ -1563,7 +1563,7 @@ impls:
         - char[]
       - - index
         - i64
-      return: (char, error)
+      return: (char, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
@@ -1600,110 +1600,110 @@ impls:
         - char[]
       return: void
 - trait: Array
-  target: error[]
+  target: error?[]
   associated_types:
-    Item: error
+    Item: error?
   methods:
     len:
       symbol: array_len
       params:
       - - self
-        - error[]
+        - error?[]
       return: i64
     capacity:
       symbol: array_capacity
       params:
       - - self
-        - error[]
+        - error?[]
       return: i64
     push:
       symbol: array_push
       params:
       - - self
-        - error[]
+        - error?[]
       - - value
-        - error
+        - error?
       return: bool
       mutates_first_arg: true
     get:
       symbol: array_get_error
       params:
       - - self
-        - error[]
+        - error?[]
       - - index
         - i64
-      return: (error, error)
+      return: (error?, error?)
     set:
       symbol: array_set
       params:
       - - self
-        - error[]
+        - error?[]
       - - index
         - i64
       - - value
-        - error
-      return: error
+        - error?
+      return: error?
       mutates_first_arg: true
     pop:
       symbol: array_pop_error
       params:
       - - self
-        - error[]
-      return: (error, error)
+        - error?[]
+      return: (error?, error?)
       mutates_first_arg: true
     insert:
       symbol: array_insert
       params:
       - - self
-        - error[]
+        - error?[]
       - - index
         - i64
       - - value
-        - error
+        - error?
       return: bool
       mutates_first_arg: true
     remove:
       symbol: array_remove_error
       params:
       - - self
-        - error[]
+        - error?[]
       - - index
         - i64
-      return: (error, error)
+      return: (error?, error?)
       mutates_first_arg: true
     clear:
       symbol: array_clear
       params:
       - - self
-        - error[]
+        - error?[]
       return: void
       mutates_first_arg: true
     contains:
       symbol: array_contains_error
       params:
       - - self
-        - error[]
+        - error?[]
       - - value
-        - error
+        - error?
       return: bool
     clone:
       symbol: array_clone
       params:
       - - self
-        - error[]
-      return: error[]
+        - error?[]
+      return: error?[]
     sort:
       symbol: array_sort_error
       params:
       - - self
-        - error[]
+        - error?[]
       return: void
       mutates_first_arg: true
     free:
       symbol: array_free
       params:
       - - self
-        - error[]
+        - error?[]
       return: void
 - trait: AsPtr
   target: i8[]
@@ -1849,15 +1849,15 @@ impls:
         - char[]
       return: '*char'
 - trait: AsPtr
-  target: error[]
+  target: error?[]
   associated_types:
-    Target: error
+    Target: error?
   methods:
     as_ptr:
       symbol: array_as_ptr
       params:
       - - self
-        - error[]
-      return: '*error'
+        - error?[]
+      return: '*error?'
 dependencies:
 - std::convert

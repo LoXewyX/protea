@@ -21,6 +21,4 @@ fn main() {
     for bits_value in bits_out {
         io::println(bits_value);
     }
-
-    0
 }

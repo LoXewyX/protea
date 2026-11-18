@@ -56,8 +56,8 @@ class NativeDisplayTests(unittest.TestCase):
             use std::io;
             use std::string;
 
-            #[experimental_f16]
-            fn main() -> error {
+            @experimental_f16
+            fn main() -> error? {
                 let signed: i64 = -42;
                 let unsigned: u64 = 0 as u64 - 1;
                 let byte: u8 = 200;

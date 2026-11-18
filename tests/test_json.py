@@ -56,7 +56,7 @@ class NativeJsonTests(unittest.TestCase):
             use std::json;
             use std::string;
 
-            fn main() -> error {
+            fn main() -> error? {
                 let document: &str = "{\\"name\\":\\"Ada\\",\\"note\\":\\"a\\\\nb\\\\t\\\\\\"c\\\\\\\\d\\\\/e\\\\u00e9\\",\\"emoji\\":\\"\\\\ud83d\\\\ude00\\",\\"age\\":36,\\"negative\\":-7,\\"score\\":1.5e2,\\"active\\":true,\\"tags\\":[\\"a\\",2,{\\"x\\":null}]}";
 
                 io::println(json::valid(document));
@@ -75,25 +75,25 @@ class NativeJsonTests(unittest.TestCase):
                 io::println(emoji.byte_len());
 
                 var age: i64;
-                var age_error: error;
+                var age_error: error?;
                 age, age_error = json::i64_value(document, "age");
                 if age_error != null { ret age_error; }
                 io::println(age);
 
                 var negative: i64;
-                var negative_error: error;
+                var negative_error: error?;
                 negative, negative_error = json::i64_value(document, "negative");
                 if negative_error != null { ret negative_error; }
                 io::println(negative);
 
                 var score: f64;
-                var score_error: error;
+                var score_error: error?;
                 score, score_error = json::f64_value(document, "score");
                 if score_error != null { ret score_error; }
                 io::println(score == 150.0);
 
                 var active: bool;
-                var active_error: error;
+                var active_error: error?;
                 active, active_error = json::bool_value(document, "active");
                 if active_error != null { ret active_error; }
                 io::println(active);
@@ -105,7 +105,7 @@ class NativeJsonTests(unittest.TestCase):
                 io::println(missing.as_str() == "");
 
                 var missing_age: i64;
-                var missing_age_error: error;
+                var missing_age_error: error?;
                 missing_age, missing_age_error = json::i64_value(document, "missing");
                 io::println(missing_age_error != null);
 
@@ -148,7 +148,7 @@ class NativeJsonTests(unittest.TestCase):
             use std::json;
             use std::string;
 
-            fn main() -> error {
+            fn main() -> error? {
                 let document: &str = "{\\"user\\":{\\"name\\":\\"Grace\\",\\"roles\\":[\\"admin\\",\\"dev\\"]},\\"stats\\":{\\"values\\":[10,20,30]}}";
 
                 let name: String = json::string_at(document, "user.name");
@@ -158,7 +158,7 @@ class NativeJsonTests(unittest.TestCase):
                 io::println(role.as_str());
 
                 var value: i64;
-                var value_error: error;
+                var value_error: error?;
                 value, value_error = json::i64_at(document, "stats.values.1");
                 if value_error != null { ret value_error; }
                 io::println(value);
@@ -167,7 +167,7 @@ class NativeJsonTests(unittest.TestCase):
                 io::println(raw.as_str());
 
                 var count: i64;
-                var count_error: error;
+                var count_error: error?;
                 count, count_error = json::array_length(document, "user.roles");
                 if count_error != null { ret count_error; }
                 io::println(count);
@@ -180,19 +180,19 @@ class NativeJsonTests(unittest.TestCase):
                 io::println(json::has_path("{\\"a\\":}", "a"));
 
                 var large: i64;
-                var large_error: error;
+                var large_error: error?;
                 large, large_error = json::i64_at("{\\"n\\":9223372036854775808}", "n");
                 io::println(large_error != null);
 
                 let minimum_literal: i64 = -9223372036854775807 - 1;
                 var minimum: i64;
-                var minimum_error: error;
+                var minimum_error: error?;
                 minimum, minimum_error = json::i64_at("{\\"n\\":-9223372036854775808}", "n");
                 if minimum_error != null { ret minimum_error; }
                 io::println(minimum == minimum_literal);
 
                 var maximum: i64;
-                var maximum_error: error;
+                var maximum_error: error?;
                 maximum, maximum_error = json::i64_at("{\\"n\\":9223372036854775807}", "n");
                 if maximum_error != null { ret maximum_error; }
                 io::println(maximum == 9223372036854775807);
@@ -220,19 +220,19 @@ class NativeJsonTests(unittest.TestCase):
             use std::json;
             use std::string;
 
-            fn main() -> error {
+            fn main() -> error? {
                 let broken: &str = "{\\"a\\":}";
                 io::println(json::valid(broken));
                 io::println(json::has_key(broken, "a"));
 
                 let document: &str = "{\\"text\\":\\"x\\",\\"flag\\":true}";
                 var number: i64;
-                var number_error: error;
+                var number_error: error?;
                 number, number_error = json::i64_value(document, "text");
                 io::println(number_error != null);
 
                 var flag: bool;
-                var flag_error: error;
+                var flag_error: error?;
                 flag, flag_error = json::bool_value(document, "text");
                 io::println(flag_error != null);
 

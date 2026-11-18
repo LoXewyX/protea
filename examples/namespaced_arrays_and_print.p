@@ -1,6 +1,6 @@
 use std::array;
 use std::io;
-fn main(args: &str[]) -> error {
+fn main(args: &str[]) -> error? {
     var values: i64[] = array::new<i64>(2);
     if values == null { ret error("array allocation failed"); }
 

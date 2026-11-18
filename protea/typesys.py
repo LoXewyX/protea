@@ -36,6 +36,31 @@ class FunctionType:
 
 
 @dataclass(frozen=True)
+class NullableType:
+    """A nullable wrapper: ``T?``. Representation matches the underlying type's
+    nullable ABI (pointer-sized, null means absent)."""
+    element: Any
+
+    def __str__(self) -> str:
+        return f"{type_name(self.element)}?"
+
+
+@dataclass(frozen=True)
+class UnionType:
+    """A sum/union of several types: ``A | B``. Stored as the largest member's
+    representation (untagged, C-style union); membership is a static property."""
+    members: tuple[Any, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.members) < 2:
+            raise ProteaError("a union type needs at least two members")
+        object.__setattr__(self, "members", tuple(self.members))
+
+    def __str__(self) -> str:
+        return " | ".join(type_name(m) for m in self.members)
+
+
+@dataclass(frozen=True)
 class EnumType:
     name: str
     variants: tuple[str, ...]
@@ -143,6 +168,10 @@ def _array_type_name(typ: ArrayType) -> str:
 def type_name(typ: Any) -> str:
     if isinstance(typ, MultiReturnType):
         return "(" + ", ".join(type_name(item) for item in typ.items) + ")"
+    if isinstance(typ, NullableType):
+        return f"{type_name(typ.element)}?"
+    if isinstance(typ, UnionType):
+        return " | ".join(type_name(m) for m in typ.members)
     if isinstance(typ, (FunctionType, EnumType, StructType)):
         return str(typ)
     if isinstance(typ, ArrayType):
@@ -158,6 +187,12 @@ def type_name(typ: Any) -> str:
 
 def is_integer_type(typ: Any) -> bool:
     return typ in INTEGER_TYPES or typ == "char"
+
+
+def is_integer_union(typ: Any) -> bool:
+    return isinstance(typ, UnionType) and bool(typ.members) and all(
+        is_integer_type(m) for m in typ.members
+    )
 
 
 def is_signed_integer(typ: Any) -> bool:
@@ -187,12 +222,27 @@ def is_str_type(typ: Any) -> bool:
 
     ``&[T]`` deliberately shares the existing ``&str`` ABI and storage rules;
     it is a distinct source type, but the backend treats both as fat values.
+    A tagged ``UnionType`` is also a fat value: (tag, payload).
     """
-    return typ == "&str" or isinstance(typ, SliceType)
+    return typ == "&str" or isinstance(typ, (SliceType, UnionType))
 
 
 def is_error_type(typ: Any) -> bool:
     return typ == "error"
+
+
+def is_nullable_type(typ: Any) -> bool:
+    return isinstance(typ, NullableType)
+
+
+def is_union_type(typ: Any) -> bool:
+    return isinstance(typ, UnionType)
+
+
+def nullable_element(typ: Any) -> Any:
+    if isinstance(typ, NullableType):
+        return typ.element
+    return typ
 
 
 def is_raw_pointer_type(typ: Any) -> bool:
@@ -230,7 +280,11 @@ def scalar_size(typ: Any) -> int:
         return 2
     if typ in ("char", "i32", "u32", "f32"):
         return 4
-    if typ == "&str" or isinstance(typ, SliceType):
+    if isinstance(typ, NullableType):
+        return scalar_size(typ.element)
+    if isinstance(typ, UnionType):
+        return max(scalar_size(m) for m in typ.members)
+    if typ == "&str" or isinstance(typ, (SliceType, UnionType)):
         return 16
     if (
         is_address_type(typ)
@@ -244,6 +298,8 @@ def scalar_size(typ: Any) -> int:
 def type_size(typ: Any) -> int:
     if isinstance(typ, ArrayType):
         return type_size(typ.element) * typ.count
+    if isinstance(typ, UnionType):
+        return 16
     if isinstance(typ, RangeType):
         return 24
     if isinstance(typ, StructType):
@@ -260,6 +316,8 @@ def type_align(typ: Any) -> int:
         return 8
     if isinstance(typ, StructType):
         return typ.alignment
+    if isinstance(typ, UnionType):
+        return max(type_align(m) for m in typ.members)
     if isinstance(typ, (DynamicArrayType, SliceType)):
         return 8
     return min(scalar_size(typ), 8)
@@ -312,14 +370,33 @@ def _constant_float(node: dict[str, Any] | None) -> float | None:
 def can_coerce(got: Any, expected: Any, node: dict[str, Any] | None = None) -> bool:
     if got == expected:
         return True
+    if isinstance(expected, UnionType):
+        return any(can_coerce(got, member, node) for member in expected.members)
+    if isinstance(got, UnionType):
+        if any(can_coerce(member, expected, node) for member in got.members):
+            return True
+        # A tagged union stores its payload in the first word, so reading
+        # it as any integer/float member type just reinterprets that word.
+        if (is_integer_type(expected) or is_float_type(expected)) and any(
+            is_integer_type(m) or is_float_type(m) for m in got.members
+        ):
+            return True
+        return False
     # The current owning String representation is i8[]. Borrowing it as &str
     # is a zero-copy view conversion performed by std::string.string_as_str.
     if got == DynamicArrayType("i8") and expected == "&str":
         return True
     if got == "null" and (
         is_raw_pointer_type(expected)
-        or expected == "error"
         or isinstance(expected, DynamicArrayType)
+        or isinstance(expected, NullableType)
+    ):
+        return True
+    if isinstance(expected, NullableType) and (
+        got == expected.element
+        or can_coerce(got, expected.element, node)
+        or isinstance(got, NullableType)
+        and can_coerce(got.element, expected.element, node)
     ):
         return True
     # Integer literals are contextually representable in any fixed-width integer

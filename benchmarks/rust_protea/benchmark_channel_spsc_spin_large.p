@@ -21,7 +21,7 @@ fn main() {
     var i: i64 = 0;
     var value: i64;
     var ok: bool;
-    var err: error;
+    var err: error?;
     var queue: *u8 = channel::spsc_new(64);
     var producer_thread: *u8 = thread::spawn_ptr(producer, queue);
     if producer_thread == null {

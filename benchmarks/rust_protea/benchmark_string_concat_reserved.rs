@@ -3,13 +3,13 @@ use std::arch::asm;
 const APPENDS: usize = 200_000;
 const CAPACITY: usize = APPENDS * 8;
 
-#[repr(C)]
+@repr(C)
 struct Timespec {
     tv_sec: i64,
     tv_nsec: i64,
 }
 
-#[inline(always)]
+@inline(always)
 fn thread_cpu_time_ns() -> u128 {
     let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
     let result: i64;

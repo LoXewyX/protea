@@ -1,4 +1,5 @@
 from __future__ import annotations
+import sys
 
 from copy import deepcopy
 from typing import Any
@@ -3751,7 +3752,7 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
             induction_name = None
             induction_step: int | None = None
             if cond.get("kind") == "binary" and cond.get("op") == "<":
-                left, right = cond.get("left", {}), cond.get("right", {})
+                left, _right = cond.get("left", {}), cond.get("right", {})
                 cond_left = left
             elif (
                 cond.get("kind") == "compare_chain"
@@ -3941,6 +3942,12 @@ def _loop_has_break(statements: list[dict[str, Any]]) -> bool:
 
 
 def _expr_names(node: Any) -> set[str]:
+    try:
+        from .accel import expr_names as _accel_en, available as _accel_avail
+        if _accel_avail():
+            return _accel_en(node)
+    except Exception:
+        pass
     names: set[str] = set()
     if isinstance(node, dict):
         if node.get("kind") == "var":
@@ -3983,6 +3990,18 @@ def _all_reads(statements: list[dict[str, Any]]) -> set[str]:
 
 
 def _constant_int_value(node: Any) -> int | None:
+    try:
+        from .accel import constant_int_value as _accel_civ
+        from .accel import available as _accel_available
+        if _accel_available():
+            result = _accel_civ(node)
+            # accel returns None for non-constant; but it can't distinguish
+            # "not constant" from "failed". Only trust when it returns a value;
+            # otherwise fall through to the Python implementation.
+            if result is not None:
+                return int(result)
+    except Exception:
+        pass
     if not isinstance(node, dict):
         return None
     if node.get("kind") in ("int", "char"):
@@ -3996,6 +4015,12 @@ def _constant_int_value(node: Any) -> int | None:
 
 def _is_non_negative_expr(node: Any, non_negative: set[str] | frozenset[str]) -> bool:
     """Sound (conservative) proof that an i64 expression is >= 0."""
+    try:
+        from .accel import is_non_negative_expr as _accel_inne, available as _accel_avail
+        if _accel_avail():
+            return bool(_accel_inne(node, non_negative))
+    except Exception:
+        pass
     if not isinstance(node, dict):
         return False
     kind = node.get("kind")
@@ -4033,6 +4058,12 @@ def _is_non_negative_expr(node: Any, non_negative: set[str] | frozenset[str]) ->
 
 def _expr_parity(node: Any, parity: dict[str, int]) -> int | None:
     """Return the known low bit of an i64 expression, or None."""
+    try:
+        from .accel import expr_parity as _accel_ep, available as _accel_avail
+        if _accel_avail():
+            return _accel_ep(node, parity)
+    except Exception:
+        pass
     if not isinstance(node, dict):
         return None
     kind = node.get("kind")
@@ -4072,6 +4103,12 @@ def _expr_parity(node: Any, parity: dict[str, int]) -> int | None:
 
 
 def _pure_expr(node: Any) -> bool:
+    try:
+        from .accel import pure_expr as _accel_pe, available as _accel_avail
+        if _accel_avail() and isinstance(node, dict):
+            return bool(_accel_pe(node))
+    except Exception:
+        pass
     if not isinstance(node, dict):
         return True
     kind = node.get("kind")
@@ -4153,6 +4190,13 @@ def _pure_scalar_leaf_names(program: IRProgram) -> set[str]:
 def eliminate_dead_loop_accumulators(
     statements: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    try:
+        if not getattr(sys.modules[__name__], "_accel_disabled", False):
+            from .accel import eliminate_dead_loop_accumulators as _accel_edla, available as _accel_avail
+            if _accel_avail():
+                return _accel_edla(statements)
+    except Exception:
+        pass
     """Remove pure loop-carried scalar accumulators whose values are never read.
 
     Basic-block DSE deliberately treats loops as barriers because loop-carried
@@ -4361,6 +4405,13 @@ def eliminate_dead_stores(
     recursively with the names read by later statements as their live-out set, so a
     write that is observed after the branch is never dropped from the branch body.
     """
+    try:
+        if not getattr(sys.modules[__name__], "_accel_disabled", False):
+            from .accel import eliminate_dead_stores as _accel_eds, available as _accel_avail
+            if _accel_avail():
+                return _accel_eds(statements, live_out)
+    except Exception:
+        pass
     if live_out is None:
         live_out = set()
     current = statements
@@ -4842,6 +4893,12 @@ def common_subexpression_elimination(
 
 
 def _literal(node: dict[str, Any] | None) -> bool:
+    try:
+        from .accel import is_literal as _accel_il, available as _accel_avail
+        if _accel_avail() and isinstance(node, dict):
+            return bool(_accel_il(node))
+    except Exception:
+        pass
     if not isinstance(node, dict):
         return False
     if node.get("kind") in ("int", "bool", "char", "null", "string", "bytes"):
@@ -4858,6 +4915,12 @@ def _literal(node: dict[str, Any] | None) -> bool:
 
 
 def _replace_constants(node: Any, constants: dict[str, dict[str, Any]]) -> Any:
+    try:
+        from .accel import replace_constants as _accel_rc, available as _accel_avail
+        if _accel_avail():
+            return _accel_rc(node, constants)
+    except Exception:
+        pass
     if isinstance(node, list):
         return [_replace_constants(item, constants) for item in node]
     if not isinstance(node, dict):
@@ -4883,6 +4946,12 @@ def _replace_constants(node: Any, constants: dict[str, dict[str, Any]]) -> Any:
 
 
 def _address_taken(statements: list[dict[str, Any]]) -> set[str]:
+    try:
+        from .accel import address_taken as _accel_at, available as _accel_avail
+        if _accel_avail():
+            return _accel_at(statements)
+    except Exception:
+        pass
     result: set[str] = set()
 
     def walk(value: Any) -> None:
@@ -5079,6 +5148,13 @@ def eliminate_unused_range_cast_bindings(
 
 def propagate_constants(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Conservative forward propagation inside straight-line regions only."""
+    try:
+        if not getattr(sys.modules[__name__], "_accel_disabled", False):
+            from .accel import propagate_constants as _accel_pc, available as _accel_avail
+            if _accel_avail():
+                return _accel_pc(statements)
+    except Exception:
+        pass
     blocked = _address_taken(statements)
 
     def run_block(
@@ -5226,6 +5302,17 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
     if kind == "unary":
         node["value"] = fold_expr(node["value"])
         inner = node["value"]
+        # Rust fast-path (opt-in via native extension).
+        try:
+            from .accel import try_fold_unary as _accel_tfu, available as _accel_avail
+            if _accel_avail():
+                _res = _accel_tfu(
+                    node.get("op"), inner, node.get("_type", "i64")
+                )
+                if _res is not None:
+                    return _res
+        except Exception:
+            pass
         if inner["kind"] in ("int", "bool"):
             if node["op"] == "-" and inner["kind"] == "int":
                 return {
@@ -5336,6 +5423,17 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
             return {"kind": "bool", "value": True, "_type": "bool"}
         node["right"] = fold_expr(node["right"])
         right, op = node["right"], node["op"]
+        # Rust fast-path (opt-in via native extension).
+        try:
+            from .accel import try_fold_binary as _accel_tfb, available as _accel_avail
+            if _accel_avail():
+                _res = _accel_tfb(
+                    op, node["left"], right, node.get("_type", "i64")
+                )
+                if _res is not None:
+                    return _res
+        except Exception:
+            pass
         # (x ^ y) + (x & y) is exactly (x | y): XOR and AND have
         # disjoint set bits, so adding them is equivalent to OR. Recognize
         # adjacent terms in an i64 addition chain; this is a common lowering

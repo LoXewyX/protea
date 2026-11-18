@@ -15,13 +15,13 @@ fn workload(outer_bound: i64, inner_bound: i64) -> i64 {
     total
 }
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
     var finished: i64;
     var checksum: i64;
     var outer_bound: i64 = 3000;
     var inner_bound: i64 = 2000;
-    var err: error;
+    var err: error?;
 
     started, err = time::thread_ns();
     if err != null { ret err; }

@@ -1,10 +1,10 @@
 use std::arch::asm;
 use std::sync::mpsc::sync_channel;
 
-#[repr(C)]
+@repr(C)
 struct Timespec { tv_sec: i64, tv_nsec: i64 }
 
-#[inline(always)]
+@inline(always)
 fn thread_cpu_time_ns() -> u128 {
     let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
     let result: i64;

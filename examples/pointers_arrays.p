@@ -17,5 +17,4 @@ fn main() {
     io::println(values[0]);
     io::println(values[1]);
     io::println(values[2]);
-    ret;
 }

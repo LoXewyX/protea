@@ -57,7 +57,7 @@ functions:
 - `assembly` lists NASM files relative to the manifest. They are linked only when the module is imported.
 - `dependencies` lists other standard modules whose assembly sources and process-exit hooks are needed by this module. Dependencies are not implicitly re-exported.
 - `process_exit` lists generic finalizer calls made after `main` returns. Each entry names an assembly `symbol`; optional `error_register` (`rax` or `rdx`) makes a nonzero result set the process exit status to `error_exit_status` (default `1`). Dependencies are loaded before their dependants, and hooks are de-duplicated by symbol.
-- `functions` declares the module's public API. Each ordinary function names an assembly `symbol`, `params`, and `return`. Parameter types and return types use Protea's normal type syntax, including `i64[]`, `&str`, `error`, and `(i64, error)`.
+- `functions` declares the module's public API. Each ordinary function names an assembly `symbol`, `params`, and `return`. Parameter types and return types use Protea's normal type syntax, including `i64[]`, `&str`, `error`, and `(i64, error?)`.
 - Optional `mutates_first_arg: true` declares that a native function mutates its first array argument. Sema then enforces the normal `var` mutability rule without knowing the function's name.
 
 The signature fields are parsed through Protea's regular parser and then checked by the regular external-call type checker. This avoids a second, special-purpose type grammar.
@@ -167,7 +167,7 @@ Direct `std::thread`/`std::async` spawning uses a 1:1 OS-thread model, not an M:
 `std::net` is an assembly-backed TCP runtime that uses Linux syscalls directly.
 It exposes `listen`, `accept`, `recv`, `send`, `send_bytes`, `poll_fds`,
 `set_nodelay`, `close`, and `shutdown` over raw `i64` descriptors, with Go-style
-`(value, error)` returns. Listeners enable `SO_REUSEADDR` and `SO_REUSEPORT`, so independent
+`(value, error?)` returns. Listeners enable `SO_REUSEADDR` and `SO_REUSEPORT`, so independent
 processes can share one port.
 
 `std::http` is a Protea source module built on `std::net`.
@@ -198,7 +198,7 @@ the server against actix-web on requests per second.
 validates any JSON value and rejects trailing content. `json::has_key`,
 `json::string_value`, `json::i64_value`, `json::f64_value`, `json::bool_value`,
 and `json::raw_value` read a field from a top-level object; the typed accessors
-return `(value, error)` and validate the whole document first. `json::has_path`,
+return `(value, error?)` and validate the whole document first. `json::has_path`,
 `json::raw_at`, `json::string_at`, `json::i64_at`, `json::f64_at`, and
 `json::bool_at` accept dotted paths such as `user.name` or `items.0` to reach
 nested objects and arrays; `json::array_length` counts array elements and

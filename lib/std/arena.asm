@@ -33,10 +33,10 @@ default rel
 %ifdef PROTEA_NO_HEAP
 %define ARENA_STATIC_HEAP_SIZE (64 * 1024 * 1024)
 section .bss
-align 16
+alignb 16
 arena_static_heap:   resb ARENA_STATIC_HEAP_SIZE
 arena_static_used:   resq 1
-align 4
+alignb 4
 arena_static_lock:   resd 1
 %endif
 

@@ -9,9 +9,9 @@ use std::array;
 use std::io;
 use std::time;
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
-    var started_error: error;
+    var started_error: error?;
     started, started_error = time::now_ns();
     if started_error != null { ret started_error; }
 
@@ -25,7 +25,7 @@ fn main() -> error {
     }
 
     var finished: i64;
-    var finished_error: error;
+    var finished_error: error?;
     finished, finished_error = time::now_ns();
     if finished_error != null { ret finished_error; }
 

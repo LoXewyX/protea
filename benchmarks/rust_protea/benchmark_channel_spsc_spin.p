@@ -12,13 +12,13 @@ fn producer(queue: *u8) {
     }
 }
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
     var finished: i64;
     var total: i64 = 0;
     var i: i64 = 0;
     var value: i64;
-    var err: error;
+    var err: error?;
     var queue: *u8 = channel::spsc_new(64);
     if queue == null { ret null; }
     var producer_thread: *u8 = thread::spawn_ptr(producer, queue);

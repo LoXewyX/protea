@@ -18,10 +18,10 @@ fn allocate(rounds: i64) -> void {
     }
 }
 
-fn main() -> error {
+fn main() -> error? {
     runtime::maxprocs(8);
     var started: i64;
-    var started_error: error;
+    var started_error: error?;
     started, started_error = time::now_ns();
     if started_error != null { ret started_error; }
 
@@ -35,7 +35,7 @@ fn main() -> error {
     thread::join(fourth);
 
     var finished: i64;
-    var finished_error: error;
+    var finished_error: error?;
     finished, finished_error = time::now_ns();
     if finished_error != null { ret finished_error; }
 

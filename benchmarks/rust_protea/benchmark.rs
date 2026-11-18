@@ -6,7 +6,7 @@ const REPETITIONS: i64 = 4_096;
 const MULTIPLIER: i64 = 6_364_136_223_846_793_005;
 const INCREMENT: i64 = 1_442_695_040_888_963_407;
 
-#[repr(C)]
+@repr(C)
 struct Timespec {
     tv_sec: i64,
     tv_nsec: i64,
@@ -14,7 +14,7 @@ struct Timespec {
 
 // Use the same Linux clock_gettime syscall as Protea's time_thread_ns().
 // CLOCK_THREAD_CPUTIME_ID (3) excludes time when the process is descheduled.
-#[inline(always)]
+@inline(always)
 fn thread_cpu_time_ns() -> u128 {
     let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
     let result: i64;
@@ -33,7 +33,7 @@ fn thread_cpu_time_ns() -> u128 {
     (ts.tv_sec as u128) * 1_000_000_000 + ts.tv_nsec as u128
 }
 
-#[inline(never)]
+@inline(never)
 fn workload(iterations: i64) -> i64 {
     // Match Protea's -O3 binary exponentiation of the affine transform
     // x -> x * MULTIPLIER + INCREMENT. The Protea source remains the simple

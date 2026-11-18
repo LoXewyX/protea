@@ -1,4 +1,4 @@
-"""Compile-time synthesis for ``#[route(...)]`` HTTP handlers.
+"""Compile-time synthesis for ``@route(...)`` HTTP handlers.
 
 A route attribute is deliberately turned into an ordinary Protea function with
 an if-chain.  The generated dispatcher has the same ABI as
@@ -38,7 +38,7 @@ def _std_http_symbol(program: dict[str, Any], source_name: str) -> str:
         ):
             return function["name"]
     raise ProteaError(
-        "#[route] requires `use std::http;` so the generated dispatcher can "
+        "@route requires `use std::http;` so the generated dispatcher can "
         f"call http::{source_name}"
     )
 
@@ -58,12 +58,12 @@ def _parse_pattern(path: str, label: str) -> tuple[list[tuple[str, str]], str]:
         name = segment[1:]
         if not _CAPTURE_NAME.fullmatch(name):
             raise ProteaError(
-                f"function {label}: #[route] path {path!r} has an invalid "
+                f"function {label}: @route path {path!r} has an invalid "
                 f"parameter name {name!r}; write {marker}name"
             )
         if name in names:
             raise ProteaError(
-                f"function {label}: #[route] path {path!r} captures {name!r} "
+                f"function {label}: @route path {path!r} captures {name!r} "
                 "more than once"
             )
         names.add(name)
@@ -78,7 +78,7 @@ def _parse_pattern(path: str, label: str) -> tuple[list[tuple[str, str]], str]:
             name = capture_name("*", segment)
             if index != len(segments) - 1:
                 raise ProteaError(
-                    f"function {label}: #[route] path {path!r}: *{name} must "
+                    f"function {label}: @route path {path!r}: *{name} must "
                     "be the last segment"
                 )
             parts.append(("wildcard", name))
@@ -86,7 +86,7 @@ def _parse_pattern(path: str, label: str) -> tuple[list[tuple[str, str]], str]:
             continue
         if ":" in segment or "*" in segment:
             raise ProteaError(
-                f"function {label}: #[route] path {path!r}: ':' and '*' must "
+                f"function {label}: @route path {path!r}: ':' and '*' must "
                 "start a path segment"
             )
         parts.append(("literal", segment))
@@ -96,7 +96,7 @@ def _parse_pattern(path: str, label: str) -> tuple[list[tuple[str, str]], str]:
 
 
 def synthesize_http_routes(program: dict[str, Any]) -> dict[str, Any]:
-    """Append a ``routes`` dispatcher for every ``#[route]`` function.
+    """Append a ``routes`` dispatcher for every ``@route`` function.
 
     The dispatcher groups routes by method and then compares the path, which
     is the same shape a hand-written handler would use.  Handler signatures are
@@ -134,19 +134,19 @@ def synthesize_http_routes(program: dict[str, Any]) -> dict[str, Any]:
             or function.get("type_params")
         ):
             raise ProteaError(
-                f"function {label}: #[route] is only valid on free, non-generic "
+                f"function {label}: @route is only valid on free, non-generic "
                 "functions"
             )
         params = function.get("params", [])
         for parameter_name, parameter_type in params:
             if type_name(parameter_type) != "&str":
                 raise ProteaError(
-                    f"function {label}: #[route] parameter {parameter_name} must "
+                    f"function {label}: @route parameter {parameter_name} must "
                     "have type &str"
                 )
         if function.get("ret") not in ("String", "infer"):
             raise ProteaError(
-                f"function {label}: #[route] handlers must return String"
+                f"function {label}: @route handlers must return String"
             )
 
         parts, key = _parse_pattern(route["path"], label)
@@ -154,12 +154,12 @@ def synthesize_http_routes(program: dict[str, Any]) -> dict[str, Any]:
         base = len(params) - len(captures)
         if not captures and base > 2:
             raise ProteaError(
-                f"function {label}: #[route] handlers accept at most two "
+                f"function {label}: @route handlers accept at most two "
                 "parameters (query: &str, body: &str)"
             )
         if base < 0 or base > 2:
             raise ProteaError(
-                f"function {label}: #[route] {route['method']} {route['path']} "
+                f"function {label}: @route {route['method']} {route['path']} "
                 f"captures {len(captures)} path parameter(s), so its handler "
                 "takes query and body (both optional) followed by the captured "
                 f"segments: {len(captures)}, {len(captures) + 1} or "
@@ -172,7 +172,7 @@ def synthesize_http_routes(program: dict[str, Any]) -> dict[str, Any]:
 
     if any(function["name"] == DISPATCHER_NAME for function in program.get("funcs", [])):
         raise ProteaError(
-            "cannot generate the #[route] dispatcher: a function named "
+            "cannot generate the @route dispatcher: a function named "
             f"{DISPATCHER_NAME!r} already exists; rename it"
         )
 
@@ -181,7 +181,7 @@ def synthesize_http_routes(program: dict[str, Any]) -> dict[str, Any]:
         key = (route["method"], normalized)
         if key in seen:
             raise ProteaError(
-                f"duplicate #[route] {route['method']} {route['path']} on "
+                f"duplicate @route {route['method']} {route['path']} on "
                 f"{seen[key]!r} and {function['name']!r}"
             )
         seen[key] = function["name"]

@@ -67,10 +67,16 @@ traits:
     - - self
       - Self
     - - value
-      - error
+      - error?
     return: bool
 - name: StrView
   methods:
+  - name: to_owned
+    symbol: string_from_str
+    params:
+    - - self
+      - '&str'
+    return: i8[]
   - name: byte_len
     params:
     - - self
@@ -212,7 +218,7 @@ impls:
       - - self
         - i8[]
       - - value
-        - error
+        - error?
       return: bool
       mutates_first_arg: true
 - trait: AsPtr
@@ -252,6 +258,12 @@ impls:
 - trait: StrView
   target: '&str'
   methods:
+    to_owned:
+      symbol: string_from_str
+      params:
+      - - self
+        - '&str'
+      return: i8[]
     byte_len:
       symbol: string_str_byte_len
       params:

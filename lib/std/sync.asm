@@ -24,7 +24,7 @@ default rel
 
 %ifdef PROTEA_NO_HEAP
 section .bss
-align 16
+alignb 16
 protea_sync_area: resb PROTEA_SYNC_SLOTS * PROTEA_SYNC_SLOT_SIZE
 section .data
 align 8

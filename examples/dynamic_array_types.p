@@ -6,7 +6,7 @@ fn main() {
     assert(signed.push(12)); // Forces a width-aware growth/copy.
     var signed_copy: i8[] = signed.clone();
     var signed_value: i8;
-    var err: error;
+    var err: error?;
     signed_value, err = signed_copy.get(0);
     assert(err == null);
     assert(signed_value == -7);

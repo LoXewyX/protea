@@ -27,5 +27,4 @@ fn main() {
     io::println();
 
     io::println(123456789);
-    0
 }

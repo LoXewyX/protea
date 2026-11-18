@@ -86,7 +86,8 @@ A standard module is resolved from the configured library root at `std/<module>.
 | `&str` | Borrowed UTF-8 string slice |
 | `String` | Owned UTF-8 byte buffer; currently an alias for `i8[]` |
 | `&String` | Reference to an owned string handle |
-| `error` | Nullable pointer to a static UTF-8 error message |
+| `error` | Pointer to a static UTF-8 error message; never `null` |
+| `error?` | Optional error: `null` means no error, a value means failure |
 | `*T` | Nullable raw pointer to `T` |
 | `&T` | Non-null shared immutable reference to `T` |
 | `&mut T` | Exclusive mutable reference to `T` |
@@ -241,7 +242,7 @@ These names are compiler intrinsics; they do not need a `use` declaration.
 
 `len` accepts only fixed-size and dynamic arrays. For a fixed-size array, the compiler folds the result to its known element count. It does not report the array's byte size; use `size_of` for that. Layout builtins are folded during semantic analysis and emit a single constant load, so they are safe in hot code. `offset_of` takes a field name as a string literal and currently supports named-field types and `Range<T>`. `sqrt_f64`/`sqrt_f32` use the x86-64 baseline SSE2 instructions and return the hardware IEEE-754 result; `std::math::sqrt` keeps its previous behavior of returning `0.0` for non-positive inputs. `to_bits` and `from_bits` are zero-cost reinterpretations, not general `transmute`. `unreachable()` does not return; the optimizer may still emit dead code after it until it proves the call is a terminator.
 
-`error` accepts exactly one string literal. Error messages are static and heap-free; dynamically formatted error messages are not supported. `null` is the no-error value and can be compared with an `error` using `==` or `!=`.
+`error` accepts exactly one string literal. Error messages are static and heap-free; dynamically formatted error messages are not supported. Errors are nullable only through the explicit optional type: `error?` holds either `null` (no error) or a message, and can be compared with `null` using `==` or `!=`. `T | null` is an alternative spelling for `T?` (for example `error | null`); only `null` may appear on one side of the `|`. Assigning `null` to a plain `error`, returning it from a function declared `-> error`, or comparing an `error` with `null` is a compile error, and a `-> error` function must produce an error value on every path.
 
 ### Example
 
@@ -333,17 +334,17 @@ Import with `use std::io;`.
 | `io::printf(template, values...)` | Writes a string-literal `{}`/`{N}` template to stdout without a newline |
 | `io::println(values...)` | Writes zero or more supported values to stdout, then one newline |
 | `io::eprintln(err)` | Writes one `error` value to stderr; flushes pending stdout first |
-| `io::write(value)` | `(&[u8]) -> (i64, error)`; writes raw bytes, including a `b"..."` literal |
-| `io::write_all(value)` | `(&[u8]) -> (i64, error)`; same write under its Rust-style name |
+| `io::write(value)` | `(&[u8]) -> (i64, error?)`; writes raw bytes, including a `b"..."` literal |
+| `io::write_all(value)` | `(&[u8]) -> (i64, error?)`; same write under its Rust-style name |
 | `io::eprint(values...)` | Writes zero or more supported values to stderr without a newline |
 | `io::read_to_end()` | `() -> i8[]`; reads the remaining standard input as bytes |
 | `io::read_to_string()` | `() -> i8[]`; same read under its Rust-style name (no UTF-8 validation) |
-| `io::read_exact(buffer, count)` | `(*u8, i64) -> (i64, error)`; fills `count` bytes or fails at EOF; `unsafe` |
-| `io::copy()` | `() -> (i64, error)`; copies standard input to standard output until EOF, returns bytes written |
-| `io::write_i64(value)` | `(i64) -> (i64, error)` |
-| `io::write_char(value)` | `(char) -> (i64, error)` |
-| `io::write_newline()` | `() -> (i64, error)` |
-| `io::flush()` | `() -> (i64, error)` |
+| `io::read_exact(buffer, count)` | `(*u8, i64) -> (i64, error?)`; fills `count` bytes or fails at EOF; `unsafe` |
+| `io::copy()` | `() -> (i64, error?)`; copies standard input to standard output until EOF, returns bytes written |
+| `io::write_i64(value)` | `(i64) -> (i64, error?)` |
+| `io::write_char(value)` | `(char) -> (i64, error?)` |
+| `io::write_newline()` | `() -> (i64, error?)` |
+| `io::flush()` | `() -> (i64, error?)` |
 
 `print` and `println` select formatters using compile-time types and write arguments consecutively without automatic separators. `println` appends exactly one newline. `printf` requires a string literal as its first argument and uses the same `{}`/`{N}` placeholder grammar as `string::fmt`, including `{{`/`}}` escapes; it validates placeholder indices, argument counts, and formatter types at compile time and appends no newline. Scalar formatters cover signed and unsigned integer widths, `f16`, `f32`, `f64`, `bool`, `char`, `&str`, and `error`. `Range<T>` values for integer and character endpoints are printed in source notation (`start..end` or `start..=end`). Fixed-size arrays, including arrays of `&str`, are formatted recursively as nested lists when their leaf scalar type has a formatter. Dynamic-array formatting is currently provided for `i8[]`, `i64[]`, and the immutable `&str[]` command-line argument slice. A named-field value is printed as `Name { field: value, ... }`, with nested named-field fields formatted recursively and `&str` fields written as their bytes; a field whose type has no scalar formatter (an enum, raw pointer, or function value) prints as its type name.
 
@@ -356,9 +357,9 @@ Input and file operations return owned `i8[]` byte arrays or an error pair:
 | `io::read_line()` / `io::input()` | `() -> i8[]`; reads one stdin line, consumes but omits `\n` |
 | `io::read_all()` | `() -> i8[]`; reads the remaining stdin through EOF |
 | `io::read_file(path)` | `(&str) -> i8[]`; reads the complete file, `null` on failure |
-| `io::write_file(path, text)` | `(&str, &str) -> (i64, error)`; create or truncate |
-| `io::append_file(path, text)` | `(&str, &str) -> (i64, error)`; create or append |
-| `io::write_file_bytes(path, data, count)` | `(&str, *i8, i64) -> (i64, error)`; writes a raw byte range |
+| `io::write_file(path, text)` | `(&str, &str) -> (i64, error?)`; create or truncate |
+| `io::append_file(path, text)` | `(&str, &str) -> (i64, error?)`; create or append |
+| `io::write_file_bytes(path, data, count)` | `(&str, *i8, i64) -> (i64, error?)`; writes a raw byte range |
 
 Reads preserve bytes as-is; they do not validate UTF-8. File paths are limited to 4095 bytes and embedded NUL bytes are rejected. The read routines use 4 KiB blocks, and `read_all` consumes any input already prefetched by `read_line`.
 
@@ -425,11 +426,11 @@ The `Array` interface supplies the same receiver methods for every supported dyn
 | `values.len()` | `i64` | Current number of elements |
 | `values.capacity()` | `i64` | Current allocated capacity |
 | `values.push(value)` | `bool` | Append an element; false on failure |
-| `values.get(index)` | `(Item, error)` | Read an element; returns an error for an invalid index |
-| `values.set(index, value)` | `error` | Replace an element; `null` means success |
-| `values.pop()` | `(Item, error)` | Remove and return the final element |
+| `values.get(index)` | `(Item, error?)` | Read an element; returns an error for an invalid index |
+| `values.set(index, value)` | `error?` | Replace an element; `null` means success |
+| `values.pop()` | `(Item, error?)` | Remove and return the final element |
 | `values.insert(index, value)` | `bool` | Insert at an index; false on failure |
-| `values.remove(index)` | `(Item, error)` | Remove and return the element at an index |
+| `values.remove(index)` | `(Item, error?)` | Remove and return the element at an index |
 | `values.clear()` | `void` | Set the length to zero while retaining capacity |
 | `values.contains(value)` | `bool` | Linear membership check |
 | `values.clone()` | `Item[]` | Create an independent copy |
@@ -444,7 +445,7 @@ The `Array` interface supplies the same receiver methods for every supported dyn
 use std::array;
 use std::io;
 
-fn main() -> error {
+fn main() -> error? {
     var values: i64[] = array::new<i64>(2);
     if values == null { ret error("allocation failed"); }
 
@@ -452,7 +453,7 @@ fn main() -> error {
     if !values.push(20) { values.free(); ret error("push failed"); }
 
     var first: i64;
-    var err: error;
+    var err: error?;
     first, err = values.get(0);
     if err != null { values.free(); ret err; }
 
@@ -503,7 +504,7 @@ fn main() {
 
 Multiple shared borrows may coexist. A mutable borrow is exclusive. The checker rejects mutation, movement, or freeing while conflicting local borrows remain live. Named-field type fields and constant array indices are tracked as separate places; dynamic indices and whole-root accesses remain conservative. Mutable reborrows such as `&mut *parent` suspend the parent loan until the child is no longer used. Local loans expire after their last statically observed use. References created in nested blocks cannot outlive the block. Moving a Drop-managed value through a borrowed reference, partially moving a field, or replacing an owning resource through an indirect place is rejected. The checker supports a conservative subset of borrowing; it is not yet a complete path-sensitive CFG or lifetime proof.
 
-**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; those `Drop`-managed structs stay reference-only when passed or returned, and full Rust-style reborrowing and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees; dereferencing or indexing a raw pointer requires an enclosing `@unsafe` function or an `unsafe { ... }` block. Protea supports a Rust-style `?` operator: `expr?` evaluates `expr` and, if it is non-null, returns it immediately from the enclosing function. On a `(T, error)` result it yields `T` and propagates the error half, so it works in functions returning `error` and in functions returning `(T, error)`. Fixed arrays can be initialized with a repeat literal `[value; count]`, and `let (value, err) = f();` binds both results of a two-result call in one declaration. Numeric literals accept `_` digit separators and optional type suffixes such as `0_u64`; `for _ in values` and `for _ in 0..n` discard the yielded value. A declaration can discard explicitly too: `let _ = expr;` or `let _: Type = expr;` evaluates the initializer, checks an explicit type, and creates no binding. See `examples/concise_features.p`. There is no garbage collector.
+**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; those `Drop`-managed structs stay reference-only when passed or returned, and full Rust-style reborrowing and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees; dereferencing or indexing a raw pointer requires an enclosing `@unsafe` function or an `unsafe { ... }` block. Protea supports a Rust-style `?` operator: `expr?` evaluates `expr` and, if it is non-null, returns it immediately from the enclosing function. On a `(T, error?)` result it yields `T` and propagates the error half, so it works in functions returning `error?`, `error`, or `(T, error?)`. Fixed arrays can be initialized with a repeat literal `[value; count]`, and `let (value, err) = f();` binds both results of a two-result call in one declaration. Numeric literals accept `_` digit separators and optional type suffixes such as `0_u64`; `for _ in values` and `for _ in 0..n` discard the yielded value. A declaration can discard explicitly too: `let _ = expr;` or `let _: Type = expr;` evaluates the initializer, checks an explicit type, and creates no binding. See `examples/concise_features.p`. There is no garbage collector.
 
 ### `@cfg`
 
@@ -545,7 +546,7 @@ fn query_route(query: &str) -> String {
     ret http::res(decoded.as_str());
 }
 
-fn main() -> error {
+fn main() -> error? {
     let (status, server_error) = http::serve(8080, routes);
     if status < 0 {
         ret server_error;
@@ -593,7 +594,7 @@ rules to ordinary code.
 
 ### Attributes
 
-Attributes use the canonical `@name` or `@name(...)` spelling. They may be attached to declarations and statements; the older `#[name]` form is still accepted for source compatibility. This includes `@unsafe`, `@unused`, `@test`, `@uninit`, `@inline`, `@noinline`, `@experimental_f16`, `@repr(C)`, `@derive(...)`, `@cfg(...)`, and `@route(...)`.
+Attributes use the canonical `@name` or `@name(...)` spelling. They may be attached to declarations and statements; the older `@name` form is still accepted for source compatibility. This includes `@unsafe`, `@unused`, `@test`, `@uninit`, `@inline`, `@noinline`, `@experimental_f16`, `@repr(C)`, `@derive(...)`, `@cfg(...)`, and `@route(...)`.
 
 ### `@unsafe` and `@uninit`
 
@@ -665,10 +666,10 @@ Import with `use std::time;`.
 
 | Function | Signature | Description |
 |---|---|---|
-| `time::now_ns()` | `() -> (i64, error)` | Monotonic clock in nanoseconds; use for elapsed durations |
-| `time::unix_ns()` | `() -> (i64, error)` | Realtime clock: nanoseconds since the Unix epoch |
-| `time::thread_ns()` | `() -> (i64, error)` | CPU time consumed by the calling thread, in nanoseconds |
-| `time::print_utc()` | `() -> (i64, error)` | Writes the current UTC time as `HH:MM:SS UTC` |
+| `time::now_ns()` | `() -> (i64, error?)` | Monotonic clock in nanoseconds; use for elapsed durations |
+| `time::unix_ns()` | `() -> (i64, error?)` | Realtime clock: nanoseconds since the Unix epoch |
+| `time::thread_ns()` | `() -> (i64, error?)` | CPU time consumed by the calling thread, in nanoseconds |
+| `time::print_utc()` | `() -> (i64, error?)` | Writes the current UTC time as `HH:MM:SS UTC` |
 
 Each operation returns its value and an error. Check the error before using the value. Use `now_ns` rather than `unix_ns` for elapsed-time measurements because the wall clock can be adjusted.
 
@@ -676,10 +677,10 @@ Each operation returns its value and an error. Check the error before using the 
 use std::time;
 use std::io;
 
-fn main() -> error {
+fn main() -> error? {
     var start: i64;
     var finish: i64;
-    var err: error;
+    var err: error?;
     start, err = time::now_ns();
     if err != null { ret err; }
     finish, err = time::now_ns();
@@ -697,14 +698,14 @@ must be released with `close` exactly once.
 
 | Function | Signature / behavior |
 |---|---|
-| `net::listen(port)` | `i64 -> (fd, error)`; IPv4 listener on `0.0.0.0:port`, backlog 1024, `SO_REUSEADDR` + `SO_REUSEPORT` |
-| `net::accept(listener)` | `i64 -> (fd, error)`; blocks, retries `EINTR` |
-| `net::recv(connection, buffer, length)` | `(i64, *u8, i64) -> (bytes_read, error)`; 0 at end of stream |
-| `net::recv_slice(connection, buffer)` | `(i64, &mut [u8]) -> (bytes_read, error)`; receives at most the slice length |
-| `net::send(connection, text)` | `(i64, &str) -> (bytes_written, error)`; writes the whole slice |
-| `net::send_bytes(connection, buffer, length)` | `(i64, *u8, i64) -> (bytes_written, error)`; writes `length` bytes from a raw buffer |
-| `net::send_slice(connection, buffer)` | `(i64, &[u8]) -> (bytes_written, error)`; writes the whole view |
-| `net::poll_fds(fds, count, timeout_ms, ready)` | `(*i64, i64, i64, *u8) -> (ready_count, error)`; writes ready indices as `u8`; a negative timeout blocks |
+| `net::listen(port)` | `i64 -> (fd, error?)`; IPv4 listener on `0.0.0.0:port`, backlog 1024, `SO_REUSEADDR` + `SO_REUSEPORT` |
+| `net::accept(listener)` | `i64 -> (fd, error?)`; blocks, retries `EINTR` |
+| `net::recv(connection, buffer, length)` | `(i64, *u8, i64) -> (bytes_read, error?)`; 0 at end of stream |
+| `net::recv_slice(connection, buffer)` | `(i64, &mut [u8]) -> (bytes_read, error?)`; receives at most the slice length |
+| `net::send(connection, text)` | `(i64, &str) -> (bytes_written, error?)`; writes the whole slice |
+| `net::send_bytes(connection, buffer, length)` | `(i64, *u8, i64) -> (bytes_written, error?)`; writes `length` bytes from a raw buffer |
+| `net::send_slice(connection, buffer)` | `(i64, &[u8]) -> (bytes_written, error?)`; writes the whole view |
+| `net::poll_fds(fds, count, timeout_ms, ready)` | `(*i64, i64, i64, *u8) -> (ready_count, error?)`; writes ready indices as `u8`; a negative timeout blocks |
 | `net::set_nodelay(connection)` | `i64 -> bool`; disables Nagle's algorithm |
 | `net::close(connection)` | `i64 -> void` |
 | `net::shutdown(connection)` | `i64 -> void`; `SHUT_RDWR` |
@@ -719,8 +720,8 @@ Import with `use std::http;`.
 
 | Function | Signature / behavior |
 |---|---|
-| `http::serve(port, handler)` | `(i64, fn(String, String, String, String) -> String) -> (i64, error)`; calls `handler(method, path, query, body)` per request |
-| `http::serve_routes(port, routes)` | `(i64, &str) -> (i64, error)`; serves a routing table, `404` for unmatched requests |
+| `http::serve(port, handler)` | `(i64, fn(String, String, String, String) -> String) -> (i64, error?)`; calls `handler(method, path, query, body)` per request |
+| `http::serve_routes(port, routes)` | `(i64, &str) -> (i64, error?)`; serves a routing table, `404` for unmatched requests |
 | `http::query_value(query, name)` | `(&str, &str) -> String`; decoded value of `name` in a raw query string, empty when absent |
 | `http::decode_query(query)` | `(&str) -> String`; percent- and `+`-decode a whole query string |
 | `http::match_path(pattern, path)` | `(&str, &str) -> bool`; `:name` matches one segment, `*name` the rest of the path |
@@ -789,17 +790,17 @@ the language has no sum types or dynamic arrays of structs yet.
 | `json::valid(text)` | `(&str) -> bool`; exactly one JSON value, surrounding whitespace allowed, trailing content rejected |
 | `json::has_key(document, key)` | `(&str, &str) -> bool`; key present in the top-level object |
 | `json::string_value(document, key)` | `(&str, &str) -> String`; decoded string, empty when absent or not a string |
-| `json::i64_value(document, key)` | `(&str, &str) -> (i64, error)`; integer syntax only |
-| `json::f64_value(document, key)` | `(&str, &str) -> (f64, error)`; integer, fraction, and exponent syntax |
-| `json::bool_value(document, key)` | `(&str, &str) -> (bool, error)`; only `true` and `false` |
+| `json::i64_value(document, key)` | `(&str, &str) -> (i64, error?)`; integer syntax only |
+| `json::f64_value(document, key)` | `(&str, &str) -> (f64, error?)`; integer, fraction, and exponent syntax |
+| `json::bool_value(document, key)` | `(&str, &str) -> (bool, error?)`; only `true` and `false` |
 | `json::raw_value(document, key)` | `(&str, &str) -> String`; raw JSON text of the field, empty when absent |
 | `json::has_path(document, path)` | `(&str, &str) -> bool`; dotted path into nested objects and arrays |
 | `json::string_at(document, path)` | `(&str, &str) -> String`; decoded string at a dotted path |
-| `json::i64_at(document, path)` | `(&str, &str) -> (i64, error)`; integer at a dotted path |
-| `json::f64_at(document, path)` | `(&str, &str) -> (f64, error)`; floating-point value at a dotted path |
-| `json::bool_at(document, path)` | `(&str, &str) -> (bool, error)`; boolean at a dotted path |
+| `json::i64_at(document, path)` | `(&str, &str) -> (i64, error?)`; integer at a dotted path |
+| `json::f64_at(document, path)` | `(&str, &str) -> (f64, error?)`; floating-point value at a dotted path |
+| `json::bool_at(document, path)` | `(&str, &str) -> (bool, error?)`; boolean at a dotted path |
 | `json::raw_at(document, path)` | `(&str, &str) -> String`; raw JSON text at a dotted path |
-| `json::array_length(document, path)` | `(&str, &str) -> (i64, error)`; number of elements in the array at a path |
+| `json::array_length(document, path)` | `(&str, &str) -> (i64, error?)`; number of elements in the array at a path |
 | `json::escape(text)` | `(&str) -> String`; escape for a JSON string body, without quotes |
 | `json::quote(text)` | `(&str) -> String`; complete quoted JSON string literal |
 
@@ -830,7 +831,7 @@ check `.byte_len()` when empty is meaningful.
 | `os::getpid()` | `() -> i64`; process ID |
 | `os::getppid()` | `() -> i64`; parent process ID |
 | `os::getcwd()` | `() -> String`; current working directory, empty on failure |
-| `os::chdir(path)` | `(&str) -> error`; changes the working directory |
+| `os::chdir(path)` | `(&str) -> error?`; changes the working directory |
 | `os::sysname()` | `() -> String`; `uname` system name (for example `Linux`) |
 | `os::hostname()` | `() -> String`; `uname` node name |
 | `os::kernel_release()` | `() -> String`; kernel release |
@@ -878,13 +879,13 @@ be given a count larger than the allocation.
 
 | Function | Signature | Description |
 |---|---|---|
-| `buffer::recv(connection, bytes)` | `(i64, &mut u8[]) -> (i64, error)` | Receive at most the array's live length |
-| `buffer::send(connection, bytes)` | `(i64, &u8[]) -> (i64, error)` | Send the array's live bytes |
-| `buffer::write_file(path, bytes)` | `(&str, &u8[]) -> (i64, error)` | Write the array's live bytes to a file |
-| `buffer::recv_slice(connection, bytes)` | `(i64, &mut [u8]) -> (i64, error)` | Receive at most the view's count |
-| `buffer::send_slice(connection, bytes)` | `(i64, &[u8]) -> (i64, error)` | Send the view's bytes |
-| `buffer::write_file_slice(path, bytes)` | `(&str, &[u8]) -> (i64, error)` | Write the view's bytes to a file |
-| `buffer::poll_fds(fds, ready, timeout_ms)` | `(&mut i64[], &mut u8[], i64) -> (i64, error)` | Validate lengths, then poll descriptors |
+| `buffer::recv(connection, bytes)` | `(i64, &mut u8[]) -> (i64, error?)` | Receive at most the array's live length |
+| `buffer::send(connection, bytes)` | `(i64, &u8[]) -> (i64, error?)` | Send the array's live bytes |
+| `buffer::write_file(path, bytes)` | `(&str, &u8[]) -> (i64, error?)` | Write the array's live bytes to a file |
+| `buffer::recv_slice(connection, bytes)` | `(i64, &mut [u8]) -> (i64, error?)` | Receive at most the view's count |
+| `buffer::send_slice(connection, bytes)` | `(i64, &[u8]) -> (i64, error?)` | Send the view's bytes |
+| `buffer::write_file_slice(path, bytes)` | `(&str, &[u8]) -> (i64, error?)` | Write the view's bytes to a file |
+| `buffer::poll_fds(fds, ready, timeout_ms)` | `(&mut i64[], &mut u8[], i64) -> (i64, error?)` | Validate lengths, then poll descriptors |
 
 An empty receive buffer returns an error instead of passing a zero length to
 `net::recv`; an empty send/write is a successful zero-byte operation.
@@ -1053,20 +1054,20 @@ fn main() {
 
 ## 11. Entry point and errors
 
-The ordinary entry point is `fn main()`. To receive command-line arguments, declare `fn main(args: &str[])`; the slice includes the executable path at index `0`. To report an error to the process launcher, use `fn main() -> error` or `fn main(args: &str[]) -> error`. Returning `null` means success; a non-null error is printed to stderr and produces exit status 1.
+The ordinary entry point is `fn main()`. To receive command-line arguments, declare `fn main(args: &str[])`; the slice includes the executable path at index `0`. To report an error to the process launcher, use `fn main() -> error?` or `fn main(args: &str[]) -> error?`. Returning `null` means success; a non-null error is printed to stderr and produces exit status 1.
 
-Fallible functions can return two scalar results, for example `(i64, error)`. Consume these with a two-destination assignment:
+Fallible functions can return two scalar results, for example `(i64, error?)`. Consume these with a two-destination assignment:
 
 ```protea
 var value: i64;
-var err: error;
+var err: error?;
 value, err = time::now_ns();
 if err != null {
     return err;
 }
 ```
 
-Protea currently supports exactly two scalar return values in this pair form. If one result is `error`, it must be the second result. A pair-return call must be consumed by a two-destination assignment or forwarded by a `return` statement.
+Protea currently supports exactly two scalar return values in this pair form. If one result is `error` or `error?`, it must be the second result. A pair-return call must be consumed by a two-destination assignment or forwarded by a `return` statement.
 
 ## 12. Compiler command line
 
@@ -1112,7 +1113,8 @@ numeric status (the operating system exposes the low eight bits). This is an
 immediate exit: it does not unwind Protea scopes, run `Drop`, or run standard
 library process-exit hooks. Flush buffered output explicitly before calling
 it. For an error message and the existing error exit path, `main` may instead
-return the language's `error` value.
+be declared `-> error?` and return an `error` value (or `null` on success), or
+`-> error` if it always fails.
 
 ## Assembly interoperability and C ABI
 

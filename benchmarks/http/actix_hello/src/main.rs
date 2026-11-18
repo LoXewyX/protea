@@ -6,7 +6,7 @@ async fn hello() -> HttpResponse {
     HttpResponse::Ok().body("Hello, World!")
 }
 
-#[actix_web::main]
+@actix_web::main
 async fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("ACTIX_PORT")
         .ok()

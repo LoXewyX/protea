@@ -14,22 +14,27 @@ from .typesys import (
     EnumType,
     FunctionType,
     MultiReturnType,
+    NullableType,
     RangeType,
     SliceType,
     StructType,
+    UnionType,
     can_coerce,
     integer_bits,
     is_address_type,
     is_error_type,
     is_float_type,
     is_integer_type,
+    is_integer_union,
     is_mut_ref_type,
+    is_nullable_type,
     is_numeric,
     is_numeric_literal_expression,
     is_raw_pointer_type,
     is_ref_type,
     is_signed_integer,
     is_str_type,
+    nullable_element,
     pointee_type,
     scalar_size,
     type_align,
@@ -327,6 +332,10 @@ class SemanticAnalyzer:
             if not is_integer_type(element):
                 raise ProteaError("Range<T> requires an integer or char element type")
             return RangeType(element)
+        if isinstance(typ, NullableType):
+            return NullableType(self._resolve_type(typ.element, self_type))
+        if isinstance(typ, UnionType):
+            return UnionType(tuple(self._resolve_type(m, self_type) for m in typ.members))
         if not isinstance(typ, str):
             return typ
         if typ in self.type_aliases:
@@ -361,10 +370,12 @@ class SemanticAnalyzer:
                 return prefix + type_name(resolved)
         if typ == "Self" and self_type is not None:
             return self._resolve_type(self_type)
+        if typ.endswith("?"):
+            return NullableType(self._resolve_type(typ[:-1], self_type))
         if typ.endswith("[]"):
             element_name = typ[:-2]
             element = self._resolve_type(element_name)
-            if not (is_numeric(element) or element in ("bool", "error")):
+            if not (is_numeric(nullable_element(element)) or nullable_element(element) in ("bool", "error")):
                 raise ProteaError(
                     f"dynamic arrays do not support elements of type {type_name(element)!r}; "
                     "supported elements are integer, floating-point, bool, char, and error scalars"
@@ -747,10 +758,12 @@ class SemanticAnalyzer:
         for implementation in self.program.get("impls", []):
             target = implementation["target"]
             resolved_target = self._resolve_type(target)
+            bare_target = nullable_element(resolved_target)
             if (
                 not isinstance(resolved_target, (StructType, DynamicArrayType))
                 and resolved_target != "&str"
                 and resolved_target not in SCALAR_TRAIT_TARGETS
+                and bare_target not in SCALAR_TRAIT_TARGETS
             ):
                 raise ProteaError(
                     f"class target {type_name(resolved_target)!r} must be a declared type, supported dynamic array, built-in scalar, or built-in string slice"
@@ -821,9 +834,8 @@ class SemanticAnalyzer:
             if not trait_name:
                 continue
             trait = self.traits[trait_name]
-            target_name = type_name(
-                implementation.get("_target_type", implementation["target"])
-            )
+            target_type = implementation.get("_target_type", implementation["target"])
+            target_name = type_name(target_type)
             impl_method_names = {
                 method.get("source_name", method.get("name", "").split("__", 1)[-1])
                 for method in implementation.get("methods", [])
@@ -880,7 +892,7 @@ class SemanticAnalyzer:
                                 for item in raw_type.items
                             )
                         )
-                    return self._resolve_type(raw_type, target_name)
+                    return self._resolve_type(raw_type, target_type)
 
                 expected_params = [
                     (name, resolve_trait_type(typ)) for name, typ in required["params"]
@@ -924,14 +936,18 @@ class SemanticAnalyzer:
         self._check_unused_imports()
         self.program["_struct_types"] = dict(self.struct_types)
         main_ret = self.functions["main"]["ret"]
-        if main_ret not in ("void", "error"):
+        if not (
+            main_ret == "void"
+            or main_ret == "error"
+            or (isinstance(main_ret, NullableType) and main_ret.element == "error")
+        ):
             raise ProteaError(
-                "main must not ret a value; use `fn main()` or `fn main() -> error`"
+                "main must not ret a value; use `fn main()` or `fn main() -> error` or `fn main() -> error?`"
             )
         return self.program
 
     def _check_unused_declarations(self) -> None:
-        """Require `#[unused]` on a root type/global/constant nothing references."""
+        """Require `@unused` on a root type/global/constant nothing references."""
         names: set[str] = set(self._raw_declared_type_names)
 
         def mark_type(typ: Any) -> None:
@@ -1005,7 +1021,7 @@ class SemanticAnalyzer:
             ):
                 continue
             raise ProteaError(
-                f"type {name}: is never used; mark it #[unused] to keep an unused type",
+                f"type {name}: is never used; mark it @unused to keep an unused type",
                 path=declaration.get("path"),
             )
 
@@ -1025,7 +1041,7 @@ class SemanticAnalyzer:
                 ):
                     continue
                 raise ProteaError(
-                    f"{kind} {name}: is never used; mark it #[unused] to keep an unused {kind}",
+                    f"{kind} {name}: is never used; mark it @unused to keep an unused {kind}",
                     path=declaration.get("path"),
                 )
 
@@ -1034,7 +1050,7 @@ class SemanticAnalyzer:
 
         Module expansion records the candidates; doing the failure here lets
         more specific errors in the importing function win, while still making
-        an unused import a hard error unless it is marked `#[unused]`.
+        an unused import a hard error unless it is marked `@unused`.
         """
         unused = self.program.get("_unused_imports", [])
         if not unused:
@@ -1042,14 +1058,14 @@ class SemanticAnalyzer:
         record = unused[0]
         raise ProteaError(
             f"unused import {record['path']!r}: {record['label']} is never used; "
-            "mark it #[unused] to keep an unused import",
+            "mark it @unused to keep an unused import",
             path=record.get("file"),
             line=record.get("line"),
             col=record.get("col"),
         )
 
     def _check_unused_functions(self) -> None:
-        """Require `#[unused]` on a user function that nothing references.
+        """Require `@unused` on a user function that nothing references.
 
         Public functions, methods, trait implementations, test functions,
         trusted standard-library sources, and imported (mangled) module
@@ -1090,7 +1106,7 @@ class SemanticAnalyzer:
                 continue
             if name not in referenced:
                 raise ProteaError(
-                    f"function {name}: is never used; mark it #[unused] to keep an "
+                    f"function {name}: is never used; mark it @unused to keep an "
                     "unused function",
                     path=fn.get("path"),
                     line=fn.get("line"),
@@ -1363,9 +1379,30 @@ class FunctionSemantics:
         self._ownership_check()
         self._resource_scope_check()
         self._borrow_check()
+        self._check_non_optional_error_return()
+
+    def _check_non_optional_error_return(self) -> None:
+        """A plain `error` return must reach a value on every path.
+
+        Falling off the end of a function returns zero, which is `null`. That is
+        fine for an `error?` result but would silently manufacture a null value
+        where the signature promises a real error.
+        """
+        ret = self.fn["ret"]
+        if isinstance(ret, MultiReturnType):
+            declares_error = len(ret.items) == 2 and ret.items[1] == "error"
+        else:
+            declares_error = ret == "error"
+        if not declares_error or _statements_terminate(self.fn["body"]):
+            return
+        raise ProteaError(
+            f"function {self.name}: a `{type_name(ret)}` return needs an error value on "
+            "every path; declare `error?` to allow returning `null`",
+            hint="or end the function with `ret error(\"...\");`",
+        )
 
     def _check_unused_bindings(self) -> None:
-        """Require `#[unused]` on a local declaration that is never referenced.
+        """Require `@unused` on a local declaration that is never referenced.
 
         A later read or write counts as a use, so `var x: i64; x = f();` is
         fine. Destructured declarations and names starting with `_` are exempt
@@ -1436,7 +1473,7 @@ class FunctionSemantics:
                 continue
             raise ProteaError(
                 f"function {self.name}: local variable {name!r} is never used; "
-                "mark its declaration #[unused]"
+                "mark its declaration @unused"
             )
 
     def _find_decl(self, name: str) -> dict[str, Any] | None:
@@ -1463,7 +1500,7 @@ class FunctionSemantics:
     def _in_unsafe_context(self) -> bool:
         """Whether unchecked operations are allowed in the current function.
 
-        A function is an unsafe context when it is marked #[unsafe], or when it
+        A function is an unsafe context when it is marked @unsafe, or when it
         comes from the trusted standard-library source tree.
         """
         return (
@@ -1484,7 +1521,7 @@ class FunctionSemantics:
         if "f16" in type_name(typ):
             raise ProteaError(
                 f"function {self.name}: {where} uses f16, which is experimental; "
-                "mark the function #[experimental_f16] to opt in"
+                "mark the function @experimental_f16 to opt in"
             )
 
     def _check_unsafe_signature(
@@ -1497,7 +1534,7 @@ class FunctionSemantics:
         source_name = signature.get("source_name", signature["name"])
         raise ProteaError(
             f"function {self.name}: {verb} unsafe function "
-            f"{source_name!r} requires the caller to be marked #[unsafe]"
+            f"{source_name!r} requires the caller to be marked @unsafe"
         )
 
     def _parse_braced_format(
@@ -1617,6 +1654,10 @@ class FunctionSemantics:
         elem = self.owner._resolve_type(type_args[0])
         from .typesys import type_name as _type_name
         suffix = _type_name(elem)
+        if isinstance(elem, NullableType) and elem.element == "error":
+            # The runtime constructor is shared with `error[]`; nullability is
+            # carried by the source-level element type.
+            suffix = "error"
         if isinstance(elem, StructType):
             raise ProteaError(
                 f"function {self.name}: dynamic arrays of named-field types are "
@@ -1945,7 +1986,7 @@ class FunctionSemantics:
                         )
                 elif is_raw_pointer_type(source_type) and is_raw_pointer_type(target_type):
                     # Raw-pointer casts only reinterpret the address; creating and
-                    # copying pointers is safe, so no `#[unsafe]` is required.
+                    # copying pointers is safe, so no `@unsafe` is required.
                     node["_source_type"] = source_type
                     node["_pointer_cast"] = True
                     typ = target_type
@@ -1984,40 +2025,51 @@ class FunctionSemantics:
         elif kind == "try":
             inner = self.expr_type(node["value"])
             if isinstance(inner, MultiReturnType):
-                if len(inner.items) != 2 or inner.items[1] != "error":
+                if len(inner.items) != 2 or not (
+                    inner.items[1] == "error"
+                    or (is_nullable_type(inner.items[1]) and nullable_element(inner.items[1]) == "error")
+                ):
                     raise ProteaError(
-                        f"function {self.name}: `?` requires a (T, error) result, got {type_name(inner)}"
+                        f"function {self.name}: `?` requires a (T, error) or (T, error?) result, got {type_name(inner)}"
                     )
                 result_type = inner.items[0]
                 if not (
                     is_numeric(result_type)
                     or result_type in ("bool", "char", "error")
                     or is_raw_pointer_type(result_type)
+                    or is_nullable_type(result_type)
                 ):
                     raise ProteaError(
                         f"function {self.name}: `?` cannot propagate a {type_name(result_type)} value yet; "
                         "use an explicit two-value assignment"
                     )
                 declared = self.fn["ret"]
-                if declared == "error" or (
+                declared_ok = declared == "error" or (
+                    isinstance(declared, NullableType) and declared.element == "error"
+                ) or (
                     isinstance(declared, MultiReturnType)
                     and len(declared.items) == 2
-                    and declared.items[1] == "error"
+                    and (
+                        declared.items[1] == "error"
+                        or (is_nullable_type(declared.items[1]) and nullable_element(declared.items[1]) == "error")
+                    )
                     and can_coerce(result_type, declared.items[0], None)
-                ):
-                    pass
-                else:
+                )
+                if not declared_ok:
                     raise ProteaError(
-                        f"function {self.name}: `?` on a (T, error) result requires the enclosing function to return `error` or `({type_name(result_type)}, error)`"
+                        f"function {self.name}: `?` on a (T, error) result requires the enclosing function to return `error`, `error?`, or `({type_name(result_type)}, error?)`"
                     )
                 node["_propagates_pair"] = True
                 typ = result_type
-            elif inner == "error":
-                if self.fn["ret"] != "error":
+            elif inner == "error" or (is_nullable_type(inner) and nullable_element(inner) == "error"):
+                if not (
+                    self.fn["ret"] == "error"
+                    or (isinstance(self.fn["ret"], NullableType) and self.fn["ret"].element == "error")
+                ):
                     raise ProteaError(
-                        f"function {self.name}: `?` requires the enclosing function to return `error`"
+                        f"function {self.name}: `?` requires the enclosing function to return `error` or `error?`"
                     )
-                typ = "error"
+                typ = inner
             else:
                 raise ProteaError(
                     f"function {self.name}: `?` requires an `error` or (T, error) expression, got {type_name(inner)}"
@@ -2200,7 +2252,7 @@ class FunctionSemantics:
                 if not self._in_unsafe_context():
                     raise ProteaError(
                         f"function {self.name}: raw-pointer indexing is unsafe; "
-                        "mark the function #[unsafe]"
+                        "mark the function @unsafe"
                     )
                 typ = pointee_type(base_type)
             else:
@@ -2279,7 +2331,7 @@ class FunctionSemantics:
                 if is_raw_pointer_type(inner) and not self._in_unsafe_context():
                     raise ProteaError(
                         f"function {self.name}: raw-pointer dereference is unsafe; "
-                        "mark the function #[unsafe]"
+                        "mark the function @unsafe"
                     )
                 typ = self.owner._resolve_type(
                     pointee_type(inner), self.fn.get("method_owner")
@@ -2307,7 +2359,7 @@ class FunctionSemantics:
                     raise ProteaError(
                         f"function {self.name}: unary - requires a numeric value, got {type_name(inner)}"
                     )
-                if is_unsigned_type := (inner.startswith("u") or inner == "char"):
+                if _is_unsigned_type := (inner.startswith("u") or inner == "char"):
                     raise ProteaError(
                         f"function {self.name}: unary - is not defined for unsigned type {type_name(inner)}"
                     )
@@ -2383,12 +2435,13 @@ class FunctionSemantics:
                 arg_types = []
                 for arg in format_args:
                     arg_type = self.expr_type(arg)
-                    is_borrowed_string = arg_type == "&i8[]"
-                    if arg_type not in ("&str", "i64", "u8", "bool", "char", "error") and not is_borrowed_string:
+                    storage = nullable_element(arg_type)
+                    is_borrowed_string = storage == "&i8[]"
+                    if storage not in ("&str", "i64", "u8", "bool", "char", "error") and not is_borrowed_string:
                         raise ProteaError(
                             f"function {self.name}: string::fmt does not support values of type {type_name(arg_type)}"
                         )
-                    arg_types.append(arg_type)
+                    arg_types.append(storage)
                 node["_format_parts"] = parts
                 node["_format_arg_indices"] = arg_indices
                 node["_format_types"] = arg_types
@@ -2399,7 +2452,8 @@ class FunctionSemantics:
                     node["args"] = self._expand_braced_printf_args(node, descriptor)
                 arg_types = []
                 for arg in node["args"]:
-                    arg_type = self.expr_type(arg)
+                    raw_type = self.expr_type(arg)
+                    arg_type = nullable_element(raw_type)
                     if descriptor.get("error_only"):
                         supported = is_error_type(arg_type) or arg_type == "&str"
                     elif isinstance(arg_type, ArrayType):
@@ -2436,14 +2490,6 @@ class FunctionSemantics:
                         and arg.get("kind") == "call"
                         and arg.get("_native_lowering") == "format"
                     )
-                    if (
-                        isinstance(arg_type, DynamicArrayType)
-                        and arg.get("kind") != "var"
-                        and not direct_formatted_bytes
-                    ):
-                        raise ProteaError(
-                            f"function {self.name}: printing a dynamic array currently requires a named array"
-                        )
                     arg_types.append(arg_type)
                 if descriptor.get("error_only") and len(arg_types) != 1:
                     raise ProteaError(
@@ -2520,6 +2566,17 @@ class FunctionSemantics:
                     if node["name"] == "size_of"
                     else type_align(layout_type)
                 )
+                typ = "i64"
+            elif node["name"] == "union_tag":
+                if len(node["args"]) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: union_tag expects exactly one argument"
+                    )
+                arg_type = self.expr_type(node["args"][0])
+                if not isinstance(arg_type, UnionType):
+                    raise ProteaError(
+                        f"function {self.name}: union_tag expects a union value, got {type_name(arg_type)}"
+                    )
                 typ = "i64"
             elif node["name"] == "offset_of":
                 if len(node["args"]) != 2:
@@ -2906,8 +2963,21 @@ class FunctionSemantics:
                         and left == right
                         and left != DynamicArrayType("i8")
                     )
-                    or (is_error_type(left) and right in ("error", "null"))
-                    or (is_error_type(right) and left == "null")
+                    or (is_error_type(left) and is_error_type(right) and left == right)
+                    or (
+                        is_nullable_type(left)
+                        and nullable_element(left) == "error"
+                        and (
+                            is_error_type(right)
+                            or (is_nullable_type(right) and nullable_element(right) == "error")
+                            or right == "null"
+                        )
+                    )
+                    or (
+                        is_nullable_type(right)
+                        and nullable_element(right) == "error"
+                        and (is_error_type(left) or left == "null")
+                    )
                 )
                 if (
                     left == DynamicArrayType("i8")
@@ -2991,10 +3061,30 @@ class FunctionSemantics:
                 )
         elif kind == "match":
             value_type = self.expr_type(node["value"])
+            # Type patterns dispatch on the union tag, so any union whose
+            # arms are all type/wildcard/binding patterns is supported.
+            all_type_patterns = isinstance(value_type, UnionType) and all(
+                p.get("pattern_kind") in ("type", "wildcard", "binding")
+                for arm in node["arms"]
+                for p in arm["patterns"]
+            )
             if not (
                 is_integer_type(value_type)
+                or is_integer_union(value_type)
                 or value_type == "bool"
                 or isinstance(value_type, EnumType)
+                or (
+                    isinstance(value_type, UnionType)
+                    and (
+                        all_type_patterns
+                        or all(
+                            is_integer_type(m)
+                            or m == "bool"
+                            or isinstance(m, EnumType)
+                            for m in value_type.members
+                        )
+                    )
+                )
             ):
                 raise ProteaError(
                     f"function {self.name}: match does not support {type_name(value_type)}"
@@ -3047,6 +3137,31 @@ class FunctionSemantics:
                                         f"function {self.name}: duplicate wildcard/binding match arm"
                                     )
                                 wildcard = True
+                        elif pk == "type":
+                            if not isinstance(value_type, UnionType):
+                                raise ProteaError(
+                                    f"function {self.name}: type pattern used with non-union value {type_name(value_type)}"
+                                )
+                            type_name_pat = pattern["type_name"]
+                            member_index = None
+                            for index, member in enumerate(value_type.members):
+                                if type_name(member) == type_name_pat or (
+                                    isinstance(member, str) and member == type_name_pat
+                                ):
+                                    member_index = index
+                                    break
+                            if member_index is None:
+                                raise ProteaError(
+                                    f"function {self.name}: {type_name_pat} is not a member of {type_name(value_type)}"
+                                )
+                            pattern["_type_index"] = member_index
+                            key = ("type", member_index)
+                            if arm.get("guard") is None:
+                                if key in seen_literals:
+                                    raise ProteaError(
+                                        f"function {self.name}: duplicate match pattern {type_name_pat!r}"
+                                    )
+                                seen_literals.add(key)
                         elif pk == "enum_variant":
                             if not isinstance(value_type, EnumType):
                                 raise ProteaError(
@@ -3076,7 +3191,7 @@ class FunctionSemantics:
                                     )
                                 seen_literals.add(key)
                         elif pk == "range":
-                            if not is_integer_type(value_type):
+                            if not (is_integer_type(value_type) or is_integer_union(value_type)):
                                 raise ProteaError(
                                     f"function {self.name}: ranges are supported only for integer and char matches"
                                 )
@@ -3093,16 +3208,21 @@ class FunctionSemantics:
                                 raise ProteaError(
                                     f"function {self.name}: char match range must contain Unicode scalar values"
                                 )
-                        elif is_integer_type(value_type):
-                            bits = integer_bits(value_type)
+                        elif is_integer_type(value_type) or is_integer_union(value_type):
+                            _match_int_type = (
+                                max(value_type.members, key=lambda m: integer_bits(m))
+                                if isinstance(value_type, UnionType)
+                                else value_type
+                            )
+                            bits = integer_bits(_match_int_type)
                             low = (
                                 -(1 << (bits - 1))
-                                if is_signed_integer(value_type)
+                                if is_signed_integer(_match_int_type)
                                 else 0
                             )
                             high = (
                                 (1 << (bits - 1)) - 1
-                                if is_signed_integer(value_type)
+                                if is_signed_integer(_match_int_type)
                                 else (1 << bits) - 1
                             )
                             if not low <= pattern["value"] <= high:
@@ -3317,6 +3437,17 @@ class FunctionSemantics:
         )
 
     def _check_stmt_types(self, st: dict[str, Any]) -> None:
+        try:
+            self._check_stmt_types_impl(st)
+        except ProteaError as exc:
+            exc.add_location(
+                path=st.get("_path", self.fn.get("path")),
+                line=st.get("_line"),
+                col=st.get("_col"),
+            )
+            raise
+
+    def _check_stmt_types_impl(self, st: dict[str, Any]) -> None:
         kind = st["kind"]
         if kind == "var":
             typ, init = st["type"], st["init"]
@@ -3345,17 +3476,17 @@ class FunctionSemantics:
             if "uninit" in (st.get("attributes") or []):
                 if not isinstance(typ, ArrayType):
                     raise ProteaError(
-                        f"function {self.name}: attribute #[uninit] is only valid on fixed-size array variables"
+                        f"function {self.name}: attribute @uninit is only valid on fixed-size array variables"
                     )
                 if init is not None:
                     raise ProteaError(
-                        f"function {self.name}: attribute #[uninit] cannot be combined with an initializer"
+                        f"function {self.name}: attribute @uninit cannot be combined with an initializer"
                     )
                 if not self._in_unsafe_context():
                     raise ProteaError(
-                        f"function {self.name}: #[uninit] is unsafe because reading an "
+                        f"function {self.name}: @uninit is unsafe because reading an "
                         "element before writing it exposes uninitialized memory; mark the "
-                        "function #[unsafe] or use a zero-initialized array"
+                        "function @unsafe or use a zero-initialized array"
                     )
             if isinstance(typ, ArrayType):
                 if init is not None:
@@ -4200,14 +4331,6 @@ class FunctionSemantics:
         def mutates_owner_in_block(
             items: list[dict[str, Any]], owner_name: str
         ) -> bool:
-            mutating_links = {
-                "array_push",
-                "array_insert",
-                "array_set",
-                "array_clear",
-                "array_reserve",
-            }
-
             def inspect(value: Any) -> bool:
                 if isinstance(value, dict):
                     if value.get("kind") == "assign":
@@ -5692,3 +5815,47 @@ def _rough_expr_type(
     if kind == "index":
         return "i64"
     return "i64"
+
+
+def _statements_terminate(statements: list[dict[str, Any]]) -> bool:
+    """Whether a statement list always leaves the function on its own.
+
+    Mirrors the backend's block-termination test, except that a `tail`
+    expression only counts when it produces a value: a void tail still falls
+    through to the implicit zero result.
+    """
+    if not statements:
+        return False
+    last = statements[-1]
+    kind = last.get("kind")
+    if kind == "ret":
+        return True
+    if kind == "tail":
+        return last.get("value") is not None
+    if kind == "block":
+        return _statements_terminate(last["body"])
+    if kind == "if" and last.get("no"):
+        return _statements_terminate(last["yes"]) and _statements_terminate(
+            last["no"]
+        )
+    if kind in ("while", "for"):
+        condition = last.get("cond", {})
+        if condition.get("kind") == "bool" and condition.get("value"):
+            return not _statements_have_break(last["body"])
+    return False
+
+
+def _statements_have_break(statements: list[dict[str, Any]]) -> bool:
+    for st in statements:
+        kind = st.get("kind")
+        if kind == "break":
+            return True
+        if kind in ("while", "for", "for_in"):
+            continue
+        if kind == "if" and (
+            _statements_have_break(st["yes"]) or _statements_have_break(st["no"])
+        ):
+            return True
+        if kind == "block" and _statements_have_break(st["body"]):
+            return True
+    return False

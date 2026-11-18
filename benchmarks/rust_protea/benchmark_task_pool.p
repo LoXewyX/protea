@@ -8,8 +8,8 @@ fn complete(group: *u8) {
     sync::waitgroup_done(group);
 }
 
-#[unsafe]
-fn main() -> error {
+@unsafe
+fn main() -> error? {
     let workers: i64 = 4;
     runtime::set_parallelism(workers);
     var pool: *u8 = task::pool_new(workers, 1024);
@@ -23,7 +23,7 @@ fn main() -> error {
 
     var started: i64;
     var finished: i64;
-    var err: error;
+    var err: error?;
     started, err = time::now_ns();
     if err != null {
         task::pool_free(pool);

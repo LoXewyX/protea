@@ -35,4 +35,4 @@
 
 - C ABI now supports `f32`/`f64` parameters and results using the independent System V XMM register sequence, alongside integer and pointer GP registers. C aggregate layout, variadics, callbacks, and libc startup remain future work.
 
-- Added `#[repr(C)]` to Protea named types for the supported C-compatible scalar/pointer/nested-struct field subset. The first C struct interop form is pointer-only; by-value aggregate classification and return conventions remain future work.
+- Added `@repr(C)` to Protea named types for the supported C-compatible scalar/pointer/nested-struct field subset. The first C struct interop form is pointer-only; by-value aggregate classification and return conventions remain future work.

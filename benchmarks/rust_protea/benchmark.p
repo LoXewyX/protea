@@ -13,12 +13,12 @@ fn workload(iterations: i64) -> i64 {
     ret state;
 }
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
     var finished: i64;
     var checksum: i64 = 0;
     var repetition: i64 = 0;
-    var err: error;
+    var err: error?;
 
     started, err = time::thread_ns();
     if err != null {

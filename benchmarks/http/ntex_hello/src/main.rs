@@ -2,12 +2,12 @@
 // leaderboards above actix-web, returning the same body as the Protea servers.
 use ntex::web;
 
-#[web::get("/")]
+@web::get("/")
 async fn hello() -> impl web::Responder {
     web::HttpResponse::Ok().body("Hello, World!")
 }
 
-#[ntex::main]
+@ntex::main
 async fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("NTEX_PORT")
         .ok()

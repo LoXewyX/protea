@@ -2,11 +2,11 @@ use std::io;
 use std::array;
 use std::time;
 
-fn main() -> error {
+fn main() -> error? {
     // Fallible writes append to the shared output buffer. Explicit flush below
     // reports errors; ordinary print/println calls use the same buffer.
     var accepted: i64;
-    var write_error: error;
+    var write_error: error?;
     accepted, write_error = io::write(b"buffered write: ");
     if write_error != null {
         ret write_error;
@@ -36,7 +36,7 @@ fn main() -> error {
 
     var started: i64;
     var finished: i64;
-    var clock_error: error;
+    var clock_error: error?;
     started, clock_error = time::now_ns();
     if clock_error != null {
         values.free();

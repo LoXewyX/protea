@@ -7,12 +7,12 @@ fn complete_one(group: *u8) {
     sync::waitgroup_done(group);
 }
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
     var finished: i64;
     var completed: i64 = 0;
     var round: i64 = 0;
-    var err: error;
+    var err: error?;
 
     started, err = time::now_ns();
     if err != null { ret err; }

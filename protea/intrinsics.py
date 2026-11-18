@@ -98,6 +98,7 @@ BUILTIN_NAMES = frozenset(INTRINSICS) | frozenset(SIMD_INTRINSICS) | frozenset(
         "unreachable",
         "as_slice",
         "as_mut_slice",
+        "union_tag",
     }
 )
 

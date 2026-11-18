@@ -93,6 +93,4 @@ fn main() {
     io::println(divide_by_eight(-9));
     io::println(remainder_by_eight(-9));
     io::println(logical_shift_right(-1));
-
-    0
 }

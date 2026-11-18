@@ -3,7 +3,7 @@ use std::io;
 use std::thread;
 use std::time;
 
-#[unsafe]
+@unsafe
 noinline fn sum_batch(values: *i64, count: i64) -> i64 {
     var index: i64 = 0;
     var total: i64 = 0;
@@ -33,14 +33,14 @@ fn producer(queue: *u8) {
     channel::close(queue);
 }
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
     var finished: i64;
     var total: i64 = 0;
     var received: i64 = 0;
     var count: i64;
     var values: i64[64] = [0; 64];
-    var err: error;
+    var err: error?;
 
     var queue: *u8 = channel::spsc_new(256);
     var producer_thread: *u8 = thread::spawn_ptr(producer, queue);

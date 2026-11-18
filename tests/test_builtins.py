@@ -33,7 +33,7 @@ class BuiltinCompileTests(unittest.TestCase):
 
     def test_raw_pointer_length_api_requires_unsafe_caller(self):
         with self.assertRaisesRegex(
-            ProteaError, r"call to unsafe function 'recv'.*#\[unsafe\]"
+            ProteaError, r"call to unsafe function 'recv'.*@unsafe"
         ):
             compile_source(
                 self._write(
@@ -42,7 +42,7 @@ class BuiltinCompileTests(unittest.TestCase):
                     fn main() {
                         var buffer: u8[1] = [0];
                         var count: i64;
-                        var err: error;
+                        var err: error?;
                         count, err = net::recv(0, &raw buffer[0], 1);
                     }
                     """
@@ -54,11 +54,11 @@ class BuiltinCompileTests(unittest.TestCase):
             self._write(
                 """
                 use std::net;
-                #[unsafe]
+                @unsafe
                 fn main() {
                     var buffer: u8[1] = [0];
                     var count: i64;
-                    var err: error;
+                    var err: error?;
                     count, err = net::recv(0, &raw buffer[0], 1);
                 }
                 """
@@ -128,19 +128,19 @@ class BuiltinCompileTests(unittest.TestCase):
 
     def test_unused_local_requires_the_unused_attribute(self):
         with self.assertRaisesRegex(
-            ProteaError, r"local variable 'scratch' is never used.*#\[unused\]"
+            ProteaError, r"local variable 'scratch' is never used.*@unused"
         ):
             compile_source(self._write("fn main() { let scratch: i64 = 1; }"))
 
     def test_unused_local_can_be_marked(self):
         assembly, _imports, _ir = compile_source(
-            self._write("fn main() { #[unused] let scratch: i64 = 1; }")
+            self._write("fn main() { @unused let scratch: i64 = 1; }")
         )
         self.assertIn("main:", assembly)
 
     def test_unused_function_requires_the_unused_attribute(self):
         with self.assertRaisesRegex(
-            ProteaError, r"function helper: is never used.*#\[unused\]"
+            ProteaError, r"function helper: is never used.*@unused"
         ):
             compile_source(
                 self._write("fn helper() -> i64 { 1 }\nfn main() { }")
@@ -148,7 +148,7 @@ class BuiltinCompileTests(unittest.TestCase):
 
     def test_unused_function_can_be_marked(self):
         compile_source(
-            self._write("#[unused]\nfn helper() -> i64 { 1 }\nfn main() { }")
+            self._write("@unused\nfn helper() -> i64 { 1 }\nfn main() { }")
         )
 
     def test_repeat_array_literal_rejects_wrong_count(self):
@@ -193,7 +193,7 @@ class BuiltinCompileTests(unittest.TestCase):
             compile_source(
                 self._write(
                     """
-                    #[experimental_f16]
+                    @experimental_f16
                     fn main() {
                         let value: f16 = 65505.0_f16;
                     }
@@ -204,12 +204,12 @@ class BuiltinCompileTests(unittest.TestCase):
     def test_f16_requires_the_experimental_attribute(self):
         with self.assertRaisesRegex(
             ProteaError,
-            "f16 is experimental; mark the enclosing function #\\[experimental_f16\\]",
+            "f16 is experimental; mark the enclosing function @experimental_f16",
         ):
             compile_source(self._write("fn main() { let value: f16 = 1.0_f16; }"))
         with self.assertRaisesRegex(
             ProteaError,
-            "f16 is experimental; mark the enclosing function #\\[experimental_f16\\]",
+            "f16 is experimental; mark the enclosing function @experimental_f16",
         ):
             compile_source(
                 self._write(
@@ -320,7 +320,7 @@ class BuiltinCompileTests(unittest.TestCase):
                 self._write(
                     """
                     use std::io;
-                    fn pair(value: i64) -> (i64, error) {
+                    fn pair(value: i64) -> (i64, error?) {
                         ret value, null;
                     }
                     fn main() {
@@ -449,7 +449,7 @@ class NativeBuiltinTests(unittest.TestCase):
             use std::io;
             fn main() {
                 var written: i64;
-                var err: error;
+                var err: error?;
                 written, err = io::write(b"raw bytes\\n");
                 io::println(err == null);
                 io::println(written);
@@ -463,15 +463,15 @@ class NativeBuiltinTests(unittest.TestCase):
             """
             use std::io;
 
-            #[cfg(feature = "extra")]
+            @cfg(feature = "extra")
             fn mode() -> i64 { 7 }
-            #[cfg(not(feature = "extra"))]
+            @cfg(not(feature = "extra"))
             fn mode() -> i64 { 3 }
 
-            #[cfg(windows)]
+            @cfg(windows)
             use "missing_module.p";
 
-            fn pair() -> (i64, error) { ret 41, null; }
+            fn pair() -> (i64, error?) { ret 41, null; }
 
             fn main() {
                 let (value, _) = pair();
@@ -503,9 +503,9 @@ class NativeBuiltinTests(unittest.TestCase):
                 io::println(missing == null);
                 io::println(total);
                 io::println(skipped);
-                #[cfg(linux)]
+                @cfg(linux)
                 io::println("linux");
-                #[cfg(not(linux))]
+                @cfg(not(linux))
                 io::println("wrong");
             }
             """
@@ -518,9 +518,9 @@ class NativeBuiltinTests(unittest.TestCase):
         extra = self.compile_and_run(
             """
             use std::io;
-            #[cfg(feature = "extra")]
+            @cfg(feature = "extra")
             fn mode() -> i64 { 7 }
-            #[cfg(not(feature = "extra"))]
+            @cfg(not(feature = "extra"))
             fn mode() -> i64 { 3 }
             fn main() { io::println(mode()); }
             """,
@@ -533,10 +533,10 @@ class NativeBuiltinTests(unittest.TestCase):
             """
             use std::io;
 
-            #[experimental_f16]
+            @experimental_f16
             fn add(a: f16, b: f16) -> f16 { a + b }
 
-            #[experimental_f16]
+            @experimental_f16
             fn main() {
                 let half: f16 = 0.5_f16;
                 let one: f16 = half + half;
@@ -569,7 +569,7 @@ class NativeBuiltinTests(unittest.TestCase):
             use std::array;
             use std::io;
 
-            #[experimental_f16]
+            @experimental_f16
             fn main() {
                 var values: f16[] = array::new<f16>(2);
                 values.push(0.5_f16);
@@ -686,7 +686,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 values.free();
             }
 
-            #[experimental_f16]
+            @experimental_f16
             fn check_f16() {
                 var values: f16[] = array::new<f16>(0);
                 values.push(3.5_f16); values.push(-1.25_f16);
@@ -769,14 +769,14 @@ class NativeBuiltinTests(unittest.TestCase):
         ]
         lines = [
             "use std::io;",
-            "#[experimental_f16]",
+            "@experimental_f16",
             "fn roundtrip(bits: u32) -> u32 {",
             "    let value: f32 = from_bits_f32(bits);",
             "    let half: f16 = value as f16;",
             "    let back: f32 = half as f32;",
             "    ret to_bits_f32(back);",
             "}",
-            "#[experimental_f16]",
+            "@experimental_f16",
             "fn main() {",
         ]
         for source_bits, _expected in cases:
@@ -837,7 +837,7 @@ class NativeBuiltinTests(unittest.TestCase):
             use std::io;
             use std::mem;
 
-            fn main() -> error {
+            fn main() -> error? {
                 var left: i64 = 11;
                 var right: i64 = 22;
                 mem::swap_i64(&mut left, &mut right);
@@ -860,7 +860,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 io::println(destination[2]);
 
                 var written: i64;
-                var write_error: error;
+                var write_error: error?;
                 written, write_error = buffer::write_file("/tmp/protea-buffer-test.bin", &source);
                 if write_error != null { ret write_error; }
                 io::println(written);
@@ -1090,27 +1090,27 @@ class NativeBuiltinTests(unittest.TestCase):
             use std::io;
             use std::net;
 
-            #[unused]
+            @unused
             fn send_batch(queue: *u8, values: &[i64]) -> i64 {
                 ret channel::send_batch_slice(queue, values);
             }
 
-            #[unused]
+            @unused
             fn recv_batch(queue: *u8, values: &mut [i64]) -> i64 {
                 ret channel::recv_batch_slice(queue, values);
             }
 
-            #[unused]
-            fn recv_into(fd: i64, buffer: &mut [u8]) -> (i64, error) {
+            @unused
+            fn recv_into(fd: i64, buffer: &mut [u8]) -> (i64, error?) {
                 ret net::recv_slice(fd, buffer);
             }
 
-            #[unused]
-            fn send_from(fd: i64, buffer: &[u8]) -> (i64, error) {
+            @unused
+            fn send_from(fd: i64, buffer: &[u8]) -> (i64, error?) {
                 ret net::send_slice(fd, buffer);
             }
 
-            fn main() -> error {
+            fn main() -> error? {
                 var source: u8[3] = [65, 66, 67];
                 var destination: i8[] = array::new<i8>(0);
                 io::println(array::append_slice(destination, &source));
@@ -1118,7 +1118,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 io::println(destination[2]);
 
                 var written: i64;
-                var write_error: error;
+                var write_error: error?;
                 written, write_error = io::write_file_slice("/tmp/protea-slice-test.bin", &source);
                 if write_error != null { ret write_error; }
                 io::println(written);
@@ -1158,16 +1158,16 @@ class NativeBuiltinTests(unittest.TestCase):
             """
             use std::io;
 
-            fn twice(value: i64) -> (i64, error) {
+            fn twice(value: i64) -> (i64, error?) {
                 ret value * 2, null;
             }
 
-            fn forwarded(value: i64) -> (i64, error) {
+            fn forwarded(value: i64) -> (i64, error?) {
                 let doubled = twice(value)?;
                 ret doubled + 1, null;
             }
 
-            fn main() -> error {
+            fn main() -> error? {
                 var zeros: i64[4] = [0; 4];
                 var flags: bool[3] = [false; 3];
                 zeros[2] = 7;

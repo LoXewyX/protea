@@ -2,7 +2,7 @@ use std::array;
 // This entry point is fallible. Returning a non-null error makes the process
 // print `Error: ...` to stderr and exit with status 1.
 use std::io;
-fn main() -> error {
+fn main() -> error? {
     var values: i64[] = array::new<i64>(1);
     if values == null {
         ret error("array allocation failed");
@@ -13,7 +13,7 @@ fn main() -> error {
     }
 
     var value: i64 = 0;
-    var err: error = null;
+    var err: error? = null;
     value, err = values.get(7); // Deliberately out of bounds.
     values.free();
     if err != null {

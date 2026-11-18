@@ -36,7 +36,7 @@ Protea imports native code as NASM `.asm` or GNU Assembly `.s`/`.S`, declares th
 symbols with `extern "C" fn` (System V AMD64 ABI), and lets `proteac` assemble
 and link. Imported functions are namespaced by the assembly file's stem, so
 `rust_add` in `native/interop_rust.s` is called as
-`interop_rust::rust_add(...)`, and every imported call needs an `#[unsafe]`
+`interop_rust::rust_add(...)`, and every imported call needs an `@unsafe`
 caller.
 
 The driver produces its own objects and links them with `ld`. It has no option
@@ -64,7 +64,7 @@ How it works:
   `as` rejects the DWARF 5 form rustc emits) and rewrites `.prefalign` to
   `.p2align`.
 - The crate provides a `#![no_std]` `GlobalAlloc` built on the `mmap` syscall
-  and an aborting `#[panic_handler]`, so no libc, Rust runtime, or unwinder is
+  and an aborting `@panic_handler`, so no libc, Rust runtime, or unwinder is
   needed.
 - The only symbols left undefined are the compiler-generated
   `memcpy`/`memmove`/`memset`/`bcmp` calls; `build.sh` appends small stubs for
@@ -85,15 +85,15 @@ and `std` facilities (threads, files, TLS) are still out of reach.
 - Raw pointers into caller-owned memory, in both directions: Protea passes
   `&raw array[0]`, the foreign side reads or writes it, the count/size is passed
   separately and checked by the foreign side.
-- `#[repr(C)]` structs through raw pointers: Protea declares `type Point { x: i64,
-  y: f64 }` and Rust declares the matching `#[repr(C)] struct Point`, so both
+- `@repr(C)` structs through raw pointers: Protea declares `type Point { x: i64,
+  y: f64 }` and Rust declares the matching `@repr(C) struct Point`, so both
   sides agree on offsets (0 and 8) and Rust can read or write Protea's storage.
 - Imported globals declared with `var` (writable) or `let`/`const` (read-only).
 - Preprocessed `.S` files: `#define`/`#if` run through the C preprocessor.
 
 ## What is limited or unsupported
 
-- **No by-value aggregates.** `#[repr(C)]` types are passed by pointer only
+- **No by-value aggregates.** `@repr(C)` types are passed by pointer only
   (`Point` in `interop.p` shows the layout contract in both directions);
   Protea `String`, `&str`, dynamic arrays, enums, and `Range<T>` cannot cross.
 - **No callbacks or variadics.** Function pointers in an extern signature and
@@ -103,7 +103,7 @@ and `std` facilities (threads, files, TLS) are still out of reach.
 - **No prebuilt objects or archives.** `.o`/`.a` inputs and extra linker flags
   are not accepted; export assembly instead.
 - **Rust must stay `no_std`, but `alloc` works.** Use `#![no_std]`,
-  `-C panic=abort`, a `#[panic_handler]`, and `#[no_mangle] extern "C"` on
+  `-C panic=abort`, a `@panic_handler`, and `@no_mangle extern "C"` on
   every exported symbol. A crate that needs `String`/`Vec` is usable when the
   crate also supplies a `GlobalAlloc` (see [Cargo crates](#cargo-crates));
   `std` itself, unwinding panics, and TLS still cannot cross.

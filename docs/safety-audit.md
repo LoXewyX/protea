@@ -161,7 +161,7 @@ llamar a la implementación raw.
 Los wrappers de `std::buffer` para arrays dinámicos siguen siendo válidos:
 
 ```protea
-pub fn recv_into(connection: i64, buffer: &mut u8[]) -> (i64, error) {
+pub fn recv_into(connection: i64, buffer: &mut u8[]) -> (i64, error?) {
     ret recv(connection, &raw (*buffer)[0], len(*buffer));
 }
 ```

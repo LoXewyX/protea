@@ -2,8 +2,8 @@ use std::io;
 use std::json;
 use std::string;
 
-fn main() -> error {
-    let document: &str = "{\"name\":\"Ada\",\"age\":36,\"active\":true}";
+fn main() -> error? {
+    let document: &str = r#"{"name":"Ada","age":36,"active":true}"#;
     if !json::valid(document) {
         ret error("invalid JSON document");
     }
@@ -11,14 +11,14 @@ fn main() -> error {
     let name: String = json::string_value(document, "name");
 
     var age: i64;
-    var age_error: error;
+    var age_error: error?;
     age, age_error = json::i64_value(document, "age");
     if age_error != null {
         ret age_error;
     }
 
     var active: bool;
-    var active_error: error;
+    var active_error: error?;
     active, active_error = json::bool_value(document, "active");
     if active_error != null {
         ret active_error;

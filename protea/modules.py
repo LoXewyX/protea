@@ -273,6 +273,7 @@ def expand_protea_modules(
         "ends_with", "strip_prefix", "strip_suffix", "trim_ascii",
         "eq_ignore_ascii_case", "find_substring", "rfind_substring",
         "count_substring", "is_ascii", "contains_ascii_whitespace",
+        "to_owned",
     ):
         trait_method_modules[method] = "std::string"
     for method in (

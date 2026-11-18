@@ -7,13 +7,13 @@ functions:
     params:
     - - port
       - i64
-    return: (i64, error)
+    return: (i64, error?)
   accept:
     symbol: net_accept
     params:
     - - listener
       - i64
-    return: (i64, error)
+    return: (i64, error?)
   recv:
     symbol: net_recv
     unsafe: true
@@ -24,7 +24,7 @@ functions:
       - '*u8'
     - - length
       - i64
-    return: (i64, error)
+    return: (i64, error?)
   send:
     symbol: net_send
     params:
@@ -32,7 +32,7 @@ functions:
       - i64
     - - text
       - '&str'
-    return: (i64, error)
+    return: (i64, error?)
   send_bytes:
     symbol: net_send_bytes
     unsafe: true
@@ -43,7 +43,7 @@ functions:
       - '*u8'
     - - length
       - i64
-    return: (i64, error)
+    return: (i64, error?)
   send_bytes_i8:
     symbol: net_send_bytes
     unsafe: true
@@ -54,7 +54,7 @@ functions:
       - '*i8'
     - - length
       - i64
-    return: (i64, error)
+    return: (i64, error?)
   recv_slice:
     symbol: net_recv
     params:
@@ -62,7 +62,7 @@ functions:
       - i64
     - - buffer
       - '&mut [u8]'
-    return: (i64, error)
+    return: (i64, error?)
   send_slice:
     symbol: net_send_bytes
     params:
@@ -70,7 +70,7 @@ functions:
       - i64
     - - buffer
       - '&[u8]'
-    return: (i64, error)
+    return: (i64, error?)
   poll_fds:
     symbol: net_poll_fds
     unsafe: true
@@ -83,7 +83,7 @@ functions:
       - i64
     - - ready
       - '*u8'
-    return: (i64, error)
+    return: (i64, error?)
   set_nodelay:
     symbol: net_set_nodelay
     params:

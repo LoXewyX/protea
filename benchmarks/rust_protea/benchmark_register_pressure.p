@@ -17,11 +17,11 @@ fn workload(span: i64) -> i64 {
     a ^ b ^ c ^ d
 }
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
     var finished: i64;
     var checksum: i64;
-    var err: error;
+    var err: error?;
 
     started, err = time::thread_ns();
     if err != null { ret err; }

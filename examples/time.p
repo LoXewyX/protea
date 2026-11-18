@@ -1,8 +1,8 @@
 use std::io;
 use std::time;
-fn main() -> error {
+fn main() -> error? {
     var written: i64;
-    var err: error;
+    var err: error?;
     written, err = time::print_utc();
     if err != null {
         ret err;

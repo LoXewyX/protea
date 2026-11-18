@@ -884,7 +884,7 @@ pub fn raw_value(document: &str, key: &str) -> String {
     ret copy_span(source, length, value_start, value_end);
 }
 
-fn parse_i64(source: *i8, length: i64, start: i64, end: i64) -> (i64, error) {
+fn parse_i64(source: *i8, length: i64, start: i64, end: i64) -> (i64, error?) {
     var cursor: i64 = start;
     var negative: bool = false;
     if cursor < end && source[cursor] as i64 == 45 {
@@ -943,7 +943,7 @@ fn parse_i64(source: *i8, length: i64, start: i64, end: i64) -> (i64, error) {
 }
 
 // Integer value of a field. Fraction or exponent syntax is rejected.
-pub fn i64_value(document: &str, key: &str) -> (i64, error) {
+pub fn i64_value(document: &str, key: &str) -> (i64, error?) {
     let source: *i8 = document.as_ptr();
     let length: i64 = document.byte_len();
     var value_start: i64 = 0;
@@ -962,7 +962,7 @@ pub fn i64_value(document: &str, key: &str) -> (i64, error) {
     ret parse_i64(source, length, value_start, value_end);
 }
 
-fn parse_f64(source: *i8, length: i64, start: i64, end: i64) -> (f64, error) {
+fn parse_f64(source: *i8, length: i64, start: i64, end: i64) -> (f64, error?) {
     var cursor: i64 = start;
     var negative: bool = false;
     if cursor < end && source[cursor] as i64 == 45 {
@@ -1054,7 +1054,7 @@ fn parse_f64(source: *i8, length: i64, start: i64, end: i64) -> (f64, error) {
 }
 
 // Floating-point value of a field, including fraction and exponent syntax.
-pub fn f64_value(document: &str, key: &str) -> (f64, error) {
+pub fn f64_value(document: &str, key: &str) -> (f64, error?) {
     let source: *i8 = document.as_ptr();
     let length: i64 = document.byte_len();
     var value_start: i64 = 0;
@@ -1074,7 +1074,7 @@ pub fn f64_value(document: &str, key: &str) -> (f64, error) {
 }
 
 // Boolean value of a field. Only `true` and `false` are accepted.
-pub fn bool_value(document: &str, key: &str) -> (bool, error) {
+pub fn bool_value(document: &str, key: &str) -> (bool, error?) {
     let source: *i8 = document.as_ptr();
     let length: i64 = document.byte_len();
     var value_start: i64 = 0;
@@ -1140,7 +1140,7 @@ pub fn string_at(document: &str, path: &str) -> String {
 
 // Integer at `path`; reports missing paths, invalid documents, and integers
 // outside the i64 range.
-pub fn i64_at(document: &str, path: &str) -> (i64, error) {
+pub fn i64_at(document: &str, path: &str) -> (i64, error?) {
     let source: *i8 = document.as_ptr();
     let length: i64 = document.byte_len();
     var path_end: i64 = 0;
@@ -1152,7 +1152,7 @@ pub fn i64_at(document: &str, path: &str) -> (i64, error) {
 }
 
 // Floating-point value at `path`, including fraction and exponent syntax.
-pub fn f64_at(document: &str, path: &str) -> (f64, error) {
+pub fn f64_at(document: &str, path: &str) -> (f64, error?) {
     let source: *i8 = document.as_ptr();
     let length: i64 = document.byte_len();
     var path_end: i64 = 0;
@@ -1164,7 +1164,7 @@ pub fn f64_at(document: &str, path: &str) -> (f64, error) {
 }
 
 // Boolean at `path`; only `true` and `false` are accepted.
-pub fn bool_at(document: &str, path: &str) -> (bool, error) {
+pub fn bool_at(document: &str, path: &str) -> (bool, error?) {
     let source: *i8 = document.as_ptr();
     let length: i64 = document.byte_len();
     var path_end: i64 = 0;
@@ -1186,7 +1186,7 @@ pub fn bool_at(document: &str, path: &str) -> (bool, error) {
 }
 
 // Number of elements in the array at `path`.
-pub fn array_length(document: &str, path: &str) -> (i64, error) {
+pub fn array_length(document: &str, path: &str) -> (i64, error?) {
     let source: *i8 = document.as_ptr();
     let length: i64 = document.byte_len();
     var path_end: i64 = 0;
@@ -1282,4 +1282,274 @@ pub fn quote(text: &str) -> String {
     escape_into(text, &mut output);
     output.push(34 as i8);
     ret output;
+}
+
+// ---------------------------------------------------------------------------
+// Short convenience aliases. These keep the same zero-copy implementation as
+// the `*_at` functions but are much easier to type and read.
+// ---------------------------------------------------------------------------
+
+// True when `path` resolves inside a valid document.
+pub fn has(document: &str, path: &str) -> bool {
+    ret has_path(document, path);
+}
+
+// Raw JSON text at `path`, or an empty string when absent or invalid. An empty
+// path returns the whole document.
+pub fn get(document: &str, path: &str) -> String {
+    ret raw_at(document, path);
+}
+
+// Decoded string at `path`, or an empty string when absent, invalid, or not a
+// JSON string.
+pub fn str(document: &str, path: &str) -> String {
+    ret string_at(document, path);
+}
+
+// Integer at `path`; reports missing paths, invalid documents, and integers
+// outside the i64 range.
+pub fn int(document: &str, path: &str) -> (i64, error?) {
+    ret i64_at(document, path);
+}
+
+// Floating-point value at `path`, including fraction and exponent syntax.
+pub fn float(document: &str, path: &str) -> (f64, error?) {
+    ret f64_at(document, path);
+}
+
+// Boolean at `path`; only `true` and `false` are accepted.
+pub fn boolean(document: &str, path: &str) -> (bool, error?) {
+    ret bool_at(document, path);
+}
+
+// Number of elements in the array at `path`.
+pub fn len(document: &str, path: &str) -> (i64, error?) {
+    ret array_length(document, path);
+}
+// ---------------------------------------------------------------------------
+// Immutable mutation. These never modify the input: they return a fresh
+// document, or a copy of the input when the operation cannot be applied.
+// ---------------------------------------------------------------------------
+
+// Helper: is a byte JSON whitespace?
+// (inlined below)
+
+// Set `path` to the JSON value `value` (given as JSON text). Replaces an
+// existing value, inserts into an existing object, or returns a copy of the
+// input when the path/parent is invalid.
+pub fn set(document: &str, path: &str, value: &str) -> String {
+    if !valid(value) {
+        ret raw_at(document, "");
+    }
+    let source: *i8 = document.as_ptr();
+    let length: i64 = document.byte_len();
+    if path.byte_len() == 0 {
+        ret raw_at(value, "");
+    }
+
+    var end_ptr: i64 = 0;
+    let start: i64 = lookup_span(document, path, &raw end_ptr);
+
+    // Replace existing value.
+    if start >= 0 {
+        var out: String = string::new(length - (end_ptr - start) + value.byte_len());
+        var i: i64 = 0;
+        while i < start {
+            out.push(source[i]);
+            i += 1;
+        }
+        var vi: i64 = 0;
+        let vsrc: *i8 = value.as_ptr();
+        let vlen: i64 = value.byte_len();
+        while vi < vlen {
+            out.push(vsrc[vi]);
+            vi += 1;
+        }
+        i = end_ptr;
+        while i < length {
+            out.push(source[i]);
+            i += 1;
+        }
+        ret out;
+    }
+
+    // Insert into parent object. Resolve parent path.
+    let path_source: *i8 = path.as_ptr();
+    let path_length: i64 = path.byte_len();
+    var last_dot: i64 = -1;
+    var pi: i64 = 0;
+    while pi < path_length {
+        if path_source[pi] as i64 == 46 {
+            last_dot = pi;
+        }
+        pi += 1;
+    }
+    var parent_start: i64 = 0;
+    var parent_end: i64 = 0;
+    var have_parent: bool = false;
+    if last_dot < 0 {
+        // parent is the root value
+        var root_ws: i64 = 0;
+        while root_ws < length && (source[root_ws] as i64 == 32 || source[root_ws] as i64 == 9 || source[root_ws] as i64 == 10 || source[root_ws] as i64 == 13) {
+            root_ws += 1;
+        }
+        if root_ws < length && source[root_ws] as i64 == 123 {
+            parent_start = root_ws;
+            parent_end = scan_value(source, length, parent_start, 0);
+            have_parent = parent_end > 0;
+        }
+    } else {
+        var parent_path: String = copy_span(path_source, path_length, 0, last_dot);
+        var pend: i64 = 0;
+        let pstart: i64 = lookup_span(document, parent_path.as_str(), &raw pend);
+        if pstart >= 0 {
+            parent_start = pstart;
+            parent_end = pend;
+            have_parent = true;
+        }
+    }
+    if !have_parent {
+        ret raw_at(document, "");
+    }
+    if parent_start >= length || source[parent_start] as i64 != 123 {
+        ret raw_at(document, "");
+    }
+
+    // leaf key = last segment
+    var leaf_start: i64 = 0;
+    if last_dot >= 0 {
+        leaf_start = last_dot + 1;
+    }
+    var leaf_len: i64 = path_length - leaf_start;
+
+    // find closing brace
+    var close_idx: i64 = parent_end - 1;
+    if close_idx < 0 || close_idx >= length || source[close_idx] as i64 != 125 {
+        ret raw_at(document, "");
+    }
+
+    // empty object?
+    var after_open: i64 = parent_start + 1;
+    while after_open < close_idx && (source[after_open] as i64 == 32 || source[after_open] as i64 == 9 || source[after_open] as i64 == 10 || source[after_open] as i64 == 13) {
+        after_open += 1;
+    }
+    var non_empty: bool = after_open < close_idx;
+
+    var result: String = string::new(length + leaf_len + value.byte_len() + 8);
+    var k: i64 = 0;
+    while k < close_idx {
+        result.push(source[k]);
+        k += 1;
+    }
+    if non_empty {
+        result.push(44 as i8); // ,
+    }
+    result.push(34 as i8); // "
+    var li: i64 = leaf_start;
+    while li < path_length {
+        result.push(path_source[li]);
+        li += 1;
+    }
+    result.push(34 as i8); // "
+    result.push(58 as i8); // :
+    var wi: i64 = 0;
+    let vsrc2: *i8 = value.as_ptr();
+    let vlen2: i64 = value.byte_len();
+    while wi < vlen2 {
+        result.push(vsrc2[wi]);
+        wi += 1;
+    }
+    result.push(125 as i8); // }
+    k = close_idx + 1;
+    while k < length {
+        result.push(source[k]);
+        k += 1;
+    }
+    ret result;
+}
+
+// Remove the value at `path`. Returns a fresh document, or a copy of the input
+// when the path is absent or invalid.
+pub fn rm(document: &str, path: &str) -> String {
+    let source: *i8 = document.as_ptr();
+    let length: i64 = document.byte_len();
+    if path.byte_len() == 0 {
+        ret raw_at(document, "");
+    }
+    var end_ptr: i64 = 0;
+    let start: i64 = lookup_span(document, path, &raw end_ptr);
+    if start < 0 {
+        ret raw_at(document, "");
+    }
+
+    // find key opening quote by walking back from `start`
+    var i: i64 = start - 1;
+    while i >= 0 && (source[i] as i64 == 32 || source[i] as i64 == 9 || source[i] as i64 == 10 || source[i] as i64 == 13) {
+        i -= 1;
+    }
+    var ra: i64 = start;
+    if i >= 0 && source[i] as i64 == 58 {
+        // object member: find the key's opening quote
+        i -= 1;
+        while i >= 0 && (source[i] as i64 == 32 || source[i] as i64 == 9 || source[i] as i64 == 10 || source[i] as i64 == 13) {
+            i -= 1;
+        }
+        if i < 0 || source[i] as i64 != 34 {
+            ret raw_at(document, "");
+        }
+        var key_close: i64 = i;
+        var key_open: i64 = -1;
+        var j: i64 = key_close - 1;
+        while j >= 0 {
+            if source[j] as i64 == 34 {
+                var bs: i64 = 0;
+                var k: i64 = j - 1;
+                while k >= 0 && source[k] as i64 == 92 {
+                    bs += 1;
+                    k -= 1;
+                }
+                if bs % 2 == 0 {
+                    key_open = j;
+                    break;
+                }
+            }
+            j -= 1;
+        }
+        if key_open < 0 {
+            ret raw_at(document, "");
+        }
+        ra = key_open;
+    } else if !(i >= 0 && (source[i] as i64 == 91 || source[i] as i64 == 44)) {
+        ret raw_at(document, "");
+    }
+    var rb: i64 = end_ptr;
+    // handle trailing comma
+    var after: i64 = rb;
+    while after < length && (source[after] as i64 == 32 || source[after] as i64 == 9 || source[after] as i64 == 10 || source[after] as i64 == 13) {
+        after += 1;
+    }
+    if after < length && source[after] as i64 == 44 {
+        rb = after + 1;
+    } else {
+        var before: i64 = ra - 1;
+        while before >= 0 && (source[before] as i64 == 32 || source[before] as i64 == 9 || source[before] as i64 == 10 || source[before] as i64 == 13) {
+            before -= 1;
+        }
+        if before >= 0 && source[before] as i64 == 44 {
+            ra = before;
+        }
+    }
+
+    var out: String = string::new(length - (rb - ra));
+    var idx: i64 = 0;
+    while idx < ra {
+        out.push(source[idx]);
+        idx += 1;
+    }
+    idx = rb;
+    while idx < length {
+        out.push(source[idx]);
+        idx += 1;
+    }
+    ret out;
 }

@@ -115,7 +115,7 @@ functions:
   - name: recv
     symbol: net_recv
     params: [[fd, i64], [buf, *u8], [len, i64]]
-    return: (i64, error)
+    return: (i64, error?)
     unsafe: true
 ```
 

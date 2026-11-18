@@ -3,7 +3,7 @@ use std::io;
 use std::runtime;
 use std::sync;
 
-fn complete_one(group: *u8) {
+async fn complete_one(group: *u8) {
     sync::waitgroup_done(group);
 }
 
@@ -32,11 +32,11 @@ fn main() {
             sync::waitgroup_done(group);
         } else {
             sync::waitgroup_wait(group);
-            async::await(second);
+            await second;
         }
     }
     sync::waitgroup_wait(group);
-    async::await(first);
+    await first;
     sync::waitgroup_free(group);
     runtime::maxprocs(previous_limit);
 

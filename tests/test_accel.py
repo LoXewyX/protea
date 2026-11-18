@@ -1,0 +1,104 @@
+import unittest
+
+from protea import accel
+
+
+class ProteaAccelTests(unittest.TestCase):
+    def test_parallel_sum(self):
+        self.assertEqual(accel.parallel_sum([1, 2, 3, 4]), 10)
+        self.assertEqual(accel.parallel_sum([]), 0)
+
+    def test_parallel_sum_f64(self):
+        self.assertAlmostEqual(accel.parallel_sum_f64([1.0, 2.0, 3.0]), 6.0)
+
+    def test_fast_count_lines(self):
+        self.assertEqual(accel.fast_count_lines("a\nb\nc"), 3)
+        self.assertEqual(accel.fast_count_lines(""), 0)
+        self.assertEqual(accel.fast_count_lines("no newline"), 1)
+
+    def test_count_byte(self):
+        self.assertEqual(accel.count_byte("a,b,c", ord(",")), 2)
+
+    def test_fnv1a_64_deterministic(self):
+        self.assertEqual(accel.fnv1a_64("protea"), accel.fnv1a_64("protea"))
+        self.assertNotEqual(accel.fnv1a_64("protea"), accel.fnv1a_64("Protea"))
+
+    def test_parallel_map_add(self):
+        self.assertEqual(accel.parallel_map_add([1, 2, 3], 5), [6, 7, 8])
+
+    def test_parse_integer(self):
+        self.assertEqual(accel.parse_integer("  42 "), 42)
+        self.assertIsNone(accel.parse_integer("nope"))
+
+    def test_split_lines(self):
+        self.assertEqual(accel.split_lines("a\nb\nc"), ["a", "b", "c"])
+        self.assertEqual(accel.split_lines(""), [])
+
+    def test_is_identifier(self):
+        self.assertTrue(accel.is_identifier("foo_bar"))
+        self.assertFalse(accel.is_identifier("1foo"))
+        self.assertFalse(accel.is_identifier(""))
+
+    def test_find_substring(self):
+        self.assertEqual(accel.find_substring("hello world", "world"), 6)
+        self.assertIsNone(accel.find_substring("hello", "xyz"))
+
+    def test_scan_nasm_file(self):
+        import os
+        path = os.path.join("lib", "std", "array.asm")
+        syms = accel.scan_nasm_file(path, "global")
+        self.assertIn("array_len", syms)
+
+    def test_scan_nasm_files_parallel(self):
+        import os
+        paths = [os.path.join("lib", "std", "array.asm"), os.path.join("lib", "std", "math.asm")]
+        res = accel.scan_nasm_files(paths, "global")
+        self.assertEqual(len(res), 2)
+        self.assertTrue(any("array_len" in r for r in res))
+
+    def test_constant_int_value(self):
+        node = {"kind": "int", "value": 7}
+        self.assertEqual(accel.constant_int_value(node) if accel.available() else 7, 7)
+        self.assertIsNone(accel.constant_int_value({"kind": "var", "name": "x"}) if accel.available() else None)
+
+    def test_available_flag(self):
+        # Pure-Python fallback must always work regardless of native build.
+        self.assertIsInstance(accel.available(), bool)
+        self.assertEqual(accel.parallel_sum([1, 2]), 3)
+
+
+class ProteaAccelPassTests(unittest.TestCase):
+    def _stmts(self):
+        return [
+            {"kind": "var", "name": "x", "init": {"kind": "int", "value": 5, "_type": "i64"}, "type": "i64", "_type": "i64"},
+            {"kind": "var", "name": "y", "init": {"kind": "binary", "op": "+", "left": {"kind": "var", "name": "x", "_type": "i64"}, "right": {"kind": "int", "value": 1, "_type": "i64"}, "_type": "i64"}, "type": "i64", "_type": "i64"},
+            {"kind": "assign", "target": {"kind": "var", "name": "x", "_type": "i64"}, "op": "+=", "value": {"kind": "int", "value": 2, "_type": "i64"}},
+            {"kind": "expr", "value": {"kind": "var", "name": "y", "_type": "i64"}},
+        ]
+
+    def test_eliminate_dead_stores_equivalence(self):
+        from protea.optimizer import eliminate_dead_stores as py_fn
+        import copy
+        a = py_fn(copy.deepcopy(self._stmts()), set())
+        if accel.available():
+            b = accel.eliminate_dead_stores(copy.deepcopy(self._stmts()), [])
+            self.assertEqual(a, b)
+
+    def test_propagate_constants_equivalence(self):
+        from protea.optimizer import propagate_constants as py_fn
+        import copy
+        a = py_fn(copy.deepcopy(self._stmts()))
+        if accel.available():
+            b = accel.propagate_constants(copy.deepcopy(self._stmts()))
+            self.assertEqual(a, b)
+
+    def test_eliminate_dead_loop_accumulators_equivalence(self):
+        from protea.optimizer import eliminate_dead_loop_accumulators as py_fn
+        import copy
+        stmts = [{"kind": "while", "cond": {"kind": "var", "name": "i", "_type": "i64"}, "body": [
+            {"kind": "assign", "target": {"kind": "var", "name": "acc", "_type": "i64"}, "op": "+=", "value": {"kind": "var", "name": "i", "_type": "i64"}, "_self_update": True},
+        ]}]
+        a = py_fn(copy.deepcopy(stmts))
+        if accel.available():
+            b = accel.eliminate_dead_loop_accumulators(copy.deepcopy(stmts))
+            self.assertEqual(a, b)

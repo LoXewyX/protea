@@ -156,33 +156,33 @@ functions:
     params:
     - - value
       - '&[u8]'
-    return: (i64, error)
+    return: (i64, error?)
   write:
     symbol: io_write_str
     params:
     - - value
       - '&[u8]'
-    return: (i64, error)
+    return: (i64, error?)
   write_i64:
     symbol: io_write_i64
     params:
     - - value
       - i64
-    return: (i64, error)
+    return: (i64, error?)
   write_char:
     symbol: io_write_char
     params:
     - - value
       - char
-    return: (i64, error)
+    return: (i64, error?)
   write_newline:
     symbol: io_write_newline
     params: []
-    return: (i64, error)
+    return: (i64, error?)
   flush:
     symbol: io_flush
     params: []
-    return: (i64, error)
+    return: (i64, error?)
   read_line:
     symbol: io_read_line
     params: []
@@ -211,11 +211,11 @@ functions:
       - '*u8'
     - - count
       - i64
-    return: (i64, error)
+    return: (i64, error?)
   copy:
     symbol: io_copy
     params: []
-    return: (i64, error)
+    return: (i64, error?)
   read_file:
     symbol: io_read_file
     params:
@@ -229,7 +229,7 @@ functions:
       - '&str'
     - - contents
       - '&str'
-    return: (i64, error)
+    return: (i64, error?)
   write_file_bytes:
     symbol: io_write_file_bytes
     unsafe: true
@@ -240,7 +240,7 @@ functions:
       - '*i8'
     - - count
       - i64
-    return: (i64, error)
+    return: (i64, error?)
   write_file_slice:
     symbol: io_write_file_bytes
     params:
@@ -248,7 +248,7 @@ functions:
       - '&str'
     - - data
       - '&[u8]'
-    return: (i64, error)
+    return: (i64, error?)
   write_file_bytes_u8:
     symbol: io_write_file_bytes
     unsafe: true
@@ -259,7 +259,7 @@ functions:
       - '*u8'
     - - count
       - i64
-    return: (i64, error)
+    return: (i64, error?)
   append_file:
     symbol: io_append_file
     params:
@@ -267,7 +267,7 @@ functions:
       - '&str'
     - - contents
       - '&str'
-    return: (i64, error)
+    return: (i64, error?)
 process_exit:
 - symbol: io_flush
   error_register: rdx

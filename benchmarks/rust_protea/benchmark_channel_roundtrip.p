@@ -2,14 +2,14 @@ use std::channel;
 use std::io;
 use std::time;
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
     var finished: i64;
     var total: i64 = 0;
     var i: i64 = 0;
     var value: i64;
     var ok: bool;
-    var err: error;
+    var err: error?;
     var queue: *u8 = channel::new(1);
 
     started, err = time::thread_ns();

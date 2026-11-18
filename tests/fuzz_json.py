@@ -7,7 +7,7 @@ Requires two pre-built binaries (or set env vars):
   PROTEA_JSON_FUZZ      (default /tmp/json_fuzz) built from:
     use std::io;
     use std::json;
-    fn main(args: &str[]) -> error {
+    fn main(args: &str[]) -> error? {
         if len(args) < 2 { ret error("missing input"); }
         io::println(json::valid(args[1]));
         ret null;
@@ -15,7 +15,7 @@ Requires two pre-built binaries (or set env vars):
   PROTEA_JSON_VAL_FUZZ  (default /tmp/json_val_fuzz) built from:
     use std::io;
     use std::json;
-    fn main(args: &str[]) -> error {
+    fn main(args: &str[]) -> error? {
         if len(args) < 4 { ret error("usage"); }
         let mode: &str = args[1];
         let doc: &str = args[2];

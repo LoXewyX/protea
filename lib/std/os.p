@@ -5,7 +5,7 @@
 //
 // Values that depend on the environment are returned as owned Strings; an
 // empty string means "unavailable" for getenv and "unavailable" for the uname
-// fields. Fallible queries return (value, error).
+// fields. Fallible queries return (value, error?).
 
 use std::array;
 use std::os_native;
@@ -34,7 +34,7 @@ pub fn getcwd() -> String {
     ret result;
 }
 
-pub fn chdir(path: &str) -> error {
+pub fn chdir(path: &str) -> error? {
     let length: i64 = path.byte_len();
     if length >= PATH_CAPACITY {
         ret error("os: path too long");

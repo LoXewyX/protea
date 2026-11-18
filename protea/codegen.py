@@ -26,9 +26,11 @@ from .typesys import (
     DynamicArrayType,
     EnumType,
     MultiReturnType,
+    NullableType,
     RangeType,
     SliceType,
     StructType,
+    UnionType,
     can_coerce,
     integer_bits,
     is_float_type,
@@ -5762,27 +5764,49 @@ class FunctionCompiler:
         if not -(1 << 63) <= v < (1 << 64):
             raise ProteaError(f"integer literal {v} does not fit in 64 bits")
         self.emit(f"mov rax, {self._format_int_immediate(v)}")
-        if is_float_type(node.get("_coerce_to")):
-            self._emit_integer_to_float(node["_coerce_to"])
-        elif node.get("_coerce_to") in ("i8", "i16", "i32", "u8", "u16", "u32"):
-            self._normalize_register("rax", node["_coerce_to"])
+        coerce_to = node.get("_coerce_to")
+        if isinstance(coerce_to, UnionType):
+            idx = self._union_member_index(self.expr_type(node), coerce_to)
+            self.emit(f"mov rdx, {idx}")
+        elif is_float_type(coerce_to):
+            self._emit_integer_to_float(coerce_to)
+        elif coerce_to in ("i8", "i16", "i32", "u8", "u16", "u32"):
+            self._normalize_register("rax", coerce_to)
 
     def gen_expr_float(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self._emit_float_bits(
             node, node.get("_coerce_to", node.get("_type", "f64"))
         )
+        coerce_to = node.get("_coerce_to")
+        if isinstance(coerce_to, UnionType):
+            idx = self._union_member_index(self.expr_type(node), coerce_to)
+            self.emit(f"mov rdx, {idx}")
 
     def gen_expr_cast(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self._emit_cast(node)
 
+    def _union_member_index(self, source_type: Any, union_type: UnionType) -> int:
+        for index, member in enumerate(union_type.members):
+            if can_coerce(source_type, member):
+                return index
+        return 0
+
     def gen_expr_bool(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self.emit(f"mov eax, {1 if node['value'] else 0}")
+        coerce_to = node.get("_coerce_to")
+        if isinstance(coerce_to, UnionType):
+            idx = self._union_member_index(self.expr_type(node), coerce_to)
+            self.emit(f"mov rdx, {idx}")
 
     def gen_expr_null(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self.emit("xor eax, eax")
 
     def gen_expr_char(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self.emit(f"mov eax, {node['value']}")
+        coerce_to = node.get("_coerce_to")
+        if isinstance(coerce_to, UnionType):
+            idx = self._union_member_index(self.expr_type(node), coerce_to)
+            self.emit(f"mov rdx, {idx}")
 
     def gen_expr_string(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         label = self.compiler.string_labels[node["value"]]
@@ -5851,7 +5875,14 @@ class FunctionCompiler:
                 self.emit(f"lea rax, [rbp - {info['offset']}]")
         elif is_str_type(typ):
             self.emit(f"mov rax, qword [rbp - {info['offset']}]")
-            self.emit(f"mov rdx, qword {self.mem_at('rbp', info['offset'], 8)}")
+            coerce_to = node.get("_coerce_to")
+            result_is_union = isinstance(coerce_to, UnionType) or (
+                coerce_to is None and isinstance(typ, UnionType)
+            )
+            # Non-union fat values (str/slice) always carry their second word;
+            # unions carry it only when the result stays a union.
+            if not isinstance(typ, UnionType) or result_is_union:
+                self.emit(f"mov rdx, qword {self.mem_at('rbp', info['offset'], 8)}")
         else:
             if "offset" not in info:
                 # Fall back to register 0 / no-op; should not happen for real locals.
@@ -5870,6 +5901,10 @@ class FunctionCompiler:
                     self.emit(f"mov eax, dword {addr}")
             else:
                 self.emit(f"mov rax, qword {addr}")
+        coerce_to = node.get("_coerce_to")
+        if isinstance(coerce_to, UnionType) and not isinstance(typ, UnionType):
+            idx = self._union_member_index(typ, coerce_to)
+            self.emit(f"mov rdx, {idx}")
         if node.get("_move_out"):
             if isinstance(typ, DynamicArrayType):
                 flag_offset = info.get("owner_flag_offset")
@@ -6362,6 +6397,12 @@ class FunctionCompiler:
             return
         if name in ("size_of", "align_of", "offset_of"):
             self.emit(f"mov rax, {node['_layout_value']}")
+            return
+        if name == "union_tag":
+            # Evaluate the union value (payload in rax, tag in rdx),
+            # then return the tag.
+            self.gen_expr(args[0])
+            self.emit("mov rax, rdx")
             return
         if name == "unreachable":
             self.emit("mov edi, 105")
@@ -7003,7 +7044,6 @@ class FunctionCompiler:
                     self.emit(f"{move} xmm0, {prev_part}")
                     self.emit(f"{move} xmm1, {current_part}")
                     self.emit(f"ucomi{'ss' if value_type == 'f32' else 'sd'} xmm0, xmm1")
-                unordered = self.label("chain_unordered")
                 if op == "<":
                     self.emit(f"jae {failed}")
                 elif op == "<=":
@@ -7485,13 +7525,31 @@ class FunctionCompiler:
 
     def gen_match_expr(self, node: dict[str, Any]) -> None:
         self.gen_expr(node["value"])
+        value_type = self.expr_type(node["value"])
+        has_type_pattern = any(
+            p.get("pattern_kind") == "type"
+            for arm in node["arms"]
+            for p in arm["patterns"]
+        )
+        if has_type_pattern and isinstance(value_type, UnionType):
+            # Dispatch on the union's tag (rdx) instead of its payload.
+            self.emit("mov rax, rdx")
         scrutinee = self.save_rax_temp()
         if scrutinee[0] == "stack":
             reg = "r11"
         else:
             reg = scrutinee[1]
-        value_type = self.expr_type(node["value"])
-        unsigned = is_unsigned_integer(value_type) or isinstance(value_type, EnumType)
+        unsigned = (
+            is_unsigned_integer(value_type)
+            or isinstance(value_type, EnumType)
+            or (
+                isinstance(value_type, UnionType)
+                and all(
+                    is_unsigned_integer(m) or isinstance(m, EnumType)
+                    for m in value_type.members
+                )
+            )
+        )
         arm_labels = [self.label("match_arm") for _ in node["arms"]]
         test_labels = [self.label("match_test") for _ in node["arms"]]
         done = self.label("match_done")
@@ -7515,6 +7573,9 @@ class FunctionCompiler:
                     self.emit(f"jmp {arm_label}")
                 elif pk in ("int", "char", "bool", "enum_variant"):
                     self.emit_cmp_imm(reg, int(pattern["value"]))
+                    self.emit(f"je {arm_label}")
+                elif pk == "type":
+                    self.emit_cmp_imm(reg, int(pattern["_type_index"]))
                     self.emit(f"je {arm_label}")
                 elif pk == "range":
                     self.emit_cmp_imm(reg, int(pattern["start"]))
@@ -11488,7 +11549,7 @@ class Compiler:
                         if struct_type is not None and not struct_type.repr_c:
                             raise ProteaError(
                                 f'C ABI pointer parameter {param_name!r} refers to {struct_type.name}, '
-                                "which must be declared with #[repr(C)]"
+                                "which must be declared with @repr(C)"
                             )
                     if param_type not in c_scalar_types and param_type not in ("f32", "f64") and not is_raw_pointer_type(param_type):
                         raise ProteaError(
@@ -11846,7 +11907,6 @@ class Compiler:
                             tn = type_name(ft)
                             if tn not in self.string_labels:
                                 self.string_labels[tn] = f"__protea_string_{len(self.string_labels)}"
-                    args = value.get("args", [])
                     if value.get("_standalone_syscall"):
                         key = (tuple(value.get("_standalone_text_parts", ())), bool(value.get("_format_newline")))
                         raw = b"".join(part.encode("utf-8") for part in key[0]) + (b"\n" if key[1] else b"")
@@ -11867,7 +11927,10 @@ class Compiler:
 
     def compile(self) -> str:
         lines = ["; Generated by Protea", f"; CPU mode: {self.cpu_mode}", "default rel", ""]
-        main_returns_error = self.functions["main"].get("ret") == "error"
+        main_ret = self.functions["main"].get("ret")
+        main_returns_error = main_ret == "error" or (
+            isinstance(main_ret, NullableType) and main_ret.element == "error"
+        )
         main_has_args = bool(self.functions["main"].get("params"))
         has_hook_error = any(
             hook.get("error_register") for hook in self.process_exit_hooks
@@ -11991,7 +12054,6 @@ class Compiler:
                             tn = type_name(ft)
                             if tn not in self.string_labels:
                                 self.string_labels[tn] = f"__protea_string_{len(self.string_labels)}"
-                    args = value.get("args", [])
                     if value.get("_standalone_syscall"):
                         for child in value.values():
                             find_native_symbols(child)

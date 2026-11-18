@@ -210,7 +210,7 @@ default rel
 %define CHANNEL_STATIC_SIZE (8 * 1024 * 1024)
 %ifdef PROTEA_NO_HEAP
 section .bss
-align 64
+alignb 64
 protea_channel_area: resb CHANNEL_STATIC_SIZE
 section .data
 align 8

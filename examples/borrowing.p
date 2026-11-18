@@ -16,6 +16,4 @@ fn main() {
     io::println(*first);
     io::println(*second);
     io::println();
-
-    0
 }

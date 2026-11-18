@@ -1,6 +1,6 @@
 use std::array;
 use std::io;
-fn main() -> error {
+fn main() -> error? {
     // A dynamic array grows automatically when capacity is exhausted.
     var numbers: i64[] = array::new<i64>(1);
     if numbers == null {
@@ -13,7 +13,7 @@ fn main() -> error {
 
     // Indexed mutation requires a mutable `var` binding.
     numbers[0] = 5;
-    var set_error: error = numbers.set(2, 25);
+    var set_error: error? = numbers.set(2, 25);
     if set_error != null { ret set_error; }
 
     io::println("values:");
@@ -29,21 +29,21 @@ fn main() -> error {
     io::println(numbers.contains(25));
 
     var second: i64 = 0;
-    var get_error: error = null;
+    var get_error: error? = null;
     second, get_error = numbers.get(1);
     if get_error != null { ret get_error; }
     io::print("index 1 = ");
     io::println(second);
 
     var removed: i64 = 0;
-    var remove_error: error = null;
+    var remove_error: error? = null;
     removed, remove_error = numbers.remove(1);
     if remove_error != null { ret remove_error; }
     io::print("removed = ");
     io::println(removed);
 
     var last: i64 = 0;
-    var pop_error: error = null;
+    var pop_error: error? = null;
     last, pop_error = numbers.pop();
     if pop_error != null { ret pop_error; }
     io::print("popped = ");
@@ -69,5 +69,4 @@ fn main() -> error {
     numbers.clear();
     io::println(numbers.len());
     numbers.free();
-
 }

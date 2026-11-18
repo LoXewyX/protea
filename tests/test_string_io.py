@@ -109,19 +109,19 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
                 values.push(15);
 
                 var selected: i64 = 0;
-                var selected_error: error = null;
+                var selected_error: error? = null;
                 selected, selected_error = values.get(0);
                 if selected_error != null { ret; }
                 io::println(selected);
 
                 var removed: i64 = 0;
-                var removed_error: error = null;
+                var removed_error: error? = null;
                 removed, removed_error = values.remove(0);
                 if removed_error != null { ret; }
                 io::println(removed);
 
                 var popped: i64 = 0;
-                var popped_error: error = null;
+                var popped_error: error? = null;
                 popped, popped_error = values.pop();
                 if popped_error != null { ret; }
                 io::println(popped);
@@ -509,7 +509,7 @@ class NativeStringIoTests(unittest.TestCase):
             result = self.compile_and_run(f"""
                 use std::io;
                 use std::string;
-                #[unsafe]
+                @unsafe
                 fn main() {{
                     var contents: i8[] = string::new(0);
                     var index: i64 = 0;
@@ -518,7 +518,7 @@ class NativeStringIoTests(unittest.TestCase):
                         index += 1;
                     }}
                     var count: i64;
-                    var err: error;
+                    var err: error?;
                     count, err = io::write_file_bytes("{escaped_path}", &raw contents[0], contents.len());
                     io::println(count, "|", err == null);
                 }}
@@ -554,11 +554,11 @@ class NativeStringIoTests(unittest.TestCase):
             result = self.compile_and_run(f"""
                 use std::io;
                 use std::string;
-                #[unsafe]
+                @unsafe
                 fn main() {{
                     var contents: i8[] = string::fmt("file={{}}", 42);
                     var count: i64;
-                    var err: error;
+                    var err: error?;
                     count, err = io::write_file_bytes("{escaped_path}", &raw contents[0], contents.len());
                     if err != null {{ io::println("write failed"); ret; }}
                     var loaded: i8[] = io::read_file("{escaped_path}");
@@ -576,7 +576,7 @@ class NativeStringIoTests(unittest.TestCase):
                 use std::io;
                 fn main() {{
                     var count: i64;
-                    var err: error;
+                    var err: error?;
                     count, err = io::write_file("{escaped_path}", "first λ");
                     if err != null {{ io::println("write failed"); ret; }}
                     count, err = io::append_file("{escaped_path}", " + second");
@@ -597,7 +597,7 @@ class NativeStringIoTests(unittest.TestCase):
                 fn main() {{
                     var contents: i8[] = io::read_file("{escaped_path}");
                     var count: i64;
-                    var err: error;
+                    var err: error?;
                     count, err = io::write_file("{escaped_path}/child", "x");
                     io::println(contents == null, "|", err != null, "|", count);
                 }}
@@ -612,7 +612,7 @@ class NativeStringIoTests(unittest.TestCase):
                 use std::io;
                 fn main() {{
                     var count: i64;
-                    var err: error;
+                    var err: error?;
                     count, err = io::write_file("{escaped_path}\\0suffix", "x");
                     io::println(err != null);
                 }}

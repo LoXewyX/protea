@@ -53,7 +53,7 @@ class NativeOsTests(unittest.TestCase):
                 use std::os;
                 use std::string;
 
-                fn main() -> error {
+                fn main() -> error? {
                     io::println(os::platform());
                     io::println(os::arch());
                     io::println(os::getpid() > 0);
@@ -62,7 +62,7 @@ class NativeOsTests(unittest.TestCase):
                     let cwd: String = os::getcwd();
                     io::println(cwd.as_str());
 
-                    let change_error: error = os::chdir("sub");
+                    let change_error: error? = os::chdir("sub");
                     if change_error != null { ret change_error; }
                     let moved: String = os::getcwd();
                     io::println(moved.as_str());

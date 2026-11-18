@@ -19,6 +19,4 @@ fn main() {
     // that itself uses the temporary-register allocator.
     let through_call: i64 = 1 + add(20, 21);
     io::println(through_call);
-
-    0
 }

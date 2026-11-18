@@ -22,5 +22,4 @@ fn main() {
     };
 
     io::println(category);
-    0
 }

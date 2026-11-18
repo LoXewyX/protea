@@ -17,14 +17,14 @@ fn produce(queue: *u8, cpu: i64) {
 fn producer_first(queue: *u8) { produce(queue, 4); }
 fn producer_second(queue: *u8) { produce(queue, 5); }
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
     var finished: i64;
     var total: i64 = 0;
     var i: i64 = 0;
     var value: i64;
     var ok: bool;
-    var err: error;
+    var err: error?;
 
     var queue: *u8 = channel::new(64);
     var first: *u8 = thread::spawn_ptr(producer_first, queue);

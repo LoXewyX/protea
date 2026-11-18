@@ -21,9 +21,9 @@ fn newton(value: f64) -> f64 {
     ret guess;
 }
 
-fn main() -> error {
+fn main() -> error? {
     var started: i64;
-    var err: error;
+    var err: error?;
     started, err = time::now_ns();
     if err != null {
         ret err;

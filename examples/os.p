@@ -2,7 +2,7 @@ use std::io;
 use std::os;
 use std::string;
 
-fn main() -> error {
+fn main() -> error? {
     io::println(string::fmt(
         "platform={} arch={}",
         os::platform(),

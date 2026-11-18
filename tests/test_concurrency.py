@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 import runpy
 import shutil
@@ -31,12 +30,12 @@ class StandardConcurrencyTests(unittest.TestCase):
             fn main() {
                 var values: i64[] = array::new<i64>(2);
                 values.push(10);
-                #[unused] let length: i64 = values.len();
-                #[unused] let capacity: i64 = values.capacity();
-                #[unused] let has_value: bool = values.contains(10);
+                @unused let length: i64 = values.len();
+                @unused let capacity: i64 = values.capacity();
+                @unused let has_value: bool = values.contains(10);
                 var snapshot: i64[] = values.clone();
-                #[unused] var value: i64;
-                var err: error;
+                @unused var value: i64;
+                var err: error?;
                 value, err = values.get(0);
                 if err != null { ret; }
                 values.clear();
@@ -70,7 +69,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             fn main() {
                 var values: i64[] = array::new<i64>(1);
                 values.push(9);
-                #[unused] let count: i64 = values.count();
+                @unused let count: i64 = values.count();
                 values.free();
             }
         """)
@@ -408,7 +407,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         path = ROOT / "tests" / "_generated_spsc_metadata_args.p"
         path.write_text("""
             use std::channel;
-            #[unused] fn producer(queue: *u8, start: i64, stride: i64) {
+            @unused fn producer(queue: *u8, start: i64, stride: i64) {
                 var i: i64 = 0;
                 var ok: bool;
                 while i < 8 {
@@ -590,7 +589,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("struct SpscRing", rust_source)
-        self.assertIn("#[repr(align(64))]", rust_source)
+        self.assertIn("@repr(align(64))", rust_source)
         self.assertIn("Ordering::Acquire", rust_source)
         self.assertIn("Ordering::Release", rust_source)
         self.assertIn("cached_head", rust_source)
@@ -719,8 +718,8 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::channel;
             fn main() {
                 var queue: *u8 = channel::spsc_new(8);
-                #[unused] var sent: bool = channel::spsc_try_send(queue, 42);
-                #[unused] var value: i64;
+                @unused var sent: bool = channel::spsc_try_send(queue, 42);
+                @unused var value: i64;
                 var received: bool;
                 value, received = channel::spsc_try_recv(queue);
                 channel::close(queue);
@@ -827,9 +826,9 @@ class StandardConcurrencyTests(unittest.TestCase):
         source = """
             use std::channel;
             use std::thread;
-            #[unused] fn consumer(queue: *u8) -> i64 {
+            @unused fn consumer(queue: *u8) -> i64 {
                 if queue == null { ret 0; }
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 while true {
                     value, ok = channel::spsc_try_recv(queue);
@@ -856,9 +855,9 @@ class StandardConcurrencyTests(unittest.TestCase):
         source = """
             use std::channel;
             use std::thread;
-            #[unused] fn consumer(queue: *u8) {
+            @unused fn consumer(queue: *u8) {
                 var i: i64 = 0;
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 while i < 4 {
                     value, ok = channel::spsc_try_recv(queue);
@@ -885,10 +884,10 @@ class StandardConcurrencyTests(unittest.TestCase):
         source = """
             use std::channel;
             use std::thread;
-            #[unused] fn consumer(queue: *u8) {
+            @unused fn consumer(queue: *u8) {
                 if queue == null { ret; }
                 var i: i64 = 0;
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 while i < 4 {
                     value, ok = channel::spsc_try_recv(queue);
@@ -921,9 +920,9 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::channel;
             fn main() {
                 var queue: *u8 = channel::spsc_new(8);
-                #[unused] var sent: bool = channel::spsc_spin_send(queue, 42);
+                @unused var sent: bool = channel::spsc_spin_send(queue, 42);
                 if not sent { ret; }
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var received: bool;
                 value, received = channel::spsc_spin_recv(queue);
                 if not received { ret; }
@@ -990,8 +989,8 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::channel;
             fn main() {
                 var queue: *u8 = channel::spsc_new(4);
-                #[unused] var sent: bool = channel::spsc_spin_send(queue, 7);
-                #[unused] var value: i64;
+                @unused var sent: bool = channel::spsc_spin_send(queue, 7);
+                @unused var value: i64;
                 var received: bool;
                 value, received = channel::spsc_spin_recv(queue);
                 channel::close(queue);
@@ -1668,7 +1667,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::task;
             fn work(_pointer: *u8) {}
             fn work_i64(_value: i64) {}
-            #[unsafe]
+            @unsafe
             fn main() {
                 var pool: *u8 = task::pool_new(2, 8);
                 task::pool_submit(pool, work_i64, 7);
@@ -1761,7 +1760,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 sync::waitgroup_done(group);
             }
 
-            #[unsafe]
+            @unsafe
             fn main() {
                 runtime::set_parallelism(2);
                 var pool: *u8 = task::pool_new(2, 64);
@@ -1817,7 +1816,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 sync::waitgroup_done(group);
             }
 
-            #[unsafe]
+            @unsafe
             fn main() {
                 runtime::set_parallelism(2);
                 var pool: *u8 = task::pool_new(2, 64);
@@ -1911,7 +1910,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var second: *u8 = thread::spawn_ptr(producer, queue);
                 var received: i64 = 0;
                 var total: i64 = 0;
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 while received < 2000 {
                     value, ok = channel::mpsc_recv(queue);
@@ -1966,7 +1965,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var queue: *u8 = channel::mpsc_new(1);
                 var worker: *u8 = thread::spawn_ptr(producer, queue);
                 var received: i64 = 0;
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 value, ok = channel::mpsc_recv(queue);
                 if not ok { ret; }
@@ -2010,7 +2009,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::thread;
 
             fn producer(queue: *u8) {
-                #[unused] var value: i64 = 0;
+                @unused var value: i64 = 0;
                 while value < 1000 {
                     if not channel::mpsc_send(queue, value) { ret; }
                     value += 1;
@@ -2023,7 +2022,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var second: *u8 = thread::spawn_ptr(producer, queue);
                 var received: i64 = 0;
                 var total: i64 = 0;
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 while received < 2000 {
                     value, ok = channel::mpsc_recv(queue);
@@ -2069,7 +2068,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::thread;
 
             fn producer(queue: *u8) {
-                #[unused] var value: i64 = 0;
+                @unused var value: i64 = 0;
                 while value < 1000 {
                     channel::send(queue, value);
                     value += 1;
@@ -2084,7 +2083,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var fourth: *u8 = thread::spawn_ptr(producer, queue);
                 var received: i64 = 0;
                 var total: i64 = 0;
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 while received < 4000 {
                     value, ok = channel::recv(queue);
@@ -2131,16 +2130,16 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::thread;
 
             fn producer(queue: *u8) {
-                #[unused] var value: i64 = 0;
+                @unused var value: i64 = 0;
                 while value < 1000 {
                     channel::send(queue, value);
                     value += 1;
                 }
             }
 
-            #[unused] fn consumer(queue: *u8) {
+            @unused fn consumer(queue: *u8) {
                 var received: i64 = 0;
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 while received < 1000 {
                     value, ok = channel::recv(queue);
@@ -2196,7 +2195,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::thread;
 
             fn producer(queue: *u8) {
-                #[unused] var value: i64 = 0;
+                @unused var value: i64 = 0;
                 while value < 10 {
                     channel::send(queue, value);
                     value += 1;
@@ -2209,7 +2208,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var worker: *u8 = thread::spawn_ptr(producer, queue);
                 var received: i64 = 0;
                 var total: i64 = 0;
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 while received < 10 {
                     value, ok = channel::recv(queue);
@@ -2260,7 +2259,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var output: i64[4] = [0, 0, 0, 0];
                 var received: i64 = 0;
                 var total: i64 = 0;
-                #[unused] var count: i64;
+                @unused var count: i64;
                 var index: i64;
                 while received < 10 {
                     count = channel::recv_batch_slice(queue, &mut output);
@@ -2306,7 +2305,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::thread;
 
             fn producer(queue: *u8) {
-                #[unused] var value: i64 = 0;
+                @unused var value: i64 = 0;
                 var ok: bool;
                 while value < 1000 {
                     ok = channel::spsc_send(queue, value);
@@ -2321,7 +2320,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var worker: *u8 = thread::spawn_ptr(producer, queue);
                 var received: i64 = 0;
                 var total: i64 = 0;
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 while received < 1000 {
                     value, ok = channel::spsc_recv(queue);
@@ -2375,7 +2374,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             fn main() {
                 var empty: *u8 = channel::spsc_new(1);
                 var closer: *u8 = thread::spawn_ptr(close_later, empty);
-                #[unused] var value: i64;
+                @unused var value: i64;
                 var ok: bool;
                 value, ok = channel::spsc_recv(empty);
                 io::println(ok);
@@ -2430,7 +2429,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 var output: i64[4] = [0, 0, 0, 0];
                 var received: i64 = 0;
                 var total: i64 = 0;
-                #[unused] var count: i64;
+                @unused var count: i64;
                 var index: i64;
                 while received < 10 {
                     count = channel::spsc_recv_batch_slice(queue, &mut output);

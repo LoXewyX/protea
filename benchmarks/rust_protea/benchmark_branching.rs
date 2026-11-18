@@ -2,13 +2,13 @@ use std::arch::asm;
 
 const SPAN: i64 = 20_000_000;
 
-#[repr(C)]
+@repr(C)
 struct Timespec {
     tv_sec: i64,
     tv_nsec: i64,
 }
 
-#[inline(always)]
+@inline(always)
 fn thread_cpu_time_ns() -> u128 {
     let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
     let result: i64;
@@ -27,7 +27,7 @@ fn thread_cpu_time_ns() -> u128 {
     (ts.tv_sec as u128) * 1_000_000_000 + ts.tv_nsec as u128
 }
 
-#[inline(never)]
+@inline(never)
 fn workload(span: i64) -> i64 {
     let mut total = 0_i64;
     let mut i = 0_i64;

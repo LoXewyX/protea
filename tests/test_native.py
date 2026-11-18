@@ -113,14 +113,14 @@ class NativeProteaTests(unittest.TestCase):
     def test_io_read_exact_and_copy_share_the_stdin_prefetch_buffer(self):
         source_text = """
             use std::io;
-            #[unsafe]
-            fn read_five(buffer: *u8) -> (i64, error) {
+            @unsafe
+            fn read_five(buffer: *u8) -> (i64, error?) {
                 io::read_exact(buffer, 5)
             }
-            fn main() -> error {
+            fn main() -> error? {
                 var buffer: u8[8];
                 var read: i64;
-                var err: error;
+                var err: error?;
                 read, err = read_five(&raw buffer[0]);
                 if err != null { ret err; }
                 io::println("read=", read);
@@ -151,9 +151,9 @@ class NativeProteaTests(unittest.TestCase):
     def test_test_runner_synthesizes_main_and_runs_marked_functions(self):
         source_text = """
             use std::io;
-            #[test]
+            @test
             fn first() { io::println("first"); }
-            #[test]
+            @test
             fn second() { io::println("second"); }
         """
         with tempfile.TemporaryDirectory(prefix="protea-test-runner-native-") as temp:
@@ -179,7 +179,7 @@ class NativeProteaTests(unittest.TestCase):
             class ArenaOwner: Drop {
                 fn drop(self: &mut Self) { arena::free(self.handle); }
             }
-            #[unsafe]
+            @unsafe
             fn main() {
                 var values: i64[] = array::new<i64>(1);
                 values.push(10);
@@ -271,7 +271,7 @@ class NativeProteaTests(unittest.TestCase):
                 step: i64,
             }
 
-            #[unsafe]
+            @unsafe
             fn run_job(payload: *u8) {
                 let job: *Job = payload as *Job;
                 io::println((*job).base + (*job).step);
@@ -479,7 +479,7 @@ class NativeProteaTests(unittest.TestCase):
                 }
             }
 
-            #[unsafe]
+            @unsafe
             fn worker(state: *u8) -> void {
                 let tag: u8 = (thread::current_id() & 255) as u8;
                 var round: i64 = 0;
@@ -552,7 +552,7 @@ class NativeProteaTests(unittest.TestCase):
                 }
             }
 
-            #[unsafe]
+            @unsafe
             fn allocate(rounds: i64, state: *u8) -> void {
                 var round: i64 = 0;
                 while round < rounds {
@@ -564,7 +564,7 @@ class NativeProteaTests(unittest.TestCase):
                     }
                     note(state, values.len() == 1);
                     var got: i64;
-                    var err: error;
+                    var err: error?;
                     got, err = values.get(0);
                     if err != null {
                         note(state, false);
@@ -577,14 +577,14 @@ class NativeProteaTests(unittest.TestCase):
                 }
             }
 
-            #[unsafe]
+            @unsafe
             fn long_worker(state: *u8) -> void {
                 // About 20.6 MB: past the 16 MiB shard, so the tail comes from
                 // the shared locked region.
                 allocate(430000, state);
             }
 
-            #[unsafe]
+            @unsafe
             fn short_worker(state: *u8) -> void {
                 allocate(250000, state);
             }
@@ -687,7 +687,7 @@ class NativeProteaTests(unittest.TestCase):
             class ArenaOwner: Drop {
                 fn drop(self: &mut Self) { arena::free(self.handle); }
             }
-            #[unsafe]
+            @unsafe
             fn main() {
                 var owner: ArenaOwner = ArenaOwner { handle: arena::new(4096) };
                 var first: *u8 = arena::alloc(owner.handle, 8, 8);
@@ -1124,7 +1124,7 @@ class NativeProteaTests(unittest.TestCase):
         values = ", ".join(str(value) for value in range(1, 66))
         source_text = f"""
             import "lib/std/io.asm" {{ fn print_i64(value: i64); }}
-            #[unsafe]
+            @unsafe
             fn main() {{
                 var values: i64[65] = [{values}];
                 var total: i64 = 0;
@@ -1202,7 +1202,7 @@ class NativeProteaTests(unittest.TestCase):
         values = ", ".join(str(1 + 3 * index) for index in range(256))
         source_text = f"""
             import "lib/std/io.asm" {{ fn print_i64(value: i64); }}
-            #[unsafe]
+            @unsafe
             fn main() {{
                 var values: i64[256] = [{values}];
                 var total: i64 = 0;
@@ -1326,7 +1326,7 @@ class NativeProteaTests(unittest.TestCase):
         source_text = """
             import "lib/std/io.asm" { fn print_i64(value: i64); }
             fn increment(value: i64) -> i64 { value + 1 }
-            #[unsafe]
+            @unsafe
             fn main() {
                 var values: i64[4] = [1, 2, 3, 4];
                 var total: i64 = 0;
@@ -1394,7 +1394,7 @@ class NativeProteaTests(unittest.TestCase):
         for index, divisor in enumerate(divisors):
             source_lines.append(f"fn divide_{index}(value: i64) -> i64 {{ value / ({divisor}) }}")
             source_lines.append(f"fn remainder_{index}(value: i64) -> i64 {{ value % ({divisor}) }}")
-        source_lines.append("#[unsafe]")
+        source_lines.append("@unsafe")
         source_lines.append("fn main() {")
 
         def protea_literal(value: int) -> str:
@@ -1439,7 +1439,7 @@ class NativeProteaTests(unittest.TestCase):
             "    }",
             "    state",
             "}",
-            "#[unsafe]",
+            "@unsafe",
             "fn main() {",
         ]
         source_lines.extend(f"    io::print_i64(workload({count}));" for count in iterations)
@@ -1481,7 +1481,7 @@ class NativeProteaTests(unittest.TestCase):
                 let second: i64 = input * b + c;
                 first + second
             }
-            #[unsafe]
+            @unsafe
             fn main() {
                 io::print_i64(reuse(3, 4, 5));
                 io::print_i64(invalidate(3, 4, 5));

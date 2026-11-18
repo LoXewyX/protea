@@ -1,7 +1,7 @@
 use std::array;
 use std::thread;
 
-#[unsafe]
+@unsafe
 fn __spawn_trampoline<T>(payload: *u8) -> void {
     let task_slot: *i64 = payload as *i64;
     let task_i64: i64 = task_slot[0];

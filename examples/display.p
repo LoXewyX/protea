@@ -2,7 +2,7 @@ use std::display;
 use std::io;
 use std::string;
 
-fn main() -> error {
+fn main() -> error? {
     let signed: i64 = -42;
     let unsigned: u64 = 0 as u64 - 1;
     let float_value: f64 = 1.5;

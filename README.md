@@ -133,8 +133,8 @@ Quoted source imports normally use `.p`; an extensionless quoted import is accep
 
 `std::process::exit(status)` terminates immediately with the requested numeric
 status. It intentionally skips Protea destructors and process-exit hooks;
-flush buffered output first. The existing `main -> error` form remains useful
-for returning an error message with failure status 1.
+flush buffered output first. The existing `main -> error?` form remains useful
+for returning an error message with failure status 1, or `null` on success.
 
 Protea imports NASM `.asm` files and GNU Assembly `.s`/`.S` files. `.s` is
 assembled directly; `.S` is preprocessed before assembly. To use an existing C
@@ -192,7 +192,7 @@ the C runtime or libc. For a standalone C program, use `gcc -O3 helper.c -o help
 
 The old global `print` and `println` built-ins have been removed. Import `std::io` and call `io::print(...)`, `io::println(...)`, or `io::eprintln(error)`. `io::printf` accepts a string-literal template with `{}` and positional `{N}` placeholders, escaped `{{`/`}}`, and writes the formatted values without appending a newline. Formatting is selected from each argument's static type using formatter declarations in `io.pmod.yaml`; `i8[]` values are written as raw UTF-8 bytes, while other supported arrays are formatted as lists. Output is accumulated in a shared 4 KiB buffer and flushed automatically before process exit or when full. When a program consists only of compile-time-known stdout displays, Protea instead folds the formatted bytes into `.rodata`, coalesces consecutive `print`/`println` calls, and emits a direct Linux `write` syscall without linking the I/O runtime; a trivial `main` is lowered directly into `_start`. String literals retain the `&str` pointer-plus-UTF-8-byte-length representation elsewhere and are not promoted to heap-owned `String` values.
 
-`io::write(data: &[u8])`, `io::write_all(data: &[u8])`, `io::write_i64`, `io::write_char`, `io::write_newline`, and `io::flush` expose fallible operations returning `(bytes_written, error)`; both write functions accept a `b"..."` literal or any other `&[u8]` view. `io::read_line()`, `io::read_to_end()`, and `io::read_to_string()` return owned byte arrays, and `io::eprint` mirrors `io::print` on stderr. `io::read_exact(buffer, count)` fills a byte buffer exactly or reports an unexpected end of file, and `io::copy()` streams standard input to standard output until EOF, returning the byte count. `io::read_line()` (also `io::input()`) returns one owned line without its trailing newline; `io::read_all()` reads the remaining standard input. Both return owned `i8[]` byte arrays. `io::read_file(path)` reads a whole file into an owned byte array and returns `null` on failure. `io::write_file(path, text)` creates or truncates a file, and `io::append_file(path, text)` creates or appends; both return `(bytes_written, error)`. `io::write_file_bytes(path, pointer, count)` writes a raw byte slice, so a builder can be saved without making a second copy. File paths may contain at most 4095 bytes and cannot contain NUL. Call `io::flush()` when output must reach the file descriptor before continuing or when you need to handle a write error explicitly. `io::eprintln(error)` flushes pending stdout output before writing the error to stderr. `io::print`/`io::println` are convenience formatting functions and do not return I/O errors.
+`io::write(data: &[u8])`, `io::write_all(data: &[u8])`, `io::write_i64`, `io::write_char`, `io::write_newline`, and `io::flush` expose fallible operations returning `(bytes_written, error?)`; both write functions accept a `b"..."` literal or any other `&[u8]` view. `io::read_line()`, `io::read_to_end()`, and `io::read_to_string()` return owned byte arrays, and `io::eprint` mirrors `io::print` on stderr. `io::read_exact(buffer, count)` fills a byte buffer exactly or reports an unexpected end of file, and `io::copy()` streams standard input to standard output until EOF, returning the byte count. `io::read_line()` (also `io::input()`) returns one owned line without its trailing newline; `io::read_all()` reads the remaining standard input. Both return owned `i8[]` byte arrays. `io::read_file(path)` reads a whole file into an owned byte array and returns `null` on failure. `io::write_file(path, text)` creates or truncates a file, and `io::append_file(path, text)` creates or appends; both return `(bytes_written, error?)`. `io::write_file_bytes(path, pointer, count)` writes a raw byte slice, so a builder can be saved without making a second copy. File paths may contain at most 4095 bytes and cannot contain NUL. Call `io::flush()` when output must reach the file descriptor before continuing or when you need to handle a write error explicitly. `io::eprintln(error)` flushes pending stdout output before writing the error to stderr. `io::print`/`io::println` are convenience formatting functions and do not return I/O errors.
 
 ### `std::string`
 
@@ -234,7 +234,7 @@ The direct `std::thread` and `std::async` APIs use one Linux thread per spawned 
 
 ### `std::time`
 
-Import with `use std::time;`. `time::now_ns()` returns monotonic nanoseconds, `time::unix_ns()` returns wall-clock Unix nanoseconds, and `time::thread_ns()` returns calling-thread CPU nanoseconds. These functions return `(value, error)`. `time::print_utc()` writes the current UTC time as `HH:MM:SS UTC`. The time runtime automatically links the buffered I/O runtime because `print_utc()` flushes pending `std::io` output first, preserving output order.
+Import with `use std::time;`. `time::now_ns()` returns monotonic nanoseconds, `time::unix_ns()` returns wall-clock Unix nanoseconds, and `time::thread_ns()` returns calling-thread CPU nanoseconds. These functions return `(value, error?)`. `time::print_utc()` writes the current UTC time as `HH:MM:SS UTC`. The time runtime automatically links the buffered I/O runtime because `print_utc()` flushes pending `std::io` output first, preserving output order.
 
 ### `std::os`
 
@@ -260,7 +260,7 @@ one port. `net::accept`, `net::recv` (raw `*u8` buffer plus length), `net::send`
 (a `&str` slice), `net::send_bytes` (a raw buffer plus length), `net::poll_fds`,
 `net::set_nodelay`, `net::close`, and `net::shutdown` cover a blocking
 connection-per-slot server. Fallible calls
-return `(value, error)`; `net::recv` returns 0 at end of stream. Sockets are raw
+return `(value, error?)`; `net::recv` returns 0 at end of stream. Sockets are raw
 file descriptors (`i64`) and are not owned by the compiler, so every descriptor
 must be closed exactly once.
 
@@ -302,7 +302,7 @@ Import with `use std::json;`. `json::valid(text)` accepts any JSON value and
 rejects trailing content. `json::has_key`, `json::string_value`,
 `json::i64_value`, `json::f64_value`, `json::bool_value`, and
 `json::raw_value` read a field from a top-level object; the typed accessors
-return `(value, error)` and validate the whole document first.
+return `(value, error?)` and validate the whole document first.
 `json::has_path`, `json::raw_at`, `json::string_at`, `json::i64_at`,
 `json::f64_at`, and `json::bool_at` accept dotted paths such as `user.name`
 or `items.0` to reach nested objects and arrays; `json::array_length` counts
@@ -395,7 +395,7 @@ use "@/math";
 use "~/settings";
 
 fn main() {
-    #[unused] let value: i64 = math::answer();
+    @unused let value: i64 = math::answer();
 }
 ```
 
@@ -578,7 +578,8 @@ An explicit cast uses `value as Type`. Casts are available between fixed-width i
 | `&str` | borrowed UTF-8 string slice | 16 bytes |
 | `String` | owned UTF-8 byte buffer (`i8[]` alias) | 8-byte handle |
 | `&String` | reference to an owned string handle | 8 bytes |
-| `error` | nullable pointer to a static, NUL-terminated UTF-8 message | 8 bytes |
+| `error` | pointer to a static, NUL-terminated UTF-8 message; never `null` | 8 bytes |
+| `error?` | optional `error`: `null` means "no error", a value means failure | 8 bytes |
 | `T[N]` | fixed-size array of `N` elements | inline |
 | `T[N][M]` | fixed-size array of `N` rows, each containing `M` elements | inline, row-major |
 | `T[]` | growable scalar dynamic array handle (static `.bss` pool by default, mmap-backed with `--heap`) | 8-byte handle |
@@ -622,7 +623,7 @@ Named-field types can be declared as local values, initialized with `Point { x: 
 
 Function values have an explicit `fn(ParamTypes...) -> ReturnType` type. Top-level functions can be used as values, and lambdas use `|name: Type| -> ReturnType { ... }` (or `|| -> ReturnType { ... }` for zero parameters). Lambdas are currently captureless: references to outer local variables are rejected. Function values use indirect calls and are not closures.
 
-Attributes use the `@name` form (legacy `#[name]` remains accepted). Function attributes include `@inline`, `@inline(always)`, `@inline(never)`, and `@noinline`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `@inline` opts a larger bounded leaf function into call-site expansion; `@inline(never)` and `@noinline` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `@uninit` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `lib/std/http.p` uses it for its connection buffers. `@unused` marks a local, function, public function, type, enum, variable, constant, or import that nothing references; without it such a declaration is a compile error. A later read or plain write counts as a use. Names beginning with `_` are exempt, and destructuring plus `for`/`for-in` bindings have no attribute position. `main`, test functions, trait methods, imported module internals, and trusted standard-library sources are not checked. Unreferenced imported declarations are also omitted from the generated Assembly.
+Attributes use the `@name` form. The legacy `#[name]` bracketed form is no longer accepted. Function attributes include `@inline`, `@inline(always)`, `@inline(never)`, and `@noinline`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `@inline` opts a larger bounded leaf function into call-site expansion; `@inline(never)` and `@noinline` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `@uninit` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `lib/std/http.p` uses it for its connection buffers. `@unused` marks a local, function, public function, type, enum, variable, constant, or import that nothing references; without it such a declaration is a compile error. A later read or plain write counts as a use. Names beginning with `_` are exempt, and destructuring plus `for`/`for-in` bindings have no attribute position. `main`, test functions, trait methods, imported module internals, and trusted standard-library sources are not checked. Unreferenced imported declarations are also omitted from the generated Assembly.
 
 ### Conditional compilation
 
@@ -687,7 +688,7 @@ let (value, err) = time::now_ns();     // destructure a two-result call
 let ticks = time::now_ns()?;           // yield the value, return the error half
 ```
 
-A repeat count must be a nonnegative compile-time integer, and repeated elements must be scalar values; nested rows are written explicitly. Destructuring declarations work with `let` and `var`, infer both result types, and support scalar, raw-pointer, and `error` results. Either half may be discarded with `_`, as in `let (value, _) = f();`, without creating a binding. The `?` operator accepts an `error` value as before, and now also a `(T, error)` result: in a function returning `error` it returns the error half directly, while in a function returning `(T, error)` it returns `(zero, error)`. The result type `T` must be a scalar, raw pointer, or `error`.
+A repeat count must be a nonnegative compile-time integer, and repeated elements must be scalar values; nested rows are written explicitly. Destructuring declarations work with `let` and `var`, infer both result types, and support scalar, raw-pointer, and `error` results. Either half may be discarded with `_`, as in `let (value, _) = f();`, without creating a binding. The `?` operator accepts an `error` value as before, and now also a `(T, error?)` result: in a function returning `error` it returns the error half directly, while in a function returning `(T, error?)` it returns `(zero, error?)`. The result type `T` must be a scalar, raw pointer, or `error`.
 
 An array or slice can also yield its position. The index is an immutable `i64` starting at zero:
 
@@ -716,20 +717,20 @@ Shadowing is not supported in this version.
 Protea uses explicit error values rather than exceptions. A fallible function returns its ordinary result and an `error` as the final result, following Go's common `(value, err)` convention:
 
 ```protea
-fn divide(numerator: i64, denominator: i64) -> (i64, error) {
+fn divide(numerator: i64, denominator: i64) -> (i64, error?) {
     if denominator == 0 {
         return 0, error("division by zero");
     }
     return numerator / denominator, null;
 }
 
-fn divide_forwarded(numerator: i64, denominator: i64) -> (i64, error) {
+fn divide_forwarded(numerator: i64, denominator: i64) -> (i64, error?) {
     return divide(numerator, denominator); // forward both return registers
 }
 
-fn double_if_valid(value: i64) -> (i64, error) {
+fn double_if_valid(value: i64) -> (i64, error?) {
     var result: i64;
-    var err: error;
+    var err: error?;
     result, err = divide_forwarded(value, 1);
     if err != null {
         return 0, err;                    // explicit error propagation
@@ -743,7 +744,7 @@ Callers declare destinations explicitly (Protea deliberately has no `:=` operato
 ```protea
 use std::io;
 var value: i64;
-var err: error;
+var err: error?;
 value, err = double_if_valid(21);
 if err != null {
     io::eprintln(err);
@@ -751,15 +752,15 @@ if err != null {
 }
 ```
 
-The blank identifier `_` discards a result without declaring storage for it: `_, err = io::write(b"hello")`. Two-result functions use Protea's internal pair-return ABI: the first result is returned in `RAX`, the second in `RDX`. An imported assembly function can use the same convention. Function signatures support exactly two scalar results at present. If one result is `error`, it must be the second result. A single `-> error` return is also supported. A pair-return call must be consumed by a two-destination assignment or forwarded by `return other_function(...)`; it cannot be used as an ordinary scalar expression.
+The blank identifier `_` discards a result without declaring storage for it: `_, err = io::write(b"hello")`. Two-result functions use Protea's internal pair-return ABI: the first result is returned in `RAX`, the second in `RDX`. An imported assembly function can use the same convention. Function signatures support exactly two scalar results at present. If one result is `error` or `error?`, it must be the second result. A single `-> error` or `-> error?` return is also supported. A pair-return call must be consumed by a two-destination assignment or forwarded by `return other_function(...)`; it cannot be used as an ordinary scalar expression.
 
-`null` is the no-error value and can be compared with `==` or `!=`. `error("message")` creates a static error value pointing to a NUL-terminated UTF-8 string in `.rodata`. The argument must be a string literal and cannot contain an embedded NUL. This keeps errors heap-free, but intentionally means Protea does not yet support dynamically formatted error messages or Go's `error` interface. Errors can be passed to functions and returned to callers.
+`error` is a plain, non-nullable error value: it always refers to a message. `error?` is the optional form, and only an `error?` can hold `null`, the no-error value. `T | null` is an alternative spelling for `T?` (for example `error | null`); only `null` may appear on one side of the `|`. Assigning `null` to a plain `error`, returning it from a function declared `-> error`, or comparing an `error` with `null` is a compile-time error; declare the slot `error?` instead: `var err: error? = null;`. `error("message")` creates a static error value of type `error` pointing to a NUL-terminated UTF-8 string in `.rodata`, and it coerces to `error?` where needed. The argument must be a string literal and cannot contain an embedded NUL. This keeps errors heap-free, but intentionally means Protea does not yet support dynamically formatted error messages or Go's `error` interface. Errors can be passed to functions and returned to callers.
 
 Error strings are emitted with non-local NASM symbols such as `__protea_string_0`. They are intentionally not dot-prefixed local labels: NASM scopes `.local` labels to the most recently defined non-local symbol, which would make a string referenced inside a function resolve to a different symbol. This also prevents a missing string symbol from cascading into misleading `label-redef-late` diagnostics for later branch labels.
 
-`std::io` provides buffered formatting (`io::print`, `io::println`, `io::eprintln`), standard-input reads (`io::input`, `io::read_line`, `io::read_all`), whole-file reads, and fallible file and stream writes. Fallible writes return `(bytes_accepted, error)` and handle partial writes and retry `EINTR`; `io::flush()` returns `(bytes_flushed, error)`. Output is buffered and flushed automatically before process exit. See the standard-library overview above for signatures and behavior.
+`std::io` provides buffered formatting (`io::print`, `io::println`, `io::eprintln`), standard-input reads (`io::input`, `io::read_line`, `io::read_all`), whole-file reads, and fallible file and stream writes. Fallible writes return `(bytes_accepted, error?)` and handle partial writes and retry `EINTR`; `io::flush()` returns `(bytes_flushed, error?)`. Output is buffered and flushed automatically before process exit. See the standard-library overview above for signatures and behavior.
 
-`std::time` exposes `time::now_ns() -> (i64, error)` for monotonic elapsed-time measurements, `time::unix_ns() -> (i64, error)` for realtime nanoseconds since the Unix epoch, `time::thread_ns() -> (i64, error)` for calling-thread CPU time, and `time::print_utc() -> (i64, error)` for a UTC `HH:MM:SS` line. Clock functions return the value in `RAX` and an error pointer (or `null`) in `RDX`. Do not use the realtime clock for elapsed durations because it can be adjusted. The time module uses Linux `clock_gettime` and `write` syscalls directly and does not require libc; `print_utc` first flushes buffered `std::io` output to preserve ordering. See `examples/time.p` for usage.
+`std::time` exposes `time::now_ns() -> (i64, error?)` for monotonic elapsed-time measurements, `time::unix_ns() -> (i64, error?)` for realtime nanoseconds since the Unix epoch, `time::thread_ns() -> (i64, error?)` for calling-thread CPU time, and `time::print_utc() -> (i64, error?)` for a UTC `HH:MM:SS` line. Clock functions return the value in `RAX` and an error pointer (or `null`) in `RDX`. Do not use the realtime clock for elapsed durations because it can be adjusted. The time module uses Linux `clock_gettime` and `write` syscalls directly and does not require libc; `print_utc` first flushes buffered `std::io` output to preserve ordering. See `examples/time.p` for usage.
 
 These returned errors are for expected, recoverable failures. Compiler-inserted safety traps (bounds, null dereference, invalid division and failed assertions) remain fatal process exits with the documented status codes; they are not silently converted into `error` results.
 
@@ -992,13 +993,13 @@ Destructors run in reverse local declaration order at function and nested-block 
 
 ### Strings and characters
 
-String and character values are UTF-8 at the I/O boundary. For fallible output, use `io::write` or `io::write_all` (`&[u8]`), `io::write_char`, `io::write_i64`, and `io::write_newline`, which return `(i64, error)`; `io::eprint` writes to stderr without a newline. The buffered `io::print` and `io::println` formatters are convenience functions for code that intentionally handles write errors only at flush/exit.
+String and character values are UTF-8 at the I/O boundary. For fallible output, use `io::write` or `io::write_all` (`&[u8]`), `io::write_char`, `io::write_i64`, and `io::write_newline`, which return `(i64, error?)`; `io::eprint` writes to stderr without a newline. The buffered `io::print` and `io::println` formatters are convenience functions for code that intentionally handles write errors only at flush/exit.
 
 ```protea
 use std::io;
 let greeting: &[u8] = b"Hello, Protea!";
 var written: i64;
-var err: error;
+var err: error?;
 written, err = io::write_all(greeting);
 if err != null { return err; }
 written, err = io::write_char('λ');
@@ -1113,7 +1114,7 @@ fn double(value: i64) {
 }
 ```
 
-A final expression without a semicolon is returned implicitly, so a trailing `ret` is not required. `ret expression;` and `ret;` are available for early exits. A function that falls through without a tail expression returns zero in the current backend. A function with no value-returning expression is inferred as `void`. An `fn main() -> error` that reaches the end returns a null error implicitly.
+A final expression without a semicolon is returned implicitly, so a trailing `ret` is not required. `ret expression;` and `ret;` are available for early exits. A function that falls through without a tail expression returns zero in the current backend. A function with no value-returning expression is inferred as `void`. An `fn main() -> error?` that reaches the end returns a null error implicitly.
 
 `main` normally takes no parameters and does not return an integer process status. A normal entry point is `fn main()`: it exits with status 0, and any final expression is evaluated for side effects but its value is discarded. Integer-returning entry points such as `fn main() -> i64` are rejected.
 
@@ -1141,7 +1142,7 @@ Build and run with:
 ./command_line_args hello world
 ```
 
-For Rust-style error reporting, declare either `fn main() -> error` or `fn main(args: &str[]) -> error`. Returning `null` means success (exit status 0). Returning a non-null `error`, usually created with `error("message")` or propagated from a fallible function, makes the startup wrapper print `Error: message` to stderr and exit with status 1. Ordinary `fn main()` remains `void` by default and exits with status 0 when it completes normally. The complete out-of-bounds dynamic-array example in `examples/array_error_exit.p` intentionally returns an error; build and run it with:
+For Rust-style error reporting, declare either `fn main() -> error?` or `fn main(args: &str[]) -> error?`. Returning `null` means success (exit status 0). Returning a non-null `error`, usually created with `error("message")` or propagated from a fallible function, makes the startup wrapper print `Error: message` to stderr and exit with status 1. A non-optional `fn main() -> error` is also accepted, but then the function must always return an error value and cannot return `null`. Ordinary `fn main()` remains `void` by default and exits with status 0 when it completes normally. The complete out-of-bounds dynamic-array example in `examples/array_error_exit.p` intentionally returns an error; build and run it with:
 
 ```bash
 ./proteac.py examples/array_error_exit.p -o array_error_exit
@@ -1153,14 +1154,14 @@ For example, a minimal entry point is:
 
 ```protea
 use std::io;
-fn main() -> error {
+fn main() -> error? {
     var written: i64;
-    var err: error;
+    var err: error?;
     written, err = io::write(b"hello\n");
     if err != null {
-        return err;
+        ret err;
     }
-    null
+    ret null;
 }
 ```
 
