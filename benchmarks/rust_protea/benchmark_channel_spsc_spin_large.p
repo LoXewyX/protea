@@ -3,6 +3,7 @@ use std::io;
 use std::thread;
 use std::time;
 
+@thread_entry
 fn producer(queue: *u8) {
     if queue == null { ret; }
     var i: i64 = 0;

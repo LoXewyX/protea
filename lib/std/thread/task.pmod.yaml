@@ -1,0 +1,56 @@
+module:
+  name: "std::thread::task"
+  description: "Reusable bounded worker pool."
+
+# Reusable bounded worker pool; implemented by the Linux thread runtime.
+assembly:
+  - thread.asm
+functions:
+  pool_new:
+    symbol: protea_task_pool_new
+    params:
+      - [workers, i64]
+      - [queue_capacity, i64]
+    return: '*u8'
+  pool_submit:
+    symbol: protea_task_pool_submit
+    params:
+      - [pool, '*u8']
+      - [task, 'fn(i64) -> void']
+      - [argument, i64]
+    return: bool
+  pool_submit_ptr:
+    symbol: protea_task_pool_submit_ptr
+    params:
+      - [pool, '*u8']
+      - [task, 'fn(*u8) -> void']
+      - [argument, '*u8']
+    return: bool
+  pool_wait:
+    symbol: protea_task_pool_wait
+    params:
+      - [pool, '*u8']
+    return: bool
+  pool_free:
+    symbol: protea_task_pool_free
+    params:
+      - [pool, '*u8']
+    return: bool
+  pool_submit_batch:
+    symbol: protea_task_pool_submit_batch
+    unsafe: true
+    params:
+      - [pool, '*u8']
+      - [task, 'fn(i64) -> void']
+      - [argument, i64]
+      - [count, i64]
+    return: bool
+  pool_submit_ptr_batch:
+    symbol: protea_task_pool_submit_ptr_batch
+    unsafe: true
+    params:
+      - [pool, '*u8']
+      - [task, 'fn(*u8) -> void']
+      - [argument, '*u8']
+      - [count, i64]
+    return: bool

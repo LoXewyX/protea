@@ -1,0 +1,5 @@
+module:
+  name: std::display
+  description: Display formatting helpers.
+
+source: display.p

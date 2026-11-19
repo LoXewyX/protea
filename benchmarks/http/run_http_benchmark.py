@@ -6,7 +6,7 @@ connections, and the same Rust load generator drives each one. The runner
 builds everything, starts each server, warms it up, measures several runs, and
 reports medians.
 
-The Protea contender uses a `@route(method: "GET", path: "/")` handler, so
+The Protea contender uses a `@route("/")` handler, so
 the server parses the request line and matches the method and path against the
 generated static dispatcher, like the frameworks do.
 

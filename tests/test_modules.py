@@ -102,6 +102,187 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertNotIn("call __protea_mod_math__visible", asm)
         self.assertNotIn("call __protea_mod_math__hidden", asm)
 
+    def test_protected_function_is_visible_inside_the_compilation_unit(self):
+        self.write("math.p", "prot fn visible(value: i64) -> i64 { value + 1 }")
+        asm, _imports, _ir = self.compile(
+            'use "math.p"; fn main() { @unused let x: i64 = math::visible(1); }'
+        )
+        self.assertIn("visible", asm)
+
+    def test_private_class_method_is_not_accessible_from_importer(self):
+        self.write("shapes.p", """
+            pub type Point { pub x: i64 }
+            class Point {
+                fn hidden(self: &Point) -> i64 { self.x }
+            }
+        """)
+        with self.assertRaisesRegex(ProteaError, "method Point.hidden is priv"):
+            self.compile('''
+                use "shapes.p"::{Point};
+                fn main() {
+                    let point: Point = Point { x: 1 };
+                    @unused let value: i64 = point.hidden();
+                }
+            ''')
+
+    def test_private_type_field_is_not_accessible_from_importer(self):
+        self.write("shapes.p", "pub type Point { x: i64 }")
+        with self.assertRaisesRegex(ProteaError, "field Point.x is priv"):
+            self.compile('''
+                use "shapes.p"::{Point};
+                fn main() { @unused let point: Point = Point { x: 1 }; }
+            ''')
+
+    def test_public_type_field_is_accessible_from_importer(self):
+        self.write("shapes.p", "pub type Point { pub x: i64 }")
+        self.compile('''
+            use "shapes.p"::{Point};
+            fn main() { @unused let point: Point = Point { x: 1 }; }
+        ''')
+
+    def test_protected_type_field_is_visible_inside_the_compilation_unit(self):
+        self.write("shapes.p", "pub type Point { prot x: i64 }")
+        self.compile('''
+            use "shapes.p"::{Point};
+            fn main() { @unused let point: Point = Point { x: 1 }; }
+        ''')
+
+    def test_protected_iface_is_visible_inside_the_compilation_unit(self):
+        self.write("shapes.p", """
+            prot iface Get {
+                fn get(self: &Self) -> i64;
+            }
+            pub type Point { pub x: i64 }
+            pub class Point: Get {
+                pub fn get(self: &Point) -> i64 { self.x }
+            }
+        """)
+        assembly, _imports, _ir = self.compile('''
+            use "shapes.p"::{Point};
+            fn main() {
+                let point: Point = Point { x: 1 };
+                @unused let value: i64 = point.get();
+            }
+        ''')
+        self.assertIn("Point__get", assembly)
+
+    def test_protected_class_and_method_are_visible_inside_the_compilation_unit(self):
+        self.write("shapes.p", """
+            pub type Point { prot x: i64 }
+            prot class Point {
+                prot fn get(self: &Point) -> i64 { self.x }
+            }
+        """)
+        assembly, _imports, _ir = self.compile('''
+            use "shapes.p"::{Point};
+            fn main() {
+                let point: Point = Point { x: 1 };
+                @unused let value: i64 = point.get();
+            }
+        ''')
+        self.assertIn("Point__get", assembly)
+
+    def test_public_class_and_method_are_accessible_from_importer(self):
+        self.write("shapes.p", """
+            pub type Point { pub x: i64 }
+            pub class Point {
+                pub fn get(self: &Point) -> i64 { self.x }
+            }
+        """)
+        assembly, _imports, _ir = self.compile('''
+            use "shapes.p"::{Point};
+            fn main() {
+                let point: Point = Point { x: 1 };
+                @unused let value: i64 = point.get();
+            }
+        ''')
+        self.assertIn("Point__get", assembly)
+
+    def test_public_class_private_method_is_not_accessible_from_importer(self):
+        self.write("shapes.p", """
+            pub type Point { pub x: i64 }
+            pub class Point {
+                fn get(self: &Point) -> i64 { self.x }
+            }
+        """)
+        with self.assertRaisesRegex(ProteaError, "method Point.get is priv"):
+            self.compile('''
+                use "shapes.p"::{Point};
+                fn main() {
+                    let point: Point = Point { x: 1 };
+                    @unused let value: i64 = point.get();
+                }
+            ''')
+
+    def test_private_class_blocks_public_method(self):
+        self.write("shapes.p", """
+            pub type Point { pub x: i64 }
+            class Point {
+                pub fn get(self: &Point) -> i64 { self.x }
+            }
+        """)
+        with self.assertRaisesRegex(
+            ProteaError, "method Point.get is priv because its `class` block is priv"
+        ):
+            self.compile('''
+                use "shapes.p"::{Point};
+                fn main() {
+                    let point: Point = Point { x: 1 };
+                    @unused let value: i64 = point.get();
+                }
+            ''')
+
+    def test_public_class_interface_requires_a_public_method(self):
+        self.write("shapes.p", """
+            pub iface Get {
+                fn get(self: &Self) -> i64;
+            }
+            pub type Point { pub x: i64 }
+            pub class Point: Get {
+                fn get(self: &Point) -> i64 { self.x }
+            }
+        """)
+        with self.assertRaisesRegex(ProteaError, "method Point.get is priv"):
+            self.compile('''
+                use "shapes.p"::{Point};
+                fn main() {
+                    let point: Point = Point { x: 1 };
+                    @unused let value: i64 = point.get();
+                }
+            ''')
+
+    def test_public_class_interface_public_method_is_accessible(self):
+        self.write("shapes.p", """
+            pub iface Get {
+                fn get(self: &Self) -> i64;
+            }
+            pub type Point { pub x: i64 }
+            pub class Point: Get {
+                pub fn get(self: &Point) -> i64 { self.x }
+            }
+        """)
+        assembly, _imports, _ir = self.compile('''
+            use "shapes.p"::{Point};
+            fn main() {
+                let point: Point = Point { x: 1 };
+                @unused let value: i64 = point.get();
+            }
+        ''')
+        self.assertIn("Point__get", assembly)
+
+    def test_private_class_member_is_visible_inside_its_module(self):
+        assembly, _imports, _ir = self.compile('''
+            type Point { x: i64 }
+            class Point {
+                fn get(self: &Point) -> i64 { self.x }
+            }
+            fn main() {
+                let point: Point = Point { x: 1 };
+                @unused let value: i64 = point.get();
+            }
+        ''')
+        self.assertIn("Point__get", assembly)
+
     def test_public_module_constant_can_be_imported_by_value(self):
         self.write("settings.p", """
             pub const ANSWER: i32 = 42;
@@ -124,8 +305,7 @@ class ProteaModuleImportTests(unittest.TestCase):
             use "settings.p";
             fn main() { @unused let value: i64 = settings::OFFSET; }
         """)
-        self.assertIn("mov rax, 17", asm)
-        self.assertIn("neg rax", asm)
+        self.assertIn("mov rax, -17", asm)
 
     def test_selected_public_module_constant_supports_alias(self):
         self.write("settings.p", "pub const LIMIT: i64 = 900;")
@@ -651,10 +831,10 @@ functions:
         outside.write_text(
             "global outside_entry\noutside_entry:\n    ret\n", encoding="utf-8"
         )
-        manifest = std_root / "std" / "evil.pmod.yaml"
+        manifest = std_root / "std" / "evil" / "evil.pmod.yaml"
         manifest.parent.mkdir(parents=True)
         manifest.write_text(
-            "assembly:\n- ../../outside.asm\n"
+            "assembly:\n- ../../../outside.asm\n"
             "functions:\n"
             "  ping:\n"
             "    symbol: outside_entry\n"
@@ -671,7 +851,7 @@ functions:
 
     def test_invalid_manifest_reports_manifest_path(self):
         std_root = self.root / "invalid-std"
-        manifest = std_root / "std" / "bad.pmod.yaml"
+        manifest = std_root / "std" / "bad" / "bad.pmod.yaml"
         manifest.parent.mkdir(parents=True)
         manifest.write_text("functions: []\n", encoding="utf-8")
         source = self.write("main.p", "use std::bad;\nfn main() {}\n")
@@ -757,21 +937,21 @@ functions:
         std_root.mkdir()
         std_modules = std_root / "std"
         std_modules.mkdir()
-        (std_modules / "runtime.asm").write_text("default rel\nsection .text\nglobal runtime_finish\nruntime_finish: xor edx, edx\nret\n", encoding="utf-8")
-        (std_modules / "runtime.pmod.yaml").write_text("""{
-            "assembly": ["runtime.asm"],
+        (std_modules / "hook.asm").write_text("default rel\nsection .text\nglobal hook_finish\nhook_finish: xor edx, edx\nret\n", encoding="utf-8")
+        (std_modules / "hook.pmod.yaml").write_text("""{
+            "assembly": ["hook.asm"],
             "process_exit": [{
-                "symbol": "runtime_finish",
+                "symbol": "hook_finish",
                 "error_register": "rdx",
                 "error_exit_status": 7
             }],
             "functions": {}
         }""", encoding="utf-8")
-        source = self.write("main.p", "use std::runtime; fn main() {}")
+        source = self.write("main.p", "use std::hook; fn main() {}")
         assembly, imports, _ir = compile_source(source, std_path=std_root)
-        self.assertEqual([path.name for path in imports], ["runtime.asm"])
-        self.assertIn("extern runtime_finish", assembly)
-        self.assertIn("call runtime_finish", assembly)
+        self.assertEqual([path.name for path in imports], ["hook.asm"])
+        self.assertIn("extern hook_finish", assembly)
+        self.assertIn("call hook_finish", assembly)
         self.assertIn("mov r13d, 7", assembly)
         self.assertNotIn("io_flush", assembly)
 
@@ -788,8 +968,8 @@ functions:
 
     def test_standard_module_can_be_implemented_as_protea_source(self):
         std_root = self.root / "source-std"
-        (std_root / "std").mkdir(parents=True)
-        (std_root / "std" / "math.p").write_text("""
+        (std_root / "std" / "math").mkdir(parents=True)
+        (std_root / "std" / "math" / "math.p").write_text("""
             fn double_impl(value: i64) -> i64 { value * 2 }
             pub fn double(value: i64) -> i64 { double_impl(value) }
         """, encoding="utf-8")
@@ -1312,10 +1492,10 @@ functions:
                 fn label(self: &Self) -> i64;
                 fn unused_method(self: &Self) -> i64;
             }
-            pub type Point { x: i64, y: i64 }
+            pub type Point { pub x: i64, pub y: i64 }
             pub enum Color { Red, Green }
-            class Point: Describe {
-                fn label(self: &Point) -> i64 { self.x }
+            pub class Point: Describe {
+                pub fn label(self: &Point) -> i64 { self.x }
                 fn unused_method(self: &Point) -> i64 { self.y }
             }
             pub fn make(x: i64, y: i64) -> Point {
@@ -1342,7 +1522,7 @@ functions:
 
     def test_imported_type_and_enum_aliases_work_in_annotations_and_literals(self):
         self.write("shapes.p", """
-            pub type Point { x: i64, y: i64 }
+            pub type Point { pub x: i64, pub y: i64 }
             pub enum Color { Red, Green }
             pub fn make(x: i64, y: i64) -> Point {
                 ret Point { x: x, y: y };
@@ -1480,6 +1660,95 @@ functions:
         self.assertEqual(edited["functions"]["value"]["ret"], "u64")
         self.assertEqual(_parse_manifest_yaml.cache_info().hits, 1)
         _parse_manifest_yaml.cache_clear()
+
+
+class ProteaStandardModuleDescriptorTests(unittest.TestCase):
+    """Every std module ships its own manifest under lib/std."""
+
+    def test_every_standard_module_has_a_described_manifest(self):
+        import yaml
+
+        std_root = Path(__file__).resolve().parent.parent / "lib" / "std"
+        manifests = sorted(std_root.rglob("*.pmod.yaml"))
+        self.assertTrue(manifests)
+        for manifest in manifests:
+            data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+            info = data.get("module")
+            self.assertIsInstance(info, dict, f"{manifest} has no module block")
+            name = info.get("name")
+            self.assertIsInstance(name, str, f"{manifest} has no module name")
+            self.assertTrue(name.startswith("std::"), name)
+            parts = name.split("::")[1:]
+            expected_dir = std_root.joinpath(
+                *parts[:-1], parts[-1], f"{parts[-1]}.pmod.yaml"
+            )
+            expected_nested = std_root.joinpath(
+                *parts[:-1], f"{parts[-1]}.pmod.yaml"
+            )
+            allowed = {expected_dir}
+            if len(parts) > 1:
+                allowed.add(expected_nested)
+            self.assertIn(
+                manifest,
+                allowed,
+                f"{name} must live in its module directory",
+            )
+            self.assertTrue(
+                info.get("description"), f"{manifest} has no description"
+            )
+
+        # Every source file is bound by a manifest next to it. Templates are
+        # implementation details, not modules.
+        referenced_sources: set[Path] = set()
+        referenced_assembly: set[Path] = set()
+        for manifest in manifests:
+            data = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+            source = data.get("source")
+            if isinstance(source, str) and source:
+                referenced_sources.add((manifest.parent / source).resolve())
+            for assembly in data.get("assembly", []):
+                if isinstance(assembly, str) and assembly:
+                    referenced_assembly.add(
+                        (manifest.parent / assembly).resolve()
+                    )
+        for source in std_root.rglob("*.p"):
+            if "templates" in source.parts:
+                continue
+            self.assertIn(
+                source.resolve(), referenced_sources, f"{source} has no manifest"
+            )
+        for assembly in std_root.rglob("*.asm"):
+            self.assertIn(
+                assembly.resolve(),
+                referenced_assembly,
+                f"{assembly} has no manifest",
+            )
+
+    def test_standard_manifests_declare_route_and_derives(self):
+        from protea import attributes
+
+        attributes.load_spec.cache_clear()
+        spec = attributes.load_spec()
+        self.assertIn("route", spec["attributes"])
+        self.assertEqual(
+            spec["attributes"]["route"]["dispatch"]["function"], "routes"
+        )
+        self.assertEqual(
+            {
+                name
+                for name, item in spec["attributes"].items()
+                if item.get("kind") == "marker"
+            },
+            {"unused", "inline", "noinline", "unsafe", "test", "experimental_f16", "uninit", "nonnull", "thread_entry"},
+        )
+        self.assertEqual(
+            spec["attributes"]["inline"]["values"], ["always", "never"]
+        )
+        self.assertTrue(spec["attributes"]["unused"]["repeatable"])
+        self.assertEqual(
+            set(spec["derives"]), {"PartialEq", "Eq", "Json"}
+        )
+        self.assertEqual(spec["derives"]["Eq"]["requires"], ["PartialEq"])
 
 
 if __name__ == "__main__":

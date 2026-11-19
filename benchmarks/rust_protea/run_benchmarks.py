@@ -97,6 +97,20 @@ WORKLOADS = {
         "checksum": 1_999_996_276_224,
         "description": "dynamic-array construction, owned iteration, XOR mixing, and automatic cleanup",
     },
+    "binary-tree": {
+        "rust": HERE / "benchmark_tree.rs",
+        "protea": HERE / "benchmark_tree.p",
+        "checksum": -5_552_509_426_315_130_416,
+        "heap": False,
+        "description": "800 rounds building and recursively summing a 65,535-node fixed-array binary tree (depth 15) entirely on the stack",
+    },
+    "binary-tree-pool": {
+        "rust": HERE / "benchmark_tree.rs",
+        "protea": HERE / "benchmark_tree_pool.p",
+        "checksum": -5_552_509_426_315_130_416,
+        "heap": False,
+        "description": "800 rounds building and summing a 65,535-node binary tree in a reserved struct pool with stable push references",
+    },
     "string-concat": {
         "rust": HERE / "benchmark_string_concat.rs",
         "protea": HERE / "benchmark_string_concat.p",
@@ -643,6 +657,23 @@ def run_workload(
     rust_exe = TARGET / f"benchmark-{name}-rust"
     protea_exe = TARGET / f"benchmark-{name}-protea"
 
+    # Protea uses `@` for attributes everywhere (including the Rust reference
+    # implementations). rustc only understands `#[...]`, so preprocess the
+    # source here, keeping the canonical `@` form in the repository.
+    rust_preprocessed = TARGET / f"benchmark-{name}-rust.rs"
+    rust_text = rust_source.read_text(encoding="utf-8")
+    converted_lines = []
+    for line in rust_text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if stripped.startswith("@"):
+            indent = line[:len(line) - len(stripped)]
+            newline = "\n" if line.endswith("\n") else ""
+            body = stripped.rstrip("\n").rstrip()
+            converted_lines.append(f"{indent}#[{body[1:]}]{newline}")
+        else:
+            converted_lines.append(line)
+    rust_preprocessed.write_text("".join(converted_lines), encoding="utf-8")
+
     print(f"\n=== {name} ===")
     print(str(config["description"]))
     print(f"Process CPU affinity: {pin or 'unmanaged'}")
@@ -650,15 +681,18 @@ def run_workload(
     run_checked([
         rustc, "--edition=2021", "-C", "opt-level=3", "-C", "codegen-units=1",
         "-C", "target-cpu=x86-64", "-C", "panic=abort",
-        str(rust_source), "-o", str(rust_exe),
+        str(rust_preprocessed), "-o", str(rust_exe),
     ])
 
     print("Building Protea (-O3, x86-64 baseline)...")
-    # The benchmarks use std::thread/std::channel, which need the mmap-backed runtime.
+    # Most benchmarks use std::thread/std::channel, which need the mmap-backed
+    # runtime. Stack-only workloads opt out explicitly.
     protea_command = [
         sys.executable, str(ROOT / "proteac.py"), str(protea_source),
-        "--heap", "-O3", "--cpu", "baseline",
+        "-O3", "--cpu", "baseline",
     ]
+    if config.get("heap", True):
+        protea_command.insert(-2, "--heap")
     if args.std_path is not None:
         protea_command.extend(["--std-path", str(args.std_path)])
     protea_command.extend(["-o", str(protea_exe)])

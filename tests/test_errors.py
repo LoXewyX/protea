@@ -379,7 +379,7 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_external_function_can_use_two_register_return_convention(self):
         asm, imports, _ir = self.compile_text("""
-            import "lib/std/io.asm" {
+            import "lib/std/io/io.asm" {
                 fn write_str(value: &str) -> (i64, error?);
             }
             @unsafe
@@ -448,7 +448,7 @@ class GoStyleErrorTests(unittest.TestCase):
             self.compile_text("fn error(value: i64) -> i64 { value } fn main() -> i64 { 0 }")
 
     def test_write_str_library_uses_pair_return_abi(self):
-        source = (ROOT / "lib" / "std" / "io.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "io" / "io.asm").read_text(encoding="utf-8")
         self.assertIn("global io_write_str", source)
         self.assertIn("xor edx, edx", source)
         self.assertIn("lea rdx, [rel io_write_error]", source)
@@ -531,7 +531,7 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_write_apis_return_byte_count_and_error(self):
         asm, imports, _ir = self.compile_text("""
-            import "lib/std/io.asm" {
+            import "lib/std/io/io.asm" {
                 fn write_i64(value: i64) -> (i64, error?);
                 fn write_char(value: char) -> (i64, error?);
                 fn write_str(value: &str) -> (i64, error?);
@@ -557,7 +557,7 @@ class GoStyleErrorTests(unittest.TestCase):
             self.assertIn(f"extern {symbol}", asm)
 
     def test_stdlib_exports_namespaced_buffered_io_and_no_global_print_wrappers(self):
-        source = (ROOT / "lib" / "std" / "io.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "io" / "io.asm").read_text(encoding="utf-8")
         for symbol in ("io_write_i64", "io_write_char", "io_write_newline", "io_write_str", "io_flush"):
             self.assertIn(f"global {symbol}", source)
         for symbol in ("print_i64", "print_char", "print_newline", "write_i64", "write_char", "write_newline", "write_str"):

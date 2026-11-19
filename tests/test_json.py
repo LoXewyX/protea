@@ -23,6 +23,38 @@ class JsonModuleCompileTests(unittest.TestCase):
         self.assertIn("io.asm", names)
         self.assertIn("__protea_mod_std__json__valid", assembly)
 
+    def test_derive_json_generates_to_and_from_json(self):
+        from protea.lexer import tokenize
+        from protea.parser import Parser
+
+        program = Parser(
+            tokenize("""
+                @derive(Json)
+                type Point { x: i64, y: f64 }
+                fn main() { }
+            """)
+        ).parse()
+        methods = program["impls"][0]["methods"]
+        self.assertEqual(
+            [(method["name"], method["source_name"]) for method in methods],
+            [("Point__to_json", "to_json"), ("Point__from_json", "from_json")],
+        )
+
+    def test_derive_json_rejects_unreadable_field_types(self):
+        from protea.errors import ProteaError
+        from protea.lexer import tokenize
+        from protea.parser import Parser
+
+        for declaration, message in (
+            ("type A { name: &str }", "cannot read back"),
+            ("type A { values: i64[] }", "does not support"),
+            ("type A { letter: char }", "does not support"),
+        ):
+            with self.subTest(declaration=declaration):
+                source = f"@derive(Json)\n{declaration}\nfn main() {{ }}\n"
+                with self.assertRaisesRegex(ProteaError, message):
+                    Parser(tokenize(source)).parse()
+
 
 @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
 class NativeJsonTests(unittest.TestCase):
@@ -212,6 +244,113 @@ class NativeJsonTests(unittest.TestCase):
             "true\n"
             "true\n"
             "true\n",
+        )
+
+    def test_derived_json_round_trips_structs(self):
+        output = self.compile_and_run("""
+            use std::io;
+            use std::json;
+            use std::string;
+
+            @derive(Json)
+            type Address { street: String, number: u32 }
+
+            @derive(Json)
+            type Person { name: String, age: i64, score: f32, active: bool, address: Address }
+
+            fn main() -> error? {
+                var person: Person = Person {
+                    name: string::from_str(r#"Ada "Lovelace""#),
+                    age: 36,
+                    score: 0.5,
+                    active: true,
+                    address: Address { street: string::from_str("St. James's Square"), number: 12 }
+                };
+                let document: String = person.to_json();
+                io::println(document.as_str());
+                io::println(json::valid(document.as_str()));
+
+                var loaded: Person = Person {
+                    name: string::new(0),
+                    age: 0,
+                    score: 0.0,
+                    active: false,
+                    address: Address { street: string::new(0), number: 0 }
+                };
+                let parse_error: error? = loaded.from_json(document.as_str());
+                if parse_error != null { ret parse_error; }
+                io::println(loaded.name.as_str() == person.name.as_str());
+                io::println(loaded.age);
+                io::println(loaded.score == 0.5);
+                io::println(loaded.active);
+                io::println(loaded.address.street.as_str());
+                io::println(loaded.address.number);
+                io::println(loaded.to_json().as_str() == document.as_str());
+
+                // A JSON null clears a String field.
+                let null_name: error? = loaded.from_json(
+                    r#"{"name":null,"age":1,"score":2.5,"active":false,"address":{"street":"x","number":1}}"#
+                );
+                io::println(null_name == null);
+                io::println(loaded.name.is_empty());
+
+                // Missing fields, wrong field types, and invalid documents fail.
+                io::println(loaded.from_json(r#"{"name":"x"}"#) == null);
+                io::println(loaded.from_json(
+                    r#"{"name":7,"age":1,"score":2.0,"active":false,"address":{"street":"x","number":1}}"#
+                ) == null);
+                io::println(loaded.from_json("not json") == null);
+                ret null;
+            }
+        """)
+        self.assertEqual(
+            output,
+            '{"name":"Ada \\"Lovelace\\"","age":36,"score":0.5,"active":true,'
+            '"address":{"street":"St. James\'s Square","number":12}}\n'
+            "true\n"
+            "true\n"
+            "36\n"
+            "true\n"
+            "true\n"
+            "St. James's Square\n"
+            "12\n"
+            "true\n"
+            "true\n"
+            "true\n"
+            "false\n"
+            "false\n"
+            "false\n",
+        )
+
+    def test_derived_json_writes_unsigned_and_signed_widths(self):
+        output = self.compile_and_run("""
+            use std::io;
+
+            @derive(Json)
+            type Numbers { small: u8, big: u64, value: i32 }
+
+            fn main() -> error? {
+                var numbers: Numbers = Numbers {
+                    small: 255,
+                    big: 18446744073709551615,
+                    value: -7
+                };
+                let document: String = numbers.to_json();
+                io::println(document.as_str());
+
+                var loaded: Numbers = Numbers { small: 0, big: 0, value: 0 };
+                let parse_error: error? = loaded.from_json(document.as_str());
+                if parse_error != null { ret parse_error; }
+                io::println(loaded.small);
+                io::println(loaded.big == 18446744073709551615);
+                io::println(loaded.value);
+                ret null;
+            }
+        """)
+        self.assertEqual(
+            output,
+            '{"small":255,"big":18446744073709551615,"value":-7}\n'
+            "255\ntrue\n-7\n",
         )
 
     def test_invalid_documents_and_wrong_types_report_errors(self):

@@ -181,10 +181,11 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
     def test_small_constant_range_and_format_are_fully_evaluated_at_compile_time(self):
         assembly, imports = self.compile_text("""
             use std::io;
+            use std::string;
             fn main() {
                 var answer: i64 = 40 + 2;
                 for i in 1..3 {
-                    io::println(std::fmt::format("{}.{}", i, answer));
+                    io::println("{}.{}".fmt(i, answer));
                 }
             }
         """)
@@ -196,7 +197,7 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
         self.assertNotIn("call main", assembly)
         self.assertNotIn("global main", assembly)
         self.assertNotIn("range_for", assembly)
-        self.assertNotIn("__protea_mod_std__fmt__format", assembly)
+        self.assertNotIn("__protea_mod_std__string__fmt", assembly)
         self.assertEqual(assembly.count("mov eax, 1"), 1)
 
     def test_small_constant_range_of_scalar_displays_is_unrolled_and_coalesced(self):
@@ -217,10 +218,11 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
     def test_large_constant_range_is_not_unrolled(self):
         assembly, imports = self.compile_text("""
             use std::io;
+            use std::string;
             fn main() {
                 var answer: i64 = 42;
                 for i in 1..100 {
-                    io::println(std::fmt::format("{}.{}", i, answer));
+                    io::println("{}.{}".fmt(i, answer));
                 }
             }
         """)
@@ -231,11 +233,12 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
     def test_mutated_scalar_prevents_static_format_loop_unrolling(self):
         assembly, imports = self.compile_text("""
             use std::io;
+            use std::string;
             fn main() {
                 var answer: i64 = 40;
                 answer++;
                 for i in 1..3 {
-                    io::println(std::fmt::format("{}.{}", i, answer));
+                    io::println("{}.{}".fmt(i, answer));
                 }
             }
         """)
@@ -333,12 +336,12 @@ class NativeStringIoTests(unittest.TestCase):
         """)
         self.assertEqual(result.stdout, "hello owned λ\nstream owned λ\nempty=[]\n")
 
-    def test_fmt_module_is_a_short_alias_for_string_format(self):
+    def test_string_literal_fmt_method_formats_values(self):
         result = self.compile_and_run("""
             use std::io;
-            use std::fmt;
+            use std::string;
             fn main() {
-                io::println(fmt::format("{} + {} = {}", 20, 22, 42));
+                io::println("{} + {} = {}".fmt(20, 22, 42));
             }
         """)
         self.assertEqual(result.stdout, "20 + 22 = 42\n")

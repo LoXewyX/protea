@@ -18,8 +18,25 @@ mkdir -p "$NATIVE"
 
 # Rust: `no_std`, no allocator, panic=abort. Emitting assembly keeps the crate
 # linkable by the Protea driver, which does not add the Rust runtime.
+# Preprocess Protea-style `@` attributes into Rust `#[...]` attributes.
+"$PYTHON" - "$HERE/rust/src/lib.rs" "$NATIVE/interop_rust.rs" <<'PY'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+lines = open(src, encoding="utf-8").read().splitlines(keepends=True)
+out = []
+for line in lines:
+    stripped = line.lstrip()
+    if stripped.startswith("@"):
+        indent = line[:len(line) - len(stripped)]
+        newline = "\n" if line.endswith("\n") else ""
+        body = stripped.rstrip("\n").rstrip()
+        out.append(f"{indent}#[{body[1:]}]{newline}")
+    else:
+        out.append(line)
+open(dst, "w", encoding="utf-8").write("".join(out))
+PY
 rustc --edition 2021 --crate-type=lib -C opt-level=3 -C panic=abort \
-    --emit asm -o "$NATIVE/interop_rust.s" "$HERE/rust/src/lib.rs"
+    --emit asm -o "$NATIVE/interop_rust.s" "$NATIVE/interop_rust.rs"
 # rustc 1.100 emits `.prefalign`, which the GNU assembler in binutils 2.43
 # rejects; `.p2align` is the equivalent alignment directive.
 sed -i -E 's/^[[:space:]]*\.prefalign[[:space:]]+([0-9]+).*$/\t.p2align \1/' \

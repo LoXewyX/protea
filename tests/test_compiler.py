@@ -28,7 +28,7 @@ class ProteaCompilerTests(unittest.TestCase):
             if "use std::io;" not in source and "import std.io;" not in source:
                 source = "use std::io;\n" + source
         if (re.search(r"(?<![A-Za-z0-9_:])array::[A-Za-z_]", source)
-                and "use std::array;" not in source and '"lib/std/array.asm"' not in source):
+                and "use std::array;" not in source and '"lib/std/array/array.asm"' not in source):
             source = "use std::array;\n" + source
         with tempfile.TemporaryDirectory(prefix="protea-test-") as temp:
             source_path = Path(temp) / "test.p"
@@ -275,6 +275,15 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("shl rax", function)
         self.assertNotIn("shl r10", function)
         self.assertNotIn("mov r8, rax", function)
+
+    def test_constant_multiply_strength_reduction_skips_dead_rax_copy(self):
+        asm, _imports, _ir = self.compile_text("""
+            @unused noinline fn triple(value: i64) -> i64 { value * 3 }
+            fn main() {}
+        """, optimize_level=3)
+        function = asm.split("triple:", 1)[1].split("main:", 1)[0]
+        self.assertIn("lea rax, [rdi + rdi*2]", function)
+        self.assertNotIn("mov rax, rdi", function)
 
     def test_parallel_constant_products_keep_shift_add_for_wide_coefficients(self):
         asm, _imports, _ir = self.compile_text("""
@@ -785,7 +794,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_constant_folding_and_immediate_store(self):
         asm, _imports, ir = self.compile_text("""
-            import "lib/std/io.asm" { fn print_i64(value: i64); }
+            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
             @unsafe
             fn main() -> i64 {
                 @unused
@@ -871,7 +880,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_mutable_borrow_and_nll_are_accepted(self):
         _asm, _imports, ir = self.compile_text("""
-            import "lib/std/io.asm" { fn print_i64(value: i64); }
+            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
             @unsafe
             fn main() -> i64 {
                 var x: i64 = 1;
@@ -1017,7 +1026,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_mutable_borrow_blocks_original_owner_read(self):
         with self.assertRaisesRegex(ProteaError, "cannot read 'x' while it is mutably borrowed"):
             self.compile_text("""
-                import "lib/std/io.asm" { fn print_i64(value: i64); }
+                import "lib/std/io/io.asm" { fn print_i64(value: i64); }
                 @unsafe
                 fn main() -> i64 {
                     var x: i64 = 1;
@@ -1309,6 +1318,42 @@ class ProteaCompilerTests(unittest.TestCase):
         """)
         self.assertRegex(asm, r"cmp qword \[rbp - \d+\], 0")
 
+    def test_tail_recursive_accumulator_tree_walk_becomes_a_loop(self):
+        asm, _, _ = self.compile_text(
+            """
+            @unsafe
+            fn count(index: i32) -> i64 {
+                if index < 0 { ret 0; }
+                ret 1 + count(index - 1) + count(index - 2);
+            }
+            fn main() -> i64 { count(3) }
+            """,
+            optimize_level=3,
+        )
+        body = asm.split("count:", 1)[1].split(".L_count_ret:", 1)[0]
+        self.assertEqual(body.count("call count"), 1)
+        self.assertIn("jmp .L_count_while", body)
+
+    def test_tail_recursive_accumulator_pointer_walk_becomes_a_loop(self):
+        asm, _, _ = self.compile_text(
+            """
+            type Node { left: *Node, right: *Node }
+            @unsafe
+            fn count(node: *Node) -> i64 {
+                if node == null { ret 0; }
+                ret 1 + count(node.left) + count(node.right);
+            }
+            fn main() -> i64 {
+                var empty: *Node = null;
+                count(empty)
+            }
+            """,
+            optimize_level=3,
+        )
+        body = asm.split("count:", 1)[1].split(".L_count_ret:", 1)[0]
+        self.assertEqual(body.count("call count"), 1)
+        self.assertIn("jmp .L_count_while", body)
+
     def test_null_on_left_side_of_pointer_comparison(self):
         asm, _, _ = self.compile_text("""
             fn main() -> i64 {
@@ -1476,7 +1521,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 x
             }
         """)
-        self.assertIn("mov qword [rcx], rax", asm)
+        self.assertRegex(asm, r"mov qword \[r(?:cx|bx|12|13|14|15)\], rax")
 
     def test_raw_pointer_indexing_checks_for_null_at_runtime(self):
         asm, _, _ = self.compile_text("""
@@ -1530,7 +1575,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_u8_widens_to_i64(self):
         asm, _, _ = self.compile_text("""
-            import "lib/std/io.asm" { fn print_i64(value: i64); }
+            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
             @unsafe
             fn main() -> i64 {
                 @unused var b: u8 = 65;
@@ -1871,6 +1916,17 @@ class ProteaCompilerTests(unittest.TestCase):
             fn main() {
                 var box: Box = Box { value: 7 };
                 @unused let v: Num = box.value;
+            }
+        """)
+        self.assertIn("main", asm)
+
+    def test_type_alias_used_only_in_a_struct_field_counts_as_used(self):
+        asm, _imports, _ir = self.compile_text("""
+            type Distance = i64;
+            type Point { x: Distance, y: Distance }
+            fn main() {
+                var point: Point = Point { x: 3, y: 4 };
+                @unused let x: i64 = point.x;
             }
         """)
         self.assertIn("main", asm)
@@ -3236,14 +3292,14 @@ class ProteaCompilerTests(unittest.TestCase):
                 let bb: i64 = b + b;
                 let cc: i64 = c + c;
                 let dd: i64 = d + d;
-                aa + bb + cc + dd + a + b + c + d
+                aa + aa + bb + bb + cc + cc + dd + dd + a + b + c + d
             }
             fn main() -> i64 { calculate(1, 2, 3, 4) }
         """, optimize_level=2)
         body = asm.split("calculate:", 1)[1].split("main:", 1)[0]
         # The first three inputs stay in caller-saved argument registers in
         # this call-free function; only the fourth is copied to a preserved reg.
-        self.assertIn("mov rbx, rcx", body)
+        self.assertRegex(body, r"mov r1[2-5], rcx")
         self.assertIn("add rax, rdi", body)
         self.assertIn("add rax, rsi", body)
         self.assertIn("add rax, rdx", body)
@@ -3252,7 +3308,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_general_register_allocator_can_use_all_five_registers_without_temp_pressure(self):
         asm, _, _ = self.compile_text("""
-            import "lib/std/io.asm" { fn print_i64(value: i64); }
+            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
             @unsafe
             fn calculate(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
                 io::print_i64(a); io::print_i64(a);
@@ -3343,13 +3399,13 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertRegex(body, r"cmp .*\n    (?:jl|jne) \.L_workload_while_")
         self.assertNotRegex(body, r"jmp \.L_workload_while_\d+\n")
 
-    def test_counted_while_continue_targets_condition_latch(self):
+    def test_counted_while_skip_targets_condition_latch(self):
         asm, _, _ = self.compile_text("""
             fn workload(span: i64) -> i64 {
                 @unused var total: i64 = 0;
                 var i: i64 = 0;
                 while i < span {
-                    if i == 3 { continue; }
+                    if i == 3 { skip; }
                     total += i;
                     i += 1;
                 }
@@ -3619,7 +3675,7 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("inc rbx", asm)
         # The pointer-dereference lvalue path owns R8, so it must not be
         # assigned to expression temporaries in this function.
-        self.assertIn("mov qword [r12], rax", asm)
+        self.assertRegex(asm, r"mov qword \[r1[2-5]\], rax")
 
     def test_go_style_for_range_array(self):
         asm, _, _ = self.compile_text("""
@@ -4223,18 +4279,18 @@ class ProteaCompilerTests(unittest.TestCase):
                 }
             """)
 
-    def test_break_continue_outside_loop_are_errors(self):
+    def test_break_skip_outside_loop_are_errors(self):
         with self.assertRaisesRegex(ProteaError, "break is only valid inside a loop"):
             self.compile_text("fn main() -> i64 { break; 0 }")
-        with self.assertRaisesRegex(ProteaError, "continue is only valid inside a loop"):
-            self.compile_text("fn main() -> i64 { continue; 0 }")
+        with self.assertRaisesRegex(ProteaError, "skip is only valid inside a loop"):
+            self.compile_text("fn main() -> i64 { skip; 0 }")
 
-    def test_break_continue_inside_for(self):
+    def test_break_skip_inside_for(self):
         asm, _, _ = self.compile_text("""
             fn main() -> i64 {
                 var i: i64 = 0;
                 for (i = 0; i < 10; i += 1) {
-                    if i == 2 { continue; }
+                    if i == 2 { skip; }
                     if i == 6 { break; }
                 }
                 i
@@ -4456,6 +4512,30 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _, _ = self.compile_text("fn main() -> i64 { 2 + 3 * 4 ** 2 }")
         self.assertIn("mov rax, 50", asm)
 
+    def test_pipeline_lowers_to_a_direct_call(self):
+        asm, _, _ = self.compile_text("""
+            fn double(value: i64) -> i64 { value * 2 }
+            fn main() -> i64 { 4 |> double }
+        """)
+        self.assertIn("mov rdi, 4", asm)
+        self.assertIn("call double", asm)
+
+    def test_pipeline_operands_must_be_callable(self):
+        with self.assertRaisesRegex(ProteaError, "needs a function or method on its right side"):
+            self.compile_text("fn main() -> i64 { 4 |> 5 }")
+        with self.assertRaisesRegex(ProteaError, "needs a function or method on its left side"):
+            self.compile_text("fn main() -> i64 { 4 <| 5 }")
+        with self.assertRaisesRegex(ProteaError, "cannot pipe into a method call"):
+            self.compile_text("""
+                type Box { value: i64 }
+                class Box { fn scale(self: &mut Box, factor: i64) -> void { self.value = factor; } }
+                fn main() { var box: Box = Box { value: 1 }; 2 |> box.scale(3); }
+            """)
+
+    def test_continue_keyword_was_renamed_to_skip(self):
+        with self.assertRaisesRegex(ProteaError, "'continue' was renamed to 'skip'"):
+            self.compile_text("fn main() -> i64 { var i: i64 = 0; while i < 2 { continue; } 0 }")
+
     def test_power_of_two_multiplication_uses_shift(self):
         asm, _, _ = self.compile_text("fn scale(value: i64) -> i64 { value * 16 } fn main() -> i64 { scale(3) }")
         self.assertIn("shl rax, 4", asm)
@@ -4467,7 +4547,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
 
     def test_dead_code_after_break_is_removed(self):
-        asm, _, _ = self.compile_text("import \"lib/std/io.asm\" { fn print_i64(value: i64); } @unsafe fn main() -> i64 { for { break; io::print_i64(123); } 0 }")
+        asm, _, _ = self.compile_text("import \"lib/std/io/io.asm\" { fn print_i64(value: i64); } @unsafe fn main() -> i64 { for { break; io::print_i64(123); } 0 }")
         self.assertNotIn("123", asm)
         self.assertNotIn("call print_i64", asm)
 
@@ -5183,7 +5263,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_dynamic_i64_array_codegen_and_standard_io_builtins(self):
         asm, imports, _ir = self.compile_text("""
-            import "lib/std/array.asm" {
+            import "lib/std/array/array.asm" {
                 fn array_new_i64(capacity: i64) -> i64[];
                 fn array_push_i64(array: i64[], value: i64) -> bool;
                 fn array_free(array: i64[]);
@@ -5223,7 +5303,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_dynamic_array_legacy_extern_mutator_requires_mutable_binding(self):
         with self.assertRaisesRegex(ProteaError, "requires a mutable dynamic array"):
             self.compile_text("""
-                import "lib/std/array.asm" {
+                import "lib/std/array/array.asm" {
                     fn array_new_i64(capacity: i64) -> i64[];
                     fn array_push_i64(array: i64[], value: i64) -> bool;
                     fn array_free(array: i64[]);
@@ -5522,7 +5602,7 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("__protea_string_", asm)
 
     def test_dynamic_array_runtime_exports_common_operations_and_typed_wrappers(self):
-        source = (ROOT / "lib" / "std" / "array.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "array" / "array.asm").read_text(encoding="utf-8")
         for symbol in (
             "array_new_sized", "array_len", "array_capacity", "array_push",
             "array_get", "array_set", "array_pop", "array_insert",
@@ -5596,12 +5676,16 @@ class ProteaCompilerTests(unittest.TestCase):
         """)
         self.assertIn("ucomisd xmm1, xmm0", asm64)
 
-    def test_dynamic_arrays_reject_non_scalar_struct_elements(self):
-        with self.assertRaisesRegex(ProteaError, "dynamic arrays do not support elements"):
-            self.compile_text("""
-                type Point { x: i64 }
-                fn main() { let points: Point[] = null; }
-            """)
+    def test_dynamic_arrays_accept_named_field_pool_elements(self):
+        asm, _imports, _ir = self.compile_text("""
+            use std::array;
+            type Point { x: i64 }
+            fn main() {
+                @unused var points: Point[>..<] = [];
+                @unused var point: &mut Point = points.push(Point { x: 1 });
+            }
+        """)
+        self.assertIn("call array_new_pool", asm)
 
     def test_named_field_parameters_and_returns_pass_by_value(self):
         asm, _imports, _ir = self.compile_text("""
@@ -6423,7 +6507,7 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertEqual(len(loops), 1)
         self.assertEqual(len(re.findall(r"^\s*call Guard__drop\s*$", loops[0], re.MULTILINE)), 1)
 
-    def test_drop_struct_continue_runs_destructor_before_backedge(self):
+    def test_drop_struct_skip_runs_destructor_before_backedge(self):
         asm, _imports, _ir = self.compile_text("""
             type Guard { value: i64 }
             class Guard: Drop { fn drop(self: &mut Self) { self.value = 0; } }
@@ -6432,7 +6516,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 while i < 3 {
                     @unused var guard: Guard = Guard { value: i };
                     i += 1;
-                    if i == 2 { continue; }
+                    if i == 2 { skip; }
                 }
             }
         """, optimize_level=1, cpu_mode="baseline")
@@ -6555,21 +6639,21 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertTrue(loops)
         self.assertEqual(sum(len(re.findall(r"\bcall\s+", loop)) for loop in loops), 0)
 
-    def test_continue_drops_loop_local_array_before_backedge(self):
+    def test_skip_drops_loop_local_array_before_backedge(self):
         asm, _imports, _ir = self.compile_text("""
             use std::array;
             fn main() {
                 var i: i64 = 0;
                 while i < 3 {
                     @unused var values: i64[] = array::new<i64>(1);
-                    if i == 1 { i += 1; continue; }
+                    if i == 1 { i += 1; skip; }
                     i += 1;
                 }
             }
         """, optimize_level=1, cpu_mode="baseline")
         main_body = asm.split("\nmain:\n", 1)[1].split("\nsection .note", 1)[0]
-        continue_jump = re.search(r"call array_free\n(?:\.[^\n]+:\n)?\s*jmp \.L_main_while_", main_body)
-        self.assertIsNotNone(continue_jump)
+        skip_jump = re.search(r"call array_free\n(?:\.[^\n]+:\n)?\s*jmp \.L_main_while_", main_body)
+        self.assertIsNotNone(skip_jump)
 
     def test_break_drops_loop_local_array_before_exit(self):
         asm, _imports, _ir = self.compile_text("""

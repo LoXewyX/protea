@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class TimeLibraryTests(unittest.TestCase):
     def test_time_library_exports_wall_clock_and_monotonic_apis(self):
-        source = (ROOT / "lib" / "std" / "time.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "time" / "time.asm").read_text(encoding="utf-8")
         for symbol in ("time_print_utc", "time_now_ns", "time_unix_ns", "time_thread_ns"):
             self.assertIn(f"global {symbol}", source)
         self.assertIn("mov eax, 228", source)  # Linux x86-64 SYS_clock_gettime
@@ -31,8 +31,8 @@ class TimeLibraryTests(unittest.TestCase):
                 self.assertEqual(
                     imports,
                     [
-                        ROOT / "lib" / "std" / "io.asm",
-                        ROOT / "lib" / "std" / "time.asm",
+                        ROOT / "lib" / "std" / "io" / "io.asm",
+                        ROOT / "lib" / "std" / "time" / "time.asm",
                     ],
                 )
                 self.assertIn("extern time_print_utc", assembly)
@@ -52,7 +52,7 @@ class TimeLibraryTests(unittest.TestCase):
             {"io.asm", "time.asm"},
         )
         self.assertIn("extern io_flush", assembly)
-        time_asm = (ROOT / "lib" / "std" / "time.asm").read_text(encoding="utf-8")
+        time_asm = (ROOT / "lib" / "std" / "time" / "time.asm").read_text(encoding="utf-8")
         self.assertIn("call io_flush", time_asm)
 
     def test_rust_protea_benchmark_uses_thread_cpu_clock(self):
@@ -61,8 +61,8 @@ class TimeLibraryTests(unittest.TestCase):
         self.assertEqual(
             imports,
             [
-                ROOT / "lib" / "std" / "io.asm",
-                ROOT / "lib" / "std" / "time.asm",
+                ROOT / "lib" / "std" / "io" / "io.asm",
+                ROOT / "lib" / "std" / "time" / "time.asm",
             ],
         )
         self.assertIn("extern time_thread_ns", assembly)

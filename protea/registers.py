@@ -17,7 +17,8 @@ CALLEE_SAVED_TEMP_REGS = ("r12", "r13", "r14", "r15")
 
 
 def is_pure_scalar_expression(
-    node: Any, excluded_names: set[str] | None = None,
+    node: Any,
+    excluded_names: set[str] | None = None,
 ) -> bool:
     """Whether *node* is an eager, side-effect-free integer scalar expression.
 
@@ -36,17 +37,11 @@ def is_pure_scalar_expression(
     if kind in ("int", "bool", "char"):
         return True
     if kind == "var":
-        return (
-            not node.get("_external_global")
-            and node.get("name") not in (excluded_names or set())
-        )
+        return not node.get("_external_global") and node.get("name") not in (excluded_names or set())
     if kind == "unary":
         return (
             node.get("op") in ("+", "-", "!", "~")
-            and (
-                (node.get("op") == "!" and typ == "bool")
-                or (node.get("op") != "!" and typ == "i64")
-            )
+            and ((node.get("op") == "!" and typ == "bool") or (node.get("op") != "!" and typ == "i64"))
             and is_pure_scalar_expression(node.get("value"), excluded_names)
         )
     if kind == "binary":
@@ -55,8 +50,21 @@ def is_pure_scalar_expression(
         # short-circuit operators deliberately stay in source order.
         op = node.get("op")
         if op not in (
-            "+", "-", "*", "&", "|", "^", "<<", ">>", ">>>",
-            "==", "!=", "<", "<=", ">", ">=",
+            "+",
+            "-",
+            "*",
+            "&",
+            "|",
+            "^",
+            "<<",
+            ">>",
+            ">>>",
+            "==",
+            "!=",
+            "<",
+            "<=",
+            ">",
+            ">=",
         ):
             return False
         if op in ("==", "!=", "<", "<=", ">", ">="):
@@ -64,35 +72,36 @@ def is_pure_scalar_expression(
                 return False
         elif typ not in ("i64", "bool"):
             return False
-        return (
-            is_pure_scalar_expression(node.get("left"), excluded_names)
-            and is_pure_scalar_expression(node.get("right"), excluded_names)
+        return is_pure_scalar_expression(node.get("left"), excluded_names) and is_pure_scalar_expression(
+            node.get("right"), excluded_names
         )
     if kind == "compare_chain":
         operands = node.get("operands", [])
         return (
-            typ == "bool" and bool(operands)
+            typ == "bool"
+            and bool(operands)
             and all(is_pure_scalar_expression(item, excluded_names) for item in operands)
         )
     return False
 
 
 def can_reorder_commutative_operands(
-    node: Any, excluded_names: set[str] | None = None,
+    node: Any,
+    excluded_names: set[str] | None = None,
 ) -> bool:
     """Return true when a binary node's operands may safely be swapped."""
     if not isinstance(node, dict) or node.get("kind") != "binary":
         return False
     if node.get("op") not in ("+", "*", "&", "|", "^", "==", "!="):
         return False
-    return (
-        is_pure_scalar_expression(node.get("left"), excluded_names)
-        and is_pure_scalar_expression(node.get("right"), excluded_names)
+    return is_pure_scalar_expression(node.get("left"), excluded_names) and is_pure_scalar_expression(
+        node.get("right"), excluded_names
     )
 
 
 def expression_pressure(
-    node: dict[str, Any], excluded_names: set[str] | None = None,
+    node: dict[str, Any],
+    excluded_names: set[str] | None = None,
 ) -> int:
     """Return the maximum simultaneously live temporary count for an expr."""
     kind = node.get("kind")
@@ -120,8 +129,7 @@ def expression_pressure(
             (
                 max(
                     expression_pressure(a["value"], excluded_names),
-                    expression_pressure(a["guard"], excluded_names)
-                    if a.get("guard") else 0,
+                    expression_pressure(a["guard"], excluded_names) if a.get("guard") else 0,
                 )
                 for a in node["arms"]
             ),
@@ -145,6 +153,7 @@ def expression_pressure(
         if (
             base.get("kind") == "var"
             and index.get("kind") == "int"
+            and index.get("value", 0) >= 0
             and isinstance(base.get("_type"), ArrayType)
         ):
             return max(
@@ -173,7 +182,8 @@ def expression_pressure(
 
 
 def statement_pressure(
-    statements: list[dict[str, Any]], excluded_names: set[str] | None = None,
+    statements: list[dict[str, Any]],
+    excluded_names: set[str] | None = None,
 ) -> int:
     """Estimate the maximum register pressure for a complete function body."""
     result = 0
@@ -190,6 +200,7 @@ def statement_pressure(
                 target.get("kind") == "index"
                 and target.get("base", {}).get("kind") == "var"
                 and target.get("index", {}).get("kind") == "int"
+                and target.get("index", {}).get("value", 0) >= 0
                 and isinstance(target.get("base", {}).get("_type"), ArrayType)
             )
             immediate_value = value.get("kind") in ("int", "bool", "char")
@@ -202,9 +213,7 @@ def statement_pressure(
                     1 + expression_pressure(value, excluded_names),
                 )
         elif kind == "discard":
-            result = max(
-                result, expression_pressure(statement["init"], excluded_names)
-            )
+            result = max(result, expression_pressure(statement["init"], excluded_names))
         elif kind in ("expr", "tail", "ret"):
             value = statement.get("value")
             if value is not None:

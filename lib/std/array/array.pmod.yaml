@@ -1,0 +1,1874 @@
+module:
+  name: "std::array"
+  description: "Dynamic array backing store and allocation counters."
+
+assembly:
+- array.asm
+functions:
+  allocation_count:
+    symbol: array_allocation_count
+    params: []
+    return: i64
+  growth_count:
+    symbol: array_growth_count
+    params: []
+    return: i64
+  new:
+    generic: true
+    params:
+    - - capacity
+      - i64
+    return: i64[]
+  new_pool:
+    symbol: array_new_pool
+    public: false
+    params:
+    - - elem_size
+      - i64
+    return: i64[]
+  new_i8:
+    symbol: array_new_i8
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: i8[]
+  new_u8:
+    symbol: array_new_u8
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: u8[]
+  new_i16:
+    symbol: array_new_i16
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: i16[]
+  new_u16:
+    symbol: array_new_u16
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: u16[]
+  new_i32:
+    symbol: array_new_i32
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: i32[]
+  new_u32:
+    symbol: array_new_u32
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: u32[]
+  new_i64:
+    symbol: array_new_i64
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: i64[]
+  new_u64:
+    symbol: array_new_u64
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: u64[]
+  new_f16:
+    symbol: array_new_f16
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: f16[]
+  new_f32:
+    symbol: array_new_f32
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: f32[]
+  new_f64:
+    symbol: array_new_f64
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: f64[]
+  new_bool:
+    symbol: array_new_bool
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: bool[]
+  new_char:
+    symbol: array_new_char
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: char[]
+  new_error:
+    symbol: array_new_error
+    public: false
+    params:
+    - - capacity
+      - i64
+    return: error?[]
+  append_bytes:
+    symbol: array_append_bytes
+    unsafe: true
+    params:
+    - - values
+      - i8[]
+    - - source
+      - '*u8'
+    - - count
+      - i64
+    return: bool
+    mutates_first_arg: true
+  append_slice:
+    symbol: array_append_bytes
+    params:
+    - - values
+      - i8[]
+    - - source
+      - '&[u8]'
+    return: bool
+    mutates_first_arg: true
+traits:
+- name: Array
+  associated_types:
+  - Item
+  methods:
+  - name: len
+    params:
+    - - self
+      - Self
+    return: i64
+  - name: capacity
+    params:
+    - - self
+      - Self
+    return: i64
+  - name: push
+    params:
+    - - self
+      - Self
+    - - value
+      - Item
+    return: bool
+  - name: get
+    params:
+    - - self
+      - Self
+    - - index
+      - i64
+    return: (Item, error?)
+  - name: set
+    params:
+    - - self
+      - Self
+    - - index
+      - i64
+    - - value
+      - Item
+    return: error?
+  - name: pop
+    params:
+    - - self
+      - Self
+    return: (Item, error?)
+  - name: insert
+    params:
+    - - self
+      - Self
+    - - index
+      - i64
+    - - value
+      - Item
+    return: bool
+  - name: remove
+    params:
+    - - self
+      - Self
+    - - index
+      - i64
+    return: (Item, error?)
+  - name: clear
+    params:
+    - - self
+      - Self
+    return: void
+  - name: contains
+    params:
+    - - self
+      - Self
+    - - value
+      - Item
+    return: bool
+  - name: clone
+    params:
+    - - self
+      - Self
+    return: Self
+  - name: sort
+    params:
+    - - self
+      - Self
+    return: void
+  - name: free
+    params:
+    - - self
+      - Self
+    return: void
+impls:
+- trait: Array
+  target: i8[]
+  associated_types:
+    Item: i8
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - i8[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - i8[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - i8[]
+      - - value
+        - i8
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_i8
+      params:
+      - - self
+        - i8[]
+      - - index
+        - i64
+      return: (i8, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - i8[]
+      - - index
+        - i64
+      - - value
+        - i8
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_i8
+      params:
+      - - self
+        - i8[]
+      return: (i8, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - i8[]
+      - - index
+        - i64
+      - - value
+        - i8
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_i8
+      params:
+      - - self
+        - i8[]
+      - - index
+        - i64
+      return: (i8, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - i8[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_i8
+      params:
+      - - self
+        - i8[]
+      - - value
+        - i8
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - i8[]
+      return: i8[]
+    sort:
+      symbol: array_sort_i8
+      params:
+      - - self
+        - i8[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - i8[]
+      return: void
+- trait: Array
+  target: u8[]
+  associated_types:
+    Item: u8
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - u8[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - u8[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - u8[]
+      - - value
+        - u8
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_u8
+      params:
+      - - self
+        - u8[]
+      - - index
+        - i64
+      return: (u8, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - u8[]
+      - - index
+        - i64
+      - - value
+        - u8
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_u8
+      params:
+      - - self
+        - u8[]
+      return: (u8, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - u8[]
+      - - index
+        - i64
+      - - value
+        - u8
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_u8
+      params:
+      - - self
+        - u8[]
+      - - index
+        - i64
+      return: (u8, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - u8[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_u8
+      params:
+      - - self
+        - u8[]
+      - - value
+        - u8
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - u8[]
+      return: u8[]
+    sort:
+      symbol: array_sort_u8
+      params:
+      - - self
+        - u8[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - u8[]
+      return: void
+- trait: Array
+  target: i16[]
+  associated_types:
+    Item: i16
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - i16[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - i16[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - i16[]
+      - - value
+        - i16
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_i16
+      params:
+      - - self
+        - i16[]
+      - - index
+        - i64
+      return: (i16, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - i16[]
+      - - index
+        - i64
+      - - value
+        - i16
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_i16
+      params:
+      - - self
+        - i16[]
+      return: (i16, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - i16[]
+      - - index
+        - i64
+      - - value
+        - i16
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_i16
+      params:
+      - - self
+        - i16[]
+      - - index
+        - i64
+      return: (i16, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - i16[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_i16
+      params:
+      - - self
+        - i16[]
+      - - value
+        - i16
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - i16[]
+      return: i16[]
+    sort:
+      symbol: array_sort_i16
+      params:
+      - - self
+        - i16[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - i16[]
+      return: void
+- trait: Array
+  target: u16[]
+  associated_types:
+    Item: u16
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - u16[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - u16[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - u16[]
+      - - value
+        - u16
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_u16
+      params:
+      - - self
+        - u16[]
+      - - index
+        - i64
+      return: (u16, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - u16[]
+      - - index
+        - i64
+      - - value
+        - u16
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_u16
+      params:
+      - - self
+        - u16[]
+      return: (u16, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - u16[]
+      - - index
+        - i64
+      - - value
+        - u16
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_u16
+      params:
+      - - self
+        - u16[]
+      - - index
+        - i64
+      return: (u16, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - u16[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_u16
+      params:
+      - - self
+        - u16[]
+      - - value
+        - u16
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - u16[]
+      return: u16[]
+    sort:
+      symbol: array_sort_u16
+      params:
+      - - self
+        - u16[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - u16[]
+      return: void
+- trait: Array
+  target: i32[]
+  associated_types:
+    Item: i32
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - i32[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - i32[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - i32[]
+      - - value
+        - i32
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_i32
+      params:
+      - - self
+        - i32[]
+      - - index
+        - i64
+      return: (i32, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - i32[]
+      - - index
+        - i64
+      - - value
+        - i32
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_i32
+      params:
+      - - self
+        - i32[]
+      return: (i32, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - i32[]
+      - - index
+        - i64
+      - - value
+        - i32
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_i32
+      params:
+      - - self
+        - i32[]
+      - - index
+        - i64
+      return: (i32, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - i32[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_i32
+      params:
+      - - self
+        - i32[]
+      - - value
+        - i32
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - i32[]
+      return: i32[]
+    sort:
+      symbol: array_sort_i32
+      params:
+      - - self
+        - i32[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - i32[]
+      return: void
+- trait: Array
+  target: u32[]
+  associated_types:
+    Item: u32
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - u32[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - u32[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - u32[]
+      - - value
+        - u32
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_u32
+      params:
+      - - self
+        - u32[]
+      - - index
+        - i64
+      return: (u32, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - u32[]
+      - - index
+        - i64
+      - - value
+        - u32
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_u32
+      params:
+      - - self
+        - u32[]
+      return: (u32, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - u32[]
+      - - index
+        - i64
+      - - value
+        - u32
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_u32
+      params:
+      - - self
+        - u32[]
+      - - index
+        - i64
+      return: (u32, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - u32[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_u32
+      params:
+      - - self
+        - u32[]
+      - - value
+        - u32
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - u32[]
+      return: u32[]
+    sort:
+      symbol: array_sort_u32
+      params:
+      - - self
+        - u32[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - u32[]
+      return: void
+- trait: Array
+  target: i64[]
+  associated_types:
+    Item: i64
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - i64[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - i64[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - i64[]
+      - - value
+        - i64
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_i64
+      params:
+      - - self
+        - i64[]
+      - - index
+        - i64
+      return: (i64, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - i64[]
+      - - index
+        - i64
+      - - value
+        - i64
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_i64
+      params:
+      - - self
+        - i64[]
+      return: (i64, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - i64[]
+      - - index
+        - i64
+      - - value
+        - i64
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_i64
+      params:
+      - - self
+        - i64[]
+      - - index
+        - i64
+      return: (i64, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - i64[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_i64
+      params:
+      - - self
+        - i64[]
+      - - value
+        - i64
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - i64[]
+      return: i64[]
+    sort:
+      symbol: array_sort_i64
+      params:
+      - - self
+        - i64[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - i64[]
+      return: void
+- trait: Array
+  target: u64[]
+  associated_types:
+    Item: u64
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - u64[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - u64[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - u64[]
+      - - value
+        - u64
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_u64
+      params:
+      - - self
+        - u64[]
+      - - index
+        - i64
+      return: (u64, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - u64[]
+      - - index
+        - i64
+      - - value
+        - u64
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_u64
+      params:
+      - - self
+        - u64[]
+      return: (u64, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - u64[]
+      - - index
+        - i64
+      - - value
+        - u64
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_u64
+      params:
+      - - self
+        - u64[]
+      - - index
+        - i64
+      return: (u64, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - u64[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_u64
+      params:
+      - - self
+        - u64[]
+      - - value
+        - u64
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - u64[]
+      return: u64[]
+    sort:
+      symbol: array_sort_u64
+      params:
+      - - self
+        - u64[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - u64[]
+      return: void
+- trait: Array
+  target: f16[]
+  associated_types:
+    Item: f16
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - f16[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - f16[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - f16[]
+      - - value
+        - f16
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_f16
+      params:
+      - - self
+        - f16[]
+      - - index
+        - i64
+      return: (f16, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - f16[]
+      - - index
+        - i64
+      - - value
+        - f16
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_f16
+      params:
+      - - self
+        - f16[]
+      return: (f16, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - f16[]
+      - - index
+        - i64
+      - - value
+        - f16
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_f16
+      params:
+      - - self
+        - f16[]
+      - - index
+        - i64
+      return: (f16, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - f16[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_f16
+      params:
+      - - self
+        - f16[]
+      - - value
+        - f16
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - f16[]
+      return: f16[]
+    sort:
+      symbol: array_sort_f16
+      params:
+      - - self
+        - f16[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - f16[]
+      return: void
+- trait: Array
+  target: f32[]
+  associated_types:
+    Item: f32
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - f32[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - f32[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - f32[]
+      - - value
+        - f32
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_f32
+      params:
+      - - self
+        - f32[]
+      - - index
+        - i64
+      return: (f32, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - f32[]
+      - - index
+        - i64
+      - - value
+        - f32
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_f32
+      params:
+      - - self
+        - f32[]
+      return: (f32, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - f32[]
+      - - index
+        - i64
+      - - value
+        - f32
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_f32
+      params:
+      - - self
+        - f32[]
+      - - index
+        - i64
+      return: (f32, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - f32[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_f32
+      params:
+      - - self
+        - f32[]
+      - - value
+        - f32
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - f32[]
+      return: f32[]
+    sort:
+      symbol: array_sort_f32
+      params:
+      - - self
+        - f32[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - f32[]
+      return: void
+- trait: Array
+  target: f64[]
+  associated_types:
+    Item: f64
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - f64[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - f64[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - f64[]
+      - - value
+        - f64
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_f64
+      params:
+      - - self
+        - f64[]
+      - - index
+        - i64
+      return: (f64, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - f64[]
+      - - index
+        - i64
+      - - value
+        - f64
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_f64
+      params:
+      - - self
+        - f64[]
+      return: (f64, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - f64[]
+      - - index
+        - i64
+      - - value
+        - f64
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_f64
+      params:
+      - - self
+        - f64[]
+      - - index
+        - i64
+      return: (f64, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - f64[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_f64
+      params:
+      - - self
+        - f64[]
+      - - value
+        - f64
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - f64[]
+      return: f64[]
+    sort:
+      symbol: array_sort_f64
+      params:
+      - - self
+        - f64[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - f64[]
+      return: void
+- trait: Array
+  target: bool[]
+  associated_types:
+    Item: bool
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - bool[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - bool[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - bool[]
+      - - value
+        - bool
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_bool
+      params:
+      - - self
+        - bool[]
+      - - index
+        - i64
+      return: (bool, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - bool[]
+      - - index
+        - i64
+      - - value
+        - bool
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_bool
+      params:
+      - - self
+        - bool[]
+      return: (bool, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - bool[]
+      - - index
+        - i64
+      - - value
+        - bool
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_bool
+      params:
+      - - self
+        - bool[]
+      - - index
+        - i64
+      return: (bool, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - bool[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_bool
+      params:
+      - - self
+        - bool[]
+      - - value
+        - bool
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - bool[]
+      return: bool[]
+    sort:
+      symbol: array_sort_bool
+      params:
+      - - self
+        - bool[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - bool[]
+      return: void
+- trait: Array
+  target: char[]
+  associated_types:
+    Item: char
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - char[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - char[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - char[]
+      - - value
+        - char
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_char
+      params:
+      - - self
+        - char[]
+      - - index
+        - i64
+      return: (char, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - char[]
+      - - index
+        - i64
+      - - value
+        - char
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_char
+      params:
+      - - self
+        - char[]
+      return: (char, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - char[]
+      - - index
+        - i64
+      - - value
+        - char
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_char
+      params:
+      - - self
+        - char[]
+      - - index
+        - i64
+      return: (char, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - char[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_char
+      params:
+      - - self
+        - char[]
+      - - value
+        - char
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - char[]
+      return: char[]
+    sort:
+      symbol: array_sort_char
+      params:
+      - - self
+        - char[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - char[]
+      return: void
+- trait: Array
+  target: error?[]
+  associated_types:
+    Item: error?
+  methods:
+    len:
+      symbol: array_len
+      params:
+      - - self
+        - error?[]
+      return: i64
+    capacity:
+      symbol: array_capacity
+      params:
+      - - self
+        - error?[]
+      return: i64
+    push:
+      symbol: array_push
+      params:
+      - - self
+        - error?[]
+      - - value
+        - error?
+      return: bool
+      mutates_first_arg: true
+    get:
+      symbol: array_get_error
+      params:
+      - - self
+        - error?[]
+      - - index
+        - i64
+      return: (error?, error?)
+    set:
+      symbol: array_set
+      params:
+      - - self
+        - error?[]
+      - - index
+        - i64
+      - - value
+        - error?
+      return: error?
+      mutates_first_arg: true
+    pop:
+      symbol: array_pop_error
+      params:
+      - - self
+        - error?[]
+      return: (error?, error?)
+      mutates_first_arg: true
+    insert:
+      symbol: array_insert
+      params:
+      - - self
+        - error?[]
+      - - index
+        - i64
+      - - value
+        - error?
+      return: bool
+      mutates_first_arg: true
+    remove:
+      symbol: array_remove_error
+      params:
+      - - self
+        - error?[]
+      - - index
+        - i64
+      return: (error?, error?)
+      mutates_first_arg: true
+    clear:
+      symbol: array_clear
+      params:
+      - - self
+        - error?[]
+      return: void
+      mutates_first_arg: true
+    contains:
+      symbol: array_contains_error
+      params:
+      - - self
+        - error?[]
+      - - value
+        - error?
+      return: bool
+    clone:
+      symbol: array_clone
+      params:
+      - - self
+        - error?[]
+      return: error?[]
+    sort:
+      symbol: array_sort_error
+      params:
+      - - self
+        - error?[]
+      return: void
+      mutates_first_arg: true
+    free:
+      symbol: array_free
+      params:
+      - - self
+        - error?[]
+      return: void
+- trait: AsPtr
+  target: i8[]
+  associated_types:
+    Target: i8
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - i8[]
+      return: '*i8'
+- trait: AsPtr
+  target: u8[]
+  associated_types:
+    Target: u8
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - u8[]
+      return: '*u8'
+- trait: AsPtr
+  target: i16[]
+  associated_types:
+    Target: i16
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - i16[]
+      return: '*i16'
+- trait: AsPtr
+  target: u16[]
+  associated_types:
+    Target: u16
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - u16[]
+      return: '*u16'
+- trait: AsPtr
+  target: i32[]
+  associated_types:
+    Target: i32
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - i32[]
+      return: '*i32'
+- trait: AsPtr
+  target: u32[]
+  associated_types:
+    Target: u32
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - u32[]
+      return: '*u32'
+- trait: AsPtr
+  target: i64[]
+  associated_types:
+    Target: i64
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - i64[]
+      return: '*i64'
+- trait: AsPtr
+  target: u64[]
+  associated_types:
+    Target: u64
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - u64[]
+      return: '*u64'
+- trait: AsPtr
+  target: f16[]
+  associated_types:
+    Target: f16
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - f16[]
+      return: '*f16'
+- trait: AsPtr
+  target: f32[]
+  associated_types:
+    Target: f32
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - f32[]
+      return: '*f32'
+- trait: AsPtr
+  target: f64[]
+  associated_types:
+    Target: f64
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - f64[]
+      return: '*f64'
+- trait: AsPtr
+  target: bool[]
+  associated_types:
+    Target: bool
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - bool[]
+      return: '*bool'
+- trait: AsPtr
+  target: char[]
+  associated_types:
+    Target: char
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - char[]
+      return: '*char'
+- trait: AsPtr
+  target: error?[]
+  associated_types:
+    Target: error?
+  methods:
+    as_ptr:
+      symbol: array_as_ptr
+      params:
+      - - self
+        - error?[]
+      return: '*error?'
+dependencies:
+- std::convert

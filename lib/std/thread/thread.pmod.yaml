@@ -1,0 +1,96 @@
+module:
+  name: "std::thread"
+  description: "Thread creation and joining."
+
+# Protea standard-library module manifest (YAML 1.2)
+assembly:
+- thread.asm
+functions:
+  spawn:
+    symbol: protea_thread_spawn
+    params:
+    - - task
+      - fn(i64) -> void
+    - - argument
+      - i64
+    return: '*u8'
+  spawn_bytes:
+    symbol: protea_thread_spawn_bytes
+    params:
+    - - task
+      - fn(*u8) -> void
+    - - data
+      - '*u8'
+    - - size
+      - i64
+    return: '*u8'
+  join:
+    symbol: protea_thread_join
+    params:
+    - - thread
+      - '*u8'
+    return: bool
+  yield:
+    symbol: protea_thread_yield
+    params: []
+    return: void
+  spin_loop:
+    symbol: protea_thread_spin_loop
+    params: []
+    return: void
+  sleep_ms:
+    symbol: protea_thread_sleep_ms
+    params:
+    - - milliseconds
+      - i64
+    return: bool
+  spawn_ptr:
+    symbol: protea_thread_spawn
+    params:
+    - - task
+      - fn(*u8) -> void
+    - - argument
+      - '*u8'
+    return: '*u8'
+  current_id:
+    symbol: protea_thread_current_id
+    params: []
+    return: i64
+  pin_cpu:
+    symbol: protea_thread_pin_cpu
+    params:
+    - - cpu
+      - i64
+    return: bool
+  scope_new:
+    symbol: protea_thread_scope_new
+    params: []
+    return: '*u8'
+  scope_spawn:
+    symbol: protea_thread_scope_spawn
+    params:
+    - - scope
+      - '*u8'
+    - - task
+      - 'fn(*u8) -> void'
+    - - argument
+      - '*u8'
+    return: '*u8'
+  scope_join_all:
+    symbol: protea_thread_scope_join_all
+    params:
+    - - scope
+      - '*u8'
+    return: void
+  scope:
+    symbol: protea_thread_scope
+    params:
+    - - body
+      - 'fn(*u8) -> void'
+    return: void
+  scope_free:
+    symbol: protea_thread_scope_free
+    params:
+    - - scope
+      - '*u8'
+    return: void

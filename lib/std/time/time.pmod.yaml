@@ -1,0 +1,26 @@
+module:
+  name: "std::time"
+  description: "Clock and sleep primitives."
+
+# Protea standard-library module manifest (YAML 1.2)
+assembly:
+- time.asm
+functions:
+  now_ns:
+    symbol: time_now_ns
+    params: []
+    return: (i64, error?)
+  unix_ns:
+    symbol: time_unix_ns
+    params: []
+    return: (i64, error?)
+  thread_ns:
+    symbol: time_thread_ns
+    params: []
+    return: (i64, error?)
+  print_utc:
+    symbol: time_print_utc
+    params: []
+    return: (i64, error?)
+dependencies:
+- std::io

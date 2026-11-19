@@ -35,30 +35,21 @@ def _targets_from_value(value: Any, *, pattern: str, source: str) -> tuple[str, 
         raw_targets = value
     else:
         raise ProteaError(
-            f"{source}: path alias {pattern!r} must map to a non-empty string "
-            "or an array of non-empty strings"
+            f"{source}: path alias {pattern!r} must map to a non-empty string or an array of non-empty strings"
         )
     targets: list[str] = []
     for target in raw_targets:
         if not isinstance(target, str) or not target:
             raise ProteaError(
-                f"{source}: path alias {pattern!r} contains an invalid target; "
-                "expected non-empty strings"
+                f"{source}: path alias {pattern!r} contains an invalid target; expected non-empty strings"
             )
         if target.count("*") > 1:
-            raise ProteaError(
-                f"{source}: path alias {pattern!r} target {target!r} contains "
-                "more than one '*'"
-            )
+            raise ProteaError(f"{source}: path alias {pattern!r} target {target!r} contains more than one '*'")
         if "*" in pattern and "*" not in target:
-            raise ProteaError(
-                f"{source}: path alias {pattern!r} target {target!r} must "
-                "contain one '*'"
-            )
+            raise ProteaError(f"{source}: path alias {pattern!r} target {target!r} must contain one '*'")
         if "*" not in pattern and "*" in target:
             raise ProteaError(
-                f"{source}: path alias {pattern!r} cannot target {target!r} "
-                "because the pattern has no '*'"
+                f"{source}: path alias {pattern!r} cannot target {target!r} because the pattern has no '*'"
             )
         if target not in targets:
             targets.append(target)
@@ -81,23 +72,17 @@ def parse_path_aliases(
         if not isinstance(pattern, str) or not pattern:
             raise ProteaError(f"{source} contains an invalid path pattern")
         if pattern.count("*") > 1:
-            raise ProteaError(
-                f"{source}: path alias {pattern!r} contains more than one '*'"
-            )
+            raise ProteaError(f"{source}: path alias {pattern!r} contains more than one '*'")
         targets = _targets_from_value(raw_targets, pattern=pattern, source=source)
         if "*" in pattern:
             prefix, suffix = pattern.split("*", 1)
         else:
             prefix = suffix = ""
-        aliases.append(
-            PathAlias(pattern=pattern, targets=targets, prefix=prefix, suffix=suffix)
-        )
+        aliases.append(PathAlias(pattern=pattern, targets=targets, prefix=prefix, suffix=suffix))
     return tuple(aliases)
 
 
-def match_path_alias(
-    specifier: str, aliases: Sequence[PathAlias]
-) -> tuple[PathAlias, str] | None:
+def match_path_alias(specifier: str, aliases: Sequence[PathAlias]) -> tuple[PathAlias, str] | None:
     """Return the most specific matching alias and its wildcard capture.
 
     Exact keys win. Wildcard keys are selected by the longest prefix before

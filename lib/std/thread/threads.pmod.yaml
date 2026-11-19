@@ -1,0 +1,5 @@
+module:
+  name: std::thread::threads
+  description: High-level thread helpers.
+
+source: threads.p

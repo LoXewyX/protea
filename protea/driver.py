@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .accel import fnv1a_64, split_lines, scan_nasm_files
+from .accel import fnv1a_64, scan_nasm_files, split_lines
 from .cfg import CfgContext
 from .codegen import Compiler as AssemblyCompiler
 from .errors import ProteaError, render_error, render_json
@@ -23,8 +23,8 @@ from .modules import (
 from .optimizer import optimize
 from .parser import Parser
 from .path_aliases import PathAlias, parse_path_aliases
-from .routes import synthesize_http_routes
 from .sema import SemanticAnalyzer
+from .synthesis import synthesize_attributes
 
 
 def resolve_imports(imports: list[str], source_path: Path) -> list[Path]:
@@ -33,9 +33,7 @@ def resolve_imports(imports: list[str], source_path: Path) -> list[Path]:
     seen: set[Path] = set()
     project_root = Path(__file__).resolve().parent.parent
     for entry in imports:
-        path = resolve_assembly_path(
-            entry, source_path.parent, project_root=project_root
-        )
+        path = resolve_assembly_path(entry, source_path.parent, project_root=project_root)
         if path not in seen:
             resolved.append(path)
             seen.add(path)
@@ -77,9 +75,8 @@ def _nasm_declared_symbols(path: Path, directive: str) -> set[str]:
     _NASM_SYMBOLS_CACHE[cache_key] = set(symbols)
     return symbols
 
-def prune_unused_std_assembly(
-    imports: list[Path], assembly: str, std_assembly_imports: set[Path]
-) -> list[Path]:
+
+def prune_unused_std_assembly(imports: list[Path], assembly: str, std_assembly_imports: set[Path]) -> list[Path]:
     """Keep only std runtime modules needed by generated and transitive symbols.
 
     User-supplied assembly imports are deliberately never removed. Runtime
@@ -90,10 +87,7 @@ def prune_unused_std_assembly(
     # Only prune files pulled in by a standard-module manifest. A user may
     # explicitly import an assembly file located under lib/std/ and must retain
     # that import even if its symbols do not match the manifest's conventions.
-    candidates = [
-        path for path in imports
-        if path.suffix == ".asm" and path in std_assembly_imports
-    ]
+    candidates = [path for path in imports if path.suffix == ".asm" and path in std_assembly_imports]
     if not candidates:
         return imports
 
@@ -132,20 +126,14 @@ def prune_unused_std_assembly(
     while pending:
         symbol = pending.pop()
         matching_providers = set(providers.get(symbol, ()))
-        matching_providers.update(
-            path for pattern, path in macro_providers
-            if pattern.fullmatch(symbol)
-        )
+        matching_providers.update(path for pattern, path in macro_providers if pattern.fullmatch(symbol))
         for provider in matching_providers:
             if provider in selected:
                 continue
             selected.add(provider)
             pending.extend(module_externs.get(provider, ()))
 
-    return [
-        path for path in imports
-        if path not in candidates or path in selected
-    ]
+    return [path for path in imports if path not in candidates or path in selected]
 
 
 def compile_source(
@@ -173,35 +161,22 @@ def compile_source(
     try:
         source = source_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
-        raise ProteaError(
-            f"cannot read source file {source_path}: {exc}", path=source_path
-        ) from exc
+        raise ProteaError(f"cannot read source file {source_path}: {exc}", path=source_path) from exc
     try:
-        parsed = Parser(
-            tokenize(source), cfg=cfg_context, path=source_path
-        ).parse()
+        parsed = Parser(tokenize(source), cfg=cfg_context, path=source_path).parse()
     except ProteaError as exc:
         exc.add_location(path=source_path)
         raise
     if test_mode:
-        tests = [
-            function["name"]
-            for function in parsed.get("funcs", [])
-            if "test" in function.get("attributes", [])
-        ]
+        tests = [function["name"] for function in parsed.get("funcs", []) if "test" in function.get("attributes", [])]
         if not tests:
             raise ProteaError("--test: no @test functions found")
         if any(function["name"] == "main" for function in parsed.get("funcs", [])):
-            raise ProteaError(
-                "--test: source already defines main; remove it so the test runner "
-                "can synthesize one"
-            )
+            raise ProteaError("--test: source already defines main; remove it so the test runner can synthesize one")
         calls = "\n".join(f"    {name}();" for name in tests)
         source = f"{source}\nfn main() {{\n{calls}\n}}\n"
         try:
-            parsed = Parser(
-                tokenize(source), cfg=cfg_context, path=source_path
-            ).parse()
+            parsed = Parser(tokenize(source), cfg=cfg_context, path=source_path).parse()
         except ProteaError as exc:
             exc.add_location(path=source_path)
             raise
@@ -214,7 +189,7 @@ def compile_source(
             project_root=project_root or (source_path.parent if paths else None),
             paths=paths,
         )
-        parsed = synthesize_http_routes(parsed)
+        parsed = synthesize_attributes(parsed)
         parsed = prune_unused_module_functions(parsed)
         checked = SemanticAnalyzer(parsed).run()
         checked = prune_unused_module_declarations(checked)
@@ -231,30 +206,21 @@ def compile_source(
     compiler_program = ir.to_dict()
     compiler_program["_asm_globals"] = checked.get("_asm_globals", {})
     compiler_program["_opt_level"] = optimize_level
-    compiler = AssemblyCompiler(
-        compiler_program, cpu_mode=cpu_mode, no_heap=no_heap
-    )
+    compiler = AssemblyCompiler(compiler_program, cpu_mode=cpu_mode, no_heap=no_heap)
     try:
         assembly = compiler.compile()
     except ProteaError as exc:
         exc.add_location(path=source_path)
         raise
     imports = resolve_imports(ir.imports, source_path)
-    std_assembly_imports = {
-        Path(path).resolve()
-        for path in checked.get("_std_assembly_imports", [])
-    }
-    explicit_assembly_imports = {
-        Path(path).resolve()
-        for path in checked.get("_explicit_assembly_imports", [])
-    }
+    std_assembly_imports = {Path(path).resolve() for path in checked.get("_std_assembly_imports", [])}
+    explicit_assembly_imports = {Path(path).resolve() for path in checked.get("_explicit_assembly_imports", [])}
     imports = prune_unused_std_assembly(
         imports,
         assembly,
         std_assembly_imports - explicit_assembly_imports,
     )
     return assembly, imports, ir_text
-
 
 
 def split_asm_sections(text: str) -> str:
@@ -264,7 +230,7 @@ def split_asm_sections(text: str) -> str:
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("global "):
-            for part in stripped[len("global "):].split():
+            for part in stripped[len("global ") :].split():
                 globals_.add(part)
     if not globals_:
         return text
@@ -276,10 +242,9 @@ def split_asm_sections(text: str) -> str:
         out.append(line)
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
+
 _NO_HEAP_MARKER = "protea-no-heap: supported"
-_HEAP_MEMORY_SYSCALL = re.compile(
-    r"\bSYS_MMAP\b|\bSYS_MUNMAP\b|\bSYS_MREMAP\b|\bmov\s+eax\s*,\s*(?:9|11|25)\b"
-)
+_HEAP_MEMORY_SYSCALL = re.compile(r"\bSYS_MMAP\b|\bSYS_MUNMAP\b|\bSYS_MREMAP\b|\bmov\s+eax\s*,\s*(?:9|11|25)\b")
 
 
 def validate_no_heap_imports(imports: list[Path]) -> None:
@@ -305,13 +270,9 @@ def validate_no_heap_imports(imports: list[Path]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(
-        description="Compile Protea source to Linux x86-64 NASM assembly"
-    )
+    ap = argparse.ArgumentParser(description="Compile Protea source to Linux x86-64 NASM assembly")
     ap.add_argument("source", help="source .p file")
-    ap.add_argument(
-        "-o", "--output", default="a.out", help="output executable (default: a.out)"
-    )
+    ap.add_argument("-o", "--output", default="a.out", help="output executable (default: a.out)")
     ap.add_argument("--emit-asm", help="write generated NASM source to this path")
     ap.add_argument(
         "--color",
@@ -378,15 +339,12 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         metavar="NAME[=VALUE]",
-        help="define a compile-time cfg predicate (for example --cfg feature=\"http\")",
+        help='define a compile-time cfg predicate (for example --cfg feature="http")',
     )
     ap.add_argument(
         "--test",
         action="store_true",
-        help=(
-            "compile with --cfg test, synthesize main from the @test functions, "
-            "and run the resulting binary"
-        ),
+        help=("compile with --cfg test, synthesize main from the @test functions, and run the resulting binary"),
     )
     profile_group = ap.add_mutually_exclusive_group()
     profile_group.add_argument(
@@ -394,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "link the mmap-backed runtime instead of the default heap-free .bss "
-            "pools; required for std::thread, std::task, std::channel, and std::sync"
+            "pools; required for std::thread (including its task submodule), std::channel, and std::sync"
         ),
     )
     profile_group.add_argument(
@@ -414,14 +372,10 @@ def main(argv: list[str] | None = None) -> int:
         for entry in args.path_alias:
             pattern, separator, target = entry.partition("=")
             if not separator or not pattern or not target:
-                raise ProteaError(
-                    "--path-alias expects PATTERN=TARGET with non-empty values"
-                )
+                raise ProteaError("--path-alias expects PATTERN=TARGET with non-empty values")
             raw_paths.setdefault(pattern, []).append(target)
         path_aliases = parse_path_aliases(raw_paths, source="--path-alias")
-        project_root = (
-            args.project_root.resolve() if args.project_root is not None else None
-        )
+        project_root = args.project_root.resolve() if args.project_root is not None else None
         asm_text, imports, ir_text = compile_source(
             source_path,
             optimize_level=args.optimize_level,
@@ -444,11 +398,7 @@ def main(argv: list[str] | None = None) -> int:
 
         output_path = Path(args.output).resolve()
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        asm_path = (
-            Path(args.emit_asm).resolve()
-            if args.emit_asm
-            else output_path.with_suffix(".asm")
-        )
+        asm_path = Path(args.emit_asm).resolve() if args.emit_asm else output_path.with_suffix(".asm")
         asm_path.parent.mkdir(parents=True, exist_ok=True)
         asm_path.write_text(asm_text, encoding="utf-8")
 
@@ -459,9 +409,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"nasm was not found. Install it on Arch with: sudo pacman -S --needed nasm (assembly saved to {asm_path})"
             )
         if not linker:
-            raise ProteaError(
-                "ld was not found. Install binutils (usually already present on Linux)."
-            )
+            raise ProteaError("ld was not found. Install binutils (usually already present on Linux).")
 
         with tempfile.TemporaryDirectory(prefix="protea-") as temp:
             tempdir = Path(temp)
@@ -492,9 +440,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 else:
                     if not cc:
-                        raise ProteaError(
-                            f"GNU Assembly source {imported} requires a C compiler driver (cc or gcc)"
-                        )
+                        raise ProteaError(f"GNU Assembly source {imported} requires a C compiler driver (cc or gcc)")
                     # The compiler driver assembles .s directly and preprocesses
                     # .S before assembly, matching the conventional GNU toolchain.
                     subprocess.run([cc, "-c", str(imported), "-o", str(obj)], check=True)

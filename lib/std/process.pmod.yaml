@@ -1,9 +1,0 @@
-# Process termination primitives.
-assembly:
-  - process.asm
-functions:
-  exit:
-    symbol: protea_process_exit
-    params:
-      - [status, i64]
-    return: void

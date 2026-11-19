@@ -1,8 +1,8 @@
 use std::io;
-use std::task;
+use std::thread::task;
 use std::sync;
 use std::time;
-use std::runtime;
+use std::thread::runtime;
 
 fn complete(group: *u8) {
     sync::waitgroup_done(group);

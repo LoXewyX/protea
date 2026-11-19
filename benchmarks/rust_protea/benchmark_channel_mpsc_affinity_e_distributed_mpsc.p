@@ -14,7 +14,9 @@ fn produce(queue: *u8, cpu: i64) {
     }
 }
 
+@thread_entry
 fn producer_first(queue: *u8) { produce(queue, 4); }
+@thread_entry
 fn producer_second(queue: *u8) { produce(queue, 5); }
 
 fn main() -> error? {

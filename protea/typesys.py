@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .errors import ProteaError
@@ -30,6 +30,10 @@ NUMERIC_TYPES = INTEGER_TYPES | frozenset(FLOAT_TYPES)
 class FunctionType:
     params: tuple[Any, ...]
     ret: Any
+    # A `@thread_entry` function value carries the marker through inference
+    # and assignment. Plain `fn(...)` values stay unmarked, so spawn cannot
+    # launder an unmarked function pointer through a local variable.
+    thread_entry: bool = False
 
     def __str__(self) -> str:
         return f"fn({', '.join(type_name(item) for item in self.params)}) -> {type_name(self.ret)}"
@@ -111,9 +115,14 @@ class ArrayType:
 
 @dataclass(frozen=True)
 class DynamicArrayType:
-    """Heap-backed array handle; the value is a pointer to its runtime header."""
+    """Heap-backed array handle; the value is a pointer to its runtime header.
+
+    ``growth`` is compile-time permission metadata, not part of the runtime
+    type identity. The ABI remains the existing one-word array handle.
+    """
 
     element: Any
+    growth: str = field(default="both", compare=False)
 
     def __str__(self) -> str:
         return f"{type_name(self.element)}[]"
@@ -121,19 +130,23 @@ class DynamicArrayType:
 
 @dataclass(frozen=True)
 class SliceType:
-    """A borrowed view of contiguous elements: pointer + element count.
+    """A borrowed view of elements: pointer + element count.
 
     Slices use the same two-word ABI as ``&str``: the data pointer in the
     first register/word and the element count in the second. The pointee is
-    borrowed, so the compiler does not own or free it.
+    borrowed, so the compiler does not own or free it. ``step`` is a
+    compile-time constant used by indexing and iteration; it does not add a
+    third runtime word.
     """
 
     element: Any
     mutable: bool = False
+    step: int = 1
 
     def __str__(self) -> str:
         prefix = "&mut " if self.mutable else "&"
-        return f"{prefix}[{type_name(self.element)}]"
+        suffix = "" if self.step == 1 else f"; step {self.step}"
+        return f"{prefix}[{type_name(self.element)}{suffix}]"
 
 
 @dataclass(frozen=True)
@@ -177,7 +190,7 @@ def type_name(typ: Any) -> str:
     if isinstance(typ, ArrayType):
         return _array_type_name(typ)
     if isinstance(typ, DynamicArrayType):
-        return f"{type_name(typ.element)}[]"
+        return str(typ)
     if isinstance(typ, SliceType):
         return str(typ)
     if isinstance(typ, RangeType):
@@ -370,6 +383,12 @@ def _constant_float(node: dict[str, Any] | None) -> float | None:
 def can_coerce(got: Any, expected: Any, node: dict[str, Any] | None = None) -> bool:
     if got == expected:
         return True
+    if isinstance(got, FunctionType) and isinstance(expected, FunctionType):
+        if got.params != expected.params or got.ret != expected.ret:
+            return False
+        # Marked entry points remain usable wherever a plain function pointer
+        # is expected, but a plain pointer never becomes a thread entry.
+        return not expected.thread_entry or got.thread_entry
     if isinstance(expected, UnionType):
         return any(can_coerce(got, member, node) for member in expected.members)
     if isinstance(got, UnionType):

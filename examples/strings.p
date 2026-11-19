@@ -1,10 +1,9 @@
 use std::io::{println};
-use std::fmt;
 use std::string;
 
 fn main() {
     var name: &str = "Protea";
-    var message: i8[] = string::fmt("hello {}, version {}", name, 1);
+    var message: i8[] = "hello {}, version {}".fmt(name, 1);
     println(message);
 
     var builder: i8[] = string::new(0);
@@ -14,5 +13,5 @@ fn main() {
     println(builder);
 
     // Direct formatting streams into io's output buffer without a temporary string.
-    println(fmt::format("streamed {}", true));
+    println("streamed {}".fmt(true));
 }

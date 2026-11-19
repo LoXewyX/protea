@@ -1,8 +1,9 @@
 use std::channel;
 use std::io;
-use std::runtime;
+use std::thread::runtime;
 use std::thread;
 
+@thread_entry
 fn producer(output: *u8) {
     channel::send(output, 21);
     channel::send(output, 21);

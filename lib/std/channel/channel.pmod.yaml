@@ -1,0 +1,206 @@
+module:
+  name: "std::channel"
+  description: "MPSC channels backed by Linux futexes."
+
+# Protea standard-library module manifest (YAML 1.2)
+assembly:
+- channel.asm
+functions:
+  new:
+    symbol: protea_channel_new
+    params:
+    - - capacity
+      - i64
+    return: '*u8'
+  spsc_new:
+    symbol: protea_channel_spsc_new
+    params:
+    - - capacity
+      - i64
+    return: '*u8'
+  mpsc_new:
+    symbol: protea_channel_mpsc_new
+    params:
+    - - capacity
+      - i64
+    return: '*u8'
+  mpsc_send:
+    symbol: protea_channel_mpsc_send
+    params:
+    - - channel
+      - '*u8'
+    - - value
+      - i64
+    return: bool
+  mpsc_recv:
+    symbol: protea_channel_mpsc_recv
+    params:
+    - - channel
+      - '*u8'
+    return: (i64, bool)
+  spsc_send:
+    symbol: protea_channel_spsc_send
+    params:
+    - - channel
+      - '*u8'
+    - - value
+      - i64
+    return: bool
+  spsc_try_send:
+    symbol: protea_channel_spsc_try_send
+    params:
+    - - channel
+      - '*u8'
+    - - value
+      - i64
+    return: bool
+  spsc_try_send_unchecked:
+    symbol: protea_channel_spsc_try_send_unchecked
+    params:
+    - - channel
+      - '*u8'
+    - - value
+      - i64
+    return: bool
+  spsc_spin_send:
+    symbol: protea_channel_spsc_spin_send
+    params:
+    - - channel
+      - '*u8'
+    - - value
+      - i64
+    return: bool
+  spsc_spin_send_unchecked:
+    symbol: protea_channel_spsc_spin_send_unchecked
+    params:
+    - - channel
+      - '*u8'
+    - - value
+      - i64
+    return: bool
+  spsc_send_batch:
+    symbol: protea_channel_spsc_send_batch
+    unsafe: true
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '*i64'
+    - - count
+      - i64
+    return: i64
+  send:
+    symbol: protea_channel_send
+    params:
+    - - channel
+      - '*u8'
+    - - value
+      - i64
+    return: bool
+  send_batch:
+    symbol: protea_channel_send_batch
+    unsafe: true
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '*i64'
+    - - count
+      - i64
+    return: i64
+  send_batch_slice:
+    symbol: protea_channel_send_batch
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '&[i64]'
+    return: i64
+  recv_batch_slice:
+    symbol: protea_channel_recv_batch
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '&mut [i64]'
+    return: i64
+  spsc_send_batch_slice:
+    symbol: protea_channel_spsc_send_batch
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '&[i64]'
+    return: i64
+  spsc_recv_batch_slice:
+    symbol: protea_channel_spsc_recv_batch
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '&mut [i64]'
+    return: i64
+  recv:
+    symbol: protea_channel_recv
+    params:
+    - - channel
+      - '*u8'
+    return: (i64, bool)
+  spsc_recv:
+    symbol: protea_channel_spsc_recv
+    params:
+    - - channel
+      - '*u8'
+    return: (i64, bool)
+  spsc_try_recv:
+    symbol: protea_channel_spsc_try_recv
+    params:
+    - - channel
+      - '*u8'
+    return: (i64, bool)
+  spsc_spin_recv:
+    symbol: protea_channel_spsc_spin_recv
+    params:
+    - - channel
+      - '*u8'
+    return: (i64, bool)
+  spsc_spin_recv_unchecked:
+    symbol: protea_channel_spsc_spin_recv_unchecked
+    params:
+    - - channel
+      - '*u8'
+    return: (i64, bool)
+  spsc_recv_batch:
+    symbol: protea_channel_spsc_recv_batch
+    unsafe: true
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '*i64'
+    - - max_count
+      - i64
+    return: i64
+  recv_batch:
+    symbol: protea_channel_recv_batch
+    unsafe: true
+    params:
+    - - channel
+      - '*u8'
+    - - values
+      - '*i64'
+    - - max_count
+      - i64
+    return: i64
+  close:
+    symbol: protea_channel_close
+    params:
+    - - channel
+      - '*u8'
+    return: void
+  free:
+    symbol: protea_channel_free
+    params:
+    - - channel
+      - '*u8'
+    return: void

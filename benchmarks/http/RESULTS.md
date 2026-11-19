@@ -19,7 +19,7 @@ same `Hello, World!` body over keep-alive connections.
 
 ## Contenders
 
-- `protea-routes`: `@route(method: "GET", path: "/")` plus
+- `protea-routes`: `@route("/")` plus
   `http::serve`, so the server parses the request line and matches
   method and path against the compiler-generated static dispatcher.
 - `actix-web` 4: the standard `web::get().to(hello)` router.

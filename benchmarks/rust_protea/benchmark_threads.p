@@ -2,6 +2,7 @@ use std::io;
 use std::thread;
 use std::time;
 
+@thread_entry
 fn noop(_value: i64) {}
 
 fn main() -> error? {

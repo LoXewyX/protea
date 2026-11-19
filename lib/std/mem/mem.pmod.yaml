@@ -1,0 +1,5 @@
+module:
+  name: std::mem
+  description: Allocation and memory helpers.
+
+source: mem.p

@@ -33,6 +33,22 @@ def _parse_manifest_yaml(source_text: str) -> Any:
     return yaml.load(source_text, Loader=YAML_LOADER)
 
 
+def std_module_source(manifest_path: Path) -> Path | None:
+    """Return the Protea source a standard module manifest binds, if any."""
+    if manifest_path.suffix == ".p":
+        return manifest_path.resolve()
+    try:
+        data = _parse_manifest_yaml(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ProteaError(
+            f"cannot read standard module manifest {manifest_path}: {exc}"
+        ) from exc
+    source = data.get("source") if isinstance(data, dict) else None
+    if isinstance(source, str) and source:
+        return (manifest_path.parent / source).resolve()
+    return None
+
+
 def resolve_assembly_path(
     raw: str | Path,
     base_dir: Path,
@@ -133,9 +149,11 @@ def expand_protea_modules(
     """Expand source imports and discover standard modules from manifest files.
 
     A standard module ``std::foo::bar`` is described by
-    ``<lib-root>/std/foo/bar.pmod.yaml``. Its manifest declares signatures, assembly
-    sources, module dependencies, runtime features, and optional generic
-    lowering metadata. The compiler contains no standard-module allow-list.
+    ``<lib-root>/std/foo/bar/bar.pmod.yaml``; the flat
+    ``<lib-root>/std/foo/bar.pmod.yaml`` form is accepted for custom roots. Its
+    manifest declares signatures, assembly sources, module dependencies, runtime
+    features, and optional generic lowering metadata. The compiler contains no
+    standard-module allow-list.
     """
     project_root = (project_root or _PROJECT_ROOT).resolve()
     configured_std = std_path or (
@@ -268,7 +286,7 @@ def expand_protea_modules(
     ):
         trait_method_modules[method] = "std::array"
     for method in (
-        "as_str", "append_str", "append_i64", "append_bool", "append_char",
+        "as_str", "fmt", "append_str", "append_i64", "append_bool", "append_char",
         "append_error", "byte_len", "is_empty", "starts_with", "has_substring",
         "ends_with", "strip_prefix", "strip_suffix", "trim_ascii",
         "eq_ignore_ascii_case", "find_substring", "rfind_substring",
@@ -387,44 +405,64 @@ def expand_protea_modules(
                 f"invalid standard module path {raw!r}; expected std::module"
             )
         relative = Path(*parts)
-        manifest = (std_root / relative.parent / f"{relative.name}.pmod.yaml").resolve()
-        try:
-            manifest.relative_to(std_root)
-        except ValueError as exc:
-            raise ProteaError(
-                f"standard module path {raw!r} escapes the standard-library root"
-            ) from exc
-        if not manifest.is_file():
-            source_module = (std_root / relative.with_suffix(".p")).resolve()
+        module_dir = std_root / relative.parent / relative.name
+        manifest_candidates = [
+            (module_dir / f"{relative.name}.pmod.yaml").resolve(),
+            (std_root / relative.parent / f"{relative.name}.pmod.yaml").resolve(),
+        ]
+        source_candidates = [
+            (module_dir / f"{relative.name}.p").resolve(),
+            (std_root / relative.with_suffix(".p")).resolve(),
+        ]
+        for candidate in (*manifest_candidates, *source_candidates):
             try:
-                source_module.relative_to(std_root)
+                candidate.relative_to(std_root)
             except ValueError as exc:
                 raise ProteaError(
                     f"standard module path {raw!r} escapes the standard-library root"
                 ) from exc
+        for manifest in manifest_candidates:
+            if manifest.is_file():
+                return manifest
+        for source_module in source_candidates:
             if source_module.is_file():
                 return source_module
-            available: set[str] = set()
-            standard_tree = std_root / "std"
-            for candidate in standard_tree.rglob("*.pmod.yaml"):
-                parts = list(candidate.relative_to(standard_tree).parts)
-                parts[-1] = parts[-1][: -len(".pmod.yaml")]
-                available.add("std::" + "::".join(parts))
-            for candidate in standard_tree.rglob("*.p"):
-                parts = list(candidate.relative_to(standard_tree).parts)
-                if candidate.name != "mod.p":
-                    parts[-1] = candidate.stem
-                elif len(parts) == 1:
-                    continue
-                else:
-                    parts.pop()
-                available.add("std::" + "::".join(parts))
-            raise ProteaError(
-                f"cannot find standard module {raw!r}; expected {manifest} or {source_module} "
-                f"(standard-library root: {std_root})",
-                hint=suggest_name(raw, available),
-            )
-        return manifest
+        available: set[str] = set()
+        standard_tree = std_root / "std"
+        for candidate in standard_tree.rglob("*.pmod.yaml"):
+            candidate_parts = list(candidate.relative_to(standard_tree).parts)
+            stem = candidate_parts[-1][: -len(".pmod.yaml")]
+            if len(candidate_parts) > 1 and stem == candidate_parts[-2]:
+                candidate_parts.pop()
+            else:
+                candidate_parts[-1] = stem
+            available.add("std::" + "::".join(candidate_parts))
+        for candidate in standard_tree.rglob("*.p"):
+            # Templates are not importable modules; keep them out of
+            # "did you mean" suggestions.
+            candidate_parts = list(candidate.relative_to(standard_tree).parts)
+            if "templates" in candidate_parts:
+                continue
+            if candidate.name != "mod.p":
+                candidate_parts[-1] = candidate.stem
+            elif len(candidate_parts) == 1:
+                continue
+            else:
+                candidate_parts.pop()
+            if (
+                len(candidate_parts) > 1
+                and candidate_parts[-1] == candidate_parts[-2]
+            ):
+                candidate_parts.pop()
+            available.add("std::" + "::".join(candidate_parts))
+        expected = " or ".join(
+            str(item) for item in (*manifest_candidates, *source_candidates)
+        )
+        raise ProteaError(
+            f"cannot find standard module {raw!r}; expected {expected} "
+            f"(standard-library root: {std_root})",
+            hint=suggest_name(raw, available),
+        )
 
     def mangle(parts: list[str], name: str) -> str:
         clean = [re.sub(r"[^A-Za-z0-9_]", "_", part) for part in parts]
@@ -482,11 +520,11 @@ def expand_protea_modules(
                 }
                 exports[original_name] = internal_name
                 continue
-            # Keep the pre-manifest `import "lib/std/io.asm" { fn print_i64(...); }`
+            # Keep the pre-manifest `import "lib/std/io/io.asm" { fn print_i64(...); }`
             # spelling linkable without reintroducing the removed global
-            # wrapper symbols into lib/std/io.asm.  The canonical std::io API still
-            # uses its manifest-provided namespaced formatter symbols.
-            if asm_path == (project_root / "lib" / "std" / "io.asm").resolve():
+            # wrapper symbols into lib/std/io/io.asm.  The canonical std::io API
+            # still uses its manifest-provided namespaced formatter symbols.
+            if asm_path == (project_root / "lib" / "std" / "io" / "io.asm").resolve():
                 legacy_io_link = {
                     "print_i64": "__protea_io_legacy_print_i64",
                     "print_bool": "__protea_io_print_bool",
@@ -585,6 +623,32 @@ def expand_protea_modules(
                         f"invalid standard-module dependency {dependency!r} in {manifest_path}"
                     )
                 add_std_module(dependency, internal_dependency=True)
+
+            # A manifest may bind a Protea source module next to its assembly
+            # and attribute declarations.  Loading it here keeps every
+            # standard module described by one file instead of a separate
+            # descriptor per source kind.
+            source_entry = manifest.get("source")
+            if source_entry is not None:
+                if not isinstance(source_entry, str) or not source_entry:
+                    raise ProteaError(
+                        f"invalid source entry in standard module manifest {manifest_path}"
+                    )
+                source_module = (manifest_path.parent / source_entry).resolve()
+                try:
+                    source_module.relative_to(std_root)
+                except ValueError as exc:
+                    raise ProteaError(
+                        f"standard module {raw!r} loads source outside the "
+                        f"standard-library root: {source_module}",
+                        path=manifest_path,
+                    ) from exc
+                if not source_module.is_file():
+                    raise ProteaError(
+                        f"standard module manifest {manifest_path} points at "
+                        f"missing source {source_entry!r}"
+                    )
+                exports.update(load_module(source_module, namespace))
 
             assembly = manifest.get("assembly", [])
             if not isinstance(assembly, list):
@@ -767,7 +831,7 @@ def expand_protea_modules(
                     )
 
             signature_functions: list[tuple[str, str, dict[str, Any]]] = []
-            for function_name, raw_spec in manifest["functions"].items():
+            for function_name, raw_spec in manifest.get("functions", {}).items():
                 if (
                     not isinstance(function_name, str)
                     or not function_name.isidentifier()
@@ -918,6 +982,16 @@ def expand_protea_modules(
         requester: Path | None = None,
     ) -> None:
         def visit(node: dict[str, Any]) -> bool:
+            if (
+                node.get("kind") == "method_call"
+                and node.get("method") == "fmt"
+                and isinstance(node.get("receiver"), dict)
+                and node["receiver"].get("kind") == "string"
+            ):
+                receiver = node["receiver"]
+                args = [receiver, *node.get("args", [])]
+                node.clear()
+                node.update({"kind": "call", "name": "std::string::fmt", "args": args})
             if node.get("kind") == "unary" and node.get("op") in ("&", "&mut"):
                 operand = node.get("value", {})
                 if operand.get("kind") == "var":
@@ -1082,10 +1156,11 @@ def expand_protea_modules(
                     child_name = item.get("alias") or _module_name(item["path"])
                     exports = add_std_module(item["path"], requester=resolved)
                     manifest_path = resolve_std_manifest(item["path"])
+                    source_module = std_module_source(manifest_path)
                     child_globals: dict[str, str] = {}
-                    if manifest_path.suffix == ".p":
+                    if source_module is not None:
                         module_namespace = ["std", *item["path"].split("::")[1:]]
-                        module_key = (manifest_path.resolve(), tuple(module_namespace))
+                        module_key = (source_module, tuple(module_namespace))
                         child_globals = loaded_protea_globals.get(module_key, {})
                     if not item.get("selected_only"):
                         check_name_available(
@@ -1383,11 +1458,12 @@ def expand_protea_modules(
             module_types = loaded_protea_types.get(module_key, {})
             exported_symbols = set(exports.values())
             if any(
-                fn.get("route") and fn["name"] in exported_symbols
+                fn.get("attribute_data") and fn["name"] in exported_symbols
                 for fn in all_funcs
             ):
-                # The imported route handlers are reached through the generated
-                # dispatcher rather than through a `module::` call in root code.
+                # Attribute-annotated handlers are reached through generated
+                # dispatchers rather than through a `module::` call in root
+                # code.
                 used_imports.add(record_id)
             if item.get("wildcard"):
                 wildcard_source = f"{item['path']}::*"
@@ -1600,6 +1676,16 @@ def expand_protea_modules(
                 mark_owners(asm_module_import_owners, head)
 
         def visit(node: dict[str, Any]) -> bool:
+            if (
+                node.get("kind") == "method_call"
+                and node.get("method") == "fmt"
+                and isinstance(node.get("receiver"), dict)
+                and node["receiver"].get("kind") == "string"
+            ):
+                receiver = node["receiver"]
+                args = [receiver, *node.get("args", [])]
+                node.clear()
+                node.update({"kind": "call", "name": "std::string::fmt", "args": args})
             if node.get("kind") == "unary" and node.get("op") in ("&", "&mut"):
                 operand = node.get("value", {})
                 if operand.get("kind") == "var":
@@ -1783,7 +1869,7 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
     for fn in functions:
         if not is_imported(fn) and not fn.get("method_owner"):
             roots.add(fn["name"])
-        if fn.get("route") or "test" in (fn.get("attributes") or []):
+        if fn.get("attribute_data") or "test" in (fn.get("attributes") or []):
             roots.add(fn["name"])
 
     def marked_types(value: Any, found: set[str]) -> None:
@@ -1929,7 +2015,7 @@ def prune_unused_module_functions(program: dict[str, Any]) -> dict[str, Any]:
             fn.get("method_owner")
             or fn.get("trait_name")
             or "test" in (fn.get("attributes") or [])
-            or fn.get("route")
+            or fn.get("attribute_data")
         ):
             kept.add(fn["name"])
 

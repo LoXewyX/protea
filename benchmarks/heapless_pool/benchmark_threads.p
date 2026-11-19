@@ -5,10 +5,11 @@
 // checksum because the work is per-thread.
 use std::array;
 use std::io;
-use std::runtime;
+use std::thread::runtime;
 use std::thread;
 use std::time;
 
+@thread_entry
 fn allocate(rounds: i64) -> void {
     var round: i64 = 0;
     while round < rounds {

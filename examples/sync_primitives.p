@@ -2,6 +2,7 @@ use std::io;
 use std::sync;
 use std::thread;
 
+@thread_entry
 fn worker_counter(m: *u8) {
     var i: i64 = 0;
     while i < 1000 {

@@ -45,13 +45,13 @@ class ProteaAccelTests(unittest.TestCase):
 
     def test_scan_nasm_file(self):
         import os
-        path = os.path.join("lib", "std", "array.asm")
+        path = os.path.join("lib", "std", "array", "array.asm")
         syms = accel.scan_nasm_file(path, "global")
         self.assertIn("array_len", syms)
 
     def test_scan_nasm_files_parallel(self):
         import os
-        paths = [os.path.join("lib", "std", "array.asm"), os.path.join("lib", "std", "math.asm")]
+        paths = [os.path.join("lib", "std", "array", "array.asm"), os.path.join("lib", "std", "time", "time.asm")]
         res = accel.scan_nasm_files(paths, "global")
         self.assertEqual(len(res), 2)
         self.assertTrue(any("array_len" in r for r in res))

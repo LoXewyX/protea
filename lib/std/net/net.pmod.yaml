@@ -1,0 +1,108 @@
+module:
+  name: "std::net"
+  description: "TCP networking primitives."
+
+# Protea standard-library module manifest (YAML 1.2)
+assembly:
+- net.asm
+functions:
+  listen:
+    symbol: net_listen
+    params:
+    - - port
+      - i64
+    return: (i64, error?)
+  accept:
+    symbol: net_accept
+    params:
+    - - listener
+      - i64
+    return: (i64, error?)
+  recv:
+    symbol: net_recv
+    unsafe: true
+    params:
+    - - connection
+      - i64
+    - - buffer
+      - '*u8'
+    - - length
+      - i64
+    return: (i64, error?)
+  send:
+    symbol: net_send
+    params:
+    - - connection
+      - i64
+    - - text
+      - '&str'
+    return: (i64, error?)
+  send_bytes:
+    symbol: net_send_bytes
+    unsafe: true
+    params:
+    - - connection
+      - i64
+    - - buffer
+      - '*u8'
+    - - length
+      - i64
+    return: (i64, error?)
+  send_bytes_i8:
+    symbol: net_send_bytes
+    unsafe: true
+    params:
+    - - connection
+      - i64
+    - - buffer
+      - '*i8'
+    - - length
+      - i64
+    return: (i64, error?)
+  recv_slice:
+    symbol: net_recv
+    params:
+    - - connection
+      - i64
+    - - buffer
+      - '&mut [u8]'
+    return: (i64, error?)
+  send_slice:
+    symbol: net_send_bytes
+    params:
+    - - connection
+      - i64
+    - - buffer
+      - '&[u8]'
+    return: (i64, error?)
+  poll_fds:
+    symbol: net_poll_fds
+    unsafe: true
+    params:
+    - - fds
+      - '*i64'
+    - - count
+      - i64
+    - - timeout_ms
+      - i64
+    - - ready
+      - '*u8'
+    return: (i64, error?)
+  set_nodelay:
+    symbol: net_set_nodelay
+    params:
+    - - connection
+      - i64
+    return: bool
+  close:
+    symbol: net_close
+    params:
+    - - connection
+      - i64
+    return: void
+  shutdown:
+    symbol: net_shutdown
+    params:
+    - - connection
+      - i64
+    return: void

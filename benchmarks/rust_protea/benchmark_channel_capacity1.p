@@ -3,6 +3,7 @@ use std::io;
 use std::thread;
 use std::time;
 
+@thread_entry
 fn producer(queue: *u8) {
     var i: i64 = 0;
     while i < 200000 {

@@ -224,7 +224,7 @@ def _format_stmts(
             prefix = f"'{st['label']}: " if st.get("label") else ""
             lines.append(f"{pad}{prefix}for {bindings} in {_format_expr(st['iterable'])}")
             _format_stmts(st["body"], lines, depth + 1)
-        elif kind in ("break", "continue"):
+        elif kind in ("break", "skip"):
             label = f" '{st['label']}" if st.get("label") else ""
             lines.append(f"{pad}{kind}{label}")
         elif kind == "block":

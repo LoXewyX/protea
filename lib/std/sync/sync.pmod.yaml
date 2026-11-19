@@ -1,0 +1,430 @@
+module:
+  name: "std::sync"
+  description: "Synchronization primitives (mutexes, condition variables)."
+
+# Protea standard-library synchronization primitives for Linux x86-64.
+assembly:
+- sync.asm
+functions:
+  waitgroup_new:
+    symbol: protea_waitgroup_new
+    params: []
+    return: '*u8'
+  waitgroup_add:
+    symbol: protea_waitgroup_add
+    params:
+    - - group
+      - '*u8'
+    - - delta
+      - i64
+    return: bool
+  waitgroup_done:
+    symbol: protea_waitgroup_done
+    params:
+    - - group
+      - '*u8'
+    return: bool
+  waitgroup_wait:
+    symbol: protea_waitgroup_wait
+    params:
+    - - group
+      - '*u8'
+    return: bool
+  waitgroup_free:
+    symbol: protea_waitgroup_free
+    params:
+    - - group
+      - '*u8'
+    return: void
+  mutex_new:
+    symbol: protea_mutex_new
+    params: []
+    return: '*u8'
+  mutex_lock:
+    symbol: protea_mutex_lock
+    params:
+    - - mutex
+      - '*u8'
+    return: void
+  mutex_try_lock:
+    symbol: protea_mutex_try_lock
+    params:
+    - - mutex
+      - '*u8'
+    return: bool
+  mutex_unlock:
+    symbol: protea_mutex_unlock
+    params:
+    - - mutex
+      - '*u8'
+    return: void
+  mutex_free:
+    symbol: protea_mutex_free
+    params:
+    - - mutex
+      - '*u8'
+    return: void
+  spinlock_new:
+    symbol: protea_spinlock_new
+    params: []
+    return: '*u8'
+  spinlock_lock:
+    symbol: protea_spinlock_lock
+    params:
+    - - lock
+      - '*u8'
+    return: void
+  spinlock_try_lock:
+    symbol: protea_spinlock_try_lock
+    params:
+    - - lock
+      - '*u8'
+    return: bool
+  spinlock_unlock:
+    symbol: protea_spinlock_unlock
+    params:
+    - - lock
+      - '*u8'
+    return: void
+  spinlock_free:
+    symbol: protea_spinlock_free
+    params:
+    - - lock
+      - '*u8'
+    return: void
+  arc_new:
+    symbol: protea_arc_new
+    params:
+    - - data
+      - '*u8'
+    return: '*u8'
+  arc_clone:
+    symbol: protea_arc_clone
+    params:
+    - - arc
+      - '*u8'
+    return: '*u8'
+  arc_drop:
+    symbol: protea_arc_drop
+    params:
+    - - arc
+      - '*u8'
+    return: bool
+  arc_count:
+    symbol: protea_arc_count
+    params:
+    - - arc
+      - '*u8'
+    return: i64
+  arc_get:
+    symbol: protea_arc_get
+    params:
+    - - arc
+      - '*u8'
+    return: '*u8'
+  mutex_i64_new:
+    symbol: protea_mutex_i64_new
+    params:
+    - - initial
+      - i64
+    return: '*u8'
+  mutex_i64_lock:
+    symbol: protea_mutex_i64_lock
+    params:
+    - - mutex
+      - '*u8'
+    return: void
+  mutex_i64_try_lock:
+    symbol: protea_mutex_i64_try_lock
+    params:
+    - - mutex
+      - '*u8'
+    return: bool
+  mutex_i64_unlock:
+    symbol: protea_mutex_i64_unlock
+    params:
+    - - mutex
+      - '*u8'
+    return: void
+  mutex_i64_get:
+    symbol: protea_mutex_i64_get
+    params:
+    - - mutex
+      - '*u8'
+    return: i64
+  mutex_i64_set:
+    symbol: protea_mutex_i64_set
+    params:
+    - - mutex
+      - '*u8'
+    - - value
+      - i64
+    return: void
+  mutex_i64_free:
+    symbol: protea_mutex_i64_free
+    params:
+    - - mutex
+      - '*u8'
+    return: void
+  arc_i64_new:
+    symbol: protea_arc_i64_new
+    params:
+    - - value
+      - i64
+    return: '*u8'
+  arc_i64_clone:
+    symbol: protea_arc_i64_clone
+    params:
+    - - arc
+      - '*u8'
+    return: '*u8'
+  arc_i64_drop:
+    symbol: protea_arc_i64_drop
+    params:
+    - - arc
+      - '*u8'
+    return: bool
+  arc_i64_count:
+    symbol: protea_arc_i64_count
+    params:
+    - - arc
+      - '*u8'
+    return: i64
+  arc_i64_get:
+    symbol: protea_arc_i64_get
+    params:
+    - - arc
+      - '*u8'
+    return: i64
+  arc_i64_set:
+    symbol: protea_arc_i64_set
+    params:
+    - - arc
+      - '*u8'
+    - - value
+      - i64
+    return: void
+  rwlock_new:
+    symbol: protea_rwlock_new
+    params: []
+    return: '*u8'
+  rwlock_read_lock:
+    symbol: protea_rwlock_read_lock
+    params:
+    - - lock
+      - '*u8'
+    return: void
+  rwlock_try_read_lock:
+    symbol: protea_rwlock_try_read_lock
+    params:
+    - - lock
+      - '*u8'
+    return: bool
+  rwlock_read_unlock:
+    symbol: protea_rwlock_read_unlock
+    params:
+    - - lock
+      - '*u8'
+    return: void
+  rwlock_write_lock:
+    symbol: protea_rwlock_write_lock
+    params:
+    - - lock
+      - '*u8'
+    return: void
+  rwlock_try_write_lock:
+    symbol: protea_rwlock_try_write_lock
+    params:
+    - - lock
+      - '*u8'
+    return: bool
+  rwlock_write_unlock:
+    symbol: protea_rwlock_write_unlock
+    params:
+    - - lock
+      - '*u8'
+    return: void
+  rwlock_free:
+    symbol: protea_rwlock_free
+    params:
+    - - lock
+      - '*u8'
+    return: void
+  barrier_new:
+    symbol: protea_barrier_new
+    params:
+    - - count
+      - i64
+    return: '*u8'
+  barrier_wait:
+    symbol: protea_barrier_wait
+    params:
+    - - barrier
+      - '*u8'
+    return: void
+  barrier_free:
+    symbol: protea_barrier_free
+    params:
+    - - barrier
+      - '*u8'
+    return: void
+  once_new:
+    symbol: protea_once_new
+    params: []
+    return: '*u8'
+  once_run:
+    symbol: protea_once_run
+    params:
+    - - once
+      - '*u8'
+    - - init_fn
+      - 'fn() -> void'
+    return: void
+  once_done:
+    symbol: protea_once_done
+    params:
+    - - once
+      - '*u8'
+    return: bool
+  once_free:
+    symbol: protea_once_free
+    params:
+    - - once
+      - '*u8'
+    return: void
+  cond_new:
+    symbol: protea_cond_new
+    params: []
+    return: '*u8'
+  cond_wait:
+    symbol: protea_cond_wait
+    params:
+    - - cond
+      - '*u8'
+    - - mutex
+      - '*u8'
+    return: void
+  cond_signal:
+    symbol: protea_cond_signal
+    params:
+    - - cond
+      - '*u8'
+    return: void
+  cond_broadcast:
+    symbol: protea_cond_broadcast
+    params:
+    - - cond
+      - '*u8'
+    return: void
+  cond_free:
+    symbol: protea_cond_free
+    params:
+    - - cond
+      - '*u8'
+    return: void
+  mutex_ptr_new:
+    symbol: protea_mutex_ptr_new
+    params:
+    - - initial
+      - '*u8'
+    return: '*u8'
+  mutex_ptr_lock:
+    symbol: protea_mutex_ptr_lock
+    params:
+    - - mutex
+      - '*u8'
+    return: void
+  mutex_ptr_try_lock:
+    symbol: protea_mutex_ptr_try_lock
+    params:
+    - - mutex
+      - '*u8'
+    return: bool
+  mutex_ptr_unlock:
+    symbol: protea_mutex_ptr_unlock
+    params:
+    - - mutex
+      - '*u8'
+    return: void
+  mutex_ptr_get:
+    symbol: protea_mutex_ptr_get
+    params:
+    - - mutex
+      - '*u8'
+    return: '*u8'
+  mutex_ptr_set:
+    symbol: protea_mutex_ptr_set
+    params:
+    - - mutex
+      - '*u8'
+    - - value
+      - '*u8'
+    return: void
+  mutex_ptr_free:
+    symbol: protea_mutex_ptr_free
+    params:
+    - - mutex
+      - '*u8'
+    return: void
+  arc_ptr_new:
+    symbol: protea_arc_ptr_new
+    params:
+    - - value
+      - '*u8'
+    return: '*u8'
+  arc_ptr_clone:
+    symbol: protea_arc_ptr_clone
+    params:
+    - - arc
+      - '*u8'
+    return: '*u8'
+  arc_ptr_drop:
+    symbol: protea_arc_ptr_drop
+    params:
+    - - arc
+      - '*u8'
+    return: bool
+  arc_ptr_count:
+    symbol: protea_arc_ptr_count
+    params:
+    - - arc
+      - '*u8'
+    return: i64
+  arc_ptr_get:
+    symbol: protea_arc_ptr_get
+    params:
+    - - arc
+      - '*u8'
+    return: '*u8'
+  arc_ptr_set:
+    symbol: protea_arc_ptr_set
+    params:
+    - - arc
+      - '*u8'
+    - - value
+      - '*u8'
+    return: void
+  oncecell_new:
+    symbol: protea_oncecell_new
+    params: []
+    return: '*u8'
+  oncecell_get:
+    symbol: protea_oncecell_get
+    params:
+    - - cell
+      - '*u8'
+    return: '*u8'
+  oncecell_set:
+    symbol: protea_oncecell_set
+    params:
+    - - cell
+      - '*u8'
+    - - value
+      - '*u8'
+    return: bool
+  oncecell_free:
+    symbol: protea_oncecell_free
+    params:
+    - - cell
+      - '*u8'
+    return: void

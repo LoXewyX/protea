@@ -1,8 +1,9 @@
 use std::async;
 use std::io;
-use std::runtime;
+use std::thread::runtime;
 use std::sync;
 
+@thread_entry
 async fn complete_one(group: *u8) {
     sync::waitgroup_done(group);
 }

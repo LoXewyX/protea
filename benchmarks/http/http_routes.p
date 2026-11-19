@@ -4,7 +4,7 @@
 // actix-web and ntex perform for `GET /`.
 use std::http;
 
-@route(method: "GET", path: "/")
+@route("/")
 fn index() -> String {
     ret http::res("Hello, World!");
 }

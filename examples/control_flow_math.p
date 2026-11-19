@@ -48,11 +48,11 @@ fn main() {
     };
     io::println(category);
 
-    // Go-style three-part for loop, including continue and break.
+    // Go-style three-part for loop, including skip and break.
     var counter: i64 = 0;
     for i = 0; i < 5; i++ {
         if i == 1 {
-            continue;
+            skip;
         }
         if i == 4 {
             break;

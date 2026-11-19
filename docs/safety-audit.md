@@ -38,7 +38,7 @@ only runs at scope exit.
 
 ## SA-1: public `std::os_native` (fixed)
 
-`lib/std/os_native.pmod.yaml` declared raw-pointer functions such as:
+`lib/std/os_native/os_native.pmod.yaml` declared raw-pointer functions such as:
 
 ```yaml
 getcwd:
@@ -82,7 +82,7 @@ and `test_public_standard_module_can_use_its_internal_helper`.
 
 Residual risk: this is module privacy, not a sandbox. A program can still
 name the linked symbol through an explicit `extern fn os_getcwd(...)` or import
-`lib/std/os_native.asm` directly. Those are the documented trusted-FFI and
+`lib/std/os_native/os_native.asm` directly. Those are the documented trusted-FFI and
 assembly escape hatches; they are not hidden by the manifest check. The same
 applies to any user-marked `@unsafe` function.
 
@@ -108,7 +108,7 @@ The rule is now:
 
 - A function marked `@unsafe` may use `@uninit`.
 - Functions loaded from the standard-library source tree may use it without
-  the attribute; this preserves the existing `lib/std/http.p` buffers.
+  the attribute; this preserves the existing `lib/std/http/http.p` buffers.
 - Every other use is rejected during semantic analysis.
 
 `@unsafe` is a promise by the programmer, not a proof. It emits no code and
@@ -168,7 +168,7 @@ pub fn recv_into(connection: i64, buffer: &mut u8[]) -> (i64, error?) {
 
 ## SA-4: raw handles and manual lifetimes (open)
 
-`std::net` exposes `i64` file descriptors, while `std::thread`, `std::task`,
+`std::net` exposes `i64` file descriptors, while `std::thread`, `std::thread::task`,
 `std::channel`, and `std::arena` expose opaque `*u8` handles. They are
 move-only in practice but not in the type system:
 
@@ -209,7 +209,7 @@ The same treatment applies to `Arena`, `Thread`, `TaskPool`, `Sender`, and
 
 ## SA-5: manual pointer scans in `std::json` (open)
 
-`lib/std/json.p` intentionally indexes raw input after manual checks. The
+`lib/std/json/json.p` intentionally indexes raw input after manual checks. The
 small helper `byte_at` performs the complete `index < 0 || index >= length`
 test, but the hot loops (`scan_string`, `scan_number`, `scan_object`,
 `scan_array`, and the path accessors) index `source[cursor]` directly after
@@ -229,7 +229,7 @@ read. Keep the existing benchmark checksum to detect performance regressions.
 
 ## SA-6: `@uninit` HTTP buffers (mitigated, still fuzz)
 
-`lib/std/http.p` uses `@uninit` for `buffers` and `body_buffers` at lines
+`lib/std/http/http.p` uses `@uninit` for `buffers` and `body_buffers` at lines
 156, 756, 1175, and 1180. The scans use `while scan + 3 < total`, so the
 four-byte CRLF check stays inside the bytes reported by `recv`. Body copies
 are bounded by `content_length <= MAX_BODY_BYTES` and by `body_counts` against

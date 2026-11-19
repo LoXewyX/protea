@@ -3,8 +3,8 @@ use std::io;
 type distance = i64;
 
 type Point {
-    x: distance,
-    y: distance,
+    pub x: distance,
+    pub y: distance,
 }
 
 enum Axis {

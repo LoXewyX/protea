@@ -1,5 +1,5 @@
 use std::io;
-use std::runtime;
+use std::thread::runtime;
 use std::thread;
 
 fn main() {

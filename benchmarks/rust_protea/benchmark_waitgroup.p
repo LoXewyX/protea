@@ -3,6 +3,7 @@ use std::sync;
 use std::thread;
 use std::time;
 
+@thread_entry
 fn complete_one(group: *u8) {
     sync::waitgroup_done(group);
 }

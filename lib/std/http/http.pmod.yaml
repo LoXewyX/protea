@@ -1,0 +1,45 @@
+module:
+  name: std::http
+  description: HTTP server, request helpers, and the route attribute.
+
+source: http.p
+
+attributes:
+  - name: route
+    kind: parameterized
+    targets: [fn]
+    args: [method, path]
+    positional: true
+    defaults:
+      method: "GET"
+    required: [method, path]
+    constraints:
+      path:
+        prefix: "/"
+    # A dispatch block asks the compiler to generate a dispatcher from the
+    # annotated functions.  Everything HTTP-specific (the template, helpers,
+    # path syntax, handler ABI, and fallback response) lives here.
+    dispatch:
+      function: routes
+      template: templates/dispatcher.p
+      group_by: method
+      path_field: path
+      path_separator: "/"
+      capture_prefix: ":"
+      wildcard_prefix: "*"
+      variables:
+        method: method_text
+        path: path_text
+      handler:
+        context_parameters:
+          - {name: query, type: "&str", argument: "query.as_str()"}
+          - {name: body, type: "&str", argument: "body.as_str()"}
+        capture_type: "&str"
+        return: [String, infer]
+      helpers:
+        module: std::http
+        match_path: match_path
+        path_param: path_param
+        fallback:
+          function: response_status
+          arguments: [404, "Not Found"]

@@ -1,0 +1,46 @@
+module:
+  name: std::json
+  description: JSON reader/writer and the Json derive.
+
+source: json.p
+
+# The derive template renders one field block per declaration field.  Field
+# kinds are declared here so the compiler classifies types from data instead
+# of knowing about JSON in Python.
+derives:
+  - name: Json
+    template: templates/json.p
+    field_kinds:
+      - kind: int
+        tags: [number]
+        types:
+          i8: {number_type: i64, read_cast: " as i8"}
+          i16: {number_type: i64, read_cast: " as i16"}
+          i32: {number_type: i64, read_cast: " as i32"}
+          i64: {number_type: i64}
+          u8: {number_type: u64, read_cast: " as u8"}
+          u16: {number_type: u64, read_cast: " as u16"}
+          u32: {number_type: u64, read_cast: " as u32"}
+          u64: {number_type: u64}
+        writer: push_{number_type}
+        reader: "{number_type}_at"
+      - kind: float
+        tags: [number]
+        types:
+          f32: {read_cast: " as f32"}
+          f64: {}
+        number_type: f64
+        writer: push_{type}
+        reader: f64_at
+        write_expr: "self.{name}"
+      - kind: bool
+        types: [bool]
+      - kind: string
+        types: [String]
+      - kind: nested
+        fallback: true
+    reject_types: [char, error, void, f16]
+    field_errors:
+      reference: "type {owner}: field {field!r} has type {type!r}, which @derive({derive}) cannot read back; use String for JSON fields"
+      aggregate: "type {owner}: field {field!r} has type {type}, which @derive({derive}) does not support; supported field types are integers, f32/f64, bool, String, and named types that derive {derive}"
+      unsupported: "type {owner}: field {field!r} has type {type!r}, which @derive({derive}) does not support"

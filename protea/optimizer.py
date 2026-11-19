@@ -1,6 +1,6 @@
 from __future__ import annotations
-import sys
 
+import sys
 from copy import deepcopy
 from typing import Any
 
@@ -34,11 +34,7 @@ _LOCATION_KEYS = frozenset({"_line", "_col", "_path"})
 def _strip_locations(value: Any) -> Any:
     """Return a copy of an AST/IR value without diagnostic source metadata."""
     if isinstance(value, dict):
-        return {
-            key: _strip_locations(child)
-            for key, child in value.items()
-            if key not in _LOCATION_KEYS
-        }
+        return {key: _strip_locations(child) for key, child in value.items() if key not in _LOCATION_KEYS}
     if isinstance(value, list):
         return [_strip_locations(child) for child in value]
     if isinstance(value, tuple):
@@ -107,9 +103,7 @@ def mark_vectorizable_array_reductions(statements: list[dict[str, Any]]) -> int:
                 continue
             value = update.get("value", {})
             if update.get("op", "=") == "+=":
-                matches = value.get("kind") == "var" and value.get("name") == st.get(
-                    "name"
-                )
+                matches = value.get("kind") == "var" and value.get("name") == st.get("name")
             elif update.get("op", "=") == "=":
                 matches = (
                     value.get("kind") == "binary"
@@ -184,20 +178,13 @@ def mark_hoistable_dynamic_simd_reductions(
                 continue
             body = st.get("body", [])
             reduced = [
-                inner
-                for inner in body
-                if inner.get("kind") == "for_in"
-                and inner.get("_vector_dynamic_i64_xor_sum")
+                inner for inner in body if inner.get("kind") == "for_in" and inner.get("_vector_dynamic_i64_xor_sum")
             ]
             if len(reduced) != 1:
                 continue
             inner = reduced[0]
             accumulator = inner["_vector_dynamic_i64_xor_sum"]["accumulator"]
-            if any(
-                _expr_uses_name(item, accumulator)
-                for item in body
-                if item is not inner
-            ):
+            if any(_expr_uses_name(item, accumulator) for item in body if item is not inner):
                 continue
             if st.get("_contains_break_or_continue"):
                 continue
@@ -258,18 +245,13 @@ def mark_hoistable_fixed_array_simd_reductions(
             reduced = [
                 inner
                 for inner in body
-                if inner.get("kind") == "for_in"
-                and isinstance(inner.get("_vector_i64_sum"), str)
+                if inner.get("kind") == "for_in" and isinstance(inner.get("_vector_i64_sum"), str)
             ]
             if len(reduced) != 1:
                 continue
             inner = reduced[0]
             accumulator = inner["_vector_i64_sum"]
-            if any(
-                _expr_uses_name(item, accumulator)
-                for item in body
-                if item is not inner
-            ):
+            if any(_expr_uses_name(item, accumulator) for item in body if item is not inner):
                 continue
             if st.get("_contains_break_or_continue"):
                 continue
@@ -439,8 +421,7 @@ def mark_vectorizable_i64_xor_reductions(
                         and increment_value.get("kind") == "binary"
                         and increment_value.get("op") == "+"
                         and increment_value.get("left", {}).get("kind") == "var"
-                        and increment_value["left"].get("name")
-                        == increment_target.get("name")
+                        and increment_value["left"].get("name") == increment_target.get("name")
                         and increment_value.get("right", {}).get("kind") == "int"
                         and increment_value["right"].get("value") == 1
                     )
@@ -457,22 +438,13 @@ def mark_vectorizable_i64_xor_reductions(
                         xor_right = invariant_expr.get("right", {})
                         invariant = (
                             xor_left
-                            if xor_left.get("kind") == "var"
-                            and xor_left.get("name") != counter_name
+                            if xor_left.get("kind") == "var" and xor_left.get("name") != counter_name
                             else xor_right
                         )
-                        counter_matches = (
-                            xor_left.get("kind") == "var"
-                            and xor_left.get("name") == counter_name
-                        ) or (
-                            xor_right.get("kind") == "var"
-                            and xor_right.get("name") == counter_name
+                        counter_matches = (xor_left.get("kind") == "var" and xor_left.get("name") == counter_name) or (
+                            xor_right.get("kind") == "var" and xor_right.get("name") == counter_name
                         )
-                        invariant_name = (
-                            invariant.get("name")
-                            if invariant.get("kind") == "var"
-                            else None
-                        )
+                        invariant_name = invariant.get("name") if invariant.get("kind") == "var" else None
                         bound_name = bound.get("name")
                         declarations = [
                             visible.get(name)
@@ -495,10 +467,7 @@ def mark_vectorizable_i64_xor_reductions(
                                 }
                             )
                             == 4
-                            and all(
-                                info is not None and info.get("type") == "i64"
-                                for info in declarations
-                            )
+                            and all(info is not None and info.get("type") == "i64" for info in declarations)
                             and declarations[0].get("init") is not None
                             and declarations[0]["init"].get("kind") == "int"
                             and declarations[0]["init"].get("value") == 0
@@ -526,16 +495,13 @@ def mark_vectorizable_i64_xor_reductions(
                 visible[statement.get("name")] = statement
 
     visible: dict[str, dict[str, Any]] = {
-        name: {"type": typ, "param": True, "init": {"kind": "param"}}
-        for name, typ in params
+        name: {"type": typ, "param": True, "init": {"kind": "param"}} for name, typ in params
     }
     walk(statements, visible)
     return marked
 
 
-def mark_vectorizable_i64_pointer_sums(
-    statements: list[dict[str, Any]], params: list[tuple[str, Any]]
-) -> int:
+def mark_vectorizable_i64_pointer_sums(statements: list[dict[str, Any]], params: list[tuple[str, Any]]) -> int:
     """Mark a side-effect-free ``i64`` pointer slice sum for SSE2 lowering.
 
     The deliberately narrow function shape is the one used by batch consumers:
@@ -668,12 +634,8 @@ def mark_vectorizable_affine_i64_reductions(
             return False
         if factor == 1 or factor & (factor - 1) == 0:
             return True
-        return (
-            (factor - 1) > 0
-            and (factor - 1) & (factor - 2) == 0
-        ) or (
-            (factor + 1) > 0
-            and (factor + 1) & factor == 0
+        return ((factor - 1) > 0 and (factor - 1) & (factor - 2) == 0) or (
+            (factor + 1) > 0 and (factor + 1) & factor == 0
         )
 
     def walk(items: list[dict[str, Any]]) -> None:
@@ -823,19 +785,13 @@ def _expr_uses_name(node: Any, name: str) -> bool:
     if isinstance(node, dict):
         if node.get("kind") == "var" and node.get("name") == name:
             return True
-        return any(
-            _expr_uses_name(child, name)
-            for key, child in node.items()
-            if key != "_type"
-        )
+        return any(_expr_uses_name(child, name) for key, child in node.items() if key != "_type")
     if isinstance(node, (list, tuple)):
         return any(_expr_uses_name(child, name) for child in node)
     return False
 
 
-def _pure_scalar_expression(
-    node: Any, pure_calls: set[str] | frozenset[str] = frozenset()
-) -> bool:
+def _pure_scalar_expression(node: Any, pure_calls: set[str] | frozenset[str] = frozenset()) -> bool:
     """Return true for side-effect-free scalar expressions accepted by unrolling."""
     if not isinstance(node, dict):
         return False
@@ -849,14 +805,10 @@ def _pure_scalar_expression(
             node.get("right"), pure_calls
         )
     if kind == "compare_chain":
-        return all(
-            _pure_scalar_expression(value, pure_calls)
-            for value in node.get("operands", [])
-        )
+        return all(_pure_scalar_expression(value, pure_calls) for value in node.get("operands", []))
     if kind == "call":
         return node.get("name") in pure_calls and all(
-            _pure_scalar_expression(arg, pure_calls)
-            for arg in node.get("args", [])
+            _pure_scalar_expression(arg, pure_calls) for arg in node.get("args", [])
         )
     return False
 
@@ -875,19 +827,14 @@ def _periodic_scalar_statement(statement: dict[str, Any], counter_name: str, bou
     if kind == "expr":
         return _pure_scalar_expression(statement.get("value", {}))
     if kind == "if":
-        return (
-            _pure_scalar_expression(statement.get("cond", {}))
-            and all(
-                _periodic_scalar_statement(child, counter_name, bound_name)
-                for child in (*statement.get("yes", []), *statement.get("no", []))
-            )
+        return _pure_scalar_expression(statement.get("cond", {})) and all(
+            _periodic_scalar_statement(child, counter_name, bound_name)
+            for child in (*statement.get("yes", []), *statement.get("no", []))
         )
     return False
 
 
-def _rewrite_periodic_iteration(
-    node: Any, counter_name: str, offset: int, mask: int
-) -> Any:
+def _rewrite_periodic_iteration(node: Any, counter_name: str, offset: int, mask: int) -> Any:
     """Rewrite one unrolled iteration while folding ``(counter & mask)``."""
     if isinstance(node, dict):
         if (
@@ -902,24 +849,15 @@ def _rewrite_periodic_iteration(
         if node.get("kind") == "var" and node.get("name") == counter_name:
             if offset == 0:
                 return deepcopy(node)
-            return _binary_expr(
-                "+", _var_expr(counter_name), _int_expr(offset)
-            )
+            return _binary_expr("+", _var_expr(counter_name), _int_expr(offset))
         return {
-            key: _rewrite_periodic_iteration(value, counter_name, offset, mask)
-            if key != "_type" else value
+            key: _rewrite_periodic_iteration(value, counter_name, offset, mask) if key != "_type" else value
             for key, value in node.items()
         }
     if isinstance(node, list):
-        return [
-            _rewrite_periodic_iteration(value, counter_name, offset, mask)
-            for value in node
-        ]
+        return [_rewrite_periodic_iteration(value, counter_name, offset, mask) for value in node]
     if isinstance(node, tuple):
-        return tuple(
-            _rewrite_periodic_iteration(value, counter_name, offset, mask)
-            for value in node
-        )
+        return tuple(_rewrite_periodic_iteration(value, counter_name, offset, mask) for value in node)
     return node
 
 
@@ -952,10 +890,7 @@ def unroll_periodic_bit_branch_by_mask(
 
             if kind == "while" and not st.get("_periodic_unrolled"):
                 condition = st.get("cond", {})
-                if (
-                    condition.get("kind") == "binary"
-                    and condition.get("op") == "<"
-                ):
+                if condition.get("kind") == "binary" and condition.get("op") == "<":
                     induction, bound = condition.get("left", {}), condition.get("right", {})
                 elif (
                     condition.get("kind") == "compare_chain"
@@ -1007,7 +942,8 @@ def unroll_periodic_bit_branch_by_mask(
                     find_masks(child)
                 mask = next(
                     (
-                        value for value in sorted(mask_candidates)
+                        value
+                        for value in sorted(mask_candidates)
                         if value >= 1 and value <= 7 and (value + 1) & value == 0
                     ),
                     None,
@@ -1038,35 +974,34 @@ def unroll_periodic_bit_branch_by_mask(
                     grouped_condition = {
                         "kind": "binary",
                         "op": "<",
-                        "left": _binary_expr(
-                            "+", _var_expr(counter_name), _int_expr(period - 1)
-                        ),
+                        "left": _binary_expr("+", _var_expr(counter_name), _int_expr(period - 1)),
                         "right": deepcopy(bound),
                         "_type": "bool",
                     }
                     grouped_body: list[dict[str, Any]] = []
                     for offset in range(period):
                         grouped_body.extend(
-                            _rewrite_periodic_iteration(child, counter_name, offset, mask)
-                            for child in deepcopy(prefix)
+                            _rewrite_periodic_iteration(child, counter_name, offset, mask) for child in deepcopy(prefix)
                         )
-                    grouped_body.append({
-                        "kind": "assign",
-                        "op": "=",
-                        "target": _var_expr(counter_name),
-                        "value": _binary_expr(
-                            "+", _var_expr(counter_name), _int_expr(period)
-                        ),
-                    })
+                    grouped_body.append(
+                        {
+                            "kind": "assign",
+                            "op": "=",
+                            "target": _var_expr(counter_name),
+                            "value": _binary_expr("+", _var_expr(counter_name), _int_expr(period)),
+                        }
+                    )
                     st["cond"] = grouped_condition
                     st["body"] = grouped_body
                     st["_periodic_unrolled"] = True
                     output.append(st)
-                    output.append({
-                        "kind": "while",
-                        "cond": original_condition,
-                        "body": deepcopy(body),
-                    })
+                    output.append(
+                        {
+                            "kind": "while",
+                            "cond": original_condition,
+                            "body": deepcopy(body),
+                        }
+                    )
                     marked += 1
                     continue
 
@@ -1075,10 +1010,7 @@ def unroll_periodic_bit_branch_by_mask(
                 visible[st.get("name")] = st
         return output
 
-    initial_visible = {
-        name: {"type": typ, "param": True, "init": {"kind": "param"}}
-        for name, typ in params
-    }
+    initial_visible = {name: {"type": typ, "param": True, "init": {"kind": "param"}} for name, typ in params}
     return recurse(statements, initial_visible), marked
 
 
@@ -1112,9 +1044,7 @@ def unroll_simple_counted_while_by2(
             return condition["operands"][0], condition["operands"][1]
         return None
 
-    def recurse(
-        items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]
-    ) -> list[dict[str, Any]]:
+    def recurse(items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         nonlocal marked
         output: list[dict[str, Any]] = []
         for original in items:
@@ -1144,22 +1074,12 @@ def unroll_simple_counted_while_by2(
                 body = st.get("body", [])
                 if parts is not None and len(body) >= 2:
                     induction, bound = parts
-                    counter_name = (
-                        induction.get("name")
-                        if induction.get("kind") == "var"
-                        else None
-                    )
-                    bound_name = (
-                        bound.get("name") if bound.get("kind") == "var" else None
-                    )
+                    counter_name = induction.get("name") if induction.get("kind") == "var" else None
+                    bound_name = bound.get("name") if bound.get("kind") == "var" else None
                     counter_info = visible.get(counter_name) if counter_name else None
                     bound_info = visible.get(bound_name) if bound_name else None
                     update = body[-1]
-                    target = (
-                        update.get("target", {})
-                        if update.get("kind") == "assign"
-                        else {}
-                    )
+                    target = update.get("target", {}) if update.get("kind") == "assign" else {}
                     value = update.get("value", {})
                     canonical_increment = (
                         update.get("op", "=") == "="
@@ -1172,28 +1092,20 @@ def unroll_simple_counted_while_by2(
                         and value.get("right", {}).get("kind") == "int"
                         and value["right"].get("value") == 1
                     )
-                    valid_body = (
-                        all(
-                            statement.get("kind") == "assign"
-                            and statement.get("target", {}).get("kind") == "var"
-                            and statement.get("target", {}).get("name")
-                            not in (counter_name, bound_name)
-                            for statement in body[:-1]
-                        )
-                        and all(
-                            statement.get("op", "=") == "="
-                            and _pure_scalar_expression(
-                                statement.get("value"), pure_calls
-                            )
-                            for statement in body[:-1]
-                        )
+                    valid_body = all(
+                        statement.get("kind") == "assign"
+                        and statement.get("target", {}).get("kind") == "var"
+                        and statement.get("target", {}).get("name") not in (counter_name, bound_name)
+                        for statement in body[:-1]
+                    ) and all(
+                        statement.get("op", "=") == "=" and _pure_scalar_expression(statement.get("value"), pure_calls)
+                        for statement in body[:-1]
                     )
+
                     def contains_call(node: Any) -> bool:
                         if isinstance(node, dict):
                             return node.get("kind") == "call" or any(
-                                contains_call(child)
-                                for key, child in node.items()
-                                if key != "_type"
+                                contains_call(child) for key, child in node.items() if key != "_type"
                             )
                         if isinstance(node, (list, tuple)):
                             return any(contains_call(child) for child in node)
@@ -1203,10 +1115,7 @@ def unroll_simple_counted_while_by2(
                     # A body whose non-counter statements do not read the
                     # induction variable can be unrolled by four without
                     # materializing per-iteration index expressions.
-                    non_affine_simple = not any(
-                        _expr_uses_name(statement, counter_name)
-                        for statement in body[:-1]
-                    )
+                    non_affine_simple = not any(_expr_uses_name(statement, counter_name) for statement in body[:-1])
                     # Four-way unroll of a reduction over an affine state
                     # recurrence: the four halves read one closed-form state
                     # each and become independent streams.
@@ -1221,14 +1130,10 @@ def unroll_simple_counted_while_by2(
                         and counter_info.get("init", {}).get("kind") == "int"
                         and counter_info.get("init", {}).get("value") == 0
                     )
-                    bound_is_i64 = (
-                        bound_info is not None and bound_info.get("type") == "i64"
-                    ) or (
+                    bound_is_i64 = (bound_info is not None and bound_info.get("type") == "i64") or (
                         bound_name in param_types and param_types[bound_name] == "i64"
                     )
-                    pure_bound = bound_name is not None and _pure_scalar_expression(
-                        bound
-                    )
+                    pure_bound = bound_name is not None and _pure_scalar_expression(bound)
                     if (
                         counter_name
                         and bound_name
@@ -1262,11 +1167,7 @@ def unroll_simple_counted_while_by2(
                                         "left": deepcopy(bound),
                                         "right": {
                                             "kind": "int",
-                                            "value": (
-                                                -4
-                                                if (non_affine_simple or quad_plan)
-                                                else -2
-                                            ),
+                                            "value": (-4 if (non_affine_simple or quad_plan) else -2),
                                             "_type": "i64",
                                         },
                                         "_type": "i64",
@@ -1318,12 +1219,7 @@ def unroll_simple_counted_while_by2(
                             paired_counter = deepcopy(body[-1])
                             paired_counter["value"]["right"]["value"] = 4
                             fourth_half.append(paired_counter)
-                            st["body"] = (
-                                first_half
-                                + second_half
-                                + third_half
-                                + fourth_half
-                            )
+                            st["body"] = first_half + second_half + third_half + fourth_half
                             # No half reads the counter, so its only use is the
                             # final trip check. The backend derives its value
                             # from the countdown limit instead of incrementing
@@ -1357,19 +1253,12 @@ def unroll_simple_counted_while_by2(
                                 and state_value["left"]["right"].get("kind") == "var"
                                 and state_value["left"]["left"].get("kind") == "binary"
                                 and state_value["left"]["left"].get("op") == "*"
-                                and state_value["left"]["left"]["left"].get("kind")
-                                == "var"
-                                and state_value["left"]["left"]["left"].get("name")
-                                == state_name
-                                and state_value["left"]["left"]["right"].get("kind")
-                                == "int"
+                                and state_value["left"]["left"]["left"].get("kind") == "var"
+                                and state_value["left"]["left"]["left"].get("name") == state_name
+                                and state_value["left"]["left"]["right"].get("kind") == "int"
                             ):
-                                recurrence_counter = state_value["left"]["right"].get(
-                                    "name"
-                                )
-                                multiplier = int(
-                                    state_value["left"]["left"]["right"].get("value", 0)
-                                )
+                                recurrence_counter = state_value["left"]["right"].get("name")
+                                multiplier = int(state_value["left"]["left"]["right"].get("value", 0))
                                 increment = int(state_value["right"].get("value", 0))
                                 if recurrence_counter == counter_name:
                                     # The paired update closes the recurrence
@@ -1383,9 +1272,7 @@ def unroll_simple_counted_while_by2(
                                     # loop-carried chain at IMUL + LEA per pair;
                                     # chaining it sequentially needs two full
                                     # update steps and measured much slower.
-                                    closed_form = _affine_state_closed_form(
-                                        multiplier, increment, 2
-                                    )
+                                    closed_form = _affine_state_closed_form(multiplier, increment, 2)
                                     if closed_form is not None:
                                         squared, index_scale, offset = closed_form
                                         if index_scale in (1, 2, 4, 8):
@@ -1398,18 +1285,13 @@ def unroll_simple_counted_while_by2(
                                                 increment,
                                             )
 
-                            def accumulator_has_left_additive_base(
-                                expression: Any, name: str
-                            ) -> bool:
+                            def accumulator_has_left_additive_base(expression: Any, name: str) -> bool:
                                 """Match a left-associated sum rooted at the accumulator."""
                                 if not isinstance(expression, dict):
                                     return False
                                 if expression.get("kind") == "var":
                                     return expression.get("name") == name
-                                if (
-                                    expression.get("kind") != "binary"
-                                    or expression.get("op") != "+"
-                                ):
+                                if expression.get("kind") != "binary" or expression.get("op") != "+":
                                     return False
                                 return accumulator_has_left_additive_base(
                                     expression.get("left"), name
@@ -1421,15 +1303,9 @@ def unroll_simple_counted_while_by2(
                                 """Replace the unique accumulator at the base of a left sum."""
                                 copied = deepcopy(expression)
                                 current = copied
-                                while (
-                                    current.get("kind") == "binary"
-                                    and current.get("op") == "+"
-                                ):
+                                while current.get("kind") == "binary" and current.get("op") == "+":
                                     left = current.get("left", {})
-                                    if (
-                                        left.get("kind") == "var"
-                                        and left.get("name") == old
-                                    ):
+                                    if left.get("kind") == "var" and left.get("name") == old:
                                         current["left"] = {
                                             "kind": "var",
                                             "name": replacement,
@@ -1437,9 +1313,7 @@ def unroll_simple_counted_while_by2(
                                         }
                                         return copied
                                     current = left
-                                raise AssertionError(
-                                    "validated accumulator base disappeared"
-                                )
+                                raise AssertionError("validated accumulator base disappeared")
 
                             def advance_counter_refs(node: Any, name: str) -> Any:
                                 """Rewrite source-iteration counter uses for the second unrolled half.
@@ -1459,14 +1333,9 @@ def unroll_simple_counted_while_by2(
                                         and node.get("right", {}).get("kind") == "int"
                                     ):
                                         shifted = deepcopy(node)
-                                        shifted["right"]["value"] = _wrap_i64(
-                                            int(shifted["right"].get("value", 0)) + 1
-                                        )
+                                        shifted["right"]["value"] = _wrap_i64(int(shifted["right"].get("value", 0)) + 1)
                                         return shifted
-                                    if (
-                                        node.get("kind") == "var"
-                                        and node.get("name") == name
-                                    ):
+                                    if node.get("kind") == "var" and node.get("name") == name:
                                         return {
                                             "kind": "binary",
                                             "op": "+",
@@ -1483,68 +1352,41 @@ def unroll_simple_counted_while_by2(
                                             "_type": "i64",
                                         }
                                     return {
-                                        key: advance_counter_refs(value, name)
-                                        if key != "_type"
-                                        else value
+                                        key: advance_counter_refs(value, name) if key != "_type" else value
                                         for key, value in node.items()
                                     }
                                 if isinstance(node, list):
-                                    return [
-                                        advance_counter_refs(value, name)
-                                        for value in node
-                                    ]
+                                    return [advance_counter_refs(value, name) for value in node]
                                 if isinstance(node, tuple):
-                                    return tuple(
-                                        advance_counter_refs(value, name)
-                                        for value in node
-                                    )
+                                    return tuple(advance_counter_refs(value, name) for value in node)
                                 return node
 
-                            def replace_state_refs(
-                                node: Any, replacement: dict[str, Any]
-                            ) -> Any:
+                            def replace_state_refs(node: Any, replacement: dict[str, Any]) -> Any:
                                 if isinstance(node, dict):
-                                    if (
-                                        node.get("kind") == "var"
-                                        and node.get("name") == state_name
-                                    ):
+                                    if node.get("kind") == "var" and node.get("name") == state_name:
                                         return deepcopy(replacement)
                                     return {
-                                        key: replace_state_refs(value, replacement)
-                                        if key != "_type"
-                                        else value
+                                        key: replace_state_refs(value, replacement) if key != "_type" else value
                                         for key, value in node.items()
                                     }
                                 if isinstance(node, list):
-                                    return [
-                                        replace_state_refs(value, replacement)
-                                        for value in node
-                                    ]
+                                    return [replace_state_refs(value, replacement) for value in node]
                                 if isinstance(node, tuple):
-                                    return tuple(
-                                        replace_state_refs(value, replacement)
-                                        for value in node
-                                    )
+                                    return tuple(replace_state_refs(value, replacement) for value in node)
                                 return node
 
                             accumulator_update = (
                                 total_target.get("kind") == "var"
                                 and total_name not in (counter_name, state_name)
-                                and accumulator_has_left_additive_base(
-                                    total_value, total_name
-                                )
+                                and accumulator_has_left_additive_base(total_value, total_name)
                                 and visible.get(total_name, {}).get("type") == "i64"
                             )
-                            state_is_i64 = (
-                                visible.get(state_name, {}).get("type") == "i64"
-                            )
+                            state_is_i64 = visible.get(state_name, {}).get("type") == "i64"
                             if (
                                 recurrence
                                 and accumulator_update
                                 and state_is_i64
-                                and not address_taken.intersection(
-                                    {state_name, total_name}
-                                )
+                                and not address_taken.intersection({state_name, total_name})
                             ):
                                 if quad_plan is not None:
                                     st["body"] = quad_plan["body"]
@@ -1666,12 +1508,8 @@ def unroll_simple_counted_while_by2(
                                 # must advance too (e.g. i+1 -> i+2 and i+2 -> i+3).
                                 # Do this before inserting state_after_one, whose
                                 # recurrence intentionally depends on the original i.
-                                second_total["value"] = advance_counter_refs(
-                                    second_total["value"], counter_name
-                                )
-                                second_total["value"] = replace_state_refs(
-                                    second_total["value"], state_after_one
-                                )
+                                second_total["value"] = advance_counter_refs(second_total["value"], counter_name)
+                                second_total["value"] = replace_state_refs(second_total["value"], state_after_one)
 
                                 second_state = deepcopy(state_update)
                                 mul_expr = {
@@ -1797,16 +1635,11 @@ def unroll_simple_counted_while_by2(
                 visible[st.get("name")] = st
         return output
 
-    visible = {
-        name: {"type": typ, "param": True, "init": {"kind": "param"}}
-        for name, typ in params
-    }
+    visible = {name: {"type": typ, "param": True, "init": {"kind": "param"}} for name, typ in params}
     return recurse(statements, visible), marked
 
 
-def _affine_state_closed_form(
-    multiplier: int, increment: int, steps: int
-) -> tuple[int, int, int] | None:
+def _affine_state_closed_form(multiplier: int, increment: int, steps: int) -> tuple[int, int, int] | None:
     """Closed form of ``state[i + steps]`` for the affine recurrence.
 
     The recurrence is ``state' = state * multiplier + i + increment``, where
@@ -1842,9 +1675,7 @@ def _replace_var_nodes(node: Any, name: str, replacement: dict[str, Any]) -> Any
         if node.get("kind") == "var" and node.get("name") == name:
             return deepcopy(replacement)
         return {
-            key: _replace_var_nodes(value, name, replacement)
-            if key != "_type"
-            else value
+            key: _replace_var_nodes(value, name, replacement) if key != "_type" else value
             for key, value in node.items()
         }
     if isinstance(node, list):
@@ -1865,9 +1696,7 @@ def _shift_counter_use(node: Any, name: str, shift: int) -> Any:
             and node.get("right", {}).get("kind") == "int"
         ):
             shifted = deepcopy(node)
-            shifted["right"]["value"] = _wrap_i64(
-                int(shifted["right"].get("value", 0)) + shift
-            )
+            shifted["right"]["value"] = _wrap_i64(int(shifted["right"].get("value", 0)) + shift)
             return shifted
         if node.get("kind") == "var" and node.get("name") == name:
             return {
@@ -1877,12 +1706,7 @@ def _shift_counter_use(node: Any, name: str, shift: int) -> Any:
                 "right": {"kind": "int", "value": shift, "_type": "i64"},
                 "_type": "i64",
             }
-        return {
-            key: _shift_counter_use(value, name, shift)
-            if key != "_type"
-            else value
-            for key, value in node.items()
-        }
+        return {key: _shift_counter_use(value, name, shift) if key != "_type" else value for key, value in node.items()}
     if isinstance(node, list):
         return [_shift_counter_use(value, name, shift) for value in node]
     if isinstance(node, tuple):
@@ -1890,9 +1714,7 @@ def _shift_counter_use(node: Any, name: str, shift: int) -> Any:
     return node
 
 
-def _replace_sum_base(
-    expression: dict[str, Any], old: str, replacement: str
-) -> dict[str, Any]:
+def _replace_sum_base(expression: dict[str, Any], old: str, replacement: str) -> dict[str, Any]:
     """Replace the unique accumulator at the base of a left-associated sum."""
     copied = deepcopy(expression)
     current = copied
@@ -1905,9 +1727,7 @@ def _replace_sum_base(
     raise AssertionError("validated accumulator base disappeared")
 
 
-def _affine_state_expression(
-    state_name: str, index_name: str, factor: int, scale: int, offset: int
-) -> dict[str, Any]:
+def _affine_state_expression(state_name: str, index_name: str, factor: int, scale: int, offset: int) -> dict[str, Any]:
     """Build ``state * factor + index * scale + offset`` for a closed form step."""
     return {
         "kind": "binary",
@@ -1998,18 +1818,11 @@ def _quad_affine_loop_plan(
         return None
     multiplier = int(state_value["left"]["left"]["right"].get("value", 0))
     increment = int(state_value["right"].get("value", 0))
-    shapes = [
-        _affine_state_closed_form(multiplier, increment, step)
-        for step in (1, 2, 3, 4)
-    ]
+    shapes = [_affine_state_closed_form(multiplier, increment, step) for step in (1, 2, 3, 4)]
     if any(shape is None for shape in shapes):
         return None
     for factor, scale, offset in shapes:
-        if not (
-            0 < factor < (1 << 31)
-            and -(1 << 31) <= scale < (1 << 31)
-            and -(1 << 31) <= offset < (1 << 31)
-        ):
+        if not (0 < factor < (1 << 31) and -(1 << 31) <= scale < (1 << 31) and -(1 << 31) <= offset < (1 << 31)):
             return None
 
     # All four halves accumulate into the same local. Four independent
@@ -2028,18 +1841,14 @@ def _quad_affine_loop_plan(
                 "value": _replace_var_nodes(
                     value,
                     state_name,
-                    _affine_state_expression(
-                        state_name, counter_name, factor, scale, offset
-                    ),
+                    _affine_state_expression(state_name, counter_name, factor, scale, offset),
                 ),
             }
         )
 
     factor, scale, offset = shapes[3]
     quad_state = deepcopy(state_update)
-    quad_state["value"] = _affine_state_expression(
-        state_name, counter_name, factor, scale, offset
-    )
+    quad_state["value"] = _affine_state_expression(state_name, counter_name, factor, scale, offset)
     quad_state["_pair_affine_state"] = {
         "source": state_name,
         "index": counter_name,
@@ -2058,15 +1867,9 @@ def _quad_affine_loop_plan(
     }
 
 
-def _match_induction_affine_expression(
-    node: Any, counter_name: str
-) -> tuple[int, int] | None:
+def _match_induction_affine_expression(node: Any, counter_name: str) -> tuple[int, int] | None:
     """Match the exact i64 expression ``counter * coefficient + offset``."""
-    if (
-        not isinstance(node, dict)
-        or node.get("kind") != "binary"
-        or node.get("op") != "+"
-    ):
+    if not isinstance(node, dict) or node.get("kind") != "binary" or node.get("op") != "+":
         return None
     left, right = node.get("left", {}), node.get("right", {})
     if right.get("kind") == "int":
@@ -2077,24 +1880,12 @@ def _match_induction_affine_expression(
         product = right
     else:
         return None
-    if (
-        not isinstance(product, dict)
-        or product.get("kind") != "binary"
-        or product.get("op") != "*"
-    ):
+    if not isinstance(product, dict) or product.get("kind") != "binary" or product.get("op") != "*":
         return None
     p_left, p_right = product.get("left", {}), product.get("right", {})
-    if (
-        p_left.get("kind") == "var"
-        and p_left.get("name") == counter_name
-        and p_right.get("kind") == "int"
-    ):
+    if p_left.get("kind") == "var" and p_left.get("name") == counter_name and p_right.get("kind") == "int":
         coefficient = int(p_right.get("value", 0))
-    elif (
-        p_right.get("kind") == "var"
-        and p_right.get("name") == counter_name
-        and p_left.get("kind") == "int"
-    ):
+    elif p_right.get("kind") == "var" and p_right.get("name") == counter_name and p_left.get("kind") == "int":
         coefficient = int(p_left.get("value", 0))
     else:
         return None
@@ -2119,24 +1910,17 @@ def strength_reduce_induction_affine_expressions(
     reserved = set(param_types)
     address_taken = _address_taken(statements)
 
-    def replace_affine(
-        node: Any, replacements: dict[tuple[int, int], str], found: set[tuple[int, int]]
-    ) -> Any:
+    def replace_affine(node: Any, replacements: dict[tuple[int, int], str], found: set[tuple[int, int]]) -> Any:
         if isinstance(node, dict):
             # Only replace the complete affine expression, never a subexpression
             # of a larger expression with subtly different evaluation order.
             if node.get("kind") == "binary" and node.get("op") == "+":
                 for key, name in replacements.items():
-                    if (
-                        _match_induction_affine_expression(node, current_counter[0])
-                        == key
-                    ):
+                    if _match_induction_affine_expression(node, current_counter[0]) == key:
                         found.add(key)
                         return {"kind": "var", "name": name, "_type": "i64"}
             return {
-                key: replace_affine(value, replacements, found)
-                if key != "_type"
-                else value
+                key: replace_affine(value, replacements, found) if key != "_type" else value
                 for key, value in node.items()
             }
         if isinstance(node, list):
@@ -2147,9 +1931,7 @@ def strength_reduce_induction_affine_expressions(
 
     current_counter = [""]
 
-    def recurse(
-        items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]
-    ) -> list[dict[str, Any]]:
+    def recurse(items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         nonlocal changed
         output: list[dict[str, Any]] = []
         for original in items:
@@ -2180,16 +1962,12 @@ def strength_reduce_induction_affine_expressions(
                     induction, bound = cond["operands"]
                 else:
                     induction, bound = {}, {}
-                counter_name = (
-                    induction.get("name") if induction.get("kind") == "var" else None
-                )
+                counter_name = induction.get("name") if induction.get("kind") == "var" else None
                 bound_name = bound.get("name") if bound.get("kind") == "var" else None
                 counter_info = visible.get(counter_name) if counter_name else None
                 body = st.get("body", [])
                 update = body[-1] if body else {}
-                target = (
-                    update.get("target", {}) if update.get("kind") == "assign" else {}
-                )
+                target = update.get("target", {}) if update.get("kind") == "assign" else {}
                 value = update.get("value", {})
                 canonical_increment = (
                     update.get("op", "=") == "="
@@ -2213,15 +1991,12 @@ def strength_reduce_induction_affine_expressions(
                     and counter_info.get("init", {}).get("kind") == "int"
                     and counter_info.get("init", {}).get("value") == 0
                 )
-                straight_line = all(
-                    child.get("kind") in ("assign", "expr") for child in body[:-1]
-                )
+                straight_line = all(child.get("kind") in ("assign", "expr") for child in body[:-1])
                 safe_writes = all(
                     not (
                         child.get("kind") == "assign"
                         and child.get("target", {}).get("kind") == "var"
-                        and child.get("target", {}).get("name")
-                        in (counter_name, bound_name)
+                        and child.get("target", {}).get("name") in (counter_name, bound_name)
                     )
                     for child in body[:-1]
                 )
@@ -2244,9 +2019,7 @@ def strength_reduce_induction_affine_expressions(
 
                     def find(node: Any) -> None:
                         if isinstance(node, dict):
-                            matched = _match_induction_affine_expression(
-                                node, counter_name
-                            )
+                            matched = _match_induction_affine_expression(node, counter_name)
                             if matched is not None:
                                 if matched not in candidates:
                                     candidates.append(matched)
@@ -2329,10 +2102,7 @@ def strength_reduce_induction_affine_expressions(
                 visible[st.get("name")] = st
         return output
 
-    initial_visible = {
-        name: {"type": typ, "param": True, "init": {"kind": "param"}}
-        for name, typ in params
-    }
+    initial_visible = {name: {"type": typ, "param": True, "init": {"kind": "param"}} for name, typ in params}
     return recurse(statements, initial_visible), changed
 
 
@@ -2361,11 +2131,7 @@ def strength_reduce_negated_induction_values(
                 and node["value"].get("name") == counter
             ):
                 return True
-            return any(
-                has_negated_counter(value, counter)
-                for key, value in node.items()
-                if key != "_type"
-            )
+            return any(has_negated_counter(value, counter) for key, value in node.items() if key != "_type")
         if isinstance(node, (list, tuple)):
             return any(has_negated_counter(value, counter) for value in node)
         return False
@@ -2380,24 +2146,16 @@ def strength_reduce_negated_induction_values(
             ):
                 return {"kind": "var", "name": replacement, "_type": "i64"}
             return {
-                key: replace_negated_counter(value, counter, replacement)
-                if key != "_type"
-                else value
+                key: replace_negated_counter(value, counter, replacement) if key != "_type" else value
                 for key, value in node.items()
             }
         if isinstance(node, list):
-            return [
-                replace_negated_counter(value, counter, replacement) for value in node
-            ]
+            return [replace_negated_counter(value, counter, replacement) for value in node]
         if isinstance(node, tuple):
-            return tuple(
-                replace_negated_counter(value, counter, replacement) for value in node
-            )
+            return tuple(replace_negated_counter(value, counter, replacement) for value in node)
         return node
 
-    def recurse(
-        items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]
-    ) -> list[dict[str, Any]]:
+    def recurse(items: list[dict[str, Any]], visible: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         nonlocal changed
         output: list[dict[str, Any]] = []
         for st in items:
@@ -2423,18 +2181,12 @@ def strength_reduce_negated_induction_values(
                     induction, bound = condition["operands"]
                 else:
                     condition_op, induction, bound = None, {}, {}
-                counter = (
-                    induction.get("name") if induction.get("kind") == "var" else None
-                )
+                counter = induction.get("name") if induction.get("kind") == "var" else None
                 bound_name = bound.get("name") if bound.get("kind") == "var" else None
                 counter_info = visible.get(counter) if counter else None
                 body = st.get("body", [])
                 increment = body[-1] if body else {}
-                target = (
-                    increment.get("target", {})
-                    if increment.get("kind") == "assign"
-                    else {}
-                )
+                target = increment.get("target", {}) if increment.get("kind") == "assign" else {}
                 value = increment.get("value", {})
                 canonical_increment = (
                     increment.get("op", "=") == "="
@@ -2447,14 +2199,8 @@ def strength_reduce_negated_induction_values(
                     and value.get("right", {}).get("kind") == "int"
                     and value["right"].get("value") == 1
                 )
-                bound_type = (
-                    visible.get(bound_name, {}).get("type")
-                    if bound_name
-                    else bound.get("_type")
-                )
-                valid_bound = bound_type == "i64" or (
-                    bound_name in reserved and dict(params).get(bound_name) == "i64"
-                )
+                bound_type = visible.get(bound_name, {}).get("type") if bound_name else bound.get("_type")
+                valid_bound = bound_type == "i64" or (bound_name in reserved and dict(params).get(bound_name) == "i64")
                 init = counter_info.get("init") if counter_info else None
                 init_is_i64_literal = (
                     counter_info is not None
@@ -2464,9 +2210,7 @@ def strength_reduce_negated_induction_values(
                     and isinstance(init.get("value"), int)
                 )
                 prefix = body[:-1]
-                straight_line = all(
-                    child.get("kind") in ("assign", "expr") for child in prefix
-                )
+                straight_line = all(child.get("kind") in ("assign", "expr") for child in prefix)
                 writes = _licm_loop_writes(prefix)
                 safe = (
                     condition_op in ("<", "<=")
@@ -2482,10 +2226,7 @@ def strength_reduce_negated_induction_values(
                     and counter not in address_taken
                     and bound_name not in address_taken
                     and not st.get("_contains_break_or_continue")
-                    and not any(
-                        child.get("kind") in ("break", "continue", "ret")
-                        for child in prefix
-                    )
+                    and not any(child.get("kind") in ("break", "skip", "ret") for child in prefix)
                 )
                 if safe and has_negated_counter(prefix, counter):
                     replacement = f"__protea_neg_induction_{counter}"
@@ -2505,10 +2246,7 @@ def strength_reduce_negated_induction_values(
                         "mutable": True,
                         "_induction_strength_reduced": True,
                     }
-                    reduced_prefix = [
-                        replace_negated_counter(child, counter, replacement)
-                        for child in prefix
-                    ]
+                    reduced_prefix = [replace_negated_counter(child, counter, replacement) for child in prefix]
                     update_negative = {
                         "kind": "assign",
                         "op": "=",
@@ -2542,10 +2280,7 @@ def strength_reduce_negated_induction_values(
                 visible[st.get("name")] = st
         return output
 
-    initial_visible = {
-        name: {"type": typ, "param": True, "init": {"kind": "param"}}
-        for name, typ in params
-    }
+    initial_visible = {name: {"type": typ, "param": True, "init": {"kind": "param"}} for name, typ in params}
     return recurse(statements, initial_visible), changed
 
 
@@ -2605,24 +2340,16 @@ def inline_small_functions(program: IRProgram) -> int:
             if function.noinline or function.name == "main" or len(function.body) != 1:
                 continue
             statement = function.body[0]
-            if (
-                statement.get("kind") not in ("tail", "ret")
-                or statement.get("values") is not None
-            ):
+            if statement.get("kind") not in ("tail", "ret") or statement.get("values") is not None:
                 continue
             expression = statement.get("value")
             if not isinstance(expression, dict) or not _pure_expr(expression):
                 continue
             parameter_names = [name for name, _typ in function.params]
             parameter_types = [typ for _name, typ in function.params]
-            if any(
-                typ not in (INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"})
-                for typ in parameter_types
-            ):
+            if any(typ not in (INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}) for typ in parameter_types):
                 continue
-            if function.return_type not in (
-                INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}
-            ):
+            if function.return_type not in (INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}):
                 continue
             node_count, use_counts = _expression_stats(expression)
             if not set(use_counts).issubset(parameter_names):
@@ -2661,8 +2388,7 @@ def inline_small_functions(program: IRProgram) -> int:
                         len(params) == len(args)
                         and all(_pure_expr(arg) for arg in args)
                         and all(
-                            _expression_stats(arg)[0] <= 2
-                            or use_counts.get(param, 0) <= 1
+                            _expression_stats(arg)[0] <= 2 or use_counts.get(param, 0) <= 1
                             for param, arg in zip(params, args)
                         )
                     ):
@@ -2673,15 +2399,10 @@ def inline_small_functions(program: IRProgram) -> int:
                                 return [substitute(item) for item in node]
                             if not isinstance(node, dict):
                                 return node
-                            if (
-                                node.get("kind") == "var"
-                                and node.get("name") in replacements
-                            ):
+                            if node.get("kind") == "var" and node.get("name") in replacements:
                                 return deepcopy(replacements[node["name"]])
                             return {
-                                key: substitute(child)
-                                if isinstance(child, (dict, list, tuple))
-                                else child
+                                key: substitute(child) if isinstance(child, (dict, list, tuple)) else child
                                 for key, child in node.items()
                             }
 
@@ -2691,8 +2412,7 @@ def inline_small_functions(program: IRProgram) -> int:
                         inlined_this_round += 1
                         return rewrite(expanded)
             return {
-                key: rewrite(child) if isinstance(child, (dict, list, tuple)) else child
-                for key, child in value.items()
+                key: rewrite(child) if isinstance(child, (dict, list, tuple)) else child for key, child in value.items()
             }
 
         for function in program.functions:
@@ -2709,13 +2429,197 @@ def _uses_external_global(value: Any) -> bool:
     """Return whether an AST/IR subtree directly accesses an imported global."""
     if isinstance(value, dict):
         return bool(value.get("_external_global")) or any(
-            _uses_external_global(child)
-            for key, child in value.items()
-            if key != "_type"
+            _uses_external_global(child) for key, child in value.items() if key != "_type"
         )
     if isinstance(value, (list, tuple)):
         return any(_uses_external_global(child) for child in value)
     return False
+
+
+def optimize_tail_recursive_accumulator(program: IRProgram) -> int:
+    """Turn a right-recursive accumulation tree walk into a spine loop.
+
+    Accepts the shape::
+
+        fn f(x) -> i64 {
+            if x < 0 { ret 0; }
+            <locals>
+            ret K + f(left) + f(right);
+        }
+
+    and rewrites it to accumulate ``K + f(left)`` while walking ``right`` in a
+    loop. This is the transformation LLVM derives for the reference bintrees
+    check and halves the number of recursive calls per node. Only calls whose
+    arguments are pure are rewritten; everything else falls through unchanged.
+    """
+    changed = 0
+
+    def is_var(node: Any, name: str) -> bool:
+        return isinstance(node, dict) and node.get("kind") == "var" and node.get("name") == name
+
+    def is_base_value(node: Any) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("kind") == "null":
+            return True
+        return node.get("kind") == "int" and node.get("value") == 0
+
+    def is_self_call(node: Any, name: str) -> bool:
+        return (
+            isinstance(node, dict)
+            and node.get("kind") == "call"
+            and node.get("name") == name
+            and not node.get("_indirect")
+        )
+
+    inverse = {"<": ">=", "<=": ">", "==": "!=", "!=": "==", ">": "<=", ">=": "<"}
+
+    def pure_load(node: Any) -> bool:
+        """Whether evaluating this expression can only read values."""
+        if not isinstance(node, dict):
+            return False
+        kind = node.get("kind")
+        if kind in ("int", "float", "bool", "char", "null", "var"):
+            return True
+        if kind == "cast":
+            return pure_load(node.get("value"))
+        if kind == "unary":
+            return node.get("op") in ("+", "-", "!", "~", "&", "&mut", "&raw") and pure_load(
+                node.get("value")
+            )
+        if kind == "binary":
+            return pure_load(node.get("left")) and pure_load(node.get("right"))
+        if kind == "member":
+            return pure_load(node.get("base"))
+        if kind == "index":
+            return pure_load(node.get("base")) and pure_load(node.get("index"))
+        return False
+
+    for fn in program.functions:
+        if fn.return_type != "i64" or len(fn.params) != 1 or len(fn.body) < 2:
+            continue
+        param_name, param_type = fn.params[0]
+        base_if = fn.body[0]
+        if base_if.get("kind") != "if" or base_if.get("no"):
+            continue
+        condition = base_if.get("cond") or {}
+        operands = condition.get("operands") or []
+        ops = condition.get("ops") or []
+        reverse = {"<": ">", "<=": ">=", "==": "==", "!=": "!=", ">": "<", ">=": "<="}
+        base_operand: Any = None
+        base_other: Any = None
+        base_op: str | None = None
+        is_chain = False
+        if condition.get("kind") == "compare_chain" and len(ops) == 1 and len(operands) == 2:
+            if is_var(operands[0], param_name) and is_base_value(operands[1]) and ops[0] in inverse:
+                base_operand, base_other, base_op, is_chain = operands[0], operands[1], ops[0], True
+        elif condition.get("kind") == "binary" and condition.get("op") in reverse:
+            left, right = condition.get("left"), condition.get("right")
+            if is_var(left, param_name) and is_base_value(right):
+                base_operand, base_other, base_op = left, right, condition["op"]
+            elif is_var(right, param_name) and is_base_value(left):
+                base_operand, base_other, base_op = right, left, reverse[condition["op"]]
+        if base_operand is None or base_op is None:
+            continue
+        base_body = base_if.get("yes") or []
+        if (
+            len(base_body) != 1
+            or base_body[0].get("kind") != "ret"
+            or not is_base_value(base_body[0].get("value"))
+        ):
+            continue
+        final = fn.body[-1]
+        if final.get("kind") != "ret":
+            continue
+        expression = final.get("value") or {}
+        if expression.get("kind") != "binary" or expression.get("op") != "+":
+            continue
+        call_right = expression.get("right")
+        head = expression.get("left")
+        if not is_self_call(call_right, fn.name) or not isinstance(head, dict):
+            continue
+        if head.get("kind") != "binary" or head.get("op") != "+":
+            continue
+        left_operand, right_operand = head.get("left"), head.get("right")
+        if is_self_call(right_operand, fn.name):
+            call_left, constant = right_operand, left_operand
+        elif is_self_call(left_operand, fn.name):
+            call_left, constant = left_operand, right_operand
+        else:
+            continue
+        if not pure_load(constant):
+            continue
+        if len(call_left.get("args") or []) != 1 or len(call_right.get("args") or []) != 1:
+            continue
+        if not pure_load(call_left["args"][0]) or not pure_load(call_right["args"][0]):
+            continue
+
+        acc_name = f"__protea_tr_acc_{changed}"
+        acc_var = {"kind": "var", "name": acc_name, "_type": "i64"}
+        param_var = {"kind": "var", "name": param_name, "_type": param_type}
+
+        # Reuse the parameter as the advancing cursor instead of copying it
+        # into a fresh local. The pass runs after semantic analysis, so the
+        # generated assignment is legal IR; the allocator then sees a
+        # loop-carried value and keeps it in a preserved register rather than
+        # spilling the incoming argument.
+        middle = [deepcopy(statement) for statement in fn.body[1:-1]]
+        if is_chain:
+            loop_cond = deepcopy(condition)
+            loop_cond["ops"] = [inverse[base_op]]
+            loop_cond["operands"] = [deepcopy(param_var), deepcopy(base_other)]
+        else:
+            loop_cond = {
+                "kind": "binary",
+                "op": inverse[base_op],
+                "left": deepcopy(param_var),
+                "right": deepcopy(base_other),
+                "_type": "bool",
+            }
+        add_constant = {
+            "kind": "assign",
+            "op": "=",
+            "target": deepcopy(acc_var),
+            "value": {
+                "kind": "binary",
+                "op": "+",
+                "left": deepcopy(acc_var),
+                "right": deepcopy(constant),
+                "_type": "i64",
+            },
+        }
+        add_call = {
+            "kind": "assign",
+            "op": "=",
+            "target": deepcopy(acc_var),
+            "value": {
+                "kind": "binary",
+                "op": "+",
+                "left": deepcopy(acc_var),
+                "right": deepcopy(call_left),
+                "_type": "i64",
+            },
+        }
+        advance = {
+            "kind": "assign",
+            "op": "=",
+            "target": deepcopy(param_var),
+            "value": deepcopy(call_right["args"][0]),
+        }
+        fn.body = [
+            {
+                "kind": "var",
+                "name": acc_name,
+                "type": "i64",
+                "mutable": True,
+                "init": {"kind": "int", "value": 0, "_type": "i64"},
+            },
+            {"kind": "while", "cond": loop_cond, "body": [*middle, add_constant, add_call, advance]},
+            {"kind": "ret", "value": deepcopy(acc_var)},
+        ]
+        changed += 1
+
+    return changed
 
 
 def optimize_tail_recursive_triangular_sums(program: IRProgram) -> int:
@@ -2744,35 +2648,49 @@ def optimize_tail_recursive_triangular_sums(program: IRProgram) -> int:
             continue
 
         base_if, recursive_return = fn.body
-        if (base_if.get("kind") != "if" or base_if.get("no")
-                or recursive_return.get("kind") not in ("ret", "tail")):
+        if base_if.get("kind") != "if" or base_if.get("no") or recursive_return.get("kind") not in ("ret", "tail"):
             continue
         condition = base_if.get("cond", {})
         operands = condition.get("operands", [])
-        if (condition.get("kind") != "compare_chain"
-                or condition.get("ops") != ["<="]
-                or len(operands) != 2
-                or not is_var(operands[0], n_name)
-                or not is_int(operands[1], 0)):
+        if (
+            condition.get("kind") != "compare_chain"
+            or condition.get("ops") != ["<="]
+            or len(operands) != 2
+            or not is_var(operands[0], n_name)
+            or not is_int(operands[1], 0)
+        ):
             continue
         base_body = base_if.get("yes", [])
-        if (len(base_body) != 1 or base_body[0].get("kind") != "ret"
-                or not is_var(base_body[0].get("value"), total_name)):
+        if (
+            len(base_body) != 1
+            or base_body[0].get("kind") != "ret"
+            or not is_var(base_body[0].get("value"), total_name)
+        ):
             continue
 
         call = recursive_return.get("value")
-        if (not isinstance(call, dict) or call.get("kind") != "call"
-                or call.get("name") != fn.name or call.get("_indirect")
-                or len(call.get("args", [])) != 2):
+        if (
+            not isinstance(call, dict)
+            or call.get("kind") != "call"
+            or call.get("name") != fn.name
+            or call.get("_indirect")
+            or len(call.get("args", [])) != 2
+        ):
             continue
         next_n, next_total = call["args"]
-        if (next_n.get("kind") != "binary" or next_n.get("op") != "-"
-                or not is_var(next_n.get("left"), n_name)
-                or not is_int(next_n.get("right"), 1)):
+        if (
+            next_n.get("kind") != "binary"
+            or next_n.get("op") != "-"
+            or not is_var(next_n.get("left"), n_name)
+            or not is_int(next_n.get("right"), 1)
+        ):
             continue
-        if (next_total.get("kind") != "binary" or next_total.get("op") != "+"
-                or not is_var(next_total.get("left"), total_name)
-                or not is_var(next_total.get("right"), n_name)):
+        if (
+            next_total.get("kind") != "binary"
+            or next_total.get("op") != "+"
+            or not is_var(next_total.get("left"), total_name)
+            or not is_var(next_total.get("right"), n_name)
+        ):
             continue
 
         # For even n: (n/2)*(n+1). For odd n: n*(n/2+1).
@@ -2795,7 +2713,8 @@ def optimize_tail_recursive_triangular_sums(program: IRProgram) -> int:
             "*",
             _var_expr(n_name),
             _binary_expr(
-                "+", _binary_expr("/", _var_expr(n_name), _int_expr(2)),
+                "+",
+                _binary_expr("/", _var_expr(n_name), _int_expr(2)),
                 _int_expr(1),
             ),
         )
@@ -2809,12 +2728,12 @@ def optimize_tail_recursive_triangular_sums(program: IRProgram) -> int:
             {
                 "kind": "if",
                 "cond": even_condition,
-                "yes": [{
-                    "kind": "ret",
-                    "value": _binary_expr(
-                        "+", _var_expr(total_name), even_triangle
-                    ),
-                }],
+                "yes": [
+                    {
+                        "kind": "ret",
+                        "value": _binary_expr("+", _var_expr(total_name), even_triangle),
+                    }
+                ],
                 "no": [],
             },
             {
@@ -2832,9 +2751,10 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     if level <= 0:
         program.passes.append("optimizations-disabled")
         return program
-    triangular_sums_optimized = (
-        optimize_tail_recursive_triangular_sums(program) if level >= 3 else 0
+    accumulator_loops = (
+        optimize_tail_recursive_accumulator(program) if level >= 3 else 0
     )
+    triangular_sums_optimized = optimize_tail_recursive_triangular_sums(program) if level >= 3 else 0
     inlined_calls = inline_small_functions(program) if level >= 2 else 0
     affine_exponentiations_applied = 0
     invariant_expressions_hoisted = 0
@@ -2898,69 +2818,55 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
             )
             common_subexpressions_eliminated += cse_count
         if level >= 3:
-            vectorized_pointer_sum_reductions += mark_vectorizable_i64_pointer_sums(
-                fn.body, fn.params
-            )
+            vectorized_pointer_sum_reductions += mark_vectorizable_i64_pointer_sums(fn.body, fn.params)
             # Replace repeated unary negations of a canonical induction variable
             # with a mirrored running value before specializing affine call args.
-            fn.body, negated_induction_reductions = (
-                strength_reduce_negated_induction_values(fn.body, fn.params)
-            )
+            fn.body, negated_induction_reductions = strength_reduce_negated_induction_values(fn.body, fn.params)
             negated_induction_strength_reductions += negated_induction_reductions
             # Identify the induction-XOR reduction before generic unrolling so
             # its vector form retains the simple scalar induction condition.
-            vectorized_affine_reductions += mark_vectorizable_affine_i64_reductions(
-                fn.body
-            )
-            vectorized_xor_reductions += mark_vectorizable_i64_xor_reductions(
-                fn.body, fn.params
-            )
-            fn.body, strength_reduced = strength_reduce_induction_affine_expressions(
-                fn.body, fn.params
-            )
+            vectorized_affine_reductions += mark_vectorizable_affine_i64_reductions(fn.body)
+            vectorized_xor_reductions += mark_vectorizable_i64_xor_reductions(fn.body, fn.params)
+            fn.body, strength_reduced = strength_reduce_induction_affine_expressions(fn.body, fn.params)
             affine_induction_strength_reductions += strength_reduced
-            fn.body, periodic_unrolled = unroll_periodic_bit_branch_by_mask(
-                fn.body, fn.params
-            )
+            fn.body, periodic_unrolled = unroll_periodic_bit_branch_by_mask(fn.body, fn.params)
             periodic_loop_unrolls += periodic_unrolled
             if periodic_unrolled:
                 # The periodic rewrite turns branch selectors into literals;
                 # fold those selectors before CSE and backend lowering.
                 fn.body = optimize_block(fn.body)
-            fn.body, unrolled = unroll_simple_counted_while_by2(
-                fn.body, fn.params, pure_scalar_leaf_names
-            )
+            fn.body, unrolled = unroll_simple_counted_while_by2(fn.body, fn.params, pure_scalar_leaf_names)
             loop_unrolls += unrolled
             # Fold expressions exposed by unrolling (e.g. i + 1 modulo) while
             # non-negativity information is still available.
             fn.body = optimize_block(fn.body)
             vectorized_array_reductions += mark_vectorizable_array_reductions(fn.body)
-            vectorized_dynamic_array_reductions += mark_vectorizable_dynamic_array_xor_reductions(
-                fn.body
-            )
+            vectorized_dynamic_array_reductions += mark_vectorizable_dynamic_array_xor_reductions(fn.body)
             hoisted_simd_reductions += mark_hoistable_dynamic_simd_reductions(fn.body)
             hoisted_simd_reductions += mark_hoistable_fixed_array_simd_reductions(fn.body)
             fn.body, cse_count = common_subexpression_elimination(
                 fn.body, reserved_names={name for name, _typ in fn.params}
             )
             common_subexpressions_eliminated += cse_count
-    program.passes.extend(
-        ["constant-folding", "control-flow-simplification", "dead-code-elimination"]
-    )
+    program.passes.extend(["constant-folding", "control-flow-simplification", "dead-code-elimination"])
     if protected_functions:
         program.passes.append("external-global-functions-preserved")
     if level >= 2:
-        program.passes.extend([
-            "local-constant-propagation",
-            "loop-dead-accumulator-elimination",
-            "dead-store-elimination",
-        ])
+        program.passes.extend(
+            [
+                "local-constant-propagation",
+                "loop-dead-accumulator-elimination",
+                "dead-store-elimination",
+            ]
+        )
         if inlined_calls:
             program.passes.append("small-pure-function-inlining")
         if common_subexpressions_eliminated:
             program.passes.append("basic-block-common-subexpression-elimination")
     if level >= 3:
         program.passes.append("iterative-optimization-fixed-point")
+        if accumulator_loops:
+            program.passes.append("tail-recursive-accumulator-loop")
         if triangular_sums_optimized:
             program.passes.append("tail-recursive-triangular-sum-closed-form")
         if affine_exponentiations_applied:
@@ -2998,9 +2904,7 @@ def _int_expr(value: int) -> dict[str, Any]:
     return {"kind": "int", "value": _wrap_i64(value), "_type": "i64"}
 
 
-def _binary_expr(
-    op: str, left: dict[str, Any], right: dict[str, Any]
-) -> dict[str, Any]:
+def _binary_expr(op: str, left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
     return {"kind": "binary", "op": op, "left": left, "right": right, "_type": "i64"}
 
 
@@ -3013,9 +2917,7 @@ def _comparison(left: dict[str, Any], op: str, right: dict[str, Any]) -> dict[st
     }
 
 
-def _affine_recurrence(
-    value: dict[str, Any], state_name: str
-) -> tuple[int, int] | None:
+def _affine_recurrence(value: dict[str, Any], state_name: str) -> tuple[int, int] | None:
     """Match ``state = state * multiplier + increment`` with literal constants."""
     if value.get("kind") != "binary" or value.get("op") != "+":
         return None
@@ -3038,9 +2940,7 @@ def _affine_recurrence(
     return a, c
 
 
-def _match_affine_counted_loop(
-    statements: list[dict[str, Any]], index: int
-) -> tuple[str, str, str, int, int] | None:
+def _match_affine_counted_loop(statements: list[dict[str, Any]], index: int) -> tuple[str, str, str, int, int] | None:
     """Recognize the deliberately narrow, side-effect-free scalar recurrence form.
 
     Accepted shape (with the two declarations immediately before the loop):
@@ -3070,11 +2970,7 @@ def _match_affine_counted_loop(
     counter_init = counter_decl.get("init")
     if state_init is None or state_init.get("kind") != "int":
         return None
-    if (
-        counter_init is None
-        or counter_init.get("kind") != "int"
-        or counter_init.get("value") != 0
-    ):
+    if counter_init is None or counter_init.get("kind") != "int" or counter_init.get("value") != 0:
         return None
 
     state_name, counter_name = state_decl["name"], counter_decl["name"]
@@ -3085,11 +2981,7 @@ def _match_affine_counted_loop(
     if cond.get("kind") != "compare_chain" or cond.get("ops") != ["<"]:
         return None
     operands = cond.get("operands", [])
-    if (
-        len(operands) != 2
-        or operands[0].get("kind") != "var"
-        or operands[0].get("name") != counter_name
-    ):
+    if len(operands) != 2 or operands[0].get("kind") != "var" or operands[0].get("name") != counter_name:
         return None
     limit = operands[1]
     if limit.get("kind") != "var" or limit.get("_type") != "i64":
@@ -3112,22 +3004,13 @@ def _match_affine_counted_loop(
         return None
     counter_target = increment.get("target", {})
     counter_value = increment.get("value", {})
-    if (
-        counter_target.get("kind") != "var"
-        or counter_target.get("name") != counter_name
-    ):
+    if counter_target.get("kind") != "var" or counter_target.get("name") != counter_name:
         return None
     if counter_value.get("kind") != "binary" or counter_value.get("op") != "+":
         return None
-    if (
-        counter_value.get("left", {}).get("kind") != "var"
-        or counter_value["left"].get("name") != counter_name
-    ):
+    if counter_value.get("left", {}).get("kind") != "var" or counter_value["left"].get("name") != counter_name:
         return None
-    if (
-        counter_value.get("right", {}).get("kind") != "int"
-        or counter_value["right"].get("value") != 1
-    ):
+    if counter_value.get("right", {}).get("kind") != "int" or counter_value["right"].get("value") != 1:
         return None
 
     # A counter used after the loop would observe a different final value after
@@ -3261,9 +3144,7 @@ def exponentiate_affine_recurrences(
                 "target": deepcopy(power_increment),
                 "value": _binary_expr(
                     "+",
-                    _binary_expr(
-                        "*", deepcopy(power_multiplier), deepcopy(power_increment)
-                    ),
+                    _binary_expr("*", deepcopy(power_multiplier), deepcopy(power_increment)),
                     deepcopy(power_increment),
                 ),
                 "_affine_square_increment": {
@@ -3275,9 +3156,7 @@ def exponentiate_affine_recurrences(
                 "kind": "assign",
                 "op": "=",
                 "target": deepcopy(power_multiplier),
-                "value": _binary_expr(
-                    "*", deepcopy(power_multiplier), deepcopy(power_multiplier)
-                ),
+                "value": _binary_expr("*", deepcopy(power_multiplier), deepcopy(power_multiplier)),
             }
             shift_remaining = {
                 "kind": "assign",
@@ -3387,29 +3266,20 @@ def _licm_loop_writes(value: Any) -> set[str]:
 def _licm_expression_cost(node: dict[str, Any]) -> int:
     """Count scalar operations in a candidate expression (a cheap cost model)."""
     kind = node.get("kind")
-    if (
-        kind == "call"
-        and node.get("_method")
-        and node.get("_method_name") in ("len", "capacity")
-    ):
+    if kind == "call" and node.get("_method") and node.get("_method_name") in ("len", "capacity"):
         return 1
     if kind in ("binary", "unary"):
         return 1 + sum(
             _licm_expression_cost(child)
             for key, child in node.items()
-            if key in (("left", "right") if kind == "binary" else ("value",))
-            and isinstance(child, dict)
+            if key in (("left", "right") if kind == "binary" else ("value",)) and isinstance(child, dict)
         )
     if kind == "compare_chain":
-        return len(node.get("ops", [])) + sum(
-            _licm_expression_cost(child) for child in node.get("operands", [])
-        )
+        return len(node.get("ops", [])) + sum(_licm_expression_cost(child) for child in node.get("operands", []))
     return 0
 
 
-def _licm_candidate(
-    node: Any, written: set[str], declared: set[str], address_taken: set[str]
-) -> bool:
+def _licm_candidate(node: Any, written: set[str], declared: set[str], address_taken: set[str]) -> bool:
     """Whether an expression can be evaluated before a loop without effects.
 
     Only non-trapping scalar integer/boolean operations are accepted. In
@@ -3454,23 +3324,14 @@ def _licm_candidate(
             ">=",
         }:
             return False
-        return _licm_candidate(
-            node.get("left"), written, declared, address_taken
-        ) and _licm_candidate(node.get("right"), written, declared, address_taken)
-    if kind == "compare_chain":
-        if any(
-            op not in ("==", "!=", "<", "<=", ">", ">=") for op in node.get("ops", [])
-        ):
-            return False
-        return all(
-            _licm_candidate(item, written, declared, address_taken)
-            for item in node.get("operands", [])
+        return _licm_candidate(node.get("left"), written, declared, address_taken) and _licm_candidate(
+            node.get("right"), written, declared, address_taken
         )
-    if (
-        kind == "call"
-        and node.get("_method")
-        and node.get("_method_name") in ("len", "capacity")
-    ):
+    if kind == "compare_chain":
+        if any(op not in ("==", "!=", "<", "<=", ">", ">=") for op in node.get("ops", [])):
+            return False
+        return all(_licm_candidate(item, written, declared, address_taken) for item in node.get("operands", []))
+    if kind == "call" and node.get("_method") and node.get("_method_name") in ("len", "capacity"):
         args = node.get("args", [])
         if len(args) != 1 or args[0].get("kind") != "var":
             return False
@@ -3549,8 +3410,7 @@ def loop_invariant_code_motion(
             }
         return {
             key: replace_candidates(child, replacements)
-            if key
-            not in ("_type", "name", "type", "mutable", "_binding", "_binding_type")
+            if key not in ("_type", "name", "type", "mutable", "_binding", "_binding_type")
             else child
             for key, child in value.items()
         }
@@ -3689,23 +3549,15 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     parity[st.get("name")] = declared_parity
                 if isinstance(st["type"], ArrayType):
                     if st["init"]["kind"] == "arraylit":
-                        st["init"]["items"] = [
-                            fold_expr(x) for x in st["init"]["items"]
-                        ]
+                        st["init"]["items"] = [fold_expr(x) for x in st["init"]["items"]]
         elif kind == "assign":
             st["target"] = fold_expr(st["target"])
             st["value"] = fold_expr(st["value"])
             target = st["target"]
-            if target.get("kind") == "var" and _is_non_negative_expr(
-                st["value"], non_negative
-            ):
+            if target.get("kind") == "var" and _is_non_negative_expr(st["value"], non_negative):
                 non_negative.add(target.get("name"))
             if target.get("kind") == "var":
-                assigned_parity = (
-                    _expr_parity(st["value"], parity)
-                    if st.get("op", "=") == "="
-                    else None
-                )
+                assigned_parity = _expr_parity(st["value"], parity) if st.get("op", "=") == "=" else None
                 if assigned_parity is None:
                     parity.pop(target.get("name"), None)
                 else:
@@ -3755,9 +3607,7 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 left, _right = cond.get("left", {}), cond.get("right", {})
                 cond_left = left
             elif (
-                cond.get("kind") == "compare_chain"
-                and cond.get("ops") == ["<"]
-                and len(cond.get("operands", [])) == 2
+                cond.get("kind") == "compare_chain" and cond.get("ops") == ["<"] and len(cond.get("operands", [])) == 2
             ):
                 cond_left = cond["operands"][0]
             else:
@@ -3767,19 +3617,12 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if isinstance(cond_left, dict):
                 if cond_left.get("kind") == "var":
                     induction_name = cond_left.get("name")
-                elif (
-                    cond_left.get("kind") == "binary"
-                    and cond_left.get("op") in ("+", "-")
-                ):
+                elif cond_left.get("kind") == "binary" and cond_left.get("op") in ("+", "-"):
                     lhs = cond_left.get("left", {})
                     rhs = cond_left.get("right", {})
                     if lhs.get("kind") == "var" and rhs.get("kind") == "int":
                         induction_name = lhs.get("name")
-                    elif (
-                        cond_left.get("op") == "+"
-                        and lhs.get("kind") == "int"
-                        and rhs.get("kind") == "var"
-                    ):
+                    elif cond_left.get("op") == "+" and lhs.get("kind") == "int" and rhs.get("kind") == "var":
                         induction_name = rhs.get("name")
             if induction_name is not None and induction_name in non_negative:
                 body_scope.add(induction_name)
@@ -3803,9 +3646,7 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
             # Seed the body's scope with the induction counter.
             if induction_name is not None and induction_name in non_negative:
                 body_scope.add(induction_name)
-            entry_induction_parity = (
-                parity.get(induction_name) if induction_name is not None else None
-            )
+            entry_induction_parity = parity.get(induction_name) if induction_name is not None else None
             body_parity = dict(parity)
             # Loop-carried values may change parity between iterations; only an
             # induction counter with a provably even stride keeps its low bit.
@@ -3839,9 +3680,7 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 parity[induction_name] = entry_induction_parity
         elif kind == "for":
             st["init"] = optimize_block(st.get("init", []))
-            loop_writes = _licm_loop_writes(st.get("body", [])) | _licm_loop_writes(
-                st.get("post", [])
-            )
+            loop_writes = _licm_loop_writes(st.get("body", [])) | _licm_loop_writes(st.get("post", []))
             inner_parity = dict(parity)
             for name in loop_writes:
                 inner_parity.pop(name, None)
@@ -3879,21 +3718,21 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for name in _licm_loop_writes(st):
                 parity.pop(name, None)
         result.append(st)
-        if kind in ("tail", "ret", "break", "continue") or (
-            kind == "if"
-            and st["no"]
-            and _block_terminates(st["yes"])
-            and _block_terminates(st["no"])
-        ) or (
-            kind == "while"
-            and st["cond"].get("kind") == "bool"
-            and st["cond"].get("value")
-            and not _loop_has_break(st["body"])
-        ) or (
-            kind == "for"
-            and st["cond"].get("kind") == "bool"
-            and st["cond"].get("value")
-            and not _loop_has_break(st["body"])
+        if (
+            kind in ("tail", "ret", "break", "skip")
+            or (kind == "if" and st["no"] and _block_terminates(st["yes"]) and _block_terminates(st["no"]))
+            or (
+                kind == "while"
+                and st["cond"].get("kind") == "bool"
+                and st["cond"].get("value")
+                and not _loop_has_break(st["body"])
+            )
+            or (
+                kind == "for"
+                and st["cond"].get("kind") == "bool"
+                and st["cond"].get("value")
+                and not _loop_has_break(st["body"])
+            )
         ):
             terminated = True
     _NON_NEGATIVE_VARS = saved_global
@@ -3905,23 +3744,15 @@ def _block_terminates(statements: list[dict[str, Any]]) -> bool:
     if not statements:
         return False
     last = statements[-1]
-    if last["kind"] in ("tail", "ret", "break", "continue"):
+    if last["kind"] in ("tail", "ret", "break", "skip"):
         return True
     if last["kind"] == "block":
         return _block_terminates(last["body"])
     if last["kind"] == "if" and last["no"]:
         return _block_terminates(last["yes"]) and _block_terminates(last["no"])
-    if (
-        last["kind"] == "while"
-        and last["cond"].get("kind") == "bool"
-        and last["cond"].get("value")
-    ):
+    if last["kind"] == "while" and last["cond"].get("kind") == "bool" and last["cond"].get("value"):
         return not _loop_has_break(last["body"])
-    if (
-        last["kind"] == "for"
-        and last["cond"].get("kind") == "bool"
-        and last["cond"].get("value")
-    ):
+    if last["kind"] == "for" and last["cond"].get("kind") == "bool" and last["cond"].get("value"):
         return not _loop_has_break(last["body"])
     return False
 
@@ -3943,7 +3774,9 @@ def _loop_has_break(statements: list[dict[str, Any]]) -> bool:
 
 def _expr_names(node: Any) -> set[str]:
     try:
-        from .accel import expr_names as _accel_en, available as _accel_avail
+        from .accel import available as _accel_avail
+        from .accel import expr_names as _accel_en
+
         if _accel_avail():
             return _accel_en(node)
     except Exception:
@@ -3982,17 +3815,14 @@ def _statement_reads(st: dict[str, Any]) -> set[str]:
 
 
 def _all_reads(statements: list[dict[str, Any]]) -> set[str]:
-    return (
-        set().union(*(_statement_reads(st) for st in statements))
-        if statements
-        else set()
-    )
+    return set().union(*(_statement_reads(st) for st in statements)) if statements else set()
 
 
 def _constant_int_value(node: Any) -> int | None:
     try:
-        from .accel import constant_int_value as _accel_civ
         from .accel import available as _accel_available
+        from .accel import constant_int_value as _accel_civ
+
         if _accel_available():
             result = _accel_civ(node)
             # accel returns None for non-constant; but it can't distinguish
@@ -4016,7 +3846,9 @@ def _constant_int_value(node: Any) -> int | None:
 def _is_non_negative_expr(node: Any, non_negative: set[str] | frozenset[str]) -> bool:
     """Sound (conservative) proof that an i64 expression is >= 0."""
     try:
-        from .accel import is_non_negative_expr as _accel_inne, available as _accel_avail
+        from .accel import available as _accel_avail
+        from .accel import is_non_negative_expr as _accel_inne
+
         if _accel_avail():
             return bool(_accel_inne(node, non_negative))
     except Exception:
@@ -4036,9 +3868,7 @@ def _is_non_negative_expr(node: Any, non_negative: set[str] | frozenset[str]) ->
     op = node.get("op")
     left, right = node.get("left"), node.get("right")
     if op == "+":
-        return _is_non_negative_expr(left, non_negative) and _is_non_negative_expr(
-            right, non_negative
-        )
+        return _is_non_negative_expr(left, non_negative) and _is_non_negative_expr(right, non_negative)
     if op == "&":
         # A non-negative constant mask clears the sign bit of the result.
         if isinstance(right, dict) and right.get("kind") == "int" and right.get("value", -1) >= 0:
@@ -4059,7 +3889,9 @@ def _is_non_negative_expr(node: Any, non_negative: set[str] | frozenset[str]) ->
 def _expr_parity(node: Any, parity: dict[str, int]) -> int | None:
     """Return the known low bit of an i64 expression, or None."""
     try:
-        from .accel import expr_parity as _accel_ep, available as _accel_avail
+        from .accel import available as _accel_avail
+        from .accel import expr_parity as _accel_ep
+
         if _accel_avail():
             return _accel_ep(node, parity)
     except Exception:
@@ -4104,7 +3936,9 @@ def _expr_parity(node: Any, parity: dict[str, int]) -> int | None:
 
 def _pure_expr(node: Any) -> bool:
     try:
-        from .accel import pure_expr as _accel_pe, available as _accel_avail
+        from .accel import available as _accel_avail
+        from .accel import pure_expr as _accel_pe
+
         if _accel_avail() and isinstance(node, dict):
             return bool(_accel_pe(node))
     except Exception:
@@ -4167,10 +4001,7 @@ def _pure_scalar_leaf_names(program: IRProgram) -> set[str]:
         if len(function.body) != 1:
             continue
         statement = function.body[0]
-        if (
-            statement.get("kind") not in ("tail", "ret")
-            or statement.get("values") is not None
-        ):
+        if statement.get("kind") not in ("tail", "ret") or statement.get("values") is not None:
             continue
         if function.return_type not in scalar_types:
             continue
@@ -4179,9 +4010,7 @@ def _pure_scalar_leaf_names(program: IRProgram) -> set[str]:
         expression = statement.get("value")
         if not _pure_expr(expression):
             continue
-        if not _expr_names(expression).issubset(
-            {name for name, _typ in function.params}
-        ):
+        if not _expr_names(expression).issubset({name for name, _typ in function.params}):
             continue
         pure_names.add(function.name)
     return pure_names
@@ -4192,7 +4021,9 @@ def eliminate_dead_loop_accumulators(
 ) -> list[dict[str, Any]]:
     try:
         if not getattr(sys.modules[__name__], "_accel_disabled", False):
-            from .accel import eliminate_dead_loop_accumulators as _accel_edla, available as _accel_avail
+            from .accel import available as _accel_avail
+            from .accel import eliminate_dead_loop_accumulators as _accel_edla
+
             if _accel_avail():
                 return _accel_edla(statements)
     except Exception:
@@ -4232,9 +4063,7 @@ def eliminate_dead_loop_accumulators(
             target = value.get("target", {})
             self_update = bool(value.get("_self_update"))
             if target.get("kind") == "var":
-                if include_compound_targets and (
-                    value.get("op", "=") != "=" or self_update
-                ):
+                if include_compound_targets and (value.get("op", "=") != "=" or self_update):
                     names.add(str(target.get("name", "")))
             else:
                 names |= read_names(target, include_compound_targets=include_compound_targets)
@@ -4298,14 +4127,9 @@ def eliminate_dead_loop_accumulators(
             if (
                 target.get("kind") == "var"
                 and target.get("name") in dead_names
-                and value.get("op", "=") in {
-                    "=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>="
-                }
+                and value.get("op", "=") in {"=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>="}
                 and _pure_expr(value.get("value"))
-                and (
-                    value.get("_self_update")
-                    or target.get("name") not in _expr_names(value.get("value"))
-                )
+                and (value.get("_self_update") or target.get("name") not in _expr_names(value.get("value")))
             ):
                 return None
         if kind in ("while", "for", "for_in"):
@@ -4334,9 +4158,7 @@ def eliminate_dead_loop_accumulators(
     declarations = {
         str(st.get("name", "")): st
         for st in processed
-        if st.get("kind") == "var"
-        and st.get("type") in scalar_types
-        and not st.get("_needs_drop")
+        if st.get("kind") == "var" and st.get("type") in scalar_types and not st.get("_needs_drop")
     }
     blocked = _address_taken(processed)
     changed = True
@@ -4372,14 +4194,9 @@ def eliminate_dead_loop_accumulators(
                     or name in outside_reads
                     or name in body_reads
                     or any(
-                        write.get("op", "=") not in {
-                            "=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>="
-                        }
+                        write.get("op", "=") not in {"=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>="}
                         or not _pure_expr(write.get("value"))
-                        or (
-                            not write.get("_self_update")
-                            and name in _expr_names(write.get("value"))
-                        )
+                        or (not write.get("_self_update") and name in _expr_names(write.get("value")))
                         for write in writes
                     )
                 ):
@@ -4394,9 +4211,7 @@ def eliminate_dead_loop_accumulators(
     return processed
 
 
-def eliminate_dead_stores(
-    statements: list[dict[str, Any]], live_out: set[str] | None = None
-) -> list[dict[str, Any]]:
+def eliminate_dead_stores(statements: list[dict[str, Any]], live_out: set[str] | None = None) -> list[dict[str, Any]]:
     """Backward dead-store elimination within basic blocks.
 
     A local write is removable when no later read observes it. Side-effecting
@@ -4407,7 +4222,9 @@ def eliminate_dead_stores(
     """
     try:
         if not getattr(sys.modules[__name__], "_accel_disabled", False):
-            from .accel import eliminate_dead_stores as _accel_eds, available as _accel_avail
+            from .accel import available as _accel_avail
+            from .accel import eliminate_dead_stores as _accel_eds
+
             if _accel_avail():
                 return _accel_eds(statements, live_out)
     except Exception:
@@ -4432,16 +4249,10 @@ def eliminate_dead_stores(
             st = original
             kind = st.get("kind")
             if kind == "if":
-                st["yes"] = eliminate_dead_stores(
-                    st["yes"], set(suffix_reads[index])
-                )
-                st["no"] = eliminate_dead_stores(
-                    st["no"], set(suffix_reads[index])
-                )
+                st["yes"] = eliminate_dead_stores(st["yes"], set(suffix_reads[index]))
+                st["no"] = eliminate_dead_stores(st["no"], set(suffix_reads[index]))
             elif kind == "block":
-                st["body"] = eliminate_dead_stores(
-                    st["body"], set(suffix_reads[index])
-                )
+                st["body"] = eliminate_dead_stores(st["body"], set(suffix_reads[index]))
             # Do not run block-local DSE inside loops. Writes in one iteration
             # can be read by a later iteration (including the loop condition or
             # post clause), so a single backwards pass over the body cannot
@@ -4554,15 +4365,11 @@ def _cse_expression_cost(node: dict[str, Any]) -> int:
     """Estimate scalar work in a candidate common subexpression."""
     kind = node.get("kind")
     if kind == "binary":
-        return (
-            1 + _cse_expression_cost(node["left"]) + _cse_expression_cost(node["right"])
-        )
+        return 1 + _cse_expression_cost(node["left"]) + _cse_expression_cost(node["right"])
     if kind == "unary":
         return 1 + _cse_expression_cost(node["value"])
     if kind == "compare_chain":
-        return len(node.get("ops", [])) + sum(
-            _cse_expression_cost(item) for item in node.get("operands", [])
-        )
+        return len(node.get("ops", [])) + sum(_cse_expression_cost(item) for item in node.get("operands", []))
     return 0
 
 
@@ -4586,14 +4393,8 @@ def _cse_candidate(node: Any) -> bool:
         kind == "binary"
         and node.get("op") in ("+", "-")
         and (
-            (
-                node.get("left", {}).get("kind") == "var"
-                and node.get("right", {}).get("kind") == "int"
-            )
-            or (
-                node.get("right", {}).get("kind") == "var"
-                and node.get("left", {}).get("kind") == "int"
-            )
+            (node.get("left", {}).get("kind") == "var" and node.get("right", {}).get("kind") == "int")
+            or (node.get("right", {}).get("kind") == "var" and node.get("left", {}).get("kind") == "int")
         )
     ):
         return _pure_expr(node)
@@ -4673,9 +4474,7 @@ def common_subexpression_elimination(
             return ("items",)
         return ()
 
-    def versioned_key(
-        node: dict[str, Any], versions: dict[str, int]
-    ) -> tuple[str, tuple[tuple[str, int], ...]]:
+    def versioned_key(node: dict[str, Any], versions: dict[str, int]) -> tuple[str, tuple[tuple[str, int], ...]]:
         names = sorted(_expr_names(node))
         return _cse_key(node), tuple((name, versions.get(name, 0)) for name in names)
 
@@ -4689,11 +4488,7 @@ def common_subexpression_elimination(
             return "value", st["value"]
         if kind in ("expr", "tail") and st.get("value") is not None:
             return "value", st["value"]
-        if (
-            kind == "ret"
-            and st.get("values") is None
-            and st.get("value") is not None
-        ):
+        if kind == "ret" and st.get("values") is None and st.get("value") is not None:
             return "value", st["value"]
         return None
 
@@ -4894,7 +4689,9 @@ def common_subexpression_elimination(
 
 def _literal(node: dict[str, Any] | None) -> bool:
     try:
-        from .accel import is_literal as _accel_il, available as _accel_avail
+        from .accel import available as _accel_avail
+        from .accel import is_literal as _accel_il
+
         if _accel_avail() and isinstance(node, dict):
             return bool(_accel_il(node))
     except Exception:
@@ -4907,16 +4704,15 @@ def _literal(node: dict[str, Any] | None) -> bool:
     # integers. This lets a later range-to-fixed-array cast be folded without
     # generating a runtime descriptor, bounds check, or element stores.
     if node.get("kind") == "range":
-        return (
-            _constant_int_value(node.get("start")) is not None
-            and _constant_int_value(node.get("end")) is not None
-        )
+        return _constant_int_value(node.get("start")) is not None and _constant_int_value(node.get("end")) is not None
     return False
 
 
 def _replace_constants(node: Any, constants: dict[str, dict[str, Any]]) -> Any:
     try:
-        from .accel import replace_constants as _accel_rc, available as _accel_avail
+        from .accel import available as _accel_avail
+        from .accel import replace_constants as _accel_rc
+
         if _accel_avail():
             return _accel_rc(node, constants)
     except Exception:
@@ -4947,7 +4743,9 @@ def _replace_constants(node: Any, constants: dict[str, dict[str, Any]]) -> Any:
 
 def _address_taken(statements: list[dict[str, Any]]) -> set[str]:
     try:
-        from .accel import address_taken as _accel_at, available as _accel_avail
+        from .accel import address_taken as _accel_at
+        from .accel import available as _accel_avail
+
         if _accel_avail():
             return _accel_at(statements)
     except Exception:
@@ -5005,9 +4803,7 @@ def propagate_constant_ranges(statements: list[dict[str, Any]]) -> list[dict[str
         expression["value"] = range_value(expression.get("value"), env)
         return fold_expr(expression)
 
-    def run_block(
-        items: list[dict[str, Any]], env: dict[str, dict[str, Any]]
-    ) -> list[dict[str, Any]]:
+    def run_block(items: list[dict[str, Any]], env: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for st in items:
             kind = st.get("kind")
@@ -5119,15 +4915,10 @@ def eliminate_unused_range_cast_bindings(
             init = st.get("init")
             typ = st.get("type")
             removable_range = (
-                isinstance(typ, RangeType)
-                and isinstance(init, dict)
-                and init.get("kind") == "range"
-                and _literal(init)
+                isinstance(typ, RangeType) and isinstance(init, dict) and init.get("kind") == "range" and _literal(init)
             )
             removable_cast_array = (
-                isinstance(init, dict)
-                and init.get("kind") == "arraylit"
-                and init.get("_range_cast_folded")
+                isinstance(init, dict) and init.get("kind") == "arraylit" and init.get("_range_cast_folded")
             )
             if (
                 name not in live
@@ -5150,16 +4941,16 @@ def propagate_constants(statements: list[dict[str, Any]]) -> list[dict[str, Any]
     """Conservative forward propagation inside straight-line regions only."""
     try:
         if not getattr(sys.modules[__name__], "_accel_disabled", False):
-            from .accel import propagate_constants as _accel_pc, available as _accel_avail
+            from .accel import available as _accel_avail
+            from .accel import propagate_constants as _accel_pc
+
             if _accel_avail():
                 return _accel_pc(statements)
     except Exception:
         pass
     blocked = _address_taken(statements)
 
-    def run_block(
-        items: list[dict[str, Any]], env: dict[str, dict[str, Any]]
-    ) -> list[dict[str, Any]]:
+    def run_block(items: list[dict[str, Any]], env: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for st in items:
             kind = st.get("kind")
@@ -5195,22 +4986,15 @@ def propagate_constants(statements: list[dict[str, Any]]) -> list[dict[str, Any]
                 out.append(st)
             elif kind in ("expr", "tail", "ret"):
                 if kind == "ret" and st.get("values") is not None:
-                    st["values"] = [
-                        fold_expr(_replace_constants(value, env))
-                        for value in st["values"]
-                    ]
+                    st["values"] = [fold_expr(_replace_constants(value, env)) for value in st["values"]]
                 else:
                     st["value"] = (
-                        fold_expr(_replace_constants(st["value"], env))
-                        if st.get("value") is not None
-                        else None
+                        fold_expr(_replace_constants(st["value"], env)) if st.get("value") is not None else None
                     )
                 out.append(st)
                 if kind in ("tail", "ret"):
                     env.clear()
-                elif (
-                    st.get("value") is not None and st["value"].get("kind") == "postfix"
-                ):
+                elif st.get("value") is not None and st["value"].get("kind") == "postfix":
                     target = st["value"].get("target", {})
                     if target.get("kind") == "var":
                         env.pop(target["name"], None)
@@ -5292,8 +5076,7 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                     return {
                         "kind": "arraylit",
                         "items": [
-                            {"kind": "int", "value": start + index, "_type": target.element}
-                            for index in range(count)
+                            {"kind": "int", "value": start + index, "_type": target.element} for index in range(count)
                         ],
                         "_type": target,
                         "_range_cast_folded": True,
@@ -5304,11 +5087,11 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
         inner = node["value"]
         # Rust fast-path (opt-in via native extension).
         try:
-            from .accel import try_fold_unary as _accel_tfu, available as _accel_avail
+            from .accel import available as _accel_avail
+            from .accel import try_fold_unary as _accel_tfu
+
             if _accel_avail():
-                _res = _accel_tfu(
-                    node.get("op"), inner, node.get("_type", "i64")
-                )
+                _res = _accel_tfu(node.get("op"), inner, node.get("_type", "i64"))
                 if _res is not None:
                     return _res
         except Exception:
@@ -5425,11 +5208,11 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
         right, op = node["right"], node["op"]
         # Rust fast-path (opt-in via native extension).
         try:
-            from .accel import try_fold_binary as _accel_tfb, available as _accel_avail
+            from .accel import available as _accel_avail
+            from .accel import try_fold_binary as _accel_tfb
+
             if _accel_avail():
-                _res = _accel_tfb(
-                    op, node["left"], right, node.get("_type", "i64")
-                )
+                _res = _accel_tfb(op, node["left"], right, node.get("_type", "i64"))
                 if _res is not None:
                     return _res
         except Exception:
@@ -5443,11 +5226,7 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
             add_terms: list[dict[str, Any]] = []
 
             def flatten_i64_add(term: dict[str, Any]) -> None:
-                if (
-                    term.get("kind") == "binary"
-                    and term.get("op") == "+"
-                    and term.get("_type", "i64") == "i64"
-                ):
+                if term.get("kind") == "binary" and term.get("op") == "+" and term.get("_type", "i64") == "i64":
                     flatten_i64_add(term["left"])
                     flatten_i64_add(term["right"])
                 else:
@@ -5456,11 +5235,7 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
             flatten_i64_add(node)
             for index in range(len(add_terms) - 1):
                 first, second = add_terms[index : index + 2]
-                xor_term = (
-                    first
-                    if first.get("kind") == "binary" and first.get("op") == "^"
-                    else second
-                )
+                xor_term = first if first.get("kind") == "binary" and first.get("op") == "^" else second
                 and_term = second if xor_term is first else first
                 if (
                     xor_term.get("kind") != "binary"
@@ -5475,8 +5250,12 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                     continue
                 x1, y1 = xor_term["left"], xor_term["right"]
                 x2, y2 = and_term["left"], and_term["right"]
-                same_order = _structural_repr(x1) == _structural_repr(x2) and _structural_repr(y1) == _structural_repr(y2)
-                reverse_order = _structural_repr(x1) == _structural_repr(y2) and _structural_repr(y1) == _structural_repr(x2)
+                same_order = _structural_repr(x1) == _structural_repr(x2) and _structural_repr(y1) == _structural_repr(
+                    y2
+                )
+                reverse_order = _structural_repr(x1) == _structural_repr(y2) and _structural_repr(
+                    y1
+                ) == _structural_repr(x2)
                 if not (same_order or reverse_order):
                     continue
                 add_terms[index] = {
@@ -5517,24 +5296,14 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
         # signed integer widths, and the backend lowers a unary minus to NEG.
         # Only apply it when the other operand is pure: this keeps evaluation
         # side effects and traps intact.
-        if (
-            op == "*"
-            and node.get("_type") in {"i8", "i16", "i32", "i64"}
-            and left_minus_one
-            and _pure_expr(right)
-        ):
+        if op == "*" and node.get("_type") in {"i8", "i16", "i32", "i64"} and left_minus_one and _pure_expr(right):
             return {
                 "kind": "unary",
                 "op": "-",
                 "value": right,
                 "_type": node.get("_type", "i64"),
             }
-        if (
-            op == "*"
-            and node.get("_type") in {"i8", "i16", "i32", "i64"}
-            and right_minus_one
-            and _pure_expr(left)
-        ):
+        if op == "*" and node.get("_type") in {"i8", "i16", "i32", "i64"} and right_minus_one and _pure_expr(left):
             return {
                 "kind": "unary",
                 "op": "-",
@@ -5581,22 +5350,14 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 return right
             if right.get("kind") == "bool" and right.get("value") is True:
                 return left
-            if (
-                right.get("kind") == "bool"
-                and right.get("value") is False
-                and _pure_expr(left)
-            ):
+            if right.get("kind") == "bool" and right.get("value") is False and _pure_expr(left):
                 return {"kind": "bool", "value": False, "_type": "bool"}
         if op in ("||", "or"):
             if left.get("kind") == "bool" and left.get("value") is False:
                 return right
             if right.get("kind") == "bool" and right.get("value") is False:
                 return left
-            if (
-                right.get("kind") == "bool"
-                and right.get("value") is True
-                and _pure_expr(left)
-            ):
+            if right.get("kind") == "bool" and right.get("value") is True and _pure_expr(left):
                 return {"kind": "bool", "value": True, "_type": "bool"}
         if (
             op in ("-", "^", "==", "!=", "<", "<=", ">", ">=")
@@ -5637,29 +5398,15 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
         if op in ("==", "!="):
             mod_side = None
             other_side = None
-            if (
-                left.get("kind") == "binary"
-                and left.get("op") == "%"
-                and left.get("right", {}).get("kind") == "int"
-            ):
+            if left.get("kind") == "binary" and left.get("op") == "%" and left.get("right", {}).get("kind") == "int":
                 mod_side, other_side = left, right
             elif (
-                right.get("kind") == "binary"
-                and right.get("op") == "%"
-                and right.get("right", {}).get("kind") == "int"
+                right.get("kind") == "binary" and right.get("op") == "%" and right.get("right", {}).get("kind") == "int"
             ):
                 mod_side, other_side = right, left
-            if (
-                mod_side is not None
-                and other_side.get("kind") == "int"
-                and other_side["value"] == 0
-            ):
+            if mod_side is not None and other_side.get("kind") == "int" and other_side["value"] == 0:
                 divisor = mod_side["right"]["value"]
-                if (
-                    isinstance(divisor, int)
-                    and divisor > 0
-                    and (divisor & (divisor - 1)) == 0
-                ):
+                if isinstance(divisor, int) and divisor > 0 and (divisor & (divisor - 1)) == 0:
                     return {
                         "kind": "binary",
                         "op": op,
@@ -5720,11 +5467,7 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 value = a >= b
             else:
                 return node
-            result_kind = (
-                "bool"
-                if op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "and", "or")
-                else "int"
-            )
+            result_kind = "bool" if op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "and", "or") else "int"
             return {
                 "kind": result_kind,
                 "value": value,

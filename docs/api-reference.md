@@ -44,7 +44,7 @@ use "lib/shapes.p" { Point, Color, double as twice };
 
 Both brace spellings are selective: they bind only the listed public names, and unlisted names are not available in the importing file. An imported name that conflicts with a local declaration or another import is rejected; use `as` to rename it.
 
-Public source-module types are declared with `pub type`, enums with `pub enum`, and interfaces with `pub iface`. Their class implementations are available to the importing file, so methods on an imported value work normally.
+Public source-module types are declared with `pub type`, enums with `pub enum`, and interfaces with `pub iface`; `prot type`, `prot enum`, and `prot iface` are visible across the compilation unit. Their class implementations are available to the importing file. Type fields are private to the defining module by default; mark each field `pub` to export it or `prot` to make it visible across the compilation unit. A `class` block is private by default too. Both the block and each method need visibility: `pub class Type { pub fn f }` exports `f`, while `class Type { pub fn f }` or `pub class Type { fn f }` keeps it private.
 
 A source module can also overload one function name by argument count:
 
@@ -70,7 +70,7 @@ use "native.asm" as native { fn native_add(a: i64, b: i64) -> i64; };
 
 Only the functions and data symbols declared inside an Assembly import block are bound; an undeclared symbol cannot be called, and declared symbols that are never referenced are omitted from the generated program. Existing syntax such as `use std::io as console;`, `use std::io::{println};`, and `use "math.p" as math;` remains valid.
 
-A standard module is resolved from the configured library root at `std/<module>.pmod.yaml`; if no manifest exists, `std/<module>.p` is loaded as a Protea source module. A manifest takes precedence when both files exist. Fully qualified calls such as `std::io::println(...)` load their module automatically; `use` remains available for a local module name or selected functions. The default root is the bundled `lib/` directory. Override it with `PROTEA_STD_PATH` or `--std-path <directory>`; the selected root must contain a `std/` folder. See [Standard-library modules](stdlib-modules.md) for adding custom modules.
+A standard module is resolved from the configured library root at `std/<module>/<module>.pmod.yaml`; a flat `std/<module>.pmod.yaml` is also accepted. If no manifest exists, `std/<module>/<module>.p` (or the flat `std/<module>.p`) is loaded as a Protea source module. A manifest takes precedence when both forms exist. Fully qualified calls such as `std::io::println(...)` load their module automatically; `use` remains available for a local module name or selected functions. The default root is the bundled `lib/` directory. Override it with `PROTEA_STD_PATH` or `--std-path <directory>`; the selected root must contain a `std/` folder. See [Standard-library modules](stdlib-modules.md) for adding custom modules.
 
 ## 2. Core types
 
@@ -176,7 +176,7 @@ registers, so the callee cannot receive a count larger than the view.
 
 ### Named-field types and interfaces
 
-Declare a fixed-layout named-field type or a type alias with `type`: `type Name { ... }` defines a struct, while `type Name = ...;` defines an alias. Interfaces use `iface`, and method blocks use `class` (`class Type { ... }` or `class Type: Iface { ... }`).
+Declare a fixed-layout named-field type or a type alias with `type`: `type Name { ... }` defines a struct, while `type Name = ...;` defines an alias. Interfaces use `iface`, and method blocks use `class` (`class Type { ... }`, `class Type: Iface { ... }`, `pub class Type { ... }`, or `pub class Type: Iface { ... }`). A plain `class` block is private. `pub` or `prot` before `class` raises the block's maximum, but each method still needs its own `pub` or `prot`.
 
 ```protea
 type Point { x: i64, y: i64 }
@@ -214,6 +214,18 @@ fn main() {
 Generic methods currently require an explicit return type and are limited to inherent `class Type { ... }` blocks. Generic free functions and generic interface implementations are not supported yet.
 
 Interface declarations use `iface` with method signatures ending in `;`; `class` introduces method bodies. Only interface implementations use `:`; loop syntax still uses `for`.
+
+Class blocks and `type` fields are private to the defining module by default. Both the class block and each method need explicit visibility. Each `type` field also needs its own modifier:
+
+```protea
+type Point { pub x: i64, y: i64 }
+
+pub class Point {
+    pub fn get_x(self: &Point) -> i64 { ret self.x; }
+}
+```
+
+Here `class Point { pub fn get_x }` would keep `get_x` private, and `pub class Point { fn get_x }` would also keep it private. Marking the type `pub` does not make its fields public.
 
 ## 3. Compiler-provided functions
 
@@ -378,13 +390,9 @@ Import with `use std::string;`. String builders are owned `i8[]` UTF-8 byte arra
 | `builder.append_error(value)` | `(error) -> bool` |
 | `string::fmt(template, values...)` | Returns an owned `i8[]`; template must be a literal with `{}` or positional `{N}` placeholders |
 
-Builder capacity grows geometrically. `string::fmt` accepts `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`, with `{{` and `}}` escaping literal braces. Positional placeholders such as `{0}` and `{1}` may reorder or repeat arguments; all supplied arguments must be referenced. Pass `&builder` to format an owned string without moving it. When a format call is passed directly to `io::print` or `io::println`, its pieces are streamed to the existing output buffer without allocating a temporary `i8[]`.
+Builder capacity grows geometrically. `string::fmt` accepts `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`, with `{{` and `}}` escaping literal braces. Positional placeholders such as `{0}` and `{1}` may reorder or repeat arguments; all supplied arguments must be referenced. Pass `&builder` to format an owned string without moving it. When a format call is passed directly to `io::print` or `io::println`, its pieces are streamed to the existing output buffer without allocating a temporary `i8[]`. The receiver spelling `"name={}".fmt(name)` is equivalent and requires `use std::string;`.
 
-## 5.2. `std::fmt`
-
-`use std::fmt;` provides the shorter `fmt::format(template, values...)` spelling. It uses the same compile-time parser and output fusion as `string::fmt`.
-
-## 5.3. `std::display`
+## 5.2. `std::display`
 
 Import with `use std::display;` and call `value.to_string()`. Source-level
 trait implementations may target built-in scalar types in addition to declared
@@ -471,7 +479,7 @@ Dynamic arrays (`T[]`, except the borrowed `&str[]` command-line argument slice)
 
 Named-field types that implement `Drop`, or contain another type that implements `Drop`, are also move-only local values. Whole-value moves between local bindings are supported. The source's Drop flag is cleared and the destination's flag is activated. Replacing an existing destination first runs its destructor. Partial moves from a Drop-managed value's fields are rejected, as are moves through borrowed references. Drop-managed named-field types are also unsupported as by-value parameters and returns; pass these values by reference instead.
 
-A user-defined destructor has the form `class Type: Drop { fn drop(self: &mut Self) { ... } }`. The destructor runs at function exit and nested lexical-scope exit, in reverse local declaration order. Resources declared in loop bodies are cleaned on each iteration, including `break` and `continue` paths. For a type containing nested Drop-managed fields, the outer `drop` method runs first, followed by recursive field destruction. Reassignment drops the previous value before storing its replacement. Dead-store elimination preserves locals whose destructors have observable effects.
+A user-defined destructor has the form `class Type: Drop { fn drop(self: &mut Self) { ... } }`. The destructor runs at function exit and nested lexical-scope exit, in reverse local declaration order. Resources declared in loop bodies are cleaned on each iteration, including `break` and `skip` paths. For a type containing nested Drop-managed fields, the outer `drop` method runs first, followed by recursive field destruction. Reassignment drops the previous value before storing its replacement. Dead-store elimination preserves locals whose destructors have observable effects.
 
 ```protea
 use std::io;
@@ -533,14 +541,16 @@ macro system, and attributes are not importable items: `use`/`import` loads
 written on a function inside an imported `.p` module is retained by module
 expansion, so that route is still registered in the root dispatcher.
 
-`@route(method: "GET", path: "/query")` marks a free function as an HTTP
-route. The compiler generates one ordinary `routes` function with a static
-method/path if-chain and passes it to `http::serve`:
+`@route("/query")` marks a free function as an HTTP route; GET is the default
+method. Pass the method first for another verb (`@route("POST", "/items")`),
+or use the equivalent named form (`@route(method: "POST", path: "/items")`).
+The compiler generates one ordinary `routes` function with a static method/path
+if-chain and passes it to `http::serve`:
 
 ```protea
 use std::http;
 
-@route(method: "GET", path: "/query")
+@route("/query")
 fn query_route(query: &str) -> String {
     let decoded: String = http::decode_query(query);
     ret http::res(decoded.as_str());
@@ -572,12 +582,12 @@ must be the last segment). Captures are passed after the optional `query` and
 `body` parameters as `&str`, in path order:
 
 ```protea
-@route(method: "GET", path: "/users/:id")
+@route("/users/:id")
 fn user(query: &str, id: &str) -> String {
     ret http::res(string::fmt("id={} q={}", id, query));
 }
 
-@route(method: "GET", path: "/files/*path")
+@route("/files/*path")
 fn file(path: &str) -> String {
     ret http::res(string::fmt("file={}", path));
 }
@@ -595,6 +605,8 @@ rules to ordinary code.
 ### Attributes
 
 Attributes use the canonical `@name` or `@name(...)` spelling. They may be attached to declarations and statements; the older `@name` form is still accepted for source compatibility. This includes `@unsafe`, `@unused`, `@test`, `@uninit`, `@inline`, `@noinline`, `@experimental_f16`, `@repr(C)`, `@derive(...)`, `@cfg(...)`, and `@route(...)`.
+
+Declarations are not hard-coded in the compiler. Marker attributes (`@unused`, `@inline`, `@noinline`, `@unsafe`, `@test`, `@experimental_f16`, `@uninit`) are declared in `lib/std/core/core.pmod.yaml`; `@route(...)` is declared in `lib/std/http/http.pmod.yaml`; and derives are declared in the module that provides them (`lib/std/core/core.pmod.yaml`, `lib/std/json/json.pmod.yaml`) with a template under that module's `templates/` directory. A manifest can bind a `.p` source and `.asm` runtime in the same file, and a `dispatch` block generates a dispatcher from the annotated functions. `@cfg`, `@repr`, and `@derive` remain grammar-level forms. See [Standard-library modules](stdlib-modules.md#module-descriptors) for the manifest schema.
 
 ### `@unsafe` and `@uninit`
 
@@ -816,7 +828,7 @@ fit. `array_length` counts the elements of an array reached by a path. Strings
 decode
 `\n`, `\t`, `\"`, `\\`, `\/`, `\b`, `\f`, `\r`, and `\uXXXX`; surrogate pairs
 are combined into one code point and a lone surrogate becomes U+FFFD. The
-module is implemented in Protea source (`lib/std/json.p`) and has no runtime
+module is implemented in Protea source (`lib/std/json/json.p`) and has no runtime
 dependencies beyond `std::string`.
 
 ## 7.4. `std::os`
@@ -892,7 +904,7 @@ An empty receive buffer returns an error instead of passing a zero length to
 
 ## 8. Concurrency APIs
 
-The bundled concurrency modules use Linux x86-64 system calls. Direct `std::thread` and `std::async` spawning is **1:1**: each successful spawn creates one operating-system thread. `std::task` provides a bounded queue and a fixed set of reusable native worker threads; it is not an M:N coroutine scheduler and does not provide work stealing or stackful task suspension.
+The bundled concurrency modules use Linux x86-64 system calls. Direct `std::thread` and `std::async` spawning is **1:1**: each successful spawn creates one operating-system thread. `std::thread::task` provides a bounded queue and a fixed set of reusable native worker threads; it is not an M:N coroutine scheduler and does not provide work stealing or stackful task suspension.
 
 ### `std::thread`
 
@@ -912,9 +924,11 @@ Import with `use std::thread;`.
 
 A spawn can return `null` when the concurrency limit is reached or the operating system cannot create the thread. Check the handle and join every successful handle exactly once. Each spawned thread receives a fixed 1 MiB stack. CPU IDs are logical Linux CPU IDs, not indexes from zero through `num_cpus() - 1`. Call `pin_cpu` inside a worker to pin that worker.
 
-### `std::task`
+`@thread_entry` declares a spawn-compatible entry point. It must be a free function with exactly one `i64` or `*u8` parameter and no return value; any other shape is a compile error. The annotation is checked entirely at compile time and emits exactly the same code as an ordinary `fn`, so it adds no runtime or assembly cost. `thread::spawn`, `thread::spawn_ptr`, and `thread::spawn_bytes` (and their `async::` aliases) require a directly named `@thread_entry` function; indirect function pointers keep the existing compatibility path. The parameter type still comes from the spawn API: `spawn` requires `i64`, while `spawn_ptr` and `spawn_bytes` require `*u8`.
 
-Import with `use std::task;`.
+### `std::thread::task`
+
+Import with `use std::thread::task;`.
 
 | Function | Signature | Description |
 |---|---|---|
@@ -932,9 +946,9 @@ The queue is bounded. Submission returns `false` when it is full or the pool is 
 
 Import with `use std::async;`. This module exposes `spawn(task, argument)`, `spawn_ptr(task, pointer)`, `await(handle)`, and `yield()`. `async::await(handle)` is the join operation for a handle created by `async::spawn`. Despite the module name, this release implements the same 1:1 OS-thread model as `std::thread`; it is not a separate async executor or M:N runtime.
 
-### `std::runtime`
+### `std::thread::runtime`
 
-Import with `use std::runtime;`.
+Import with `use std::thread::runtime;`.
 
 | Function | Signature | Description |
 |---|---|---|
@@ -945,7 +959,7 @@ Import with `use std::runtime;`.
 | `runtime::set_parallelism(maximum)` | `(i64) -> i64` | Set the concurrency limit and return its previous value |
 | `runtime::num_cpu()` | `() -> i64` | Alias for `num_cpus()` |
 
-The concurrency limit controls how many Protea child threads may be active, including `std::task` pool workers. Excess direct spawns return `null`; they are not placed in a scheduler queue. The task pool has its own bounded queue and rejects submissions when that queue is full. A zero argument to `maxprocs` queries the current limit; set it with a positive value.
+The concurrency limit controls how many Protea child threads may be active, including `std::thread::task` pool workers. Excess direct spawns return `null`; they are not placed in a scheduler queue. The task pool has its own bounded queue and rejects submissions when that queue is full. A zero argument to `maxprocs` queries the current limit; set it with a positive value.
 
 ### `std::channel`
 

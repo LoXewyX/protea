@@ -8,25 +8,35 @@ For an import such as:
 use std::math;
 ```
 
-Protea first looks for:
+Protea first looks for the module directory:
+
+```text
+<lib-root>/std/math/math.pmod.yaml
+```
+
+For compatibility with custom roots, a flat manifest is also accepted:
 
 ```text
 <lib-root>/std/math.pmod.yaml
 ```
 
-If the manifest is absent, it falls back to a source module:
+If neither manifest exists, it falls back to a source module:
 
 ```text
-<lib-root>/std/math.p
+<lib-root>/std/math/math.p
 ```
+
+A flat `<lib-root>/std/math.p` source file is also accepted for custom roots.
 
 The YAML manifest wins when both files exist. A source module exports its
 `pub fn` declarations and can contain private helpers and imports like any
 other Protea module.
 
-For a nested path such as `use std::net::tcp;`, it loads `<lib-root>/std/net/tcp.pmod.yaml`. The final path component is the local module namespace (`tcp::...`); the full `std::net::tcp::...` path is also accepted. Fully qualified calls such as `std::io::println(...)` load their module automatically. Module aliases are supported with `as`, and selected imports use Rust-style path-first braces: `use std::io::{println, print as write};`. A trailing wildcard imports every public name directly: `use std::io::*;`. Selected groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. Imports whose names are never referenced are rejected unless marked `@unused`; wildcard imports still link only the runtime symbols and module functions that are actually reached. The Rust-style `mod math;` declaration resolves `math.p` or `math/mod.p`; inline module bodies are not implemented.
+For a nested path such as `use std::net::tcp;`, it loads `<lib-root>/std/net/tcp/tcp.pmod.yaml` (or the flat `<lib-root>/std/net/tcp.pmod.yaml`). The final path component is the local module namespace (`tcp::...`); the full `std::net::tcp::...` path is also accepted. Fully qualified calls such as `std::io::println(...)` load their module automatically. Module aliases are supported with `as`, and selected imports use Rust-style path-first braces: `use std::io::{println, print as write};`. A trailing wildcard imports every public name directly: `use std::io::*;`. Selected groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. Imports whose names are never referenced are rejected unless marked `@unused`; wildcard imports still link only the runtime symbols and module functions that are actually reached. The Rust-style `mod math;` declaration resolves `math.p` or `math/mod.p`; inline module bodies are not implemented.
 
 The default library root is the bundled `lib/` directory, which contains the `std/` namespace folder. It can be overridden using `PROTEA_STD_PATH` or the compiler's `--std-path <directory>` option; custom roots must also contain a `std/` folder.
+
+Every module is described by one manifest next to its sources: `lib/std/<module>/<module>.pmod.yaml` for top-level modules, and flat manifests such as `lib/std/thread/runtime.pmod.yaml` for submodules grouped under a parent (that one describes `std::thread::runtime`). The manifest binds its `.p`/`.asm` sources and declares the attributes or derives it contributes; see [Module descriptors](#module-descriptors).
 
 ## Manifest shape
 
@@ -95,12 +105,113 @@ The bundled `std::io` display formatters support signed `i8`, `i16`, `i32`, and 
 
 This is a generic lowering contract: semantic analysis validates values against the manifest-provided formatter map, while codegen emits the selected symbols. The module also declares `io_flush` as a generic process-exit hook, so the code generator does not need an I/O-specific exit path. It does not recognize `std::io`, `print`, `println`, or any particular module name.
 
+## Module descriptors
+
+Every module under `lib/std` lives in its own directory and ships exactly one
+`<module>.pmod.yaml` manifest there, next to its sources and any templates.
+The same file binds the module's sources and declares the language extensions
+it provides; there is no separate descriptor format:
+
+```yaml
+module:
+  name: std::json
+  description: JSON reader/writer and the Json derive.
+
+source: json.p
+
+derives:
+  - name: Json
+    template: templates/json.p
+    field_kinds:
+      - kind: int
+        tags: [number]
+        types:
+          i8: {number_type: i64, read_cast: " as i8"}
+          i64: {number_type: i64}
+        writer: push_{number_type}
+        reader: "{number_type}_at"
+```
+
+```yaml
+module:
+  name: std::http
+  description: HTTP server, request helpers, and the route attribute.
+
+source: http.p
+
+attributes:
+  - name: route
+    kind: parameterized
+    targets: [fn]
+    args: [method, path]
+    positional: true
+    defaults:
+      method: "GET"
+    required: [method, path]
+    constraints:
+      path: {prefix: "/"}
+    dispatch:
+      function: routes
+      template: templates/dispatcher.p
+      group_by: method
+      path_field: path
+      capture_prefix: ":"
+      wildcard_prefix: "*"
+      handler:
+        context_parameters:
+          - {name: query, type: "&str", argument: "query.as_str()"}
+          - {name: body, type: "&str", argument: "body.as_str()"}
+        capture_type: "&str"
+        return: [String, infer]
+      helpers:
+        module: std::http
+        match_path: match_path
+        path_param: path_param
+        fallback: {function: response_status, arguments: [404, "Not Found"]}
+```
+
+`positional: true` lets callers omit leading arguments that have defaults:
+`@route("/path")` supplies only the path and uses method `GET`, while
+`@route("POST", "/path")` supplies both. The named form remains accepted.
+
+The compiler discovers every `lib/std/**/*.pmod.yaml` and merges the
+`attributes` and `derives` lists. A new attribute or derive therefore only
+needs its module manifest plus, for derives, a `.p` template next to it;
+neither `parser.py` nor `attributes.py` mentions a concrete name. Derive field
+classification is declarative: `field_kinds` maps field types to template
+kinds, `reject_types` names unsupported types, and `writer`/`reader`/
+`write_expr` templates receive `{name}`, `{type}`, and `{number_type}`. The
+`dispatch` block asks the compiler to generate a dispatcher for a
+parameterised attribute; grouping, path syntax, helper functions, handler ABI,
+and the generated signature all come from the manifest and its template.
+
+Language markers (`@unused`, `@inline`, `@noinline`, `@unsafe`, `@test`,
+`@experimental_f16`, `@uninit`) and the shared derives (`PartialEq`, `Eq`) live
+in `lib/std/core/core.pmod.yaml`. A marker entry uses `kind: marker` plus optional
+`targets`, `values`, and `repeatable` fields:
+
+```yaml
+attributes:
+  - name: inline
+    kind: marker
+    targets: [fn]
+    values: [always, never]
+  - name: unused
+    kind: marker
+    targets: [fn, item, statement, use, let]
+    repeatable: true
+```
+
+Only the structural forms `@cfg(...)`, `@repr(C)`, and `@derive(...)` remain in
+the parser, because they change how the surrounding declaration is parsed or
+which declarations are synthesized.
+
 ## Add a standard module
 
-1. Create `<lib-root>/std/math.pmod.yaml` (or a nested path) with its public signatures.
-2. Add the NASM runtime file(s) listed in `assembly`.
-3. Export the declared symbols from the NASM source.
-4. Import it with `use std::math;` and call `math::twice(21)`.
+1. Create `<lib-root>/std/math/math.pmod.yaml` (or a nested path such as `<lib-root>/std/net/tcp/tcp.pmod.yaml`) with a `module` block and its public signatures (or a `source` entry).
+2. Put the Protea source and NASM runtime file(s) next to the manifest, and list the assembly files in `assembly`.
+4. Export the declared symbols from the NASM source.
+5. Import it with `use std::math;` and call `math::twice(21)`.
 
 No edits to `modules.py`, `sema.py`, `driver.py`, or the code generator should be necessary for an ordinary new assembly-backed module.
 
@@ -141,9 +252,7 @@ Interface method signatures use `return` as the return-type key and may use `Sel
 
 The standard `std::array` module declares an `Array` interface with associated type `Item` and implements it for supported scalar dynamic arrays (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `bool`, `char`, and `error`). It supplies unsuffixed receiver methods `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, `sort`, and `free`. Constructors use the generic spelling `array::new<T>` (the suffixed `array::new_i64` forms are no longer public). Internal native symbols may retain type suffixes where the result ABI needs type-specific sign extension; those symbols are not public namespace utilities.
 
-The standard `std::string` module builds on `i8[]` dynamic arrays. It provides exact-size two-slice concatenation, UTF-8 append methods, and compile-time-checked `string::fmt` templates. Templates accept borrowed `&str` slices and shared `&i8[]` references to owned strings. The `format` lowering is a compiler-assisted operation declared by the manifest; when nested directly in the generic `std::io::print` or `println` lowering, it writes each piece to the shared output buffer without constructing a temporary array.
-
-The `std::fmt` manifest depends on `std::string` and exposes the same lowering as `fmt::format(...)`, a shorter namespace spelling for callers.
+The standard `std::string` module builds on `i8[]` dynamic arrays. It provides exact-size two-slice concatenation, UTF-8 append methods, and compile-time-checked `string::fmt` templates. Templates accept borrowed `&str` slices and shared `&i8[]` references to owned strings. The receiver spelling `"...".fmt(...)` uses the same lowering and requires `use std::string;`. The `format` lowering is a compiler-assisted operation declared by the manifest; when nested directly in the generic `std::io::print` or `println` lowering, it writes each piece to the shared output buffer without constructing a temporary array.
 
 The standard `std::arena` module provides a low-level bump allocator. `arena::new` reserves one mapping, `arena::alloc` serves aligned raw-pointer storage, and `mark`/`rewind` support nested temporary regions. `reset`, `used`, `remaining`, `contains`, and `free` manage the mapping. Arena allocations are intentionally outside compiler ownership tracking; callers must free the arena exactly once.
 
@@ -154,12 +263,12 @@ The standard `std::mem` module provides scalar `swap_*`, `replace_*`, and `take_
 The bundled concurrency modules use Linux x86-64 syscalls and require no libc. They also run in the default heap-free profile: thread stacks, task pools, and synchronization handles come from static pools, and channel headers, rings, and MPSC sequence arrays come from one 8 MiB static region (a freed channel is reclaimed at process exit).
 
 - `std::thread` / `std::async`: create OS threads with `spawn(fn(i64) -> void, value)` or `spawn_ptr(fn(*u8) -> void, pointer)`, wait with `join` / `await`, and expose yield/sleep helpers. `spawn_bytes(fn(*u8) -> void, data, size)` copies an arbitrary value into the child's own mapping first, so callers do not need to keep the original storage alive until the thread finishes. `thread::current_id()` reports the Linux TID. `thread::pin_cpu(cpu_id)` pins the calling OS thread to one logical CPU ID and returns false if the CPU is outside the process/container's allowed affinity mask. Call it at the start of a worker to pin that worker.
-- `std::task`: `pool_new(worker_count, queue_capacity)` creates a fixed set of reusable native worker threads and a bounded FIFO task queue. `pool_submit` and `pool_submit_ptr` enqueue individual function-pointer tasks. `pool_submit_batch` and `pool_submit_ptr_batch` atomically enqueue multiple copies of one task/argument pair with one queue-lock acquisition and one worker notification; a batch is all-or-nothing and returns false if it cannot fit or the pool is stopping. `pool_wait` waits until the outstanding-task count reaches zero; callers should coordinate producers before using it as a batch barrier. `pool_free` stops acceptance, drains queued tasks, joins workers, and releases the pool mapping. Do not race pool destruction with submissions or waits. The requested worker count must fit under `runtime::parallelism()`. This is a worker pool layered over 1:1 Linux threads, not an M:N scheduler.
-- `std::runtime`: `num_cpus()` reports the number of CPUs available in the process affinity mask; `current_cpu()` reports the logical CPU running the caller, or -1 on error. `maxprocs(0)` queries the concurrency limit; a positive argument sets it and returns the prior limit. The limit bounds active spawned threads; a spawn over the limit returns `null` instead of entering a runtime-managed queue.
+- `std::thread::task`: `pool_new(worker_count, queue_capacity)` creates a fixed set of reusable native worker threads and a bounded FIFO task queue. `pool_submit` and `pool_submit_ptr` enqueue individual function-pointer tasks. `pool_submit_batch` and `pool_submit_ptr_batch` atomically enqueue multiple copies of one task/argument pair with one queue-lock acquisition and one worker notification; a batch is all-or-nothing and returns false if it cannot fit or the pool is stopping. `pool_wait` waits until the outstanding-task count reaches zero; callers should coordinate producers before using it as a batch barrier. `pool_free` stops acceptance, drains queued tasks, joins workers, and releases the pool mapping. Do not race pool destruction with submissions or waits. The requested worker count must fit under `runtime::parallelism()`. This is a worker pool layered over 1:1 Linux threads, not an M:N scheduler.
+- `std::thread::runtime`: `num_cpus()` reports the number of CPUs available in the process affinity mask; `current_cpu()` reports the logical CPU running the caller, or -1 on error. `maxprocs(0)` queries the concurrency limit; a positive argument sets it and returns the prior limit. The limit bounds active spawned threads; a spawn over the limit returns `null` instead of entering a runtime-managed queue.
 - `std::channel`: bounded `i64` channels. `new` plus `send`/`recv` supports multiple senders and receivers; producers reserve TAIL with CAS and consumers claim HEAD with CAS over a cache-line-padded per-slot sequence, so the common path takes no endpoint lock. `mpsc_new` plus `mpsc_send`/`mpsc_recv` is specialized for multiple senders and exactly one receiver; its receiver skips the consumer lock on the common dequeue path. `spsc_new`, `spsc_send`, `spsc_recv`, `spsc_try_send`, `spsc_try_recv`, `spsc_send_batch`, and `spsc_recv_batch` use a lock-free single-producer/single-consumer ring and must not be called by additional producers or consumers. `spsc_new` preserves the requested capacity while rounding its physical storage up to a power of two. Its cache-line-separated 576-byte header and slot array share one contiguous mapping; SPSC access paths derive the slot base directly from the handle, while MPMC channels retain separate mappings. Blocking single-value calls wait when full/empty, with a short spin before futex sleep. The `try` variants are nonblocking and do not notify or park either participant; they return `false`/`(0, false)` immediately on full/empty so callers can choose their retry policy. They intentionally do not notify or wake a blocking peer; use try operations on both endpoints or ensure the peer is actively polling. On x86-64, their aligned ordinary loads/stores provide the required TSO release/acquire order for slot publication and consumption. Batch send functions copy from a raw `*i64` slice and continue until all values are accepted or the channel closes; batch receive functions copy into a raw destination slice and return after receiving currently available values. Closing wakes blocking waiters; queued values can still be received after close.
 - `std::sync`: futex-backed synchronization primitives. Includes a wait group (`waitgroup_*`), a futex-backed mutex (`mutex_*`), a test-and-set spinlock (`spinlock_*`), a read-write lock (`rwlock_*`), a condition variable (`cond_new`, `cond_wait`, `cond_signal`, `cond_broadcast`, `cond_free`), a barrier (`barrier_new`, `barrier_wait`, `barrier_free`), a run-once gate (`once_new`, `once_run`, `once_free`), and a reference-counted handle over an opaque `*u8` data pointer (`arc_*`). Typed convenience wrappers protect/share a single `i64` (`mutex_i64_*`, `arc_i64_*`) or a single `*u8` (`mutex_ptr_*`, `arc_ptr_*`). A run-once cell (`oncecell_new`, `oncecell_get`, `oncecell_set`, `oncecell_free`) stores a `*u8` value at most once. Condition variables: `cond_new`, `cond_wait`, `cond_signal`, `cond_broadcast`, `cond_free`. Add the full task count before starting workers, and free only after wait completes; mutexes/spinlocks/rwlocks must be unlocked before freeing; `arc_drop`/`arc_i64_drop` free the handle (not the wrapped data) when the last reference is dropped.
 
-Direct `std::thread`/`std::async` spawning uses a 1:1 OS-thread model, not an M:N task scheduler. Each direct spawn uses a 1 MiB stack and has no automatic queue; in the default heap-free profile the stack comes from a static pool of 32 that `join` returns for reuse. Heap-free synchronization handles come from a 64-slot static pool. `std::task` adds an explicit bounded queue and reuses a fixed set of 1:1 worker threads; it does not implement work stealing or task-level suspension. `maxprocs` is a cap on simultaneously active Protea child threads, including pool workers, not a count of runtime scheduler workers. CPU affinity is explicit and applies to the calling OS thread; CPU IDs are logical Linux CPU IDs, not ordinal positions within the allowed mask. Join every successful handle exactly once. Channel and wait-group storage must outlive all concurrent users.
+Direct `std::thread`/`std::async` spawning uses a 1:1 OS-thread model, not an M:N task scheduler. Each direct spawn uses a 1 MiB stack and has no automatic queue; in the default heap-free profile the stack comes from a static pool of 32 that `join` returns for reuse. Heap-free synchronization handles come from a 64-slot static pool. `std::thread::task` adds an explicit bounded queue and reuses a fixed set of 1:1 worker threads; it does not implement work stealing or task-level suspension. `maxprocs` is a cap on simultaneously active Protea child threads, including pool workers, not a count of runtime scheduler workers. CPU affinity is explicit and applies to the calling OS thread; CPU IDs are logical Linux CPU IDs, not ordinal positions within the allowed mask. Join every successful handle exactly once. Channel and wait-group storage must outlive all concurrent users.
 
 
 ## Networking modules
@@ -199,14 +308,35 @@ validates any JSON value and rejects trailing content. `json::has_key`,
 `json::string_value`, `json::i64_value`, `json::f64_value`, `json::bool_value`,
 and `json::raw_value` read a field from a top-level object; the typed accessors
 return `(value, error?)` and validate the whole document first. `json::has_path`,
-`json::raw_at`, `json::string_at`, `json::i64_at`, `json::f64_at`, and
+`json::raw_at`, `json::string_at`, `json::i64_at`, `json::u64_at`, `json::f64_at`, and
 `json::bool_at` accept dotted paths such as `user.name` or `items.0` to reach
 nested objects and arrays; `json::array_length` counts array elements and
-integers outside the `i64` range return an error.
+integers outside the `i64`/`u64` range return an error.
 `json::escape` and `json::quote` produce JSON string literals for responses. String decoding
 handles the standard escapes and `\uXXXX` surrogate pairs, and nesting is
 limited to 64 levels. The module does not build a value tree because the
 language has no sum types or dynamic arrays of structs yet.
+
+The document builders (`json::push_string`, `json::push_key`, `json::push_bool`,
+`json::push_i64`, `json::push_u64`, `json::push_f32`, `json::push_f64`, and
+`json::push_raw`) append to a caller-owned `String`, and `json::read_string`
+decodes the string at a path into an existing buffer. `@derive(Json)` on a
+named-field type uses them to generate `to_json(&self) -> String` and
+`from_json(&mut self, text: &str) -> error?`, which read and write a flat object
+whose keys are the field names. Supported field types are the integer widths,
+`f32`/`f64`, `bool`, `String`, and other named types that also derive `Json`
+(those become nested objects). `from_json` rewrites an existing value because
+Drop-managed named-field types cannot be returned by value, so build the value
+first and let the method fill it in:
+
+```protea
+@derive(Json)
+type Person { name: String, age: i64 }
+
+var person: Person = Person { name: string::new(0), age: 0 };
+let parse_error: error? = person.from_json(r#"{"name":"Ada","age":36}"#);
+io::println(person.to_json().as_str());
+```
 
 ## Operating-system and display modules
 
@@ -242,7 +372,7 @@ fn main() {
 }
 ```
 
-TOML `.pmod.yaml` manifests are the standard format. Legacy `.pmod.yaml` manifests are accepted temporarily for compatibility with external projects.
+`.pmod.yaml` manifests are the only module descriptor format; they also carry the `module`, `attributes`, and `derives` blocks described above.
 
 ### Project path aliases
 
@@ -268,15 +398,21 @@ tried in order. A target resolves to a `.p` file or a directory containing
 
 ## Protea source modules
 
-A standard module can be implemented directly in Protea instead of a YAML
-manifest. For `std::math`, the resolver first checks
-`<lib-root>/std/math.pmod.yaml`; if no manifest exists, it loads
-`<lib-root>/std/math.p`. `pub fn`, `pub type`, `pub type`, `pub enum`, and `pub iface`
-declarations are exported together with their trait implementations and
-methods. Private helpers remain available to functions in that source module.
-Source modules can import other standard modules and ordinary `.p` modules.
+A standard module can be implemented directly in Protea: its manifest binds
+the source with `source: math.p`, and the file lives next to the manifest. A
+`.p` file without a manifest is still accepted as a fallback for external
+libraries. `pub fn`, `pub type`, `pub enum`, and `pub iface` declarations are
+exported together with their trait implementations; `prot` versions are visible
+across the compilation unit. Type fields are private to
+the defining module by default: mark each one `pub` to export it or `prot` to
+make it visible across the compilation unit. A `class` block and its methods are
+private by default too; both need explicit visibility. `pub class Type { pub fn f }`
+exports `f`, while `class Type { pub fn f }` and `pub class Type { fn f }` keep
+it private. Private helpers remain available to functions in that source
+module. Source modules
+can import other standard modules and ordinary `.p` modules.
 
-The bundled `lib/std/math.p` is a small example. Its `square`, `min`, and
+The bundled `lib/std/math/math.p` is a small example. Its `square`, `min`, and
 `max` functions are ordinary Protea code, not compiler intrinsics.
 
 

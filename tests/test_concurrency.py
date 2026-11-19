@@ -76,7 +76,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("call i64_array__count", assembly)
 
     def test_runtime_maxprocs_uses_language_neutral_name(self):
-        manifest = yaml.safe_load((ROOT / "lib" / "std" / "runtime.pmod.yaml").read_text(
+        manifest = yaml.safe_load((ROOT / "lib" / "std" / "thread" / "runtime.pmod.yaml").read_text(
             encoding="utf-8"
         ))
         functions = manifest["functions"]
@@ -84,7 +84,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertEqual(functions["maxprocs"]["symbol"], "protea_runtime_maxprocs")
         self.assertNotIn("gomaxprocs", functions)
 
-        runtime_asm = (ROOT / "lib" / "std" / "thread.asm").read_text(encoding="utf-8")
+        runtime_asm = (ROOT / "lib" / "std" / "thread" / "thread.asm").read_text(encoding="utf-8")
         self.assertIn("global protea_runtime_maxprocs", runtime_asm)
         self.assertIn("protea_runtime_maxprocs:", runtime_asm)
         self.assertNotIn("protea_runtime_gomaxprocs", runtime_asm)
@@ -93,7 +93,7 @@ class StandardConcurrencyTests(unittest.TestCase):
     def test_legacy_gomaxprocs_api_is_not_exported(self):
         with self.assertRaisesRegex(ProteaError, "runtime::gomaxprocs"):
             self.compile_text("""
-                use std::runtime;
+                use std::thread::runtime;
                 fn main() {
                     let previous: i64 = runtime::gomaxprocs(0);
                 }
@@ -481,7 +481,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         producer_loop_start = producer.index(".L_producer_while_")
         producer_loop_end = producer.index(".L_producer_while_latch_", producer_loop_start)
         producer_hot = producer[producer_loop_start:producer_loop_end]
-        self.assertRegex(producer[:producer_loop_start], r"mov r9, qword \[rbp - \d+\]")
+        self.assertRegex(producer[:producer_loop_start], r"mov r9, (?:qword \[rbp - \d+\]|r1[2-5])")
         self.assertNotIn("mov rdi, qword [rbp - 40]", producer_hot)
         self.assertNotIn("mov r9, rdi", producer_hot)
         self.assertIn("mov rsi, rax", producer_hot)
@@ -497,8 +497,8 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertRegex(main[:main_loop_start], r"mov r9, qword \[rbp - \d+\]")
         self.assertNotIn("mov rdi, qword [rbp - 72]", main_hot)
         self.assertNotIn("mov r9, rdi", main_hot)
-        self.assertIn("mov r8, qword [rdi + rcx * 8]", main_hot)
-        self.assertIn("mov rax, r8", main_hot)
+        self.assertRegex(main_hot, r"mov r1[2-5], qword \[rdi \+ rcx \* 8\]")
+        self.assertNotIn("mov rax, r8", main_hot)
         self.assertNotIn("lea rdx, [r9 + 512]", main_hot)
         self.assertNotIn("call ", main_hot)
 
@@ -614,7 +614,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         # a hopeful plain load of the peer waiter word, then the locked XCHG as
         # barrier and handoff. The bounded park makes the race on that load
         # recoverable, so no per-batch fence is needed.
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         functions = (
             ("protea_channel_spsc_send_batch:", "protea_channel_spsc_recv_batch:", "SPSC_TAIL", "SPSC_RECV_WAITERS", "r12", "rax"),
             ("protea_channel_spsc_recv_batch:", "protea_channel_send_batch:", "SPSC_HEAD", "SPSC_SEND_WAITERS", "r12", "rax"),
@@ -640,7 +640,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 self.assertGreater(body.index(bounded), body.index("FUTEX_WAIT"))
 
     def test_spsc_try_runtime_fast_paths_are_nonblocking_and_fenceless(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         send = source.split("protea_channel_spsc_try_send:", 1)[1].split(
             "protea_channel_spsc_recv:", 1
         )[0]
@@ -658,7 +658,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov edx, 1", recv)
 
     def test_unchecked_spsc_fast_paths_are_public_and_skip_closed_checks(self):
-        manifest = yaml.safe_load((ROOT / "lib" / "std" / "channel.pmod.yaml").read_text(
+        manifest = yaml.safe_load((ROOT / "lib" / "std" / "channel" / "channel.pmod.yaml").read_text(
             encoding="utf-8"
         ))
         functions = manifest["functions"]
@@ -670,7 +670,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(functions[name]["symbol"], symbol)
 
-        runtime = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        runtime = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         unchecked_regions = (
             runtime.split("protea_channel_spsc_try_send_unchecked:", 1)[1].split(
                 "protea_channel_spsc_recv:", 1
@@ -855,6 +855,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         source = """
             use std::channel;
             use std::thread;
+            @thread_entry
             @unused fn consumer(queue: *u8) {
                 var i: i64 = 0;
                 @unused var value: i64;
@@ -884,6 +885,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         source = """
             use std::channel;
             use std::thread;
+            @thread_entry
             @unused fn consumer(queue: *u8) {
                 if queue == null { ret; }
                 var i: i64 = 0;
@@ -1008,7 +1010,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("call protea_channel_spsc_spin_recv", assembly)
 
     def test_spsc_spin_runtime_paths_have_no_waiter_notifications(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         send = source.split("protea_channel_spsc_spin_send:", 1)[1].split(
             "protea_channel_spsc_spin_recv:", 1
         )[0]
@@ -1039,7 +1041,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         # then takes the locked XCHG (which is the barrier and the handoff).
         # What makes that safe is the bounded park: a peer that registers after
         # the hopeful load wakes on the FUTEX_WAIT timeout and rechecks.
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         functions = (
             ("protea_channel_spsc_send:", "protea_channel_recv:", "SPSC_TAIL", "SPSC_RECV_WAITERS", "r9", "r10"),
             ("protea_channel_spsc_recv:", "protea_channel_spsc_send_batch:", "SPSC_HEAD", "SPSC_SEND_WAITERS", "r9", "rax"),
@@ -1077,7 +1079,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov qword [r9 + 192], r10", producer)
         self.assertIn("sub rax, qword [r9 + 384]", producer)
         self.assertIn("mov qword [r9 + 384], rcx", producer)
-        self.assertIn("mov qword [rdx + rcx * 8], r8", producer)
+        self.assertIn("mov qword [r9 + rcx * 8 + 512], r8", producer)
         self.assertIn("xchg dword [r9 + 256], eax", producer)  # barrier + handoff
         self.assertNotIn("mfence", producer)
         # A short full interval retries inline before the blocking fallback.
@@ -1094,7 +1096,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov rax, qword [r9 + 128]", main)
         self.assertIn("mov r10, qword [r9 + 448]", main)
         self.assertIn("mov qword [r9 + 448], r10", main)
-        self.assertIn("mov r8, qword [rdx + rcx * 8]", main)
+        self.assertIn("mov r8, qword [r9 + rcx * 8 + 512]", main)
         self.assertIn("mov qword [r9 + 128], rax", main)
         self.assertIn("xchg dword [r9 + 320], eax", main)  # barrier + handoff
         self.assertNotIn("mfence", main)
@@ -1110,7 +1112,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov rdi, r9\n    call protea_channel_spsc_recv", main)
 
         # The codegen offsets must stay synchronized with channel.asm's header.
-        runtime = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        runtime = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         for name, offset in (
             ("SPSC_HEAD", 128),
             ("SPSC_CACHED_TAIL", 448),
@@ -1126,7 +1128,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             self.assertRegex(runtime, rf"(?m)^%define {name}\s+{offset}$")
 
     def test_spsc_header_and_ring_use_one_contiguous_mapping(self):
-        runtime = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        runtime = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         constructor = runtime.split("protea_channel_spsc_new:", 1)[1].split(
             "protea_channel_send:", 1
         )[0]
@@ -1152,7 +1154,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov esi, CHANNEL_HEADER", mpmc_path)
 
     def test_spsc_data_base_is_derived_with_lea_not_loaded_from_header(self):
-        runtime = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        runtime = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         functions = (
             ("protea_channel_spsc_send:", "protea_channel_recv:"),
             ("protea_channel_spsc_try_send:", "protea_channel_spsc_recv:"),
@@ -1170,7 +1172,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 self.assertNotIn("qword [r12 + 48]", body)
 
     def test_spsc_cached_indices_have_private_cache_lines(self):
-        runtime = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        runtime = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         defines = {
             name: int(value)
             for name, value in re.findall(
@@ -1194,13 +1196,13 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertNotEqual(defines["SPSC_CACHED_TAIL"] // 64, defines["SPSC_HEAD"] // 64)
 
     def test_mpmc_producer_lock_has_a_private_cache_line(self):
-        runtime = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        runtime = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         self.assertRegex(runtime, r"(?m)^%define MPMC_SEND_LOCK\s+512$")
         self.assertRegex(runtime, r"(?m)^%define CHANNEL_HEADER\s+640(?:\s*;.*)?$")
         self.assertIn("MPMC_SEND_LOCK must begin on a cache-line boundary", runtime)
 
     def test_mpmc_consumer_polls_a_batched_published_tail(self):
-        runtime = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        runtime = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         defines = {
             name: int(value)
             for name, value in re.findall(
@@ -1273,7 +1275,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertNotIn("mov qword [r9 + 128], rax", main)
 
     def test_spsc_scalar_fast_paths_use_caller_saved_registers(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         send = source.split("protea_channel_spsc_send:", 1)[1].split(
             "protea_channel_recv:", 1
         )[0]
@@ -1290,7 +1292,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertEqual(send_fast_path.count("[r9 + SPSC_TAIL]"), 2)
 
     def test_mpsc_default_spin_budgets_are_independently_configurable(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         self.assertIn("%ifndef MPSC_SEND_LOCK_PAUSES\n%define MPSC_SEND_LOCK_PAUSES 64\n%endif", source)
         self.assertIn("%ifndef MPSC_SEND_LOCK_POLL_INTERVAL\n%define MPSC_SEND_LOCK_POLL_INTERVAL MPSC_SEND_LOCK_PAUSES\n%endif", source)
         self.assertIn("%ifndef MPSC_SEND_ADAPTIVE_SPINS\n%define MPSC_SEND_ADAPTIVE_SPINS 256\n%endif", source)
@@ -1299,7 +1301,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("%ifndef MPMC_RECV_ADAPTIVE_SPINS\n%define MPMC_RECV_ADAPTIVE_SPINS 512\n%endif", source)
 
     def test_mpsc_api_uses_measured_shared_ring_and_single_consumer_fast_path(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         mpsc_new = source.split("protea_channel_mpsc_new:", 1)[1].split(
             "protea_channel_spsc_new:", 1
         )[0]
@@ -1419,7 +1421,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertNotIn("lock cmpxchg qword [r9 + MPMC_HEAD]", shared_recv)
 
     def test_mpmc_lock_contention_uses_read_only_pause_backoff(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         functions = (
             ("protea_channel_send:", "protea_channel_spsc_send:", ".send_spin"),
             ("protea_channel_recv:", "protea_channel_spsc_recv:", ".recv_spin"),
@@ -1434,7 +1436,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 self.assertNotIn("lock cmpxchg", spin)
 
     def test_mpmc_channel_fast_paths_avoid_callee_saved_stack_traffic(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         send = source.split("protea_channel_send:", 1)[1].split(
             "protea_channel_mpsc_send:", 1
         )[0]
@@ -1447,7 +1449,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             self.assertNotIn("pop r12", function)
 
     def test_mpmc_rings_use_power_of_two_physical_stride(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         constructor = source.split("protea_channel_new:", 1)[1].split(
             "protea_channel_spsc_new:", 1
         )[0]
@@ -1485,7 +1487,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("and rax, qword [r12 + CHANNEL_RING_MASK]", recv_batch)
 
     def test_mpmc_endpoints_use_separate_locks_and_monotonic_sequences(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         defines = {
             name: int(value)
             for name, value in re.findall(
@@ -1544,7 +1546,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov qword [r12 + MPMC_HEAD], rax", recv_batch)
 
     def test_mpmc_wakes_multiple_waiters_as_values_are_published_or_freed(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         send = source.split("protea_channel_send:", 1)[1].split(
             "protea_channel_spsc_send:", 1
         )[0]
@@ -1599,7 +1601,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("inc dword [r12 + MPMC_SEND_EPOCH]", batch_consume)
 
     def test_mpmc_futex_registration_rechecks_under_both_locks(self):
-        source = (ROOT / "lib" / "std" / "channel.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
         blocks = (
             (
                 source.split(".send_wait_recv_retry:", 1)[1].split(
@@ -1664,7 +1666,7 @@ class StandardConcurrencyTests(unittest.TestCase):
 
     def test_task_pool_manifest_and_api_compile(self):
         assembly, imports, _ir = self.compile_text("""
-            use std::task;
+            use std::thread::task;
             fn work(_pointer: *u8) {}
             fn work_i64(_value: i64) {}
             @unsafe
@@ -1688,13 +1690,13 @@ class StandardConcurrencyTests(unittest.TestCase):
 
 
     def test_task_pool_broadcast_wakes_use_positive_futex_count(self):
-        source = (ROOT / "lib" / "std" / "thread.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "thread" / "thread.asm").read_text(encoding="utf-8")
         self.assertEqual(source.count("mov edx, FUTEX_WAKE_ALL"), 5)
         self.assertIn("%define FUTEX_WAKE_ALL        2147483647", source)
         self.assertNotIn("mov edx, -1", source)
 
     def test_task_pool_submit_notifies_only_on_empty_to_nonempty_transition(self):
-        source = (ROOT / "lib" / "std" / "thread.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "thread" / "thread.asm").read_text(encoding="utf-8")
         submit = source.split("protea_task_pool_submit:", 1)[1].split(
             "; Pointer-signature alias", 1
         )[0]
@@ -1704,7 +1706,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertEqual(submit.count("mov eax, SYS_FUTEX"), 1)
 
     def test_task_pool_batch_submission_is_atomic_and_notifies_once(self):
-        source = (ROOT / "lib" / "std" / "thread.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "thread" / "thread.asm").read_text(encoding="utf-8")
         batch = source.split("protea_task_pool_submit_batch:", 1)[1].split(
             "; Pointer-signature alias", 1
         )[0]
@@ -1718,7 +1720,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("protea_task_pool_submit_ptr_batch:\n    jmp protea_task_pool_submit_batch", source)
 
     def test_task_pool_completion_uses_atomic_counter_without_queue_lock(self):
-        source = (ROOT / "lib" / "std" / "thread.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "thread" / "thread.asm").read_text(encoding="utf-8")
         worker_done = source.split(".pool_worker_done:", 1)[1].split(
             ".pool_worker_exit_locked:", 1
         )[0]
@@ -1729,7 +1731,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("lock inc qword [r12 + 40]", source)
 
     def test_task_pool_workers_claim_fifo_batches_outside_queue_lock(self):
-        source = (ROOT / "lib" / "std" / "thread.asm").read_text(encoding="utf-8")
+        source = (ROOT / "lib" / "std" / "thread" / "thread.asm").read_text(encoding="utf-8")
         self.assertIn("%define TASK_POOL_WORKER_BATCH 8", source)
         worker = source.split("protea_task_pool_worker:", 1)[1]
         take = worker.split(".pool_worker_take:", 1)[1].split(
@@ -1751,9 +1753,9 @@ class StandardConcurrencyTests(unittest.TestCase):
     def test_task_pool_executes_all_tasks_and_drains_before_free(self):
         source = ROOT / "tests" / "_generated_task_pool.p"
         source.write_text("""
-            use std::task;
+            use std::thread::task;
             use std::sync;
-            use std::runtime;
+            use std::thread::runtime;
             use std::io;
 
             fn complete(group: *u8) {
@@ -1807,9 +1809,9 @@ class StandardConcurrencyTests(unittest.TestCase):
     def test_task_pool_batch_accepts_all_or_rejects_all_and_drains(self):
         source = ROOT / "tests" / "_generated_task_pool_batch.p"
         source.write_text("""
-            use std::task;
+            use std::thread::task;
             use std::sync;
-            use std::runtime;
+            use std::thread::runtime;
             use std::io;
 
             fn complete(group: *u8) {
@@ -1896,6 +1898,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::io;
             use std::thread;
 
+            @thread_entry
             fn producer(queue: *u8) {
                 var i: i64 = 0;
                 while i < 1000 {
@@ -1953,6 +1956,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::io;
             use std::thread;
 
+            @thread_entry
             fn producer(queue: *u8) {
                 var i: i64 = 0;
                 while i < 10000 {
@@ -2008,6 +2012,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::io;
             use std::thread;
 
+            @thread_entry
             fn producer(queue: *u8) {
                 @unused var value: i64 = 0;
                 while value < 1000 {
@@ -2067,6 +2072,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::io;
             use std::thread;
 
+            @thread_entry
             fn producer(queue: *u8) {
                 @unused var value: i64 = 0;
                 while value < 1000 {
@@ -2126,9 +2132,10 @@ class StandardConcurrencyTests(unittest.TestCase):
         source.write_text("""
             use std::channel;
             use std::io;
-            use std::runtime;
+            use std::thread::runtime;
             use std::thread;
 
+            @thread_entry
             fn producer(queue: *u8) {
                 @unused var value: i64 = 0;
                 while value < 1000 {
@@ -2137,6 +2144,7 @@ class StandardConcurrencyTests(unittest.TestCase):
                 }
             }
 
+            @thread_entry
             @unused fn consumer(queue: *u8) {
                 var received: i64 = 0;
                 @unused var value: i64;
@@ -2194,6 +2202,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::io;
             use std::thread;
 
+            @thread_entry
             fn producer(queue: *u8) {
                 @unused var value: i64 = 0;
                 while value < 10 {
@@ -2247,6 +2256,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::io;
             use std::thread;
 
+            @thread_entry
             fn producer(queue: *u8) {
                 var input: i64[10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
                 channel::send_batch_slice(queue, &input);
@@ -2304,6 +2314,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::io;
             use std::thread;
 
+            @thread_entry
             fn producer(queue: *u8) {
                 @unused var value: i64 = 0;
                 var ok: bool;
@@ -2361,11 +2372,13 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::io;
             use std::thread;
 
+            @thread_entry
             fn close_later(queue: *u8) {
                 thread::sleep_ms(10);
                 channel::close(queue);
             }
 
+            @thread_entry
             fn blocked_sender(queue: *u8) {
                 var ok: bool = channel::spsc_send(queue, 2);
                 io::println(ok);
@@ -2417,6 +2430,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             use std::io;
             use std::thread;
 
+            @thread_entry
             fn producer(queue: *u8) {
                 var input: i64[10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
                 channel::spsc_send_batch_slice(queue, &input);
@@ -2465,10 +2479,31 @@ class StandardConcurrencyTests(unittest.TestCase):
         finally:
             source.unlink(missing_ok=True)
 
+    def test_thread_entry_marker_survives_inferred_function_values(self):
+        self.compile_text("""
+            use std::thread;
+            @thread_entry fn worker(value: i64) { }
+            fn main() {
+                let task = worker;
+                var handle: *u8 = thread::spawn(task, 1);
+                if handle != null { thread::join(handle); }
+            }
+        """)
+        with self.assertRaisesRegex(ProteaError, "requires a @thread_entry function"):
+            self.compile_text("""
+                use std::thread;
+                fn worker(value: i64) { }
+                fn main() {
+                    let task: fn(i64) -> void = worker;
+                    @unused var handle: *u8 = thread::spawn(task, 1);
+                }
+            """)
+
     def test_spawn_requires_exact_function_pointer_signature(self):
         with self.assertRaisesRegex(ProteaError, r"expects fn\(i64\) -> void"):
             self.compile_text("""
                 use std::thread;
+                @thread_entry
                 fn wrong(value: *u8) {}
                 fn main() {
                     var task: *u8 = thread::spawn(wrong, 1);
@@ -2476,18 +2511,24 @@ class StandardConcurrencyTests(unittest.TestCase):
             """)
 
     def test_runtime_and_channel_manifests_are_well_formed(self):
-        for module in ("thread", "runtime", "async", "channel", "sync"):
-            manifest = ROOT / "lib" / "std" / f"{module}.pmod.yaml"
+        for module, manifest in (
+            ("thread", ROOT / "lib" / "std" / "thread" / "thread.pmod.yaml"),
+            ("task", ROOT / "lib" / "std" / "thread" / "task.pmod.yaml"),
+            ("runtime", ROOT / "lib" / "std" / "thread" / "runtime.pmod.yaml"),
+            ("async", ROOT / "lib" / "std" / "async" / "async.pmod.yaml"),
+            ("channel", ROOT / "lib" / "std" / "channel" / "channel.pmod.yaml"),
+            ("sync", ROOT / "lib" / "std" / "sync" / "sync.pmod.yaml"),
+        ):
             self.assertTrue(manifest.is_file(), module)
             parsed = yaml.safe_load(manifest.read_text(encoding="utf-8"))
             self.assertIsInstance(parsed, dict)
-        thread_manifest = yaml.safe_load((ROOT / "lib" / "std" / "thread.pmod.yaml").read_text())
-        runtime_manifest = yaml.safe_load((ROOT / "lib" / "std" / "runtime.pmod.yaml").read_text())
+        thread_manifest = yaml.safe_load((ROOT / "lib" / "std" / "thread" / "thread.pmod.yaml").read_text())
+        runtime_manifest = yaml.safe_load((ROOT / "lib" / "std" / "thread" / "runtime.pmod.yaml").read_text())
         self.assertIn("pin_cpu", thread_manifest["functions"])
         self.assertIn("current_id", thread_manifest["functions"])
         self.assertIn("current_cpu", runtime_manifest["functions"])
         for asm in ("thread.asm", "channel.asm", "sync.asm"):
-            text = (ROOT / "lib" / "std" / asm).read_text(encoding="utf-8")
+            text = (ROOT / "lib" / "std" / asm.split(".")[0] / asm).read_text(encoding="utf-8")
             self.assertIn("section .text", text)
             self.assertIn("global ", text)
 

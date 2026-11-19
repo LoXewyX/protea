@@ -1,0 +1,40 @@
+module:
+  name: std::core
+  description: Language-level attributes and derives shared by all modules.
+
+attributes:
+  - name: unused
+    kind: marker
+    targets: [fn, item, statement, use, let]
+    repeatable: true
+  - name: nonnull
+    kind: marker
+    targets: [fn]
+  - name: inline
+    kind: marker
+    targets: [fn]
+    values: [always, never]
+  - name: noinline
+    kind: marker
+    targets: [fn]
+  - name: unsafe
+    kind: marker
+    targets: [fn]
+  - name: test
+    kind: marker
+    targets: [fn]
+  - name: experimental_f16
+    kind: marker
+    targets: [fn]
+  - name: thread_entry
+    kind: marker
+    targets: [fn]
+  - name: uninit
+    kind: marker
+    targets: [statement]
+
+derives:
+  - name: PartialEq
+    template: templates/partial_eq.p
+  - name: Eq
+    requires: [PartialEq]

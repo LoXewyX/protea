@@ -82,19 +82,11 @@ class Project:
             if not isinstance(profile, dict):
                 raise ProteaError(f"[profile.{profile_name}] must be a TOML table")
             optimization = profile.get("opt-level", 1 if profile_name == "dev" else 3)
-            if (
-                isinstance(optimization, bool)
-                or not isinstance(optimization, int)
-                or optimization not in range(4)
-            ):
-                raise ProteaError(
-                    f"profile.{profile_name}.opt-level must be an integer from 0 to 3"
-                )
+            if isinstance(optimization, bool) or not isinstance(optimization, int) or optimization not in range(4):
+                raise ProteaError(f"profile.{profile_name}.opt-level must be an integer from 0 to 3")
             cpu = profile.get("cpu", "auto")
             if cpu not in ("auto", "baseline"):
-                raise ProteaError(
-                    f"profile.{profile_name}.cpu must be 'auto' or 'baseline'"
-                )
+                raise ProteaError(f"profile.{profile_name}.cpu must be 'auto' or 'baseline'")
             profiles[profile_name] = {"opt-level": optimization, "cpu": cpu}
 
         if not source.is_file():
@@ -134,19 +126,13 @@ def _manifest_from(path: Path, *, search_parents: bool = True) -> Path:
         candidate = candidate_root / MANIFEST_NAME
         if candidate.is_file():
             return candidate
-    raise ProteaError(
-        f"could not find {MANIFEST_NAME} in {path} or any parent directory"
-    )
+    raise ProteaError(f"could not find {MANIFEST_NAME} in {path} or any parent directory")
 
 
-def _profile_settings(
-    project: Project, args: argparse.Namespace
-) -> tuple[str, int, str]:
+def _profile_settings(project: Project, args: argparse.Namespace) -> tuple[str, int, str]:
     profile = "release" if args.release else "dev"
     settings = project.profiles[profile]
-    optimization = (
-        args.opt_level if args.opt_level is not None else settings["opt-level"]
-    )
+    optimization = args.opt_level if args.opt_level is not None else settings["opt-level"]
     cpu = args.cpu if args.cpu is not None else settings["cpu"]
     return profile, optimization, cpu
 
@@ -188,23 +174,15 @@ def _create_project(path: Path, *, name: str | None, init: bool) -> int:
     destination = path.expanduser().resolve()
     project_name = name or destination.name
     if not _PROJECT_NAME.fullmatch(project_name):
-        raise ProteaError(
-            f"project name {project_name!r} must match {_PROJECT_NAME.pattern!r}"
-        )
+        raise ProteaError(f"project name {project_name!r} must match {_PROJECT_NAME.pattern!r}")
     if destination.exists() and not destination.is_dir():
         raise ProteaError(f"destination is not a directory: {destination}")
     if destination.exists() and any(destination.iterdir()) and not init:
-        raise ProteaError(
-            f"cannot create project in {destination}: directory is not empty"
-        )
+        raise ProteaError(f"cannot create project in {destination}: directory is not empty")
     if init and (destination / MANIFEST_NAME).exists():
-        raise ProteaError(
-            f"project manifest already exists: {destination / MANIFEST_NAME}"
-        )
+        raise ProteaError(f"project manifest already exists: {destination / MANIFEST_NAME}")
     if init and (destination / "src" / "main.p").exists():
-        raise ProteaError(
-            f"project source already exists: {destination / 'src' / 'main.p'}"
-        )
+        raise ProteaError(f"project source already exists: {destination / 'src' / 'main.p'}")
 
     source_dir = destination / "src"
     source_dir.mkdir(parents=True, exist_ok=True)
@@ -230,9 +208,7 @@ def _add_build_options(parser: argparse.ArgumentParser) -> None:
         type=Path,
         help=f"path to {MANIFEST_NAME} (default: search the current directory and parents)",
     )
-    parser.add_argument(
-        "--release", action="store_true", help="use the release profile"
-    )
+    parser.add_argument("--release", action="store_true", help="use the release profile")
     parser.add_argument(
         "-O",
         "--opt-level",
@@ -325,9 +301,7 @@ def main(argv: list[str] | None = None) -> int:
             executable = project.output_path(profile)
             sys.stdout.flush()
             print(f"Running {executable}", flush=True)
-            completed = subprocess.run(
-                [str(executable), *program_args], cwd=project.root, check=False
-            )
+            completed = subprocess.run([str(executable), *program_args], cwd=project.root, check=False)
             return completed.returncode
         raise ProteaError(f"unknown command: {args.command}")
     except (ProteaError, OSError, subprocess.SubprocessError, ValueError) as exc:

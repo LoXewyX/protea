@@ -300,6 +300,126 @@ class BuiltinCompileTests(unittest.TestCase):
                 with self.assertRaises(ProteaError):
                     compile_source(self._write(source))
 
+    def test_growth_modes_restrict_dynamic_array_operations(self):
+        with self.assertRaisesRegex(ProteaError, "grow-only"):
+            compile_source(
+                self._write(
+                    """
+                    use std::array;
+                    fn main() {
+                        var values: i64[>..] = array::new<i64>(4);
+                        values.push(1);
+                        let item, err = values.pop();
+                    }
+                    """
+                )
+            )
+        with self.assertRaisesRegex(ProteaError, "shrink-only"):
+            compile_source(
+                self._write(
+                    """
+                    use std::array;
+                    fn main() {
+                        var values: i64[..<] = array::new<i64>(4);
+                        values.push(1);
+                    }
+                    """
+                )
+            )
+
+    def test_growth_modes_allow_declared_operations(self):
+        compile_source(
+            self._write(
+                """
+                use std::array;
+                fn main() {
+                    var grow: i64[>..] = array::new<i64>(2);
+                    grow.push(1);
+                    var shrink: i64[..<] = array::new<i64>(2);
+                    let _item, _err = shrink.pop();
+                    var both: i64[>..<] = array::new<i64>(2);
+                    both.push(1);
+                    let _both_item, _both_err = both.pop();
+                }
+                """
+            )
+        )
+
+    def test_pool_array_of_structs_push_returns_stable_reference(self):
+        assembly, _imports, _ir = compile_source(
+            self._write(
+                """
+                use std::array;
+                use std::io;
+                type Node { value: i64, left: i64, right: i64 }
+                fn main() {
+                    var pool: Node[>..<] = [];
+                    var node: &mut Node = pool.push(Node { value: 1, left: -1, right: -1 });
+                    node.left = 0;
+                    var total: i64 = pool[0].value + pool.len();
+                    pool.clear();
+                    io::println(total);
+                }
+                """
+            )
+        )
+        # Pool push is an inline bump into the reserved data stack; the
+        # generic growing runtime must not be involved.
+        self.assertIn("call array_new_pool", assembly)
+        self.assertNotIn("call array_push", assembly)
+
+    def test_global_pool_can_be_replaced_and_cleared(self):
+        assembly, _imports, _ir = compile_source(
+            self._write(
+                """
+                use std::array;
+                use std::io;
+                type Node { value: i64, left: i64, right: i64 }
+                @unused var pool: Node[>..<];
+                fn main() {
+                    pool = [];
+                    var node: &mut Node = pool.push(Node { value: 1, left: -1, right: -1 });
+                    node.left = 2;
+                    pool.clear();
+                    io::println(pool.len());
+                }
+                """
+            )
+        )
+        self.assertIn("call array_new_pool", assembly)
+        self.assertIn("add qword [rax + 32]", assembly)
+
+    def test_pool_push_uninit_requires_unsafe(self):
+        with self.assertRaisesRegex(ProteaError, "push_uninit.*@unsafe"):
+            compile_source(
+                self._write(
+                    """
+                    use std::array;
+                    type Node { value: i64 }
+                    @unused var pool: Node[>..<];
+                    fn main() {
+                        pool = [];
+                        var node: &mut Node = pool.push_uninit();
+                        node.value = 1;
+                    }
+                    """
+                )
+            )
+
+    def test_pool_array_rejects_nonempty_literal_initializer(self):
+        with self.assertRaisesRegex(ProteaError, "dynamic-array constructor"):
+            compile_source(
+                self._write(
+                    """
+                    use std::array;
+                    type Node { value: i64 }
+                    fn main() {
+                        var pool: Node[>..<] = [Node { value: 1 }];
+                    }
+                    """
+                )
+            )
+
     def test_destructuring_requires_two_result_call(self):
         with self.assertRaisesRegex(ProteaError, "returning two values"):
             compile_source(
@@ -362,6 +482,51 @@ class NativeBuiltinTests(unittest.TestCase):
                 check=check,
                 timeout=10,
             )
+
+    def test_pipeline_operators_apply_functions_and_methods(self):
+        result = self.compile_and_run("""
+            use std::io;
+            use std::string;
+
+            fn double(value: i64) -> i64 { value * 2 }
+            fn inc(value: i64) -> i64 { value + 1 }
+            fn sub(left: i64, right: i64) -> i64 { left - right }
+
+            fn main() {
+                io::println(5 |> double);
+                io::println(5 + 1 |> double);
+                io::println(3 |> double |> inc);
+                io::println(5 |> sub(10));
+                io::println(double <| 4);
+                io::println(double <| inc <| 1);
+                io::println(sub(10) <| 3);
+                // Pipelines bind tighter than comparisons and looser than arithmetic.
+                io::println(3 |> double == 6 && 2 < 3);
+                io::println(1 + 2 * 3 |> double);
+                let label: String = "right" |> string::concat("left");
+                io::println(label.as_str());
+            }
+        """)
+        self.assertEqual(
+            result.stdout, "10\n12\n7\n-5\n8\n4\n-7\ntrue\n14\nrightleft\n"
+        )
+
+    def test_skip_reexecutes_the_loop_condition(self):
+        result = self.compile_and_run("""
+            use std::io;
+
+            fn total() -> i64 {
+                var sum: i64 = 0;
+                for value in 0..6 {
+                    if value == 1 || value == 3 { skip; }
+                    sum += value;
+                }
+                sum
+            }
+
+            fn main() { io::println(total()); }
+        """)
+        self.assertEqual(result.stdout, "11\n")
 
     def test_optimized_parity_fold_matches_unoptimized_output(self):
         source = """
@@ -492,7 +657,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 var skipped: i64 = 0;
                 'outer: for _ in 0..3 {
                     for m in 0..3 {
-                        if m == 1 { continue 'outer; }
+                        if m == 1 { skip 'outer; }
                         skipped += 1;
                     }
                 }
@@ -988,6 +1153,93 @@ class NativeBuiltinTests(unittest.TestCase):
         )
         self.assertEqual(result.stdout.splitlines(), ["10"])
 
+    def test_python_style_slices_and_negative_indices(self):
+        result = self.compile_and_run(
+            """
+            use std::array;
+            use std::io;
+
+            fn main() {
+                var fixed: i64[6] = [10, 20, 30, 40, 50, 60];
+                fixed[-1] = 99;
+                io::println(fixed[-1]);
+
+                var middle = fixed[1:5];
+                var reversed = middle[::-1];
+                io::println(len(reversed));
+                io::println(reversed[0]);
+                io::println(reversed[3]);
+
+                var stepped = fixed[1:6:2];
+                var total: i64 = 0;
+                for value in stepped {
+                    total += value;
+                }
+                io::println(len(stepped));
+                io::println(total);
+
+                var dynamic: i64[] = array::new<i64>(6);
+                var i: i64 = 0;
+                while i < 6 {
+                    dynamic.push((i + 1) * 10);
+                    i += 1;
+                }
+                var tail = dynamic[1:4];
+                io::println(dynamic[-1]);
+                io::println(tail[0]);
+                io::println(tail[-1]);
+                dynamic.free();
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["99", "4", "50", "20", "3", "159", "60", "20", "40"],
+        )
+
+    def test_thread_entry_requires_a_spawn_compatible_signature(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            @thread_entry
+            fn add_one(value: i64) {
+                io::println(value + 1);
+            }
+
+            fn main() {
+                add_one(41);
+            }
+            """
+        )
+        self.assertEqual(result.stdout, "42\n")
+
+        with tempfile.TemporaryDirectory(prefix="protea-thread-entry-") as temp:
+            bad_return = Path(temp) / "bad_return.p"
+            bad_return.write_text(
+                "@thread_entry fn add_one(value: i64) -> i64 { value + 1 } fn main() { }",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ProteaError, "must not ret a value"):
+                compile_source(bad_return)
+
+            bad_param = Path(temp) / "bad_param.p"
+            bad_param.write_text(
+                "@thread_entry fn wrong(value: &i64) { } fn main() { }",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ProteaError, r"parameter must be i64 or \*u8"):
+                compile_source(bad_param)
+
+            unmarked = Path(temp) / "unmarked.p"
+            unmarked.write_text(
+                "use std::thread; fn worker(value: i64) { } "
+                "fn main() { var handle: *u8 = thread::spawn(worker, 1); }",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ProteaError, "requires a @thread_entry function"):
+                compile_source(unmarked)
+
     def test_slice_index_bounds_fail(self):
         result = self.compile_and_run(
             """
@@ -1172,7 +1424,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 var flags: bool[3] = [false; 3];
                 zeros[2] = 7;
 
-                let (a, a_error) = forwarded(20);
+                let a, a_error = forwarded(20);
                 if a_error != null { ret a_error; }
                 let b = twice(3)?;
 

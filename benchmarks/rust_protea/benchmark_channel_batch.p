@@ -23,6 +23,7 @@ noinline fn sum_batch(values: *i64, count: i64) -> i64 {
     ret total;
 }
 
+@thread_entry
 fn producer(queue: *u8) {
     var values: i64[64] = [0; 64];
     var base: i64 = 0;

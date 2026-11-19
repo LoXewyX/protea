@@ -93,6 +93,31 @@ class HttpRouteAttributeTests(unittest.TestCase):
         self.assertIn(string_bytes("/items"), assembly)
         self.assertIn("__protea_mod_std__http__response_status", assembly)
 
+    def test_route_accepts_positional_path_and_method(self):
+        assembly = self.compile_text("""
+            use std::http;
+
+            @route("/hello/:name")
+            fn hello(name: &str) -> String {
+                ret http::res(name);
+            }
+
+            @route("POST", "/items")
+            fn create() -> String {
+                ret http::res("created");
+            }
+
+            fn main() -> error? {
+                let (status, server_error) = http::serve(9005, routes);
+                if status < 0 { ret server_error; }
+                ret server_error;
+            }
+        """)
+        self.assertIn(string_bytes("GET"), assembly)
+        self.assertIn(string_bytes("POST"), assembly)
+        self.assertIn(string_bytes("/hello/:name"), assembly)
+        self.assertIn(string_bytes("/items"), assembly)
+
     def test_route_attributes_from_imported_protea_modules_are_registered(self):
         with tempfile.TemporaryDirectory(prefix="protea-http-route-import-") as temp:
             directory = Path(temp)
@@ -465,6 +490,50 @@ class NativeHttpQueryTests(unittest.TestCase):
         self.assertIn("HTTP/1.1 404 Not Found", output)
         # `/users/me` must win over the `/users/:id` pattern.
         self.assertEqual(output.count("\nme"), 1)
+
+    def test_positional_routes_default_to_get_and_accept_post(self):
+        output = self.compile_and_run("""
+            use std::http;
+            use std::io;
+            use std::string;
+
+            @route("/hello/:name")
+            fn hello(name: &str) -> String {
+                ret http::res("hi {}".fmt(name));
+            }
+
+            @route("POST", "/items")
+            fn create() -> String {
+                ret http::res("created");
+            }
+
+            fn main() {
+                let get: String = routes(
+                    string::from_str("GET"),
+                    string::from_str("/hello/Ada"),
+                    string::new(0),
+                    string::new(0)
+                );
+                io::println(get);
+                let post: String = routes(
+                    string::from_str("POST"),
+                    string::from_str("/items"),
+                    string::new(0),
+                    string::new(0)
+                );
+                io::println(post);
+                let wrong: String = routes(
+                    string::from_str("GET"),
+                    string::from_str("/items"),
+                    string::new(0),
+                    string::new(0)
+                );
+                io::println(wrong);
+            }
+        """)
+        self.assertIn("hi Ada", output)
+        self.assertIn("created", output)
+        self.assertIn("HTTP/1.1 404 Not Found", output)
 
     def test_decode_query_decodes_a_whole_string(self):
         output = self.compile_and_run("""

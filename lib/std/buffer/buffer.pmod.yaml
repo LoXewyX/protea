@@ -1,0 +1,5 @@
+module:
+  name: std::buffer
+  description: Growable byte buffer helpers.
+
+source: buffer.p

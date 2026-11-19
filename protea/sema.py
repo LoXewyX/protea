@@ -16,6 +16,7 @@ from .typesys import (
     MultiReturnType,
     NullableType,
     RangeType,
+    ReferenceType,
     SliceType,
     StructType,
     UnionType,
@@ -256,6 +257,11 @@ class SemanticAnalyzer:
                             if isinstance(param, (list, tuple)) and len(param) == 2:
                                 mark_type(param[1])
                         continue
+                    if child_key == "fields" and isinstance(child, list):
+                        for field in child:
+                            if isinstance(field, (list, tuple)) and len(field) == 2:
+                                mark_type(field[1])
+                        continue
                     walk(child)
             elif isinstance(value, (list, tuple)):
                 for child in value:
@@ -310,18 +316,20 @@ class SemanticAnalyzer:
             ret = self._resolve_type(typ.ret, self_type)
             if _has_unsupported_range_return(ret):
                 raise ProteaError("function types cannot ret Range<T> values yet")
-            return FunctionType(params, ret)
+            return FunctionType(params, ret, typ.thread_entry)
         if isinstance(typ, ArrayType):
             return ArrayType(self._resolve_type(typ.element, self_type), typ.count)
         if isinstance(typ, DynamicArrayType):
-            return DynamicArrayType(self._resolve_type(typ.element, self_type))
+            return DynamicArrayType(
+                self._resolve_type(typ.element, self_type), typ.growth
+            )
         if isinstance(typ, SliceType):
             element = self._resolve_type(typ.element, self_type)
             if not isinstance(element, str) or not (
                 is_numeric(element) or element in ("bool", "char", "error")
             ):
                 raise ProteaError("slices require a supported scalar element type")
-            return SliceType(element, typ.mutable)
+            return SliceType(element, typ.mutable, typ.step)
         if isinstance(typ, MultiReturnType):
             items = tuple(self._resolve_type(item, self_type) for item in typ.items)
             if any(_has_unsupported_range_return(item) for item in items):
@@ -366,6 +374,14 @@ class SemanticAnalyzer:
                 inner = typ[len(prefix) :]
                 if prefix == "&" and inner == "str":
                     return "&str"
+                # A pointer or reference to a named-field type is one word, so
+                # it can name a type that is still being built. This is what
+                # makes self-referential (recursive) structures expressible;
+                # by-value recursive fields still fail in _build_user_types.
+                if prefix != "" and any(
+                    item["name"] == inner for item in self.program.get("structs", [])
+                ):
+                    return prefix + inner
                 resolved = self._resolve_type(inner, self_type)
                 return prefix + type_name(resolved)
         if typ == "Self" and self_type is not None:
@@ -375,7 +391,11 @@ class SemanticAnalyzer:
         if typ.endswith("[]"):
             element_name = typ[:-2]
             element = self._resolve_type(element_name)
-            if not (is_numeric(nullable_element(element)) or nullable_element(element) in ("bool", "error")):
+            if not (
+                is_numeric(nullable_element(element))
+                or nullable_element(element) in ("bool", "error")
+                or isinstance(nullable_element(element), StructType)
+            ):
                 raise ProteaError(
                     f"dynamic arrays do not support elements of type {type_name(element)!r}; "
                     "supported elements are integer, floating-point, bool, char, and error scalars"
@@ -446,7 +466,9 @@ class SemanticAnalyzer:
             )
         if isinstance(typ, SliceType):
             return SliceType(
-                self._substitute_generic_type(typ.element, substitutions), typ.mutable
+                self._substitute_generic_type(typ.element, substitutions),
+                typ.mutable,
+                typ.step,
             )
         if isinstance(typ, RangeType):
             return RangeType(
@@ -466,6 +488,7 @@ class SemanticAnalyzer:
                     for item in typ.params
                 ),
                 self._substitute_generic_type(typ.ret, substitutions),
+                typ.thread_entry,
             )
         return typ
 
@@ -617,6 +640,8 @@ class SemanticAnalyzer:
             ):
                 raise ProteaError(f"duplicate type declaration {name}")
             self.enum_types[name] = EnumType(name, tuple(declaration["variants"]))
+        self.field_visibilities: dict[str, dict[str, str]] = {}
+        self.type_paths: dict[str, str | None] = {}
         raw_structs = {item["name"]: item for item in self.program.get("structs", [])}
         for name in raw_structs:
             if name in self.enum_types or name in self.struct_types:
@@ -644,6 +669,16 @@ class SemanticAnalyzer:
                     f"unknown type {name!r}", hint=suggest_name(name, candidates)
                 )
             building.add(name)
+            self.type_paths[name] = declaration.get("path")
+            declared_visibilities = declaration.get("field_visibilities")
+            self.field_visibilities[name] = (
+                dict(declared_visibilities)
+                if declared_visibilities is not None
+                else {
+                    field_name: "pub"
+                    for field_name, _raw_type in declaration["fields"]
+                }
+            )
             fields: list[tuple[str, Any, int]] = []
             cursor = 0
             max_align = 1
@@ -923,6 +958,7 @@ class SemanticAnalyzer:
 
     def run(self) -> dict[str, Any]:
         self._infer_returns()
+        self._validate_thread_entry_points()
         for fn in self.program["funcs"]:
             try:
                 FunctionSemantics(self, fn).run()
@@ -996,6 +1032,11 @@ class SemanticAnalyzer:
                         for param in child:
                             if isinstance(param, (list, tuple)) and len(param) == 2:
                                 mark_type(param[1])
+                        continue
+                    if child_key == "fields" and isinstance(child, list):
+                        for field in child:
+                            if isinstance(field, (list, tuple)) and len(field) == 2:
+                                mark_type(field[1])
                         continue
                     walk(child)
             elif isinstance(value, (list, tuple)):
@@ -1113,6 +1154,52 @@ class SemanticAnalyzer:
                     col=fn.get("col"),
                 )
 
+    def _validate_thread_entry_points(self) -> None:
+        """Validate `@thread_entry` as a zero-cost spawn-compatible entry point.
+
+        The annotation is entirely compile-time: code generation is identical
+        to an ordinary function. Requiring the spawn signature here catches
+        declarations that could never be passed to `thread::spawn` or
+        `thread::spawn_ptr`, without adding any runtime or assembly overhead.
+        """
+        candidates = [
+            *self.functions.values(),
+            *self.generic_funcs.values(),
+            *self.generic_methods.values(),
+        ]
+        for fn in candidates:
+            if "thread_entry" not in (fn.get("attributes") or []):
+                continue
+            name = fn.get("source_name", fn["name"])
+            if fn.get("method_owner"):
+                raise ProteaError(
+                    f"@thread_entry function {name}: thread entry points must be free functions"
+                )
+            params = fn.get("params") or []
+            if len(params) != 1:
+                raise ProteaError(
+                    f"@thread_entry function {name}: must take exactly one i64 or *u8 parameter"
+                )
+            param_type = params[0][1]
+            if isinstance(param_type, str):
+                is_u8_pointer = param_type == "*u8"
+            else:
+                is_u8_pointer = (
+                    is_raw_pointer_type(param_type)
+                    and getattr(param_type, "element", None) == "u8"
+                )
+            if param_type != "i64" and not is_u8_pointer:
+                raise ProteaError(
+                    f"@thread_entry function {name}: parameter must be i64 or *u8"
+                )
+            if fn.get("ret") != "void":
+                raise ProteaError(
+                    f"@thread_entry function {name}: must not ret a value; declare `-> void` or omit the ret type"
+                )
+        for fn in self.externs.values():
+            if "thread_entry" in (fn.get("attributes") or []):
+                raise ProteaError("@thread_entry is only valid on defined functions")
+
     def _infer_returns(self) -> None:
         # The process entry point is deliberately not an integer-returning
         # function. A plain `fn main()` has no result; error reporting is the
@@ -1167,7 +1254,7 @@ class FunctionSemantics:
         self.name = fn["name"]
         self.symbols: dict[str, dict[str, Any]] = {
             name: {
-                "type": item["type"],
+                "type": owner._resolve_type(item["type"]),
                 "mutable": item.get("mutable", True),
                 "reassignable": item.get("mutable", True),
                 "param": False,
@@ -1451,6 +1538,7 @@ class FunctionSemantics:
             return
 
         used: set[str] = set()
+        declared_names = {name for name, _ in declared}
 
         def walk(value: Any) -> None:
             if isinstance(value, dict):
@@ -1459,6 +1547,14 @@ class FunctionSemantics:
                 # read or plain write both prove the binding is used.
                 if value.get("kind") == "var" and "_type" in value:
                     used.add(value["name"])
+                # A pipeline step lowers `x |> f` to a call whose callee is
+                # stored as a name string, so the binding reference is no
+                # longer a `var` node. Count such calls as uses of a local.
+                if value.get("kind") == "call":
+                    name = value.get("name", "")
+                    base = name.split("::")[-1]
+                    if base in declared_names:
+                        used.add(base)
                 for child in value.values():
                     walk(child)
             elif isinstance(value, (list, tuple)):
@@ -1672,6 +1768,118 @@ class FunctionSemantics:
         node["name"] = f"{node['name']}_{suffix}"
         node["type_args"] = None
 
+    def _pool_method_signature(
+        self, array_type: DynamicArrayType, method: str
+    ) -> dict[str, Any]:
+        """Type a method on a named-field pool array.
+
+        Pools are layout-aware and their push/copy sequence is emitted inline
+        by code generation, so they have no generic trait implementation in
+        std::array. The signatures here are the compile-time contract used to
+        rewrite the method call into a marked call node.
+        """
+        element = array_type.element
+        if method == "push":
+            return {
+                "name": "__protea_pool_push",
+                "params": [("self", array_type), ("value", element)],
+                "ret": ReferenceType("&mut " + element.name),
+            }
+        if method == "len":
+            return {
+                "name": "__protea_pool_len",
+                "params": [("self", array_type)],
+                "ret": "i64",
+            }
+        if method == "clear":
+            return {
+                "name": "__protea_pool_clear",
+                "params": [("self", array_type)],
+                "ret": "void",
+            }
+        if method == "as_ptr":
+            return {
+                "name": "__protea_pool_ptr",
+                "params": [("self", array_type)],
+                "ret": "*" + element.name,
+            }
+        if method == "push_uninit":
+            return {
+                "name": "__protea_pool_uninit",
+                "params": [("self", array_type)],
+                "ret": ReferenceType("&mut " + element.name),
+            }
+        if method == "push_uninit_indexed":
+            # The index and the slot address come from one header read. The
+            # slot is a raw pointer so the unsafe contract stays explicit and
+            # destructuring does not need reference-specific rules.
+            return {
+                "name": "__protea_pool_uninit_indexed",
+                "params": [("self", array_type)],
+                "ret": MultiReturnType(("i64", "*" + element.name)),
+            }
+        raise ProteaError(
+            f"function {self.name}: no method {method!r} for a pool array of "
+            f"{element.name}; supported methods are push, push_uninit, "
+            "push_uninit_indexed, len, clear, and as_ptr"
+        )
+
+    def _check_member_access(
+        self, declaration: dict[str, Any], description: str
+    ) -> None:
+        """Enforce source-module visibility for a method or field.
+
+        Unannotated members are priv to their defining source module,
+        `prot` is visible to the compilation unit, and `pub` is exported.
+        A method is also limited by its class block, so exposing it requires
+        explicit visibility on both the class and the method. Native manifest
+        APIs have no source path and remain public.
+        """
+        rank = {"priv": 0, "prot": 1, "pub": 2}
+        member_visibility = declaration.get("visibility", "pub")
+        class_visibility = declaration.get("class_visibility", "pub")
+        visibility = min(
+            member_visibility, class_visibility, key=lambda value: rank.get(value, 2)
+        )
+        if visibility in ("pub", "prot"):
+            return
+        if declaration.get("path") is None or self.fn.get("path") is None:
+            return
+        if declaration.get("path") == self.fn.get("path"):
+            return
+        if declaration.get("method_owner") and declaration.get(
+            "method_owner"
+        ) == self.fn.get("method_owner"):
+            return
+        if class_visibility == "priv":
+            raise ProteaError(
+                f"function {self.name}: {description} is priv because its "
+                "`class` block is priv; mark the class `pub` or `prot` and "
+                "the method `pub` or `prot`"
+            )
+        raise ProteaError(
+            f"function {self.name}: {description} is priv to its module; "
+            "mark it `pub` or `prot`"
+        )
+
+    def _check_field_access(self, type_name: str, field_name: str) -> None:
+        visibility = self.owner.field_visibilities.get(type_name, {}).get(
+            field_name, "pub"
+        )
+        if visibility in ("pub", "prot"):
+            return
+        type_path = self.owner.type_paths.get(type_name)
+        if type_path is None or self.fn.get("path") is None:
+            return
+        if type_path == self.fn.get("path"):
+            return
+        if self.fn.get("method_owner") == type_name:
+            return
+        raise ProteaError(
+            f"function {self.name}: field {type_name}.{field_name} is priv "
+            "to its module; mark it `pub` or `prot`"
+        )
+
     def expr_type(self, node: dict[str, Any]) -> Any:
         kind = node["kind"]
         if kind == "fn_ref":
@@ -1688,6 +1896,7 @@ class FunctionSemantics:
             typ = FunctionType(
                 tuple(param_type for _param_name, param_type in signature["params"]),
                 signature["ret"],
+                "thread_entry" in (signature.get("attributes") or []),
             )
         elif kind == "struct_lit":
             struct_type = self.owner.struct_types.get(node["name"])
@@ -1715,6 +1924,7 @@ class FunctionSemantics:
                             [field[0] for field in struct_type.fields],
                         ),
                     )
+                self._check_field_access(struct_type.name, field_name)
                 field_type, _offset = field_info
                 self.check_expected(
                     self.expr_type(value),
@@ -1761,11 +1971,32 @@ class FunctionSemantics:
                         [field[0] for field in base_type.fields],
                     ),
                 )
+            if isinstance(base_type, StructType):
+                self._check_field_access(base_type.name, node["name"])
             typ, node["_field_offset"] = field
             node["_struct_type"] = base_type
         elif kind == "method_call":
             receiver = node["receiver"]
             receiver_type = self.expr_type(receiver)
+            array_receiver_type = receiver_type
+            if is_ref_type(array_receiver_type):
+                array_receiver_type = self.owner._resolve_type(
+                    pointee_type(array_receiver_type), self.fn.get("method_owner")
+                )
+            if isinstance(array_receiver_type, DynamicArrayType):
+                method = node.get("method")
+                if array_receiver_type.growth == "grow" and method in (
+                    "pop", "remove", "clear",
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: {method} is not allowed on a grow-only dynamic array {type_name(array_receiver_type)}"
+                    )
+                if array_receiver_type.growth == "shrink" and method in (
+                    "push", "insert",
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: {method} is not allowed on a shrink-only dynamic array {type_name(array_receiver_type)}"
+                    )
             if is_ref_type(receiver_type):
                 receiver_name = pointee_type(receiver_type)
             elif isinstance(receiver_type, StructType):
@@ -1794,6 +2025,14 @@ class FunctionSemantics:
                 signature = self.owner.method_signatures.get(
                     (receiver_name, node["method"])
                 )
+                if (
+                    signature is None
+                    and isinstance(receiver_type, DynamicArrayType)
+                    and isinstance(receiver_type.element, StructType)
+                ):
+                    signature = self._pool_method_signature(
+                        receiver_type, node["method"]
+                    )
             # Resolve methods through a bounded Deref chain. Each successful
             # step wraps the receiver in the implementation's deref call,
             # preserving the actual conversion for code generation.
@@ -1876,6 +2115,10 @@ class FunctionSemantics:
                     f"function {self.name}: no method {node['method']!r} for {receiver_name}",
                     hint=suggest_name(node["method"], methods),
                 )
+            self._check_member_access(
+                signature,
+                f"method {signature.get('method_owner', receiver_name)}.{node['method']}",
+            )
             args = list(node["args"])
             if not signature["params"]:
                 raise ProteaError(
@@ -2184,6 +2427,7 @@ class FunctionSemantics:
                             for _param_name, param_type in signature["params"]
                         ),
                         signature["ret"],
+                        thread_entry="thread_entry" in (signature.get("attributes") or []),
                     )
                 else:
                     if (
@@ -2239,6 +2483,45 @@ class FunctionSemantics:
                         )
                     typ = ArrayType(element_type, len(items))
                     node["_type"] = typ
+        elif kind == "slice_expr":
+            base_type = self.expr_type(node["base"])
+            if not isinstance(base_type, (ArrayType, DynamicArrayType, SliceType)):
+                raise ProteaError(
+                    f"function {self.name}: slicing requires an array or slice, got {type_name(base_type)}"
+                )
+            element = base_type.element
+            if not isinstance(element, str) or not (
+                is_numeric(element) or element in ("bool", "char", "error")
+            ):
+                raise ProteaError(
+                    f"function {self.name}: slice element type {type_name(element)} is not a supported scalar"
+                )
+            for part in ("start", "stop"):
+                if node.get(part) is not None:
+                    part_type = self.expr_type(node[part])
+                    if part_type != "i64":
+                        raise ProteaError(
+                            f"function {self.name}: slice {part} must be i64, got {type_name(part_type)}"
+                        )
+            step = 1
+            if node.get("step") is not None:
+                step_type = self.expr_type(node["step"])
+                if step_type != "i64":
+                    raise ProteaError(
+                        f"function {self.name}: slice step must be i64, got {type_name(step_type)}"
+                    )
+                constant_step = _const_int(node["step"])
+                if constant_step is None:
+                    raise ProteaError(
+                        f"function {self.name}: slice step must be a compile-time integer"
+                    )
+                step = constant_step
+            if step == 0:
+                raise ProteaError(f"function {self.name}: slice step cannot be zero")
+            base_step = base_type.step if isinstance(base_type, SliceType) else 1
+            node["_slice_step"] = step
+            node["_slice_base_step"] = base_step
+            typ = SliceType(element, False, base_step * step)
         elif kind == "index":
             base_type = self.expr_type(node["base"])
             if isinstance(base_type, (ArrayType, DynamicArrayType)):
@@ -2254,7 +2537,10 @@ class FunctionSemantics:
                         f"function {self.name}: raw-pointer indexing is unsafe; "
                         "mark the function @unsafe"
                     )
-                typ = pointee_type(base_type)
+                # Raw pointers keep their pointee as a spelling; resolve it so
+                # indexing a *NamedField pointer yields the declared type and
+                # supports field access.
+                typ = self.owner._resolve_type(pointee_type(base_type))
             else:
                 raise ProteaError(
                     f"function {self.name}: indexing requires an array or raw pointer, got {type_name(base_type)}"
@@ -2268,10 +2554,10 @@ class FunctionSemantics:
                 constant_index = _const_int(node["index"])
                 if (
                     constant_index is not None
-                    and not 0 <= constant_index < base_type.count
+                    and not -base_type.count <= constant_index < base_type.count
                 ):
                     raise ProteaError(
-                        f"function {self.name}: constant array index {constant_index} is outside 0..{base_type.count - 1}"
+                        f"function {self.name}: constant array index {constant_index} is outside -{base_type.count}..{base_type.count - 1}"
                     )
         elif kind == "unary":
             op = node["op"]
@@ -2366,7 +2652,90 @@ class FunctionSemantics:
                 typ = inner
         elif kind == "call":
             indirect_info = self.symbols.get(node["name"])
-            if indirect_info is not None and isinstance(
+            if node["name"] in (
+                "__protea_pool_push",
+                "__protea_pool_uninit",
+                "__protea_pool_uninit_indexed",
+                "__protea_pool_len",
+                "__protea_pool_clear",
+                "__protea_pool_ptr",
+            ):
+                if not node["args"]:
+                    raise ProteaError(
+                        f"function {self.name}: pool method call lost its receiver"
+                    )
+                receiver_type = self.expr_type(node["args"][0])
+                if not (
+                    isinstance(receiver_type, DynamicArrayType)
+                    and isinstance(receiver_type.element, StructType)
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: pool methods require a named-field "
+                        "pool array receiver"
+                    )
+                element = receiver_type.element
+                if node["name"] == "__protea_pool_push":
+                    if len(node["args"]) != 2:
+                        raise ProteaError(
+                            f"function {self.name}: pool push expects exactly one value"
+                        )
+                    self.check_expected(
+                        self.expr_type(node["args"][1]),
+                        element,
+                        "pool push value",
+                        node["args"][1],
+                    )
+                    node["_pool_op"] = "push"
+                    node["_pool_element"] = element
+                    typ = ReferenceType("&mut " + element.name)
+                elif node["name"] == "__protea_pool_len":
+                    if len(node["args"]) != 1:
+                        raise ProteaError(
+                            f"function {self.name}: pool len expects no arguments"
+                        )
+                    node["_pool_op"] = "len"
+                    typ = "i64"
+                elif node["name"] == "__protea_pool_ptr":
+                    if len(node["args"]) != 1:
+                        raise ProteaError(
+                            f"function {self.name}: pool as_ptr expects no arguments"
+                        )
+                    node["_pool_op"] = "ptr"
+                    typ = "*" + element.name
+                elif node["name"] == "__protea_pool_uninit":
+                    if len(node["args"]) != 1:
+                        raise ProteaError(
+                            f"function {self.name}: pool push_uninit expects no arguments"
+                        )
+                    if not self._in_unsafe_context():
+                        raise ProteaError(
+                            f"function {self.name}: pool push_uninit leaves the element "
+                            "uninitialized; mark the function @unsafe"
+                        )
+                    node["_pool_op"] = "uninit"
+                    node["_pool_element"] = element
+                    typ = ReferenceType("&mut " + element.name)
+                elif node["name"] == "__protea_pool_uninit_indexed":
+                    if len(node["args"]) != 1:
+                        raise ProteaError(
+                            f"function {self.name}: pool push_uninit_indexed expects no arguments"
+                        )
+                    if not self._in_unsafe_context():
+                        raise ProteaError(
+                            f"function {self.name}: pool push_uninit_indexed leaves the element "
+                            "uninitialized; mark the function @unsafe"
+                        )
+                    node["_pool_op"] = "uninit_indexed"
+                    node["_pool_element"] = element
+                    typ = MultiReturnType(("i64", "*" + element.name))
+                else:
+                    if len(node["args"]) != 1:
+                        raise ProteaError(
+                            f"function {self.name}: pool clear expects no arguments"
+                        )
+                    node["_pool_op"] = "clear"
+                    typ = "void"
+            elif indirect_info is not None and isinstance(
                 indirect_info.get("type"), FunctionType
             ):
                 function_type = indirect_info["type"]
@@ -2697,12 +3066,19 @@ class FunctionSemantics:
                             f"function {self.name}: dynamic arrays of named-field types are not supported yet; "
                             f"store {element} values in a fixed array or a struct field instead"
                         )
+                    hint = suggest_name(
+                        node["name"],
+                        set(self.owner.functions) | set(self.owner.externs),
+                    )
+                    if node.get("_pipeline"):
+                        extra = (
+                            "a pipeline needs a function name; for a method write "
+                            "`value.method(...)` or `Type::method(...)`"
+                        )
+                        hint = f"{hint}\n{extra}" if hint else extra
                     raise ProteaError(
                         f"function {self.name}: unknown function {node['name']!r}",
-                        hint=suggest_name(
-                            node["name"],
-                            set(self.owner.functions) | set(self.owner.externs),
-                        ),
+                        hint=hint,
                     )
                 if node.get("_ufcs_trait"):
                     declared = (
@@ -2738,6 +3114,7 @@ class FunctionSemantics:
                 native_spec = self.owner.native_call_specs.get(node["name"], {})
                 external_sig = self.owner.externs.get(node["name"], {})
                 external_link = external_sig.get("link_name", node["name"])
+                self._check_thread_entry_call(node, sig, external_link)
                 legacy_array_mutator = _is_array_mutating_symbol(external_link)
                 if native_spec.get("mutates_first_arg") or legacy_array_mutator:
                     target = node["args"][0] if node["args"] else None
@@ -3510,12 +3887,26 @@ class FunctionSemantics:
             elif isinstance(typ, DynamicArrayType):
                 if init is not None:
                     if init.get("kind") == "arraylit":
-                        raise ProteaError(
-                            f"function {self.name}: dynamic array {st['name']} must be initialized with a dynamic-array constructor"
+                        element = typ.element
+                        if (
+                            init.get("items")
+                            or init.get("repeat_count") is not None
+                            or not isinstance(element, StructType)
+                        ):
+                            raise ProteaError(
+                                f"function {self.name}: dynamic array {st['name']} must be initialized with a dynamic-array constructor"
+                            )
+                        if self.owner.type_needs_drop(element):
+                            raise ProteaError(
+                                f"function {self.name}: pool arrays cannot store Drop-managed "
+                                f"type {element.name}; store plain data fields instead"
+                            )
+                        init["_type"] = typ
+                        init["_pool_new"] = True
+                    else:
+                        self.check_expected(
+                            self.expr_type(init), typ, f"initializer for {st['name']}", init
                         )
-                    self.check_expected(
-                        self.expr_type(init), typ, f"initializer for {st['name']}", init
-                    )
             elif isinstance(typ, RangeType):
                 if init is not None:
                     if init.get("kind") not in ("range", "var", "call"):
@@ -3539,6 +3930,10 @@ class FunctionSemantics:
                 init is None
                 or init["kind"] != "unary"
                 or init["op"] not in ("&", "&mut")
+            ) and not (
+                init is not None
+                and init.get("kind") == "call"
+                and init.get("_pool_op") in ("push", "uninit")
             ):
                 raise ProteaError(
                     f"function {self.name}: safe reference {st['name']} must be initialized directly from &place or &mut place"
@@ -3558,8 +3953,22 @@ class FunctionSemantics:
             st["_type"] = got
         elif kind == "assign":
             target_type = self.expr_type(st["target"])
-            value_type = self.expr_type(st["value"])
             op = st.get("op", "=")
+            if (
+                op == "="
+                and isinstance(target_type, DynamicArrayType)
+                and isinstance(target_type.element, StructType)
+                and st["value"].get("kind") == "arraylit"
+                and not st["value"].get("items")
+                and st["value"].get("repeat_count") is None
+            ):
+                # `pool = []` replaces a pool-handle binding (including a
+                # global) with a fresh reserved pool.
+                st["value"]["_type"] = target_type
+                st["value"]["_pool_new"] = True
+                value_type = target_type
+            else:
+                value_type = self.expr_type(st["value"])
             if op == "=":
                 self.check_expected(value_type, target_type, "assignment", st["value"])
                 if (
@@ -3851,7 +4260,7 @@ class FunctionSemantics:
             finally:
                 self.loop_labels.pop()
                 self.loop_depth -= 1
-        elif kind in ("break", "continue"):
+        elif kind in ("break", "skip"):
             if not self.loop_labels:
                 raise ProteaError(
                     f"function {self.name}: {kind} is only valid inside a loop"
@@ -4066,7 +4475,7 @@ class FunctionSemantics:
                 if st.get("user_index"):
                     body_state.add(st["index_name"])
                 self._definite_init_block(st["body"], body_state)
-            elif kind in ("break", "continue"):
+            elif kind in ("break", "skip"):
                 pass
             elif kind == "block":
                 state, reachable = self._definite_init_block(st["body"], state)
@@ -4148,7 +4557,10 @@ class FunctionSemantics:
             return
 
         unavailable: set[str] = {
-            name for name in owned if not self.symbols[name].get("param")
+            name
+            for name in owned
+            if not self.symbols[name].get("param")
+            and not self.symbols[name].get("external_global")
         }
 
         def require_available(node: dict[str, Any], state: set[str]) -> str | None:
@@ -4167,6 +4579,16 @@ class FunctionSemantics:
                 )
             return name
 
+        def borrowed_pool_param(typ: Any) -> bool:
+            # A grow-only pool of named-field values is shared by handle: the
+            # callee may push into it, but it never takes ownership or frees
+            # it. This is what lets recursive builders pass one pool around.
+            return (
+                isinstance(typ, DynamicArrayType)
+                and isinstance(typ.element, StructType)
+                and typ.growth == "grow"
+            )
+
         def call_consumes(node: dict[str, Any]) -> set[int]:
             if node.get("_method"):
                 # Array methods borrow their receiver, except free(), which
@@ -4180,7 +4602,11 @@ class FunctionSemantics:
                 return {
                     i
                     for i, typ in enumerate(params)
-                    if (isinstance(typ, DynamicArrayType) and not is_str_type(typ.element))
+                    if (
+                        isinstance(typ, DynamicArrayType)
+                        and not is_str_type(typ.element)
+                        and not borrowed_pool_param(typ)
+                    )
                     or (isinstance(typ, StructType) and self.owner.type_needs_drop(typ))
                 }
             signature = self.owner.functions.get(node.get("name"))
@@ -4189,6 +4615,7 @@ class FunctionSemantics:
                     i
                     for i, (_param, typ) in enumerate(signature.get("params", []))
                     if isinstance(typ, DynamicArrayType)
+                    and not borrowed_pool_param(typ)
                 }
             signature = self.owner.externs.get(node.get("name"))
             if signature is not None:
@@ -4559,7 +4986,7 @@ class FunctionSemantics:
                     state = join_states(entry_state, body_state)
                 elif kind == "block":
                     state, reachable = visit_block(st["body"], state)
-                elif kind in ("break", "continue"):
+                elif kind in ("break", "skip"):
                     pass
             return state, reachable
 
@@ -4702,6 +5129,24 @@ class FunctionSemantics:
         for idx, st in enumerate(flat):
             if st["kind"] == "var" and is_ref_type(st["type"]):
                 init = st["init"]
+                if init.get("kind") == "call" and init.get("_pool_op") in (
+                    "push",
+                    "uninit",
+                ):
+                    # A pool never reallocates, so the returned element reference
+                    # stays valid and does not participate in local loan
+                    # tracking (the pool itself remains usable by handle).
+                    continue
+                if (
+                    init.get("kind") == "unary"
+                    and init.get("op") in ("&", "&mut")
+                    and self._borrow_place(init.get("value")) is None
+                    and self._in_unsafe_context()
+                ):
+                    # A reference formed from raw memory has no tracked local
+                    # place. In an @unsafe context that is the caller's
+                    # responsibility, just like the raw dereference itself.
+                    continue
                 op = init["op"]
                 parent_ref = self._borrow_reference_source(init["value"])
                 if parent_ref is not None:
@@ -4761,7 +5206,7 @@ class FunctionSemantics:
                 return [st["cond"]]
             if kind == "for_in":
                 return [st["iterable"]]
-            if kind in ("block", "break", "continue"):
+            if kind in ("block", "break", "skip"):
                 return []
             if kind == "var":
                 return [st["init"]] if st.get("init") is not None else []
@@ -5053,7 +5498,7 @@ class FunctionSemantics:
                 }
             elif kind == "break":
                 successors[node] = {target for target in (break_target,) if target is not None}
-            elif kind == "continue":
+            elif kind == "skip":
                 successors[node] = {
                     target for target in (continue_target,) if target is not None
                 }
@@ -5080,7 +5525,7 @@ class FunctionSemantics:
                     live_in[node] = incoming
                     changed = True
 
-        for idx, st in enumerate(flat):
+        for _idx, st in enumerate(flat):
             # A loan is active at a CFG node exactly while its reference binding
             # is live there. Derive this set from the fixed-point solution instead
             # of carrying a mutable set through the flattened source order; the
@@ -5270,6 +5715,35 @@ class FunctionSemantics:
                                 f"function {self.name}: cannot use mutable reference {parent_ref!r} while it is reborrowed"
                             )
 
+    def _check_thread_entry_call(self, node, sig, link_name: str) -> None:
+        """Require `@thread_entry` for directly named spawn targets.
+
+        Indirect function pointers cannot carry the declaration marker, so
+        they stay on the existing ABI path. The parameter shape (i64 versus
+        *u8) is still checked by the normal function-pointer compatibility
+        rules at the call site.
+        """
+        entry_positions = {
+            "protea_thread_spawn": 0,
+            "protea_thread_spawn_bytes": 0,
+            "protea_thread_scope_spawn": 1,
+            "protea_thread_scope": 0,
+        }
+        index = entry_positions.get(link_name)
+        args = node.get("args", [])
+        if index is None or index >= len(args):
+            return
+        target = args[index]
+        if not isinstance(target, dict) or target.get("kind") not in ("var", "fn_ref"):
+            return
+        target_name = target.get("name")
+        target_type = self.expr_type(target)
+        if not (isinstance(target_type, FunctionType) and target_type.thread_entry):
+            raise ProteaError(
+                f"function {self.name}: {node.get('name')} requires a @thread_entry function; "
+                f"mark {target_name!r} with @thread_entry"
+            )
+
     def _check_call_borrows(
         self,
         call: dict[str, Any],
@@ -5319,12 +5793,20 @@ class FunctionSemantics:
                 params = getattr(function_type, "params", ())
                 return index < len(params) and isinstance(
                     params[index], DynamicArrayType
+                ) and not (
+                    isinstance(params[index].element, StructType)
+                    and params[index].growth == "grow"
                 )
             signature = self.owner.functions.get(call.get("name"))
             if signature is not None:
                 params = signature.get("params", [])
-                return index < len(params) and isinstance(
-                    params[index][1], DynamicArrayType
+                return (
+                    index < len(params)
+                    and isinstance(params[index][1], DynamicArrayType)
+                    and not (
+                        isinstance(params[index][1].element, StructType)
+                        and params[index][1].growth == "grow"
+                    )
                 )
             external = self.owner.externs.get(call.get("name"))
             if external is not None:
@@ -5733,7 +6215,11 @@ def _rough_expr_type(
     if kind == "fn_ref":
         sig = funcs.get(node["name"]) or externs.get(node["name"])
         return (
-            FunctionType(tuple(typ for _name, typ in sig["params"]), sig["ret"])
+            FunctionType(
+                tuple(typ for _name, typ in sig["params"]),
+                sig["ret"],
+                "thread_entry" in (sig.get("attributes") or []),
+            )
             if sig
             else "i64"
         )

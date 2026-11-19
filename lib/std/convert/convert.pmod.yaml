@@ -1,0 +1,34 @@
+module:
+  name: "std::convert"
+  description: "Shared conversion and view traits for standard-library types."
+
+# Shared conversion and view traits for standard-library types.
+functions: {}
+traits:
+- name: AsPtr
+  associated_types:
+  - Target
+  methods:
+  - name: as_ptr
+    params:
+    - - self
+      - Self
+    return: '*Target'
+- name: AsRef
+  associated_types:
+  - Target
+  methods:
+  - name: as_ref
+    params:
+    - - self
+      - Self
+    return: '&Target'
+- name: Deref
+  associated_types:
+  - Target
+  methods:
+  - name: deref
+    params:
+    - - self
+      - Self
+    return: '&Target'

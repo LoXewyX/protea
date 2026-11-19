@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class NativeProteaTests(unittest.TestCase):
     CASES = {
         "fibonacci": "8\n",
-        "hello": "42\n",
+        "hello": "3\n25\n",
         "text": "Hello, Protea! λ\nλ ✓ 😀\nPEB\n123456789\n",
         "bytes_pointers": "90\nλ\n",
         "borrowing": "42\n\n42\n42\n\n",
@@ -207,9 +207,9 @@ class NativeProteaTests(unittest.TestCase):
             self.assertEqual(result.stdout, "2:9:65\n")
 
             # The heap-free branch must not carry even an unused syscall path.
-            for runtime in ("array.asm", "arena.asm"):
+            for runtime in ("array", "arena"):
                 preprocessed = subprocess.run(
-                    ["nasm", "-E", "-DPROTEA_NO_HEAP", str(ROOT / "lib" / "std" / runtime)],
+                    ["nasm", "-E", "-DPROTEA_NO_HEAP", str(ROOT / "lib" / "std" / runtime / f"{runtime}.asm")],
                     check=True, text=True, capture_output=True,
                 )
                 self.assertNotIn("syscall", preprocessed.stdout)
@@ -220,6 +220,7 @@ class NativeProteaTests(unittest.TestCase):
             use std::sync;
             use std::thread;
 
+            @thread_entry
             fn complete(group: *u8) -> void {
                 sync::waitgroup_done(group);
             }
@@ -272,6 +273,7 @@ class NativeProteaTests(unittest.TestCase):
             }
 
             @unsafe
+            @thread_entry
             fn run_job(payload: *u8) {
                 let job: *Job = payload as *Job;
                 io::println((*job).base + (*job).step);
@@ -352,7 +354,7 @@ class NativeProteaTests(unittest.TestCase):
 
             # The heap-free channel runtime must not carry a mapping syscall.
             preprocessed = subprocess.run(
-                ["nasm", "-E", "-DPROTEA_NO_HEAP", str(ROOT / "lib" / "std" / "channel.asm")],
+                ["nasm", "-E", "-DPROTEA_NO_HEAP", str(ROOT / "lib" / "std" / "channel" / "channel.asm")],
                 check=True, text=True, capture_output=True,
             )
             self.assertNotIn("SYS_MMAP", preprocessed.stdout)
@@ -399,7 +401,7 @@ class NativeProteaTests(unittest.TestCase):
         source_text = """
             use std::array;
             use std::io;
-            use std::runtime;
+            use std::thread::runtime;
             use std::string;
             use std::sync;
             use std::thread;
@@ -413,6 +415,7 @@ class NativeProteaTests(unittest.TestCase):
                 }
             }
 
+            @thread_entry
             fn worker(state: *u8) -> void {
                 var round: i64 = 0;
                 while round < 250 {
@@ -466,7 +469,7 @@ class NativeProteaTests(unittest.TestCase):
         source_text = """
             use std::arena;
             use std::io;
-            use std::runtime;
+            use std::thread::runtime;
             use std::sync;
             use std::thread;
 
@@ -480,6 +483,7 @@ class NativeProteaTests(unittest.TestCase):
             }
 
             @unsafe
+            @thread_entry
             fn worker(state: *u8) -> void {
                 let tag: u8 = (thread::current_id() & 255) as u8;
                 var round: i64 = 0;
@@ -539,7 +543,7 @@ class NativeProteaTests(unittest.TestCase):
         source_text = """
             use std::array;
             use std::io;
-            use std::runtime;
+            use std::thread::runtime;
             use std::sync;
             use std::thread;
 
@@ -578,6 +582,7 @@ class NativeProteaTests(unittest.TestCase):
             }
 
             @unsafe
+            @thread_entry
             fn long_worker(state: *u8) -> void {
                 // About 20.6 MB: past the 16 MiB shard, so the tail comes from
                 // the shared locked region.
@@ -585,6 +590,7 @@ class NativeProteaTests(unittest.TestCase):
             }
 
             @unsafe
+            @thread_entry
             fn short_worker(state: *u8) -> void {
                 allocate(250000, state);
             }
@@ -1123,7 +1129,7 @@ class NativeProteaTests(unittest.TestCase):
     def test_o3_sse2_fixed_array_reduction_matches_scalar_sum_with_tail(self):
         values = ", ".join(str(value) for value in range(1, 66))
         source_text = f"""
-            import "lib/std/io.asm" {{ fn print_i64(value: i64); }}
+            import "lib/std/io/io.asm" {{ fn print_i64(value: i64); }}
             @unsafe
             fn main() {{
                 var values: i64[65] = [{values}];
@@ -1201,7 +1207,7 @@ class NativeProteaTests(unittest.TestCase):
     def test_o3_sse2_array_reduction_uses_unaligned_safe_loads_for_256_elements(self):
         values = ", ".join(str(1 + 3 * index) for index in range(256))
         source_text = f"""
-            import "lib/std/io.asm" {{ fn print_i64(value: i64); }}
+            import "lib/std/io/io.asm" {{ fn print_i64(value: i64); }}
             @unsafe
             fn main() {{
                 var values: i64[256] = [{values}];
@@ -1324,7 +1330,7 @@ class NativeProteaTests(unittest.TestCase):
 
     def test_array_range_registers_survive_calls_inside_the_loop(self):
         source_text = """
-            import "lib/std/io.asm" { fn print_i64(value: i64); }
+            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
             fn increment(value: i64) -> i64 { value + 1 }
             @unsafe
             fn main() {
@@ -1390,7 +1396,7 @@ class NativeProteaTests(unittest.TestCase):
             -(1 << 63), -(1 << 63) + 1, -100, -10, -1, 0, 1, 10, 100,
             (1 << 63) - 2, (1 << 63) - 1,
         ]
-        source_lines = ['import "lib/std/io.asm" { fn print_i64(value: i64); }']
+        source_lines = ['import "lib/std/io/io.asm" { fn print_i64(value: i64); }']
         for index, divisor in enumerate(divisors):
             source_lines.append(f"fn divide_{index}(value: i64) -> i64 {{ value / ({divisor}) }}")
             source_lines.append(f"fn remainder_{index}(value: i64) -> i64 {{ value % ({divisor}) }}")
@@ -1429,7 +1435,7 @@ class NativeProteaTests(unittest.TestCase):
     def test_o3_affine_recurrence_exponentiation_matches_scalar_results(self):
         iterations = (0, 1, 7, 8, 9, 15, 16, 17, -1, -9, 31, 32, 33)
         source_lines = [
-            'import "lib/std/io.asm" { fn print_i64(value: i64); }',
+            'import "lib/std/io/io.asm" { fn print_i64(value: i64); }',
             "fn workload(iterations: i64) -> i64 {",
             "    var state: i64 = 1;",
             "    var i: i64 = 0;",
@@ -1467,7 +1473,7 @@ class NativeProteaTests(unittest.TestCase):
 
     def test_cross_statement_cse_reuses_values_and_invalidates_after_writes(self):
         source_text = """
-            import "lib/std/io.asm" { fn print_i64(value: i64); }
+            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
             fn reuse(a: i64, b: i64, c: i64) -> i64 {
                 let first: i64 = a * b + c;
                 let unrelated: i64 = a + 1;

@@ -1,0 +1,5 @@
+module:
+  name: std::os
+  description: Operating-system queries and filesystem helpers.
+
+source: os.p
