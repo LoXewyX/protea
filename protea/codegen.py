@@ -212,6 +212,7 @@ class FunctionCompiler:
         self.return_label = f".L_{self.name}_ret"
         self.bounds_fail_label = f".L_{self.name}_bounds_fail"
         self.bounds_fail_used = False
+        self.range_for_in_bounds: list[tuple[str, Any]] = []  # (index var name, end node)
         self.null_fail_label = f".L_{self.name}_null_fail"
         self.null_fail_used = False
         self.arithmetic_fail_label = f".L_{self.name}_arithmetic_fail"
@@ -1895,7 +1896,7 @@ class FunctionCompiler:
                         if init is not None
                         else 0
                     )
-            elif kind == "ret" and st.get("values") is not None:
+            elif kind in ("ret", "tail") and st.get("values") is not None:
                 first, second = st["values"]
                 pressure = max(
                     expression_pressure(first, address_taken),
@@ -2140,13 +2141,17 @@ class FunctionCompiler:
             in_loop = loop_scores.get(name, 0)
             non_loop = max(0, count - in_loop)
             info = self.vars.get(name, {})
-            if info.get("arg_reg"):
+            if info.get("arg_reg") or info.get("reg"):
                 continue
             score = in_loop * 8 + non_loop
             # CSE temporaries are deliberately short-lived but may sit on a
             # hot loop path. Prefer keeping them in a register to avoid turning
             # one saved multiply-add into a store plus repeated reloads.
             if info.get("cse_temp"):
+                score += 10_000
+            # A hoisted loop-invariant load only beats reloading the global (or
+            # its frame slot) every iteration when it stays in a register.
+            if info.get("licm_temp"):
                 score += 10_000
             if info.get("unroll_temp"):
                 score += 20_000
@@ -2274,7 +2279,15 @@ class FunctionCompiler:
                         len(CALLEE_SAVED_TEMP_REGS),
                     )
                 trial_regs = {existing_reg for existing_reg, entries in register_intervals.items() if entries} | {reg}
-                if len(trial_regs) > max_local_registers:
+                # A hoisted read of a read-only global is only profitable when it
+                # stays in a register; let it use one slot beyond the usual cap.
+                cap = max_local_registers + (
+                    1
+                    if self.vars.get(name, {}).get("licm_temp")
+                    and is_raw_pointer_type(self.vars.get(name, {}).get("type"))
+                    else 0
+                )
+                if len(trial_regs) > cap:
                     continue
                 available_temps = len(CALLEE_SAVED_TEMP_REGS) - sum(
                     1 for used_reg in trial_regs if used_reg in CALLEE_SAVED_TEMP_REGS
@@ -2884,7 +2897,16 @@ class FunctionCompiler:
         saved_temp_regs = self._saved_temp_regs()
         saved_bytes = (len(self._saved_local_regs()) + len(self.loop_constant_regs) + len(saved_temp_regs)) * 8
         cursor = saved_bytes
-        for name, info in self.vars.items():
+        # Lay out the largest locals first. Declaration order leaves small
+        # variables scattered between big arrays, forcing extra alignment
+        # padding and hurting cache locality for the hot locals that remain
+        # on the stack. Sorting by size (descending) packs the frame tightly.
+        ordered_vars = sorted(
+            self.vars.items(),
+            key=lambda item: type_size(item[1].get("type")),
+            reverse=True,
+        )
+        for name, info in ordered_vars:
             if info.get("reg") or info.get("arg_reg") or info.get("external_global"):
                 continue
             typ = info["type"]
@@ -5014,13 +5036,31 @@ class FunctionCompiler:
             if index_reg is None:
                 self.gen_expr(node["index"])
             if isinstance(base_type, ArrayType):
-                self.emit("mov rdx, rax")
-                self.emit("sar rdx, 63")
-                self.emit(f"and rdx, {base_type.count}")
-                self.emit("add rax, rdx")
-                self.emit(f"cmp rax, {base_type.count}")
-                self.emit(f"jae {self.bounds_fail_label}")
-                self.bounds_fail_used = True
+                # Bounds-check elimination for a fixed array indexed by the
+                # induction variable of an enclosing `for i in 0..N` loop
+                # whose constant end equals the array length: the index is
+                # provably in [0, N) on every iteration.
+                skip_bounds = False
+                if self.range_for_in_bounds:
+                    rf_name, rf_end = self.range_for_in_bounds[-1]
+                    index_var_name = None
+                    idx_node = node["index"]
+                    if isinstance(idx_node, dict) and idx_node.get("kind") == "var":
+                        index_var_name = idx_node.get("name")
+                    if index_var_name == rf_name:
+                        end_val = None
+                        if isinstance(rf_end, dict) and rf_end.get("kind") == "int":
+                            end_val = rf_end.get("value")
+                        if end_val is not None and end_val == base_type.count:
+                            skip_bounds = True
+                if not skip_bounds:
+                    self.emit("mov rdx, rax")
+                    self.emit("sar rdx, 63")
+                    self.emit(f"and rdx, {base_type.count}")
+                    self.emit("add rax, rdx")
+                    self.emit(f"cmp rax, {base_type.count}")
+                    self.emit(f"jae {self.bounds_fail_label}")
+                    self.bounds_fail_used = True
             base_reg = self.release_temp(base_temp)
             if isinstance(base_type, DynamicArrayType):
                 self.emit(f"test {base_reg}, {base_reg}")
@@ -6848,9 +6888,9 @@ class FunctionCompiler:
         while True:
             yes = current.get("yes", [])
             no = current.get("no", [])
-            if len(yes) != 1 or yes[0].get("kind") != "tail":
+            if len(yes) != 1 or yes[0].get("kind") != "tail" or yes[0].get("values") is not None:
                 return None
-            if len(no) != 1 or no[0].get("kind") != "tail":
+            if len(no) != 1 or no[0].get("kind") != "tail" or no[0].get("values") is not None:
                 return None
             plan = self._comparison_branch_plan(current.get("cond", {}))
             value = yes[0]["value"]
@@ -8702,7 +8742,11 @@ class FunctionCompiler:
             raise ProteaError("internal codegen error: value block has no tail expression")
         for st in statements[:-1]:
             self.gen_stmt(st)
-        self.gen_expr(statements[-1]["value"])
+        tail = statements[-1]
+        if tail.get("values") is not None:
+            self.gen_multi_values(tail["values"])
+        else:
+            self.gen_expr(tail["value"])
 
     def static_lvalue_address(self, target: dict[str, Any]) -> str | None:
         if target["kind"] == "var":
@@ -10441,6 +10485,10 @@ class FunctionCompiler:
                     value_node.pop("_discard_result", None)
 
     def gen_stmt_tail(self, st: dict[str, Any]) -> None:
+        if st.get("values") is not None:
+            self.gen_multi_values(st["values"])
+            self.emit(f"jmp {self.return_label}")
+            return
         is_discarded_main_tail = self.name == "main" and self.fn["ret"] == "void"
         if self.fn["ret"] != "infer" and not is_discarded_main_tail:
             self.check_expected(self.expr_type(st["value"]), self.fn["ret"], f"return from {self.name}", st["value"])
@@ -10461,18 +10509,21 @@ class FunctionCompiler:
             self.emit("xor eax, eax")
         self.emit(f"jmp {self.return_label}")
 
+    def gen_multi_values(self, values: list[dict[str, Any]]) -> None:
+        """Evaluate two values into RAX and RDX, the multi-ret ABI pair."""
+        if not isinstance(self.fn["ret"], MultiReturnType) or len(values) != 2:
+            raise ProteaError(f"function {self.name}: invalid multiple return")
+        self.gen_expr(values[0])
+        first = self.save_rax_temp()
+        self.gen_expr(values[1])
+        self.emit("mov rdx, rax")
+        first_reg = self.release_temp(first, stack_target="rax")
+        if first_reg != "rax":
+            self.emit(f"mov rax, {first_reg}")
+
     def gen_stmt_ret(self, st: dict[str, Any]) -> None:
         if st.get("values") is not None:
-            values = st["values"]
-            if not isinstance(self.fn["ret"], MultiReturnType) or len(values) != 2:
-                raise ProteaError(f"function {self.name}: invalid multiple return")
-            self.gen_expr(values[0])
-            first = self.save_rax_temp()
-            self.gen_expr(values[1])
-            self.emit("mov rdx, rax")
-            first_reg = self.release_temp(first, stack_target="rax")
-            if first_reg != "rax":
-                self.emit(f"mov rax, {first_reg}")
+            self.gen_multi_values(st["values"])
         elif st["value"] is None:
             if self.fn["ret"] != "void":
                 raise ProteaError(f"function {self.name}: ret value of type {type_name(self.fn['ret'])} is required")
@@ -10784,7 +10835,27 @@ class FunctionCompiler:
                 # correctly skipping the explicit increment at the end.
                 self._push_loop(end, latch, st.get("label"))
                 self.loop_scope_depths.append(len(self.scope_cleanup_stack))
+                _cond = st.get("cond", {})
+                _rf_name = None
+                _rf_end = None
+                if _cond.get("kind") == "compare_chain" and _cond.get("ops") == ["<"] and len(_cond.get("operands", [])) == 2:
+                    _l, _r = _cond["operands"]
+                    if isinstance(_l, dict) and _l.get("kind") == "var":
+                        _rf_name = _l.get("name")
+                    if isinstance(_r, dict) and _r.get("kind") == "int":
+                        _rf_end = _r
+                elif _cond.get("kind") == "binary" and _cond.get("op") == "<":
+                    _l = _cond.get("left", {})
+                    _r = _cond.get("right", {})
+                    if isinstance(_l, dict) and _l.get("kind") == "var":
+                        _rf_name = _l.get("name")
+                    if isinstance(_r, dict) and _r.get("kind") == "int":
+                        _rf_end = _r
+                if _rf_name is not None:
+                    self.range_for_in_bounds.append((_rf_name, _rf_end))
                 self._gen_scoped_statements(st["body"][:-1])
+                if _rf_name is not None:
+                    self.range_for_in_bounds.pop()
                 self.loop_scope_depths.pop()
                 self._pop_loop()
                 if not counter_derived:
@@ -10812,7 +10883,27 @@ class FunctionCompiler:
                         self.gen_cond_jump(st["cond"], end, False)
                         self._push_loop(end, start, st.get("label"))
                         self.loop_scope_depths.append(len(self.scope_cleanup_stack))
+                        _cond = st.get("cond", {})
+                        _rf_name = None
+                        _rf_end = None
+                        if _cond.get("kind") == "compare_chain" and _cond.get("ops") == ["<"] and len(_cond.get("operands", [])) == 2:
+                            _l, _r = _cond["operands"]
+                            if isinstance(_l, dict) and _l.get("kind") == "var":
+                                _rf_name = _l.get("name")
+                            if isinstance(_r, dict) and _r.get("kind") == "int":
+                                _rf_end = _r
+                        elif _cond.get("kind") == "binary" and _cond.get("op") == "<":
+                            _l = _cond.get("left", {})
+                            _r = _cond.get("right", {})
+                            if isinstance(_l, dict) and _l.get("kind") == "var":
+                                _rf_name = _l.get("name")
+                            if isinstance(_r, dict) and _r.get("kind") == "int":
+                                _rf_end = _r
+                        if _rf_name is not None:
+                            self.range_for_in_bounds.append((_rf_name, _rf_end))
                         self._gen_scoped_statements(st["body"])
+                        if _rf_name is not None:
+                            self.range_for_in_bounds.pop()
                         self.loop_scope_depths.pop()
                         self._pop_loop()
                         self.emit(f"jmp {start}")
@@ -11070,37 +11161,64 @@ class FunctionCompiler:
                 if not inclusive:
                     # A literal exclusive range has a fixed end; check it once
                     # on entry and keep the per-iteration compare in the latch.
-                    if item_info.get("reg") and end_info.get("reg"):
+                    _ec = None
+                    if isinstance(array_node, dict) and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                        _ec = array_node["end"].get("value")
+                    if _ec is not None and item_info.get("reg"):
+                        self.emit(f"cmp {item_info['reg']}, {_ec}")
+                    elif item_info.get("reg") and end_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {end_info['reg']}")
                     else:
                         self._load_local_to_register(item_info, "rax")
-                        self._load_local_to_register(end_info, "r11")
-                        self.emit("cmp rax, r11")
+                        if _ec is not None:
+                            self.emit(f"cmp rax, {_ec}")
+                        else:
+                            self._load_local_to_register(end_info, "r11")
+                            self.emit("cmp rax, r11")
                     self.emit(f"{'jae' if is_unsigned_integer(item_type) else 'jge'} {end_label}")
                 self.emit(start_label + ":")
                 if inclusive:
-                    if item_info.get("reg") and end_info.get("reg"):
+                    _ec = None
+                    if isinstance(array_node, dict) and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                        _ec = array_node["end"].get("value")
+                    if _ec is not None and item_info.get("reg"):
+                        self.emit(f"cmp {item_info['reg']}, {_ec}")
+                    elif item_info.get("reg") and end_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {end_info['reg']}")
                     else:
                         self._load_local_to_register(item_info, "rax")
-                        self._load_local_to_register(end_info, "r11")
-                        self.emit("cmp rax, r11")
+                        if _ec is not None:
+                            self.emit(f"cmp rax, {_ec}")
+                        else:
+                            self._load_local_to_register(end_info, "r11")
+                            self.emit("cmp rax, r11")
                     self.emit(f"{'ja' if is_unsigned_integer(item_type) else 'jg'} {end_label}")
                 self._push_loop(end_label, step_label, st.get("label"))
                 self.loop_scope_depths.append(len(self.scope_cleanup_stack))
+                _rf_end = array_node.get("end") if (isinstance(array_node, dict) and array_node.get("kind") == "range") else None
+                self.range_for_in_bounds.append((st.get("name"), _rf_end))
                 self._gen_scoped_statements(st["body"])
+                self.range_for_in_bounds.pop()
                 self.loop_scope_depths.pop()
                 self._pop_loop()
                 self.emit(step_label + ":")
                 if inclusive:
                     # Avoid incrementing the maximum value after the final
                     # inclusive iteration; this also prevents signed wrap.
-                    if item_info.get("reg") and end_info.get("reg"):
+                    _ec = None
+                    if isinstance(array_node, dict) and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                        _ec = array_node["end"].get("value")
+                    if _ec is not None and item_info.get("reg"):
+                        self.emit(f"cmp {item_info['reg']}, {_ec}")
+                    elif item_info.get("reg") and end_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {end_info['reg']}")
                     else:
                         self._load_local_to_register(item_info, "rax")
-                        self._load_local_to_register(end_info, "r11")
-                        self.emit("cmp rax, r11")
+                        if _ec is not None:
+                            self.emit(f"cmp rax, {_ec}")
+                        else:
+                            self._load_local_to_register(end_info, "r11")
+                            self.emit("cmp rax, r11")
                     self.emit(f"je {end_label}")
                 if item_type in ("i64", "u64"):
                     if item_info.get("reg"):
@@ -11115,12 +11233,20 @@ class FunctionCompiler:
                 if inclusive:
                     self.emit(f"jmp {start_label}")
                 else:
-                    if item_info.get("reg") and end_info.get("reg"):
+                    _ec = None
+                    if isinstance(array_node, dict) and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                        _ec = array_node["end"].get("value")
+                    if _ec is not None and item_info.get("reg"):
+                        self.emit(f"cmp {item_info['reg']}, {_ec}")
+                    elif item_info.get("reg") and end_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {end_info['reg']}")
                     else:
                         self._load_local_to_register(item_info, "rax")
-                        self._load_local_to_register(end_info, "r11")
-                        self.emit("cmp rax, r11")
+                        if _ec is not None:
+                            self.emit(f"cmp rax, {_ec}")
+                        else:
+                            self._load_local_to_register(end_info, "r11")
+                            self.emit("cmp rax, r11")
                     self.emit(f"{'jb' if is_unsigned_integer(item_type) else 'jl'} {start_label}")
                 self.emit(end_label + ":")
                 return
@@ -11155,7 +11281,9 @@ class FunctionCompiler:
             self.emit(check_done + ":")
             self._push_loop(end_label, step_label, st.get("label"))
             self.loop_scope_depths.append(len(self.scope_cleanup_stack))
+            self.range_for_in_bounds.append((st.get("name"), None))
             self._gen_scoped_statements(st["body"])
+            self.range_for_in_bounds.pop()
             self.loop_scope_depths.pop()
             self._pop_loop()
             self.emit(step_label + ":")

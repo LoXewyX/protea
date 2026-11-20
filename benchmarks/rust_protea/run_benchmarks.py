@@ -165,12 +165,12 @@ WORKLOADS = {
         "clock": "monotonic wall clock",
         "description": "Protea async facade (currently OS threads) versus Rust std::thread lifecycle",
     },
-    "channel-throughput": {
+    "channel-mpmc-throughput": {
         "rust": HERE / "benchmark_channel.rs",
         "protea": HERE / "benchmark_channel.p",
         "checksum": 339_998_300_000,
         "clock": "monotonic wall clock",
-        "description": "200,000 values through a bounded producer/consumer channel",
+        "description": "200,000 values through a generic MPMC channel (Protea channel::new) vs Rust sync_channel (MPSC); apples-to-oranges, see channel-mpsc-throughput for the fair comparison",
     },
     "channel-small-throughput": {
         "rust": HERE / "benchmark_channel_small.rs",

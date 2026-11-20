@@ -1,0 +1,19 @@
+Host: Linux-7.3.4-1-cachyos-x86_64-with-glibc2.44 (x86_64)
+Rust: rustc 1.100.0 (0ef1bc386 2026-11-09) (Arch Linux rust 1:1.100.0-1)
+
+
+=== bintrees (depth 19, 16 trees, build + recursive count + discard) ===
+Process CPU affinity: 0
+Measured runs: 9; warm-ups: 3
+
+Rust Box       median    583.78 ms  min    579.45 ms  max    587.97 ms  MAD  0.32%
+Rust arena     median     91.17 ms  min     90.77 ms  max     92.15 ms  MAD  0.42%
+Protea pool    median     77.68 ms  min     76.85 ms  max     85.04 ms  MAD  0.42%
+Protea ptrs    median     83.25 ms  min     81.97 ms  max     85.81 ms  MAD  1.03%
+Protea implicit median     71.32 ms  min     70.35 ms  max     72.97 ms  MAD  0.98%
+
+Rust Box vs best linked Protea:    7.52x slower
+Rust arena vs best linked Protea:  1.17x slower
+Protea implicit (level-order layout, no stored links, no Rust counterpart): 71.32 ms, 0.92x the best linked layout
+Matching checksum: 16777200 (1048575 nodes/tree)
+

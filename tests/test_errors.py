@@ -475,6 +475,61 @@ class GoStyleErrorTests(unittest.TestCase):
         self.assertIn("fn outer() -> (i64, error?)", ir)
         self.assertIn("call inner", asm)
 
+    def test_implicit_pair_return_accepts_two_expressions(self):
+        asm, _imports, ir = self.compile_text("""
+            fn pair() -> (i64, error?) {
+                3 + 4, null
+            }
+            fn main() -> i64 {
+                var value: i64;
+                var err: error?;
+                value, err = pair();
+                if err != null { ret 1; }
+                value
+            }
+        """)
+        self.assertIn("ret 7, null  ; implicit", ir)
+        self.assertIn("mov rdx, rax", asm)
+
+    def test_implicit_pair_return_works_in_if_branches(self):
+        asm, _imports, ir = self.compile_text("""
+            fn inner() -> (i64, error?) { ret 5, null; }
+            fn pick(flag: bool) -> (i64, error?) {
+                if flag {
+                    1, null
+                } else {
+                    inner()
+                }
+            }
+            fn main() -> i64 {
+                var value: i64;
+                var err: error?;
+                value, err = pick(true);
+                if err != null { ret 1; }
+                value
+            }
+        """)
+        self.assertIn("ret 1, null  ; implicit", ir)
+        self.assertIn("call inner", asm)
+
+    def test_bare_multi_return_signature_is_shorthand_for_parenthesized(self):
+        asm, _imports, ir = self.compile_text("""
+            fn pair() -> i64, error? { 7, null }
+            fn main() -> i64 {
+                var value: i64;
+                var err: error?;
+                value, err = pair();
+                if err != null { ret 1; }
+                value
+            }
+        """)
+        self.assertIn("fn pair() -> (i64, error?)", ir)
+        self.assertIn("mov rdx, rax", asm)
+
+    def test_implicit_pair_return_requires_pair_signature(self):
+        with self.assertRaisesRegex(ProteaError, "multiple implicit ret values require"):
+            self.compile_text("fn pair() -> i64 { 1, 2 } fn main() -> i64 { 0 }")
+
     def test_error_return_is_compatible_with_static_error_value(self):
         asm, _imports, _ir = self.compile_text("""
             fn fail() -> error? { error("invalid") }

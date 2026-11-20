@@ -215,9 +215,19 @@ def statement_pressure(
         elif kind == "discard":
             result = max(result, expression_pressure(statement["init"], excluded_names))
         elif kind in ("expr", "tail", "ret"):
-            value = statement.get("value")
-            if value is not None:
-                result = max(result, expression_pressure(value, excluded_names))
+            values = statement.get("values")
+            if values is not None:
+                result = max(
+                    result,
+                    max(
+                        expression_pressure(value, excluded_names) + index
+                        for index, value in enumerate(values)
+                    ),
+                )
+            else:
+                value = statement.get("value")
+                if value is not None:
+                    result = max(result, expression_pressure(value, excluded_names))
         elif kind == "if":
             result = max(
                 result,

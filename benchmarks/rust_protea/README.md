@@ -139,6 +139,78 @@ runner verifies that all runs produce the expected matching checksum.
   doubling sequence up to the clamp: a 1024-slot ring would already be clamped
   to 128 and add nothing the large workload does not measure.
 
+## Binary trees (`run_bintrees.py`)
+
+`run_bintrees.py` is the only workload that is not part of `run_benchmarks.py`:
+it builds a complete binary tree of depth 19 sixteen times, counts its nodes
+recursively, and discards it, matching the Benchmarks Game shape. Four rows are
+measured in one interleaved session, and every row must report the same
+checksum (`16777200`):
+
+| Row | Layout |
+|---|---|
+| `Rust Box` | one `Box<Node>` per node, so construction and teardown pay one allocation and one recursive free per node |
+| `Rust arena` | `Vec<Node>` arena with `u32` child indices |
+| `Protea pool` | `std::array`-backed `Node` pool with `i32` child indices, 8 bytes per node |
+| `Protea ptrs` | same pool, but the traversal follows raw pointers instead of indices |
+| `Protea implicit` | level-order layout, children of node `i` are `2*i+1` and `2*i+2`, no links stored |
+
+```sh
+python3 benchmarks/rust_protea/run_bintrees.py --runs 9 \
+    --output benchmarks/rust_protea/results/bintrees.txt
+```
+
+The implicit row has no Rust counterpart and no stored links, so it is reported
+separately as the structural bound for the host. It is not a language
+comparison and never takes part in the linked-layout ratios.
+
+### Measured (Intel Core Ultra 5 125U, `taskset -c 0`, 9 runs, 3 warm-ups)
+
+| Row | median | min | max | MAD |
+|---|---:|---:|---:|---:|
+| Rust Box | 583.78 ms | 579.45 ms | 587.97 ms | 0.32% |
+| Rust arena | 91.17 ms | 90.77 ms | 92.15 ms | 0.42% |
+| Protea pool | 77.68 ms | 76.85 ms | 85.04 ms | 0.42% |
+| Protea ptrs | 83.25 ms | 81.97 ms | 85.81 ms | 1.03% |
+| Protea implicit | 71.32 ms | 70.35 ms | 72.97 ms | 0.98% |
+
+Rust Box is 7.52x slower than the best linked Protea layout and Rust arena
+1.17x slower. The implicit layout, which removes the dependent pointer load from
+the traversal, is only 8% faster than the best linked layout, so link chasing is
+not what separates the two linked implementations on this host: the traversal is
+bound by the recursion and by the per-node load itself.
+
+Splitting the timed region in half (temporary build-only and check-only
+binaries, median of 5 pinned runs) shows where the difference sits:
+
+| Phase | Protea pool | Rust arena |
+|---|---:|---:|
+| build (16 trees) | 42.4 ms | 62.6 ms |
+| check (recursive count) | 34.4 ms | 27.2 ms |
+| total | 77.2 ms | 90.0 ms |
+
+Protea's cursor-reset pool wins 1.48x on construction, while Rust's node-count
+traversal is 1.27x faster because it keeps the arena base in a register instead
+of reloading it from a global for every node, as described below.
+
+### Why the traversal reloads the base
+
+`Protea pool` reads `nodes_ptr`, an imported global, once per node, and the
+`-O3` loop-invariant pass now hoists arithmetic built on a global the program
+never writes. Hoisting the bare load was measured and is deliberately not done:
+the value still has to live in a frame slot, so the loop trades one RIP-relative
+load for one frame load and adds a frame pointer (80.0-80.8 ms against 77.5 ms
+median). Anything larger than the load itself, such as a global factor folded
+into an expression, is hoisted.
+
+The same measurement explains why the compiler keeps the pool base in a global:
+rewriting the benchmark by hand to pass the base as a parameter raises the check
+phase from 34.4 ms to 63 ms, because `check` then no longer matches the
+tail-recursive-accumulator pattern (the spine loop disappears and every node
+pays two real recursive calls). The register-resident base is a code-generation
+change (keep a non-escaping pointer local in a callee-saved register across the
+recursive call), not an IR one.
+
 ## Build and run
 
 Requirements: Linux x86-64, Python 3, Rust (`rustc`), NASM, and GNU `ld`.

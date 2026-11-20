@@ -36,12 +36,12 @@ fn build(depth: i64) -> i32 {
 @unsafe
 @nonnull
 @inline(always)
-fn check(index: i32) -> i64 {
+fn check(index: i32, base: *Node) -> i64 {
     if index < 0 {
         ret 0;
     }
-    var node: *Node = &raw nodes_ptr[index as i64];
-    ret 1 + check(node.left) + check(node.right);
+    var node: *Node = &raw base[index as i64];
+    ret 1 + check(node.left, base) + check(node.right, base);
 }
 
 @unsafe
@@ -60,7 +60,7 @@ fn main() {
     while tree < 16 {
         pool.clear();
         var root: i32 = build(19);
-        checksum += check(root);
+        checksum += check(root, nodes_ptr);
         tree += 1;
     }
 

@@ -1215,6 +1215,10 @@ class SemanticAnalyzer:
                 tail = fn["body"][-1] if fn["body"] else None
                 candidate: Any = None
                 if tail and tail["kind"] == "tail":
+                    if tail.get("values") is not None:
+                        raise ProteaError(
+                            f"function {fn['name']}: functions with multiple ret values must declare an explicit `(T, U)` ret signature"
+                        )
                     candidate = _rough_expr_type(
                         tail["value"], self.functions, self.externs
                     )
@@ -3698,7 +3702,12 @@ class FunctionSemantics:
             )
         for st in block[:-1]:
             self._check_stmt_types(st)
-        return self.expr_type(block[-1]["value"])
+        tail = block[-1]
+        if tail.get("values") is not None:
+            return MultiReturnType(
+                tuple(self.expr_type(value) for value in tail["values"])
+            )
+        return self.expr_type(tail["value"])
 
     def lookup(self, name: str) -> dict[str, Any]:
         if name not in self.symbols:
@@ -4112,28 +4121,46 @@ class FunctionSemantics:
                     f"function {self.name}: cannot discard a multi-ret call; assign both results"
                 )
         elif kind == "tail":
-            got = self.expr_type(st["value"])
-            if self.name == "main" and self.fn["ret"] == "void":
-                if isinstance(got, MultiReturnType):
+            values = st.get("values")
+            if values is not None:
+                declared = self.fn["ret"]
+                if not isinstance(declared, MultiReturnType):
                     raise ProteaError(
-                        "function main: cannot discard a multi-ret call; assign both results"
+                        f"function {self.name}: multiple implicit ret values require a `(T, U)` ret signature"
                     )
-                # A final expression in a void main is evaluated for its side
-                # effects and its value is discarded.
-            elif isinstance(self.fn["ret"], MultiReturnType):
-                if got != self.fn["ret"]:
-                    raise ProteaError(
-                        f"function {self.name}: implicit ret requires {type_name(self.fn['ret'])}, got {type_name(got)}; use `ret value, err;`"
+                for index, (value, expected) in enumerate(
+                    zip(values, declared.items), 1
+                ):
+                    self.check_expected(
+                        self.expr_type(value),
+                        expected,
+                        f"implicit ret value {index} from {self.name}",
+                        value,
                     )
+                    self._check_reference_escape(value)
             else:
-                self.check_expected(
-                    got,
-                    self.fn["ret"],
-                    f"implicit return from {self.name}",
-                    st["value"],
-                )
-            if not (self.name == "main" and self.fn["ret"] == "void"):
-                self._check_reference_escape(st["value"])
+                got = self.expr_type(st["value"])
+                if self.name == "main" and self.fn["ret"] == "void":
+                    if isinstance(got, MultiReturnType):
+                        raise ProteaError(
+                            "function main: cannot discard a multi-ret call; assign both results"
+                        )
+                    # A final expression in a void main is evaluated for its side
+                    # effects and its value is discarded.
+                elif isinstance(self.fn["ret"], MultiReturnType):
+                    if got != self.fn["ret"]:
+                        raise ProteaError(
+                            f"function {self.name}: implicit ret requires {type_name(self.fn['ret'])}, got {type_name(got)}; use `ret value, err;`"
+                        )
+                else:
+                    self.check_expected(
+                        got,
+                        self.fn["ret"],
+                        f"implicit return from {self.name}",
+                        st["value"],
+                    )
+                if not (self.name == "main" and self.fn["ret"] == "void"):
+                    self._check_reference_escape(st["value"])
         elif kind == "ret":
             declared = self.fn["ret"]
             values = st.get("values")
@@ -4305,7 +4332,11 @@ class FunctionSemantics:
             for branch in (node["yes"], node["no"]):
                 for st in branch:
                     if st["kind"] == "tail":
-                        self._read_expr(st["value"], initialized)
+                        if st.get("values") is not None:
+                            for value in st["values"]:
+                                self._read_expr(value, initialized)
+                        else:
+                            self._read_expr(st["value"], initialized)
                     else:
                         self._read_stmt_reads(st, initialized)
         elif kind == "match":
@@ -4361,7 +4392,11 @@ class FunctionSemantics:
         elif kind == "discard":
             self._read_expr(st["init"], initialized)
         elif kind in ("assign_multi", "expr", "tail"):
-            self._read_expr(st["value"], initialized)
+            if st.get("values") is not None:
+                for value in st["values"]:
+                    self._read_expr(value, initialized)
+            else:
+                self._read_expr(st["value"], initialized)
         elif kind == "ret":
             if st.get("values") is not None:
                 for value in st["values"]:
@@ -4422,7 +4457,11 @@ class FunctionSemantics:
             elif kind == "discard":
                 self._read_expr(st["init"], state)
             elif kind == "tail":
-                self._read_expr(st["value"], state)
+                if st.get("values") is not None:
+                    for value in st["values"]:
+                        self._read_expr(value, state)
+                else:
+                    self._read_expr(st["value"], state)
                 reachable = False
             elif kind == "ret":
                 if st.get("values") is not None:
@@ -4718,7 +4757,12 @@ class FunctionSemantics:
                         branch[:-1], set(state)
                     )
                     if branch_reachable:
-                        visit_expr(branch[-1]["value"], branch_state, consume=consume)
+                        tail = branch[-1]
+                        if tail.get("values") is not None:
+                            for value in tail["values"]:
+                                visit_expr(value, branch_state)
+                        else:
+                            visit_expr(tail["value"], branch_state, consume=consume)
                         branch_states.append(branch_state)
                 if branch_states:
                     state.update(join_states(*branch_states))
@@ -4876,10 +4920,14 @@ class FunctionSemantics:
                     visit_expr(st["value"], state)
                 elif kind in ("tail", "ret"):
                     if kind == "tail":
-                        value = st["value"]
-                        visit_expr(
-                            value, state, consume=is_owned_type(self.fn.get("ret"))
-                        )
+                        if st.get("values") is not None:
+                            for value in st["values"]:
+                                visit_expr(value, state)
+                        else:
+                            value = st["value"]
+                            visit_expr(
+                                value, state, consume=is_owned_type(self.fn.get("ret"))
+                            )
                     else:
                         values = st.get("values")
                         if values is not None:
@@ -5219,6 +5267,8 @@ class FunctionSemantics:
             if kind == "ret":
                 return [st["value"]] if st.get("value") is not None else list(st.get("values", []))
             if kind in ("expr", "tail"):
+                if st.get("values") is not None:
+                    return list(st["values"])
                 return [st["value"]]
             if kind == "for_init_candidate":
                 return [st["init"]]
@@ -6317,7 +6367,7 @@ def _statements_terminate(statements: list[dict[str, Any]]) -> bool:
     if kind == "ret":
         return True
     if kind == "tail":
-        return last.get("value") is not None
+        return last.get("value") is not None or last.get("values") is not None
     if kind == "block":
         return _statements_terminate(last["body"])
     if kind == "if" and last.get("no"):

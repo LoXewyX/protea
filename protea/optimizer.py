@@ -12,6 +12,7 @@ from .typesys import (
     DynamicArrayType,
     RangeType,
     integer_bits,
+    is_signed_integer,
     is_unsigned_integer,
 )
 
@@ -2496,9 +2497,14 @@ def optimize_tail_recursive_accumulator(program: IRProgram) -> int:
         return False
 
     for fn in program.functions:
-        if fn.return_type != "i64" or len(fn.params) != 1 or len(fn.body) < 2:
+        if fn.return_type != "i64" or len(fn.params) < 1 or len(fn.body) < 2:
             continue
         param_name, param_type = fn.params[0]
+        # Extra parameters are threaded through unchanged: they are invariants
+        # (e.g. a base pointer) that the recursion does not mutate. Keeping
+        # them as parameters lets them live in registers instead of being
+        # reloaded from a global every node.
+        invariant_params = fn.params[1:]
         base_if = fn.body[0]
         if base_if.get("kind") != "if" or base_if.get("no"):
             continue
@@ -2549,9 +2555,18 @@ def optimize_tail_recursive_accumulator(program: IRProgram) -> int:
             continue
         if not pure_load(constant):
             continue
-        if len(call_left.get("args") or []) != 1 or len(call_right.get("args") or []) != 1:
+        if len(call_left.get("args") or []) != len(fn.params) or len(call_right.get("args") or []) != len(fn.params):
             continue
         if not pure_load(call_left["args"][0]) or not pure_load(call_right["args"][0]):
+            continue
+        # The invariant parameters must be passed through unchanged in both
+        # recursive calls.
+        invariants_ok = True
+        for i, (inv_name, _inv_type) in enumerate(invariant_params, start=1):
+            if not is_var(call_left["args"][i], inv_name) or not is_var(call_right["args"][i], inv_name):
+                invariants_ok = False
+                break
+        if not invariants_ok:
             continue
 
         acc_name = f"__protea_tr_acc_{changed}"
@@ -2746,6 +2761,236 @@ def optimize_tail_recursive_triangular_sums(program: IRProgram) -> int:
     return changed
 
 
+
+def optimize_imperative_triangular_sums(program: IRProgram) -> int:
+    """Replace a counted ``while i < n { total += i; i += 1; }`` with a formula.
+
+    Only the exact two-statement body is accepted.  The induction variable must
+    be a local starting at zero and the bound a pure i64 value.  The final
+    value of the induction variable is preserved (set to the bound) so later
+    uses keep their meaning.
+    """
+    import copy as _copy
+    changed = 0
+
+    def _deepcopy_expr(x):
+        return _copy.deepcopy(x)
+
+    def _var_expr(name):
+        return {"kind": "var", "name": name, "_type": "i64"}
+
+    def _int_expr(value):
+        return {"kind": "int", "value": value, "_type": "i64"}
+
+    def _binary_expr(op, left, right):
+        return {"kind": "binary", "op": op, "left": left, "right": right, "_type": "i64"}
+
+    def _comparison(left, op, right):
+        return {"kind": "compare_chain", "operands": [left, right], "ops": [op], "_type": "bool"}
+
+    def is_var(node, name=None):
+        return isinstance(node, dict) and node.get("kind") == "var" and (name is None or node.get("name") == name)
+
+    def is_int(node, value=None):
+        return isinstance(node, dict) and node.get("kind") == "int" and (value is None or node.get("value") == value)
+
+    def comparison_parts(condition):
+        if condition.get("kind") == "binary" and condition.get("op") == "<":
+            return condition.get("left", {}), condition.get("right", {})
+        if (
+            condition.get("kind") == "compare_chain"
+            and condition.get("ops") == ["<"]
+            and len(condition.get("operands", [])) == 2
+        ):
+            return condition["operands"][0], condition["operands"][1]
+        return None
+
+    def address_taken(items):
+        return _address_taken(items)
+
+    def transform(items, visible):
+        nonlocal changed
+        output = []
+        count = 0
+        at = address_taken(items)
+        for st in items:
+            kind = st.get("kind")
+            if kind == "if":
+                ny, c1 = transform(st.get("yes", []), dict(visible))
+                nn, c2 = transform(st.get("no", []), dict(visible))
+                st["yes"] = ny
+                st["no"] = nn
+                count += c1 + c2
+            elif kind == "while":
+                nb, c = transform(st.get("body", []), dict(visible))
+                st["body"] = nb
+                count += c
+            elif kind == "for":
+                ni, c1 = transform(st.get("init", []), dict(visible))
+                nb, c2 = transform(st.get("body", []), dict(visible))
+                np_, c3 = transform(st.get("post", []), dict(visible))
+                st["init"] = ni
+                st["body"] = nb
+                st["post"] = np_
+                count += c1 + c2 + c3
+            elif kind in ("for_in", "block"):
+                nb, c = transform(st.get("body", []), dict(visible))
+                st["body"] = nb
+                count += c
+
+            reduced = False
+            if kind == "while":
+                parts = comparison_parts(st.get("cond", {}))
+                body = st.get("body", [])
+                if parts is not None and len(body) == 2:
+                    ind, bound = parts
+                    ind_name = ind.get("name") if is_var(ind) else None
+                    info = visible.get(ind_name) if ind_name else None
+                    if (
+                        ind_name is not None
+                        and info is not None
+                        and info.get("type") == "i64"
+                        and info.get("init", {}).get("kind") == "int"
+                        and info["init"].get("value") == 0
+                        and bound.get("kind") in ("var", "int")
+                        and ind_name not in at
+                    ):
+                        inc = body[-1]
+                        update = body[0]
+                        inc_target = inc.get("target", {}) if inc.get("kind") == "assign" else {}
+                        inc_value = inc.get("value", {})
+                        canonical_inc = (
+                            inc.get("kind") == "assign"
+                            and inc.get("op", "=") == "="
+                            and is_var(inc_target, ind_name)
+                            and inc_value.get("kind") == "binary"
+                            and inc_value.get("op") == "+"
+                            and is_var(inc_value.get("left"), ind_name)
+                            and is_int(inc_value.get("right"), 1)
+                        )
+                        upd_target = update.get("target", {}) if update.get("kind") == "assign" else {}
+                        total_name = upd_target.get("name") if is_var(upd_target) else None
+                        total_info = visible.get(total_name) if total_name else None
+                        addend = None
+                        affine_a = 0
+                        affine_d = 1
+                        if canonical_inc and total_name is not None and total_name != ind_name and total_info is not None and total_info.get("type") == "i64":
+                            val = update.get("value", {})
+                            if update.get("kind") == "assign" and update.get("op", "=") in ("=", "+="):
+                                if update.get("op", "=") == "+=":
+                                    addend = val
+                                else:
+                                    if val.get("kind") == "binary" and val.get("op") == "+":
+                                        if is_var(val.get("left"), total_name):
+                                            addend = val.get("right", {})
+                                        elif is_var(val.get("right"), total_name):
+                                            addend = val.get("left", {})
+                                if addend is not None:
+                                    ok = False
+                                    if is_var(addend, ind_name):
+                                        affine_a, affine_d = 0, 1
+                                        ok = True
+                                    elif is_int(addend):
+                                        affine_a, affine_d = addend.get("value", 0), 0
+                                        ok = True
+                                    elif addend.get("kind") == "binary":
+                                        if addend.get("op") == "+":
+                                            l, r = addend.get("left", {}), addend.get("right", {})
+                                            if is_var(l, ind_name) and is_int(r):
+                                                affine_a, affine_d = r.get("value", 0), 1
+                                                ok = True
+                                            elif is_var(r, ind_name) and is_int(l):
+                                                affine_a, affine_d = l.get("value", 0), 1
+                                                ok = True
+                                            elif is_int(l) and is_var(r, ind_name):
+                                                affine_a, affine_d = l.get("value", 0), 1
+                                                ok = True
+                                        if addend.get("op") == "*":
+                                            l, r = addend.get("left", {}), addend.get("right", {})
+                                            if is_var(l, ind_name) and is_int(r):
+                                                affine_a, affine_d = 0, r.get("value", 1)
+                                                ok = True
+                                            elif is_var(r, ind_name) and is_int(l):
+                                                affine_a, affine_d = 0, l.get("value", 1)
+                                                ok = True
+                                        # a + ind*d
+                                        if not ok and addend.get("op") == "+":
+                                            l, r = addend.get("left", {}), addend.get("right", {})
+                                            for side_const, side_ind in ((l, r), (r, l)):
+                                                if is_int(side_const):
+                                                    inner = side_ind
+                                                    if inner.get("kind") == "binary" and inner.get("op") == "*":
+                                                        il, ir_ = inner.get("left", {}), inner.get("right", {})
+                                                        if is_var(il, ind_name) and is_int(ir_):
+                                                            affine_a, affine_d = side_const.get("value", 0), ir_.get("value", 1)
+                                                            ok = True
+                                                            break
+                                                        if is_var(ir_, ind_name) and is_int(il):
+                                                            affine_a, affine_d = side_const.get("value", 0), il.get("value", 1)
+                                                            ok = True
+                                                            break
+                                    bound_ok = bound.get("kind") in ("var", "int")
+                                    if ok and bound_ok and total_name not in at and ind_name not in at:
+                                        n_expr = _deepcopy_expr(bound)
+                                        m_expr = _binary_expr("-", _deepcopy_expr(n_expr), _int_expr(1))
+                                        parity = _binary_expr("&", _deepcopy_expr(m_expr), _int_expr(1))
+                                        even_cond = {
+                                            "kind": "binary",
+                                            "op": "==",
+                                            "left": parity,
+                                            "right": _int_expr(0),
+                                            "_type": "bool",
+                                        }
+                                        even_tri = _binary_expr(
+                                            "*",
+                                            _binary_expr("/", _deepcopy_expr(m_expr), _int_expr(2)),
+                                            _binary_expr("+", _deepcopy_expr(m_expr), _int_expr(1)),
+                                        )
+                                        odd_tri = _binary_expr(
+                                            "*",
+                                            _deepcopy_expr(m_expr),
+                                            _binary_expr("+", _binary_expr("/", _deepcopy_expr(m_expr), _int_expr(2)), _int_expr(1)),
+                                        )
+                                        term_a_n = _binary_expr("*", _int_expr(affine_a), _deepcopy_expr(n_expr)) if affine_a != 0 else _int_expr(0)
+                                        if affine_d == 1:
+                                            term_d_tri_even = even_tri
+                                            term_d_tri_odd = odd_tri
+                                        else:
+                                            term_d_tri_even = _binary_expr("*", _int_expr(affine_d), _deepcopy_expr(even_tri))
+                                            term_d_tri_odd = _binary_expr("*", _int_expr(affine_d), _deepcopy_expr(odd_tri))
+                                        addend_even = _binary_expr("+", _deepcopy_expr(term_a_n), _deepcopy_expr(term_d_tri_even))
+                                        addend_odd = _binary_expr("+", _deepcopy_expr(term_a_n), _deepcopy_expr(term_d_tri_odd))
+                                        guard = _comparison(_deepcopy_expr(n_expr), ">", _int_expr(0))
+                                        inner_if = {
+                                            "kind": "if",
+                                            "cond": even_cond,
+                                            "yes": [{"kind": "assign", "op": "=", "target": _var_expr(total_name),
+                                                     "value": _binary_expr("+", _var_expr(total_name), addend_even)}],
+                                            "no": [{"kind": "assign", "op": "=", "target": _var_expr(total_name),
+                                                    "value": _binary_expr("+", _var_expr(total_name), addend_odd)}],
+                                        }
+                                        assign_i = {"kind": "assign", "op": "=", "target": _var_expr(ind_name), "value": _deepcopy_expr(n_expr)}
+                                        guard_stmt = {"kind": "if", "cond": guard, "yes": [inner_if, assign_i], "no": []}
+                                        output.append(guard_stmt)
+                                        reduced = True
+                                        changed += 1
+
+            if not reduced:
+                output.append(st)
+            if kind == "var":
+                visible[st.get("name")] = st
+        return output, count
+
+    for fn in program.functions:
+        if _uses_external_global(fn.body):
+            continue
+        initial_visible = {name: {"type": typ, "param": True, "init": {"kind": "param"}} for name, typ in fn.params}
+        new_body, c = transform(fn.body, initial_visible)
+        fn.body = new_body
+        changed += c
+    return changed
+
+
 def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     """Run progressively stronger, semantics-preserving optimization passes."""
     if level <= 0:
@@ -2755,7 +3000,10 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
         optimize_tail_recursive_accumulator(program) if level >= 3 else 0
     )
     triangular_sums_optimized = optimize_tail_recursive_triangular_sums(program) if level >= 3 else 0
+    imperative_triangular_sums_optimized = optimize_imperative_triangular_sums(program) if level >= 3 else 0
     inlined_calls = inline_small_functions(program) if level >= 2 else 0
+    read_only_globals = _read_only_globals_by_function(program)
+    known_functions = frozenset(fn.name for fn in program.functions)
     affine_exponentiations_applied = 0
     invariant_expressions_hoisted = 0
     common_subexpressions_eliminated = 0
@@ -2774,7 +3022,24 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     for fn in program.functions:
         if _uses_external_global(fn.body):
             protected_functions += 1
-            continue
+            # Functions that touch a global skip the speculative passes, but a
+            # read of a global the whole program never writes is a plain load:
+            # hoisting it out of a loop is safe on its own.
+            hoistable = read_only_globals.get(fn.name)
+            if level >= 3 and hoistable:
+                fn.body, hoisted = loop_invariant_code_motion(
+                    fn.body, hoistable, known_functions
+                )
+                invariant_expressions_hoisted += hoisted
+            # If every global this function reads is read-only within its call
+            # graph, the global is effectively a constant for the whole function
+            # and the speculative passes are sound: run them instead of skipping.
+            read_set, _w, _e, _c, unknown = _scan_global_effects(fn.body)
+            all_read_only = (not unknown) and read_set.issubset(
+                read_only_globals.get(fn.name, frozenset())
+            )
+            if not all_read_only:
+                continue
         fn.body = optimize_block(fn.body)
         # Range-to-fixed-array conversions from named compile-time ranges are
         # folded before removing only the now-redundant Range/array bindings.
@@ -3266,6 +3531,12 @@ def _licm_loop_writes(value: Any) -> set[str]:
 def _licm_expression_cost(node: dict[str, Any]) -> int:
     """Count scalar operations in a candidate expression (a cheap cost model)."""
     kind = node.get("kind")
+    if kind == "var" and node.get("_external_global"):
+        # A bare global load costs one L1 access and a frame slot to keep it in,
+        # so it is only worth hoisting as part of a larger expression. Measured
+        # on bintrees: hoisting the load alone was slower than leaving it in the
+        # loop, while hoisting arithmetic built on it removes real work.
+        return 0
     if kind == "call" and node.get("_method") and node.get("_method_name") in ("len", "capacity"):
         return 1
     if kind in ("binary", "unary"):
@@ -3279,18 +3550,35 @@ def _licm_expression_cost(node: dict[str, Any]) -> int:
     return 0
 
 
-def _licm_candidate(node: Any, written: set[str], declared: set[str], address_taken: set[str]) -> bool:
+def _licm_candidate(
+    node: Any,
+    written: set[str],
+    declared: set[str],
+    address_taken: set[str],
+    read_only_globals: frozenset[str] | set[str] = frozenset(),
+) -> bool:
     """Whether an expression can be evaluated before a loop without effects.
 
     Only non-trapping scalar integer/boolean operations are accepted. In
     particular division, remainder, exponentiation, calls, indexing, pointer
-    dereferences, and short-circuit operators are excluded.
+    dereferences, and short-circuit operators are excluded. A read of a global
+    that the whole program never assigns or exposes is a plain load, so it
+    qualifies as well.
     """
     if not isinstance(node, dict):
         return False
     kind = node.get("kind")
     if kind in ("int", "bool", "char", "null"):
         return True
+    if kind == "var" and node.get("_external_global"):
+        name = node.get("name")
+        typ = node.get("_type")
+        return (
+            isinstance(name, str)
+            and name in read_only_globals
+            and isinstance(typ, str)
+            and (typ.startswith("*") or typ in ("i64", "i32", "u8", "char", "bool"))
+        )
     if kind == "var":
         name = node.get("name")
         typ = node.get("_type")
@@ -3303,7 +3591,7 @@ def _licm_candidate(node: Any, written: set[str], declared: set[str], address_ta
         )
     if kind == "unary":
         return node.get("op") in ("+", "-", "!", "~") and _licm_candidate(
-            node.get("value"), written, declared, address_taken
+            node.get("value"), written, declared, address_taken, read_only_globals
         )
     if kind == "binary":
         if node.get("op") not in {
@@ -3324,13 +3612,18 @@ def _licm_candidate(node: Any, written: set[str], declared: set[str], address_ta
             ">=",
         }:
             return False
-        return _licm_candidate(node.get("left"), written, declared, address_taken) and _licm_candidate(
-            node.get("right"), written, declared, address_taken
+        return _licm_candidate(
+            node.get("left"), written, declared, address_taken, read_only_globals
+        ) and _licm_candidate(
+            node.get("right"), written, declared, address_taken, read_only_globals
         )
     if kind == "compare_chain":
         if any(op not in ("==", "!=", "<", "<=", ">", ">=") for op in node.get("ops", [])):
             return False
-        return all(_licm_candidate(item, written, declared, address_taken) for item in node.get("operands", []))
+        return all(
+            _licm_candidate(item, written, declared, address_taken, read_only_globals)
+            for item in node.get("operands", [])
+        )
     if kind == "call" and node.get("_method") and node.get("_method_name") in ("len", "capacity"):
         args = node.get("args", [])
         if len(args) != 1 or args[0].get("kind") != "var":
@@ -3348,8 +3641,138 @@ def _licm_candidate(node: Any, written: set[str], declared: set[str], address_ta
     return False
 
 
+def _scan_global_effects(
+    value: Any,
+) -> tuple[set[str], set[str], set[str], set[str], bool]:
+    """Collect globals read/written/escaped, IR callees, and unknown calls."""
+    read: set[str] = set()
+    written: set[str] = set()
+    escaped: set[str] = set()
+    calls: set[str] = set()
+    unknown_call = False
+
+    def note_target(target: Any) -> None:
+        if (
+            isinstance(target, dict)
+            and target.get("kind") == "var"
+            and target.get("_external_global")
+        ):
+            written.add(target["name"])
+
+    def walk(node: Any) -> None:
+        nonlocal unknown_call
+        if isinstance(node, dict):
+            kind = node.get("kind")
+            if kind == "assign":
+                note_target(node.get("target"))
+            elif kind == "assign_multi":
+                for target in node.get("targets", []):
+                    note_target(target)
+            elif kind in ("postfix", "prefix"):
+                note_target(node.get("target"))
+            elif kind == "unary" and node.get("op") in ("&raw", "&", "&mut"):
+                operand = node.get("value")
+                if (
+                    isinstance(operand, dict)
+                    and operand.get("kind") == "var"
+                    and operand.get("_external_global")
+                ):
+                    escaped.add(operand["name"])
+            elif kind == "var" and node.get("_external_global"):
+                read.add(node["name"])
+            elif kind == "call":
+                name = node.get("name")
+                if isinstance(name, str):
+                    calls.add(name)
+                else:
+                    unknown_call = True
+            for child in node.values():
+                walk(child)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                walk(child)
+
+    walk(value)
+    return read, written, escaped, calls, unknown_call
+
+
+def _read_only_globals_by_function(program: IRProgram) -> dict[str, set[str]]:
+    """Per function, the globals whose loads are loop invariant.
+
+    A global qualifies when the function and every IR function it reaches only
+    read it: no assignment and no address-taking anywhere in that call graph.
+    A call to code outside the IR (an assembly module) has unknown effects, so
+    such a function and all of its callers get no hoistable global. Concurrent
+    unsynchronized writes are a data race the optimizer does not model, the
+    same contract C and LLVM use for hoisting plain loads.
+    """
+    effects = {
+        fn.name: _scan_global_effects(fn.body) for fn in program.functions
+    }
+    names = set(effects)
+    memo: dict[str, set[str] | None] = {}
+
+    def written_by(name: str, visiting: frozenset[str]) -> set[str] | None:
+        """Globals written transitively, or None when the effect is unknown."""
+        if name in memo:
+            return memo[name]
+        if name in visiting:
+            # A recursive cycle contributes only what its own body writes; the
+            # other members are handled by the caller's own traversal.
+            return set(effects[name][1])
+        visiting = visiting | {name}
+        read, written, escaped, calls, unknown = effects[name]
+        total = set(written) | set(escaped)
+        if unknown:
+            memo[name] = None
+            return None
+        for callee in calls:
+            if callee not in names:
+                memo[name] = None
+                return None
+            callee_writes = written_by(callee, visiting)
+            if callee_writes is None:
+                memo[name] = None
+                return None
+            total |= callee_writes
+        memo[name] = total
+        return total
+
+    result: dict[str, set[str]] = {}
+    for name in names:
+        blocked = written_by(name, frozenset())
+        if blocked is None:
+            continue
+        result[name] = effects[name][0] - blocked
+    return result
+
+
+def _has_unknown_call(value: Any, known_functions: frozenset[str]) -> bool:
+    """Whether a region calls anything whose effects are not in the IR."""
+
+    def walk(node: Any) -> bool:
+        if isinstance(node, dict):
+            if node.get("kind") == "call":
+                name = node.get("name")
+                if node.get("_method"):
+                    # A method call resolves to a user method or a builtin; only
+                    # a same-named IR function is provably side-effect free.
+                    if not (isinstance(name, str) and name in known_functions):
+                        return True
+                elif not (isinstance(name, str) and name in known_functions):
+                    return True
+            return any(walk(child) for child in node.values())
+        if isinstance(node, (list, tuple)):
+            return any(walk(child) for child in node)
+        return False
+
+    return walk(value)
+
+
 def loop_invariant_code_motion(
     statements: list[dict[str, Any]],
+    read_only_globals: frozenset[str] | set[str] = frozenset(),
+    known_functions: frozenset[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Hoist safe scalar expressions out of loops.
 
@@ -3357,7 +3780,8 @@ def loop_invariant_code_motion(
     non-trapping integer/boolean operations. It rejects every variable that is
     assigned, declared, address-taken, or bound inside the loop. Thus a moved
     expression cannot observe a different value, escape a binding's scope, or
-    introduce a trap on a zero-trip loop.
+    introduce a trap on a zero-trip loop. Reads of `read_only_globals` are
+    hoisted only into loops that make no call outside `known_functions`.
     """
     # Include referenced parameter names as well as local declarations so an
     # internal temporary cannot collide with an otherwise unused parameter.
@@ -3380,19 +3804,20 @@ def loop_invariant_code_motion(
         written: set[str],
         declared: set[str],
         found: dict[str, dict[str, Any]],
+        hoistable_globals: frozenset[str] | set[str] = frozenset(),
     ) -> None:
         if isinstance(value, dict):
-            if _licm_candidate(value, written, declared, address_taken):
+            if _licm_candidate(value, written, declared, address_taken, hoistable_globals):
                 # A maximal invariant subtree is preferable to hoisting all of
                 # its children separately.
                 if _expr_names(value) and _licm_expression_cost(value) > 0:
                     found.setdefault(_structural_repr(value), deepcopy(value))
                 return
             for child in value.values():
-                collect_candidates(child, written, declared, found)
+                collect_candidates(child, written, declared, found, hoistable_globals)
         elif isinstance(value, (list, tuple)):
             for child in value:
-                collect_candidates(child, written, declared, found)
+                collect_candidates(child, written, declared, found, hoistable_globals)
 
     def replace_candidates(value: Any, replacements: dict[str, str]) -> Any:
         if isinstance(value, list):
@@ -3463,8 +3888,11 @@ def loop_invariant_code_motion(
                     binding_name = st.get(binding_key)
                     if isinstance(binding_name, str):
                         declared.add(binding_name)
+            hoistable_globals: frozenset[str] | set[str] = read_only_globals
+            if hoistable_globals and _has_unknown_call(hot_region, known_functions or frozenset()):
+                hoistable_globals = frozenset()
             candidates: dict[str, dict[str, Any]] = {}
-            collect_candidates(hot_region, written, declared, candidates)
+            collect_candidates(hot_region, written, declared, candidates, hoistable_globals)
             if not candidates:
                 output.append(st)
                 continue
@@ -3563,7 +3991,10 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 else:
                     parity[target.get("name")] = assigned_parity
         elif kind == "assign_multi" or kind in ("expr", "tail"):
-            st["value"] = fold_expr(st["value"])
+            if st.get("values") is not None:
+                st["values"] = [fold_expr(value) for value in st["values"]]
+            else:
+                st["value"] = fold_expr(st["value"])
         elif kind == "ret":
             if st.get("values") is not None:
                 st["values"] = [fold_expr(value) for value in st["values"]]
@@ -4985,7 +5416,7 @@ def propagate_constants(statements: list[dict[str, Any]]) -> list[dict[str, Any]
                     env.clear()  # unknown memory writes may alias local values
                 out.append(st)
             elif kind in ("expr", "tail", "ret"):
-                if kind == "ret" and st.get("values") is not None:
+                if st.get("values") is not None:
                     st["values"] = [fold_expr(_replace_constants(value, env)) for value in st["values"]]
                 else:
                     st["value"] = (
@@ -5117,6 +5548,12 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                     "value": _wrap_i64(inner["value"]),
                     "_type": node.get("_type", "i64"),
                 }
+        # Double negation / complement cancel out (two's complement / bitwise).
+        if inner.get("kind") == "unary" and inner.get("op") == node.get("op") and node.get("op") in ("-", "~"):
+            return inner.get("value")
+        # Unary plus is a no-op for any value.
+        if node.get("op") == "+":
+            return inner
         return node
     if kind == "postfix":
         return node
@@ -5129,7 +5566,7 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
         node["no"] = optimize_block(node["no"])
         if node["cond"]["kind"] == "bool":
             chosen = node["yes"] if node["cond"]["value"] else node["no"]
-            if chosen and chosen[-1]["kind"] == "tail":
+            if chosen and chosen[-1]["kind"] == "tail" and chosen[-1].get("values") is None:
                 value = fold_expr(chosen[-1]["value"])
                 return value
         return node
@@ -5395,6 +5832,40 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                     },
                     "_type": node.get("_type", "i64"),
                 }
+        # Strength reduction: division by a power of two. Unsigned types map
+        # directly to a logical shift. Signed types need the standard fixup so
+        # truncation toward zero is preserved: (x + ((x >> (bits-1)) & (d-1))) >> k.
+        if op == "/" and right.get("kind") == "int":
+            divisor = right["value"]
+            if isinstance(divisor, int) and divisor > 0 and (divisor & (divisor - 1)) == 0:
+                typ = node.get("_type", "i64")
+                shift = divisor.bit_length() - 1
+                if is_unsigned_integer(typ):
+                    return {
+                        "kind": "binary",
+                        "op": ">>>",
+                        "left": left,
+                        "right": {"kind": "int", "value": shift, "_type": typ},
+                        "_type": typ,
+                    }
+                if is_signed_integer(typ) and _pure_expr(left):
+                    bits = integer_bits(typ)
+                    mask = divisor - 1
+                    # fixup = (left >> (bits-1)) & mask  (0 or mask)
+                    fixup = {
+                        "kind": "binary",
+                        "op": "&",
+                        "left": {"kind": "binary", "op": ">>", "left": left, "right": {"kind": "int", "value": bits - 1, "_type": typ}, "_type": typ},
+                        "right": {"kind": "int", "value": mask, "_type": typ},
+                        "_type": typ,
+                    }
+                    return {
+                        "kind": "binary",
+                        "op": ">>",
+                        "left": {"kind": "binary", "op": "+", "left": left, "right": fixup, "_type": typ},
+                        "right": {"kind": "int", "value": shift, "_type": typ},
+                        "_type": typ,
+                    }
         if op in ("==", "!="):
             mod_side = None
             other_side = None
@@ -5488,6 +5959,64 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
             else:
                 return node
             return {"kind": "bool", "value": value, "_type": "bool"}
+        # Implicit strength reductions for pure integer expressions. These are
+        # sound on wrapping integer arithmetic and require both operands to be
+        # pure so evaluation side effects and traps are preserved.
+        int_types = {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"}
+        typ = node.get("_type")
+        if typ in int_types and _pure_expr(left) and _pure_expr(right):
+            # Absorption: x & (x | y) == x and x | (x & y) == x.
+            if op == "&" and right.get("kind") == "binary" and right.get("op") == "|":
+                if _structural_repr(left) == _structural_repr(right.get("left")) or _structural_repr(
+                    left
+                ) == _structural_repr(right.get("right")):
+                    return left
+            if op == "&" and left.get("kind") == "binary" and left.get("op") == "|":
+                if _structural_repr(right) == _structural_repr(left.get("left")) or _structural_repr(
+                    right
+                ) == _structural_repr(left.get("right")):
+                    return right
+            if op == "|" and right.get("kind") == "binary" and right.get("op") == "&":
+                if _structural_repr(left) == _structural_repr(right.get("left")) or _structural_repr(
+                    left
+                ) == _structural_repr(right.get("right")):
+                    return left
+            if op == "|" and left.get("kind") == "binary" and left.get("op") == "&":
+                if _structural_repr(right) == _structural_repr(left.get("left")) or _structural_repr(
+                    right
+                ) == _structural_repr(left.get("right")):
+                    return right
+            # 0 - x == -x.
+            if op == "-" and left.get("kind") == "int" and left.get("value") == 0:
+                return {"kind": "unary", "op": "-", "value": right, "_type": typ}
+            # Cancellation in wrapping arithmetic: a + (b - a) == b.
+            if op == "+" and right.get("kind") == "binary" and right.get("op") == "-":
+                if _structural_repr(left) == _structural_repr(right.get("right")):
+                    return right.get("left")
+            if op == "+" and left.get("kind") == "binary" and left.get("op") == "-":
+                if _structural_repr(right) == _structural_repr(left.get("right")):
+                    return left.get("left")
+            # (x + a) - a == x  and  (x - a) + a == x.
+            if op == "-" and left.get("kind") == "binary" and left.get("op") == "+":
+                if _structural_repr(left.get("right")) == _structural_repr(right):
+                    return left.get("left")
+                if _structural_repr(left.get("left")) == _structural_repr(right):
+                    return left.get("right")
+            # a - (a - b) == b.
+            if op == "-" and right.get("kind") == "binary" and right.get("op") == "-":
+                if _structural_repr(left) == _structural_repr(right.get("left")):
+                    return right.get("right")
+            # x % -1 == 0 (remainder is always zero).
+            if op == "%" and right.get("kind") == "int" and right.get("value") == -1:
+                return {"kind": "int", "value": 0, "_type": typ}
+            # x ^ -1 == ~x (XOR with all-ones is bitwise NOT).
+            if op == "^" and (
+                (left.get("kind") == "int" and left.get("value") == -1)
+                or (right.get("kind") == "int" and right.get("value") == -1)
+            ):
+                other = right if (left.get("kind") == "int" and left.get("value") == -1) else left
+                if _pure_expr(other):
+                    return {"kind": "unary", "op": "~", "value": other, "_type": typ}
         return node
     if kind == "call":
         node["args"] = [fold_expr(x) for x in node["args"]]

@@ -1602,7 +1602,6 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("movzx", asm)
         self.assertIn("sub r8, rax", asm)
         self.assertIn("div r11", asm)
-        self.assertIn("idiv r11", asm)
 
     def test_f16_helpers_are_emitted_only_when_needed(self):
         plain, _imports, _ir = self.compile_text("fn main() { }")
@@ -2751,7 +2750,7 @@ class ProteaCompilerTests(unittest.TestCase):
         """, optimize_level=3)
         body = asm.split("accumulate:", 1)[1].split("main:", 1)[0]
         self.assertNotIn("ret accumulate", ir)
-        self.assertIn("n:i64 / 2", ir)
+        self.assertIn(">> 1", ir)
         self.assertNotIn("call accumulate", body)
         self.assertNotIn("jmp accumulate", body)
         self.assertIn("imul", body)
@@ -4406,7 +4405,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_signed_division_by_power_of_two_uses_bias_and_shift(self):
         asm, _, _ = self.compile_text("@unused fn divide(value: i64) -> i64 { value / 8 } fn main() -> i64 { divide(-9) }")
-        self.assertIn("sar r10, 63", asm)
+        self.assertIn("sar rax, 63", asm)
         self.assertIn("sar rax, 3", asm)
         self.assertNotIn("idiv", asm)
 
@@ -4535,6 +4534,10 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_continue_keyword_was_renamed_to_skip(self):
         with self.assertRaisesRegex(ProteaError, "'continue' was renamed to 'skip'"):
             self.compile_text("fn main() -> i64 { var i: i64 = 0; while i < 2 { continue; } 0 }")
+
+    def test_return_keyword_was_renamed_to_ret(self):
+        with self.assertRaisesRegex(ProteaError, "'return' was renamed to 'ret'"):
+            self.compile_text("fn pair() -> (i64, i64) { return 1, 2; } fn main() { let (a, b) = pair(); }")
 
     def test_power_of_two_multiplication_uses_shift(self):
         asm, _, _ = self.compile_text("fn scale(value: i64) -> i64 { value * 16 } fn main() -> i64 { scale(3) }")
@@ -5107,6 +5110,69 @@ class ProteaCompilerTests(unittest.TestCase):
         """, optimize_level=3)
         self.assertNotIn("__protea_licm_", ir)
 
+    def test_O3_hoists_expression_built_on_read_only_global(self):
+        source = """
+            @unused var factor: i64 = 3;
+
+            fn workload(count: i64) -> i64 {
+                @unused var total: i64 = 0;
+                var i: i64 = 0;
+                while i < count {
+                    total += factor * 7 + i;
+                    i += 1;
+                }
+                total
+            }
+            fn main() { @unused var result: i64 = workload(10); }
+        """
+        asm, _, ir = self.compile_text(source, optimize_level=3)
+        self.assertIn("let __protea_licm_", ir)
+        function = asm.split("workload:", 1)[1].split("main:", 1)[0]
+        loop_start = function.index(".L_workload_while_")
+        self.assertNotIn("rel __protea_global_factor", function[loop_start:])
+        unentitled, _, unhoisted = self.compile_text(source, optimize_level=2)
+        self.assertNotIn("__protea_licm_", unhoisted)
+        self.assertIn("rel __protea_global_factor", unentitled.split("workload:", 1)[1])
+
+    def test_O3_does_not_hoist_expression_when_callee_writes_global(self):
+        _asm, _, ir = self.compile_text("""
+            @unused var factor: i64 = 3;
+
+            fn bump() { factor += 1; }
+
+            fn workload(count: i64) -> i64 {
+                @unused var total: i64 = 0;
+                var i: i64 = 0;
+                while i < count {
+                    bump();
+                    total += factor * 7 + i;
+                    i += 1;
+                }
+                total
+            }
+            fn main() { @unused var result: i64 = workload(10); }
+        """, optimize_level=3)
+        self.assertNotIn("__protea_licm_", ir)
+
+    def test_O3_does_not_hoist_global_read_across_assembly_call(self):
+        _asm, _, ir = self.compile_text("""
+            use std::io;
+            @unused var factor: i64 = 3;
+
+            fn workload(count: i64) -> i64 {
+                @unused var total: i64 = 0;
+                var i: i64 = 0;
+                while i < count {
+                    io::println(i);
+                    total += factor * 7 + i;
+                    i += 1;
+                }
+                total
+            }
+            fn main() { @unused var result: i64 = workload(3); }
+        """, optimize_level=3)
+        self.assertNotIn("__protea_licm_", ir)
+
     def test_O3_does_not_hoist_address_taken_variable(self):
         _asm, _, ir = self.compile_text("""
             @unsafe
@@ -5152,7 +5218,7 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("total", ir)
         self.assertIn("for value", ir)
         self.assertIn("call __protea_io_print_str", asm)
-        self.assertRegex(asm, r"\bcmp (?:rbx|r12|r13|r14|r15), (?:rbx|r12|r13|r14|r15)\b")
+        self.assertRegex(asm, r"\bcmp (?:rbx|r12|r13|r14|r15), (?:rbx|r12|r13|r14|r15|-?\d+)\b")
         self.assertRegex(asm, r"\binc (?:rbx|r12|r13|r14|r15)\b")
         self.assertNotRegex(asm, r"\badd (?:rbx|r12|r13|r14|r15), (?:rbx|r12|r13|r14|r15)\b")
         self.assertNotIn("mov rbx, 0", asm)

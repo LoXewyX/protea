@@ -190,7 +190,11 @@ def _format_stmts(
         elif kind == "expr":
             lines.append(f"{pad}eval {_format_expr(st['value'])}")
         elif kind == "tail":
-            lines.append(f"{pad}ret {_format_expr(st['value'])}  ; implicit")
+            if st.get("values") is not None:
+                value_text = ", ".join(_format_expr(x) for x in st["values"])
+            else:
+                value_text = _format_expr(st["value"])
+            lines.append(f"{pad}ret {value_text}  ; implicit")
         elif kind == "ret":
             if st.get("values") is not None:
                 value_text = ", ".join(_format_expr(x) for x in st["values"])

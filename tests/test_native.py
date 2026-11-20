@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class NativeProteaTests(unittest.TestCase):
     CASES = {
         "fibonacci": "8\n",
-        "hello": "3\n25\n",
+        "hello": "Point { x: 3, y: 4 }\nPoint { x: 4, y: 5 }\n",
         "text": "Hello, Protea! λ\nλ ✓ 😀\nPEB\n123456789\n",
         "bytes_pointers": "90\nλ\n",
         "borrowing": "42\n\n42\n42\n\n",
@@ -30,7 +30,116 @@ class NativeProteaTests(unittest.TestCase):
         "null_safety": "0\n99\n",
         "error_handling": "write succeeded: 10λ\n",
         "drop_ownership": "21",
+        "unsafe": "sum 2..5: 54\nout of range rejected: true\nout of range result: 0\nuninit bytes 5: 335\n",
     }
+
+    def test_implicit_pair_return_keeps_both_values(self):
+        source_text = """
+            use std::io;
+
+            fn pair() -> i64, i64 {
+                3 + 4, 0
+            }
+
+            fn pick(flag: bool) -> i64, i64 {
+                if flag {
+                    10, 20
+                } else {
+                    30, 40
+                }
+            }
+
+            fn main() {
+                let (a, b) = pair();
+                let (c, d) = pick(false);
+                io::println(a, ":", b, ":", c, ":", d);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-implicit-pair-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "implicit_pair.p"
+            executable = tempdir / "implicit_pair"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, "7:0:30:40\n")
+
+    def test_unchecked_indexing_skips_the_length_check(self):
+        # The safe read traps with status 101 for the same out-of-range index
+        # that the unchecked read happily performs.
+        checked_source = """
+            use std::array;
+            use std::io;
+
+            fn main() {
+                var values: i64[] = array::new<i64>(5);
+                var index: i64 = 0;
+                while index < 5 {
+                    values.push(index * 10);
+                    index += 1;
+                }
+                let out: i64 = 7;
+                io::println(values[out]);
+                values.free();
+            }
+        """
+        unchecked_source = """
+            use std::arena;
+            use std::io;
+            use std::raw as raw;
+
+            fn main() {
+                // One 64-byte allocation holds eight i64 slots; only five are
+                // in use, so index 7 is past the logical length.
+                let handle: *u8 = arena::new(64);
+                let slots: *i64 = arena::alloc(handle, 64, 8) as *i64;
+                var index: i64 = 0;
+                while index < 5 {
+                    raw::store_unchecked<i64>(slots, index, index * 10);
+                    index += 1;
+                }
+                raw::store_unchecked<i64>(slots, 7, 77);
+                io::println("logical length: ", 5);
+                io::println("unchecked index 7: ", raw::load_unchecked<i64>(slots, 7));
+                arena::free(handle);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-unchecked-oob-") as temp:
+            tempdir = Path(temp)
+            checked_source_path = tempdir / "checked.p"
+            checked_executable = tempdir / "checked"
+            checked_source_path.write_text(checked_source, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(checked_source_path), "-o", str(checked_executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            checked = subprocess.run(
+                [str(checked_executable)], check=False, capture_output=True, text=True
+            )
+            self.assertEqual(checked.returncode, 101)
+
+            unchecked_source_path = tempdir / "unchecked.p"
+            unchecked_executable = tempdir / "unchecked"
+            unchecked_source_path.write_text(unchecked_source, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(unchecked_source_path), "-o", str(unchecked_executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            unchecked = subprocess.run(
+                [str(unchecked_executable)], check=False, capture_output=True, text=True
+            )
+            self.assertEqual(unchecked.returncode, 0)
+            self.assertEqual(
+                unchecked.stdout,
+                "logical length: 5\nunchecked index 7: 77\n",
+            )
 
     def test_http_request_path_costs_eight_mappings_and_no_growth(self):
         source_text = """

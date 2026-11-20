@@ -1113,7 +1113,7 @@ fn double(value: i64) {
 }
 ```
 
-A final expression without a semicolon is returned implicitly, so a trailing `ret` is not required. `ret expression;` and `ret;` are available for early exits. A function that falls through without a tail expression returns zero in the current backend. A function with no value-returning expression is inferred as `void`. An `fn main() -> error?` that reaches the end returns a null error implicitly.
+A final expression without a semicolon is returned implicitly, so a trailing `ret` is not required. A function returning two values accepts the same form with both expressions: `3 + 4, 0` as the last statement returns `7` and `0`, exactly like `ret 3 + 4, 0;`, and a terminal `if`/`else` may give each branch its own pair. The signature may be written `-> (i64, error?)` or, as shorthand, `-> i64, error?`. `ret expression;` and `ret;` are available for early exits. A function that falls through without a tail expression returns zero in the current backend. A function with no value-returning expression is inferred as `void`. An `fn main() -> error?` that reaches the end returns a null error implicitly.
 
 `main` normally takes no parameters and does not return an integer process status. A normal entry point is `fn main()`: it exits with status 0, and any final expression is evaluated for side effects but its value is discarded. Integer-returning entry points such as `fn main() -> i64` are rejected.
 

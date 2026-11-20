@@ -1,0 +1,5 @@
+module:
+  name: std::raw
+  description: "Unsafe escape hatches: unchecked indexing, uninitialized buffers, shared raw pointers, trusted lengths, and zero-copy views."
+
+source: raw.p

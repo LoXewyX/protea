@@ -73,7 +73,7 @@ def build(source: Path, output: Path, std_path: Path | None = None) -> None:
 
 def patched_std(destination: Path, *, unlock: bool = False, shared_only: bool = False) -> None:
     shutil.copytree(ROOT / "lib", destination)
-    array_asm = destination / "std" / "array.asm"
+    array_asm = destination / "std" / "array" / "array.asm"
     text = array_asm.read_text(encoding="utf-8")
     if unlock:
         if LOCK_BLOCK not in text:

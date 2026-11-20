@@ -506,7 +506,23 @@ class Parser:
             raise ProteaError("a function can have at most six declared parameters")
         return params
 
-    def parse_return_type(self, default: Any) -> Any:
+    def _multi_return_type(self, items: list[Any]) -> MultiReturnType:
+        for typ in items:
+            if isinstance(typ, (ArrayType, DynamicArrayType, MultiReturnType, SliceType)) or typ in (
+                "void",
+                "&str",
+            ):
+                raise ProteaError(
+                    "multiple ret values must be scalar values; &str, slices, and arrays are not supported in a multi-ret signature"
+                )
+        error_like = lambda t: (
+            t == "error" or (isinstance(t, NullableType) and getattr(t, "element", None) == "error")
+        )
+        if any(error_like(t) for t in items) and not error_like(items[1]):
+            raise ProteaError("when present, error must be the final function result (Go-style convention)")
+        return MultiReturnType(tuple(items))
+
+    def parse_return_type(self, default: Any, allow_bare_multi: bool = False) -> Any:
         if not self.at("->"):
             return default
         self.take()
@@ -518,21 +534,17 @@ class Parser:
             if self.at(","):
                 raise ProteaError("Protea currently supports exactly two ret values")
             self.expect(")")
-            for typ in items:
-                if isinstance(typ, (ArrayType, DynamicArrayType, MultiReturnType, SliceType)) or typ in (
-                    "void",
-                    "&str",
-                ):
-                    raise ProteaError(
-                        "multiple ret values must be scalar values; &str, slices, and arrays are not supported in a multi-ret signature"
-                    )
-            error_like = lambda t: (
-                t == "error" or (isinstance(t, NullableType) and getattr(t, "element", None) == "error")
-            )
-            if any(error_like(t) for t in items) and not error_like(items[1]):
-                raise ProteaError("when present, error must be the final function result (Go-style convention)")
-            return MultiReturnType(tuple(items))
+            return self._multi_return_type(items)
         typ = self.parse_type()
+        if allow_bare_multi and self.at(","):
+            # `-> i64, i64` is accepted as shorthand for `-> (i64, i64)`.
+            items = [typ]
+            while self.at(","):
+                self.take()
+                items.append(self.parse_type())
+            if len(items) != 2:
+                raise ProteaError("Protea currently supports exactly two ret values")
+            return self._multi_return_type(items)
         if isinstance(typ, ArrayType):
             raise ProteaError("functions cannot ret fixed-size arrays; dynamic arrays are returned as handles")
         return typ
@@ -659,7 +671,9 @@ class Parser:
         type_params, lifetimes = self._parse_generic_params()
         params = self.parse_params()
         explicit_ret = self.at("->")
-        ret = self.parse_return_type("void" if declaration_only else "infer")
+        ret = self.parse_return_type(
+            "void" if declaration_only else "infer", allow_bare_multi=True
+        )
         if declaration_only:
             self.expect(";")
             self._f16_allowed = previous_f16_allowed
@@ -1167,7 +1181,7 @@ class Parser:
         self.lambda_id += 1
         name = f"__protea_lambda_{self.lambda_id}"
         explicit_ret = self.at("->")
-        ret = self.parse_return_type("infer")
+        ret = self.parse_return_type("infer", allow_bare_multi=True)
         if self.at("{"):
             body = self.parse_block(allow_tail=True)
         else:
@@ -1276,7 +1290,7 @@ class Parser:
                 self.take()
                 name = self.ident()
                 params = self.parse_params()
-                ret = self.parse_return_type("void")
+                ret = self.parse_return_type("void", allow_bare_multi=True)
                 if self.at("as"):
                     raise ProteaError("assembly symbol aliases are not supported; declare the exported symbol name")
                 self.expect(";")
@@ -1820,7 +1834,7 @@ class Parser:
                 name = self.ident()
                 lifetimes = self._parse_lifetime_params()
                 params = self.parse_params()
-                ret = self.parse_return_type("void")
+                ret = self.parse_return_type("void", allow_bare_multi=True)
                 self.expect(";")
                 externs.append(
                     {
@@ -2523,6 +2537,9 @@ class Parser:
         if self.at("continue"):
             token = self.tok()
             raise ProteaError(f"{token.line}:{token.col}: 'continue' was renamed to 'skip'")
+        if self.at("return"):
+            token = self.tok()
+            raise ProteaError(f"{token.line}:{token.col}: 'return' was renamed to 'ret'")
         if self.tok().kind == "LIFETIME" and self.peek().value == ":":
             return self._parse_labeled_loop()
         if self.at("if"):
@@ -2553,6 +2570,13 @@ class Parser:
             while self.at(","):
                 self.take()
                 targets.append(self.parse_expr())
+            if not self.at("="):
+                # `a, b` as the block's final statement is an implicit two-value
+                # ret, mirroring the `ret a, b;` form. Misplaced implicit values
+                # are reported by parse_block.
+                if len(targets) > 2:
+                    raise ProteaError("Protea currently supports exactly two implicit ret values")
+                return {"kind": "tail", "value": None, "values": targets}
             self.expect("=")
             value = self.parse_expr()
             self.optional_semicolon()

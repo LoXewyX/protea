@@ -1366,9 +1366,14 @@ def expand_protea_modules(
             module_constants: dict[str, Any] = {}
             module_globals: dict[str, str] = {}
             module_types: dict[str, str] = {}
-            if manifest_path.suffix == ".p":
+            # A manifest-backed source module caches its constants, globals, and
+            # exported types under the source path, so look them up there too.
+            # Otherwise a standard source module can export functions but not
+            # types or constants.
+            module_source = std_module_source(manifest_path)
+            if module_source is not None:
                 module_namespace = ["std", *item["path"].split("::")[1:]]
-                module_key = (manifest_path.resolve(), tuple(module_namespace))
+                module_key = (module_source, tuple(module_namespace))
                 module_constants = loaded_protea_constants.get(module_key, {})
                 module_globals = loaded_protea_globals.get(module_key, {})
                 module_types = loaded_protea_types.get(module_key, {})
