@@ -1,0 +1,8 @@
+module:
+  name: "std::dns"
+  description: "DNS resolution over UDP."
+
+source: dns.p
+
+dependencies:
+  - std::net

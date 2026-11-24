@@ -1,0 +1,36 @@
+module:
+  name: "std::process_native"
+  description: "Linux x86-64 process syscall primitives for std::process (internal)."
+
+internal: true
+assembly:
+- process_native.asm
+functions:
+  spawn:
+    symbol: process_spawn
+    params:
+    - [command, '*u8']
+    - [length, i64]
+    return: i64
+  exec:
+    symbol: process_exec
+    params:
+    - [command, '*u8']
+    - [length, i64]
+    return: i64
+  wait:
+    symbol: process_wait
+    params:
+    - [pid, i64]
+    return: i64
+  kill:
+    symbol: process_kill
+    params:
+    - [pid, i64]
+    - [signal, i64]
+    return: i64
+  exit:
+    symbol: process_exit
+    params:
+    - [status, i64]
+    return: void

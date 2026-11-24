@@ -1,0 +1,5 @@
+module:
+  name: std::log
+  description: Leveled logging helpers.
+
+source: log.p

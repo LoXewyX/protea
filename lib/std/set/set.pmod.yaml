@@ -1,0 +1,5 @@
+module:
+  name: std::set
+  description: JSON-object sets with dynamic and fixed-capacity modes.
+
+source: set.p

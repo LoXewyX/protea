@@ -1,6 +1,6 @@
 # Rust vs Protea microbenchmarks
 
-This directory contains forty independent Rust/Protea workloads. They are
+This directory contains forty-two independent Rust/Protea workloads. They are
 intended to test specific compiler paths, not to rank the languages overall.
 
 ## Workloads
@@ -17,6 +17,8 @@ intended to test specific compiler paths, not to rank the languages overall.
 | `branching` | 20M-iteration branch-heavy loop with a periodic `i & 7` selector | `7376928` |
 | `bitmix` | 8M-iteration xorshift-style shift/XOR/multiply loop | `-7755028274581573727` |
 | `dynamic-array` | Dynamic-array construction, owned iteration, XOR mixing, and automatic cleanup | `1999996276224` |
+| `slot-table` | 20,000 rounds of spawning 512 entities, reading each through its stable `std::slab` handle, and despawning them, against Rust `HashMap<i64, i64>` | `333004398887` |
+| `slot-table-pairs` | The same entity-table churn against the identical generational slot table hand-written in Rust, which is the design's ceiling | `333004398887` |
 | `string-concat` | 200,000 UTF-8 fragments appended into a geometrically grown string buffer | `27200113` |
 | `string-concat-reserved` | Same append workload with 1.6 MB capacity reserved up front in both languages | `27200113` |
 | `register-pressure` | 8M iterations with four independent carried states and mixed shifts/XORs | `-4329707022258827072` |
@@ -246,6 +248,8 @@ python benchmarks/rust_protea/run_benchmarks.py --workload bitmix --warmups 3 --
 
 # Compare ownership, register pressure, and nested-loop lowering
 python benchmarks/rust_protea/run_benchmarks.py --workload dynamic-array --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload slot-table --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload slot-table-pairs --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload string-concat --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload string-concat-reserved --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload register-pressure --warmups 3 --runs 15
@@ -421,6 +425,13 @@ P-core/E-core jobs each round.
   short scalar tail safely. Non-growing local `i64[]` pushes use an inline store
   with the runtime call retained as the null/full-capacity fallback. Setup is
   inside the timed workload so allocation and cleanup are part of the comparison.
+- The `slot-table` workload measures `std::slab` entity churn: 512 inserts, 512
+  reads through the returned handles, and 512 removals per round for 20,000
+  rounds. The table never grows after the first round because removal pushes
+  each slot onto the free list, so the timed region is one 8 KiB slot block
+  plus the caller's handle array. `slot-table-pairs` swaps the Rust side for a
+  hand-written generational slot table with the same layout and algorithms,
+  which separates the data structure from per-call language overhead.
 - The `register-pressure` workload checks whether several loop-carried values
   stay in registers without unnecessary stack round trips.
 - The `nested-loops` and `nested-loops-low` workloads check induction-variable lowering and latch

@@ -278,7 +278,7 @@ class NativeProteaTests(unittest.TestCase):
                 raise AssertionError(result.stderr)
             self.assertTrue(result.stdout.endswith("first\nsecond\n"), result.stdout)
 
-    def test_default_heap_free_profile_runs_arrays_strings_and_arena_from_static_storage(self):
+    def test_runs_arrays_strings_and_arena_from_static_storage(self):
         source_text = """
             use std::array;
             use std::string;
@@ -294,17 +294,17 @@ class NativeProteaTests(unittest.TestCase):
                 values.push(10);
                 values.push(20);
                 var text: i8[] = string::new(4);
-                text.append_str("heap-free");
+                text.append_str("static");
                 var owner: ArenaOwner = ArenaOwner { handle: arena::new(64) };
                 var cell: *u8 = arena::alloc(owner.handle, 8, 8);
                 *cell = 65;
                 io::println(values.len(), ":", text.len(), ":", *cell);
             }
         """
-        with tempfile.TemporaryDirectory(prefix="protea-no-heap-native-") as temp:
+        with tempfile.TemporaryDirectory(prefix="protea-static-native-") as temp:
             tempdir = Path(temp)
-            source = tempdir / "no_heap.p"
-            executable = tempdir / "no_heap"
+            source = tempdir / "static_alloc.p"
+            executable = tempdir / "static_alloc"
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
@@ -313,17 +313,17 @@ class NativeProteaTests(unittest.TestCase):
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
-            self.assertEqual(result.stdout, "2:9:65\n")
+            self.assertEqual(result.stdout, "2:6:65\n")
 
-            # The heap-free branch must not carry even an unused syscall path.
+            # The allocation runtime must not carry even an unused syscall path.
             for runtime in ("array", "arena"):
                 preprocessed = subprocess.run(
-                    ["nasm", "-E", "-DPROTEA_NO_HEAP", str(ROOT / "lib" / "std" / runtime / f"{runtime}.asm")],
+                    ["nasm", "-E", str(ROOT / "lib" / "std" / runtime / f"{runtime}.asm")],
                     check=True, text=True, capture_output=True,
                 )
                 self.assertNotIn("syscall", preprocessed.stdout)
 
-    def test_default_heap_free_profile_runs_threads_and_waitgroup_from_static_pools(self):
+    def test_runs_threads_and_waitgroup_from_static_pools(self):
         source_text = """
             use std::io;
             use std::sync;
@@ -353,7 +353,7 @@ class NativeProteaTests(unittest.TestCase):
                 sync::waitgroup_free(group);
             }
         """
-        with tempfile.TemporaryDirectory(prefix="protea-heap-free-threads-") as temp:
+        with tempfile.TemporaryDirectory(prefix="protea-static-threads-") as temp:
             tempdir = Path(temp)
             source = tempdir / "threads.p"
             executable = tempdir / "threads"
@@ -396,7 +396,7 @@ class NativeProteaTests(unittest.TestCase):
                 thread::join(handle);
             }
         """
-        for extra in ([], ["--heap"]):
+        for extra in ([],):
             with tempfile.TemporaryDirectory(prefix="protea-spawn-bytes-") as temp:
                 tempdir = Path(temp)
                 source = tempdir / "spawn_bytes.p"
@@ -414,7 +414,7 @@ class NativeProteaTests(unittest.TestCase):
                 # The payload was copied before the caller zeroed its own struct.
                 self.assertEqual(result.stdout, "42\n")
 
-    def test_default_heap_free_profile_runs_channels_from_a_static_region(self):
+    def test_runs_channels_from_a_static_region(self):
         source_text = """
             use std::channel;
             use std::io;
@@ -443,7 +443,7 @@ class NativeProteaTests(unittest.TestCase):
                 channel::free(spsc);
             }
         """
-        with tempfile.TemporaryDirectory(prefix="protea-heap-free-channels-") as temp:
+        with tempfile.TemporaryDirectory(prefix="protea-static-channels-") as temp:
             tempdir = Path(temp)
             source = tempdir / "channels.p"
             executable = tempdir / "channels"
@@ -461,15 +461,15 @@ class NativeProteaTests(unittest.TestCase):
                 "true\ntrue\ntrue\n10:true\n20:true\n0:false\ntrue\ntrue\n7:true\n"
             ))
 
-            # The heap-free channel runtime must not carry a mapping syscall.
+            # The channel runtime must not carry a mapping syscall.
             preprocessed = subprocess.run(
-                ["nasm", "-E", "-DPROTEA_NO_HEAP", str(ROOT / "lib" / "std" / "channel" / "channel.asm")],
+                ["nasm", "-E", str(ROOT / "lib" / "std" / "channel" / "channel.asm")],
                 check=True, text=True, capture_output=True,
             )
             self.assertNotIn("SYS_MMAP", preprocessed.stdout)
             self.assertNotIn("SYS_MUNMAP", preprocessed.stdout)
 
-    def test_default_heap_free_channels_return_null_when_the_static_region_is_exhausted(self):
+    def test_channels_return_null_when_the_static_region_is_exhausted(self):
         source_text = """
             use std::channel;
             use std::io;
@@ -488,7 +488,7 @@ class NativeProteaTests(unittest.TestCase):
                 io::println(channel::mpsc_new(1) == null);
             }
         """
-        with tempfile.TemporaryDirectory(prefix="protea-heap-free-channel-exhaustion-") as temp:
+        with tempfile.TemporaryDirectory(prefix="protea-static-channel-exhaustion-") as temp:
             tempdir = Path(temp)
             source = tempdir / "exhaustion.p"
             executable = tempdir / "exhaustion"
@@ -506,7 +506,7 @@ class NativeProteaTests(unittest.TestCase):
             # all constructors share it, so once it is full every one fails.
             self.assertEqual(result.stdout, "true\ntrue\ntrue\ntrue\n")
 
-    def test_default_heap_free_array_pool_is_thread_safe(self):
+    def test_array_pool_is_thread_safe(self):
         source_text = """
             use std::array;
             use std::io;
@@ -556,7 +556,7 @@ class NativeProteaTests(unittest.TestCase):
                 sync::mutex_i64_free(state);
             }
         """
-        with tempfile.TemporaryDirectory(prefix="protea-heap-free-array-pool-") as temp:
+        with tempfile.TemporaryDirectory(prefix="protea-static-array-pool-") as temp:
             tempdir = Path(temp)
             source = tempdir / "array_pool.p"
             executable = tempdir / "array_pool"
@@ -574,7 +574,7 @@ class NativeProteaTests(unittest.TestCase):
             # bump pointer without the lock overlaps blocks and corrupts values.
             self.assertEqual(result.stdout, "0\n")
 
-    def test_default_heap_free_arena_pool_is_thread_safe(self):
+    def test_arena_pool_is_thread_safe(self):
         source_text = """
             use std::arena;
             use std::io;
@@ -630,7 +630,7 @@ class NativeProteaTests(unittest.TestCase):
                 sync::mutex_i64_free(state);
             }
         """
-        with tempfile.TemporaryDirectory(prefix="protea-heap-free-arena-pool-") as temp:
+        with tempfile.TemporaryDirectory(prefix="protea-static-arena-pool-") as temp:
             tempdir = Path(temp)
             source = tempdir / "arena_pool.p"
             executable = tempdir / "arena_pool"
@@ -648,7 +648,7 @@ class NativeProteaTests(unittest.TestCase):
             # and either observe used != 8 or read a peer's overwritten tag.
             self.assertEqual(result.stdout, "0\n")
 
-    def test_default_heap_free_pool_shards_serve_threads_without_the_lock(self):
+    def test_pool_shards_serve_threads_without_the_lock(self):
         source_text = """
             use std::array;
             use std::io;
@@ -720,7 +720,7 @@ class NativeProteaTests(unittest.TestCase):
                 sync::mutex_i64_free(state);
             }
         """
-        with tempfile.TemporaryDirectory(prefix="protea-heap-free-pool-shards-") as temp:
+        with tempfile.TemporaryDirectory(prefix="protea-static-pool-shards-") as temp:
             tempdir = Path(temp)
             source = tempdir / "pool_shards.p"
             executable = tempdir / "pool_shards"
@@ -868,7 +868,7 @@ class NativeProteaTests(unittest.TestCase):
             executable = tempdir / "spsc_spin"
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
-                [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                 cwd=ROOT, check=True, text=True, capture_output=True,
             )
             result = subprocess.run(
@@ -911,7 +911,7 @@ class NativeProteaTests(unittest.TestCase):
             executable = tempdir / "spsc_try"
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
-                [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                 cwd=ROOT, check=True, text=True, capture_output=True,
             )
             result = subprocess.run(
@@ -1463,6 +1463,38 @@ class NativeProteaTests(unittest.TestCase):
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "14\n")
+
+    def test_i64_to_string_in_loop_keeps_the_loop_bound(self):
+        # string_append_i64 used [rbp-1] as its digit buffer while r12 was
+        # saved at [rbp-8]. Converting a one-digit value wrote '0' over the
+        # saved bound, so the caller's loop ran past its limit.
+        source_text = """
+            use std::display;
+            use std::io;
+
+            fn main() {
+                let count: i64 = 3;
+                var index: i64 = 0;
+                while index < count {
+                    let text: String = index.to_string();
+                    io::println(text.as_str());
+                    index += 1;
+                }
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-to-string-loop-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "to_string_loop.p"
+            executable = tempdir / "to_string_loop"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.stdout, "0\n1\n2\n")
 
     def test_o3_tail_recursive_triangular_sum_matches_wrapping_i64_edges(self):
         source_text = """

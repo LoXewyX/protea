@@ -9,6 +9,17 @@ from typing import Any
 from .cfg import CfgContext
 from .errors import ProteaError
 from .lexer import Token
+from .literals import (
+    FLOAT_LITERAL_SUFFIXES,
+    INTEGER_LITERAL_SUFFIXES,
+    LiteralError,
+    bytes_literal_value,
+    char_literal_value,
+    parse_integer_token,
+    parse_number_node,
+    split_numeric_literal,
+    string_literal_value,
+)
 from .typesys import (
     ArrayType,
     DynamicArrayType,
@@ -24,24 +35,16 @@ from .typesys import (
     type_name,
 )
 
-_INTEGER_LITERAL_SUFFIXES = ("u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64")
-_FLOAT_LITERAL_SUFFIXES = ("f16", "f32", "f64")
-
-
-def _split_numeric_literal(text: str) -> tuple[str, str | None]:
-    """Split a lexed numeric literal into its digits and optional type suffix."""
-    for suffix in (*_INTEGER_LITERAL_SUFFIXES, *_FLOAT_LITERAL_SUFFIXES):
-        marker = "_" + suffix
-        if text.endswith(marker):
-            return text[: -len(marker)], suffix
-    return text, None
+_INTEGER_LITERAL_SUFFIXES = INTEGER_LITERAL_SUFFIXES
+_FLOAT_LITERAL_SUFFIXES = FLOAT_LITERAL_SUFFIXES
+_split_numeric_literal = split_numeric_literal
 
 
 def _parse_integer_token(token: Token) -> int:
-    text, suffix = _split_numeric_literal(token.value)
-    if suffix in _FLOAT_LITERAL_SUFFIXES:
-        raise ProteaError(f"{token.line}:{token.col}: expected an integer literal, got a floating-point suffix")
-    return int(text.replace("_", ""), 0)
+    try:
+        return parse_integer_token(token.value)
+    except LiteralError as error:
+        raise ProteaError(f"{token.line}:{token.col}: {error}") from None
 
 
 _STATIC_CALL_TYPES = {
@@ -2082,6 +2085,27 @@ class Parser:
             if stmt is None:
                 continue
             body.append(stmt)
+            if isinstance(stmt, dict) and stmt.get("kind") == "var" and stmt.get("_map_fields"):
+                var_name = stmt["name"]
+                for key, value in stmt["_map_fields"]:
+                    body.append(
+                        {
+                            "kind": "expr",
+                            "value": {
+                                "kind": "call",
+                                "name": "std::map::set",
+                                "args": [
+                                    {
+                                        "kind": "unary",
+                                        "op": "&mut",
+                                        "value": {"kind": "var", "name": var_name},
+                                    },
+                                    {"kind": "string", "value": key},
+                                    value,
+                                ],
+                            },
+                        }
+                    )
             if stmt["kind"] == "tail":
                 if not allow_tail:
                     token = self.toks[self.i - 1]
@@ -2180,20 +2204,28 @@ class Parser:
         if typ == "void":
             raise ProteaError("variables cannot have type void")
         init = None
+        map_fields = None
         if self.at("="):
             self.take()
-            init = self.parse_expr()
+            if self._looks_like_map_literal():
+                map_fields = self._parse_map_literal()
+                init = {"kind": "call", "name": "std::map::new", "args": []}
+            else:
+                init = self.parse_expr()
         if typ == "infer" and init is None:
             raise ProteaError("inferred declarations require an initializer")
         if consume_semicolon:
             self.optional_semicolon()
-        return {
+        node = {
             "kind": "var",
             "name": name,
             "type": typ,
             "init": init,
             "mutable": mutable,
         }
+        if map_fields is not None:
+            node["_map_fields"] = map_fields
+        return node
 
     def parse_if_condition(self) -> dict[str, Any]:
         if self.at("("):
@@ -2636,7 +2668,7 @@ class Parser:
             number = self.take()
             return {"pattern_kind": "int", "value": -_parse_integer_token(number)}
         if token.kind == "CHAR":
-            value = ast.literal_eval(token.value)
+            value = char_literal_value(token.value)
             if len(value) != 1 or 0xD800 <= ord(value) <= 0xDFFF:
                 raise ProteaError(f"{token.line}:{token.col}: invalid Unicode scalar in match pattern")
             return {"pattern_kind": "char", "value": ord(value)}
@@ -2790,6 +2822,42 @@ class Parser:
         index = self.i + 1
         return index + 1 < len(self.toks) and self.toks[index].kind == "ID" and self.toks[index + 1].value == ":"
 
+    def _looks_like_map_literal(self) -> bool:
+        if not self.at("{"):
+            return False
+        index = self.i + 1
+        if index < len(self.toks) and self.toks[index].value == "}":
+            return True
+        return (
+            index + 1 < len(self.toks)
+            and self.toks[index].kind == "STRING"
+            and self.toks[index + 1].value == ":"
+        )
+
+    def _parse_map_literal(self) -> list[tuple[str, dict[str, Any]]]:
+        self.expect("{")
+        fields: list[tuple[str, dict[str, Any]]] = []
+        while not self.at("}"):
+            if self.tok().kind != "STRING":
+                token = self.tok()
+                raise ProteaError(
+                    f"{token.line}:{token.col}: map literal keys must be string literals"
+                )
+            key = string_literal_value(self.tok().value)
+            self.take()
+            self.expect(":")
+            value = self.parse_expr()
+            fields.append((key, value))
+            if self.at(","):
+                self.take()
+            elif not self.at("}"):
+                token = self.tok()
+                raise ProteaError(
+                    f"{token.line}:{token.col}: expected ',' or '}}' in map literal"
+                )
+        self.expect("}")
+        return fields
+
     def _pipeline_call(
         self, target: dict[str, Any], value: dict[str, Any], token: Token, side: str
     ) -> dict[str, Any]:
@@ -2869,66 +2937,23 @@ class Parser:
                 left = {"kind": "unary", "op": op, "value": operand}
         elif token.kind == "NUMBER":
             self.take()
-            text, suffix = _split_numeric_literal(token.value)
-            clean = text.replace("_", "")
-            if suffix == "f16":
+            left = parse_number_node("NUMBER", token.value)
+            if left["_suffix"] == "f16":
                 self._require_f16_experimental(token)
-            if suffix in _FLOAT_LITERAL_SUFFIXES:
-                left = {
-                    "kind": "float",
-                    "value": float(int(clean, 0)),
-                    "_suffix": suffix,
-                    "_type": suffix,
-                }
-            else:
-                left = {
-                    "kind": "int",
-                    "value": int(clean, 0),
-                    "_suffix": suffix,
-                    "_type": suffix or "i64",
-                }
         elif token.kind == "FLOAT":
             self.take()
-            text, suffix = _split_numeric_literal(token.value)
-            if suffix == "f16":
+            left = parse_number_node("FLOAT", token.value)
+            if left["_suffix"] == "f16":
                 self._require_f16_experimental(token)
-            left = {
-                "kind": "float",
-                "value": float(text.replace("_", "")),
-                "_suffix": suffix or "f64",
-                "_type": suffix or "f64",
-            }
         elif token.kind == "BYTES":
             self.take()
-            text = token.value[1:]
-            try:
-                data = ast.literal_eval("b" + text)
-            except (SyntaxError, ValueError):
-                # Python bytes literals reject non-ASCII source characters;
-                # Protea keeps the text and encodes it as UTF-8 bytes.
-                data = ast.literal_eval(text).encode("utf-8")
-            left = {"kind": "bytes", "value": data}
+            left = {"kind": "bytes", "value": bytes_literal_value(token.value)}
         elif token.kind == "STRING":
             self.take()
-            raw = token.value
-            if raw.startswith("r"):
-                # Raw string literal: r"...", r#"..."#, etc. No escape processing.
-                i = 1
-                hashes = 0
-                while i < len(raw) and raw[i] == "#":
-                    hashes += 1
-                    i += 1
-                # now raw[i] == '"'
-                i += 1
-                end_marker = '"' + ("#" * hashes)
-                idx = raw.rfind(end_marker)
-                content = raw[i:idx]
-                left = {"kind": "string", "value": content}
-            else:
-                left = {"kind": "string", "value": ast.literal_eval(token.value)}
+            left = {"kind": "string", "value": string_literal_value(token.value)}
         elif token.kind == "CHAR":
             self.take()
-            value = ast.literal_eval(token.value)
+            value = char_literal_value(token.value)
             if len(value) != 1 or 0xD800 <= ord(value) <= 0xDFFF:
                 raise ProteaError(
                     f"{token.line}:{token.col}: char literal must contain exactly one Unicode scalar value"

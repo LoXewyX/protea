@@ -1,0 +1,97 @@
+module:
+  name: "std::slab"
+  description: "Generational slot table with stable handles, O(1) insert/remove, and in-place growth."
+
+dependencies:
+- std::array
+
+assembly:
+- slab.asm
+
+functions:
+  new:
+    symbol: protea_slab_new
+    params:
+    - - capacity
+      - i64
+    return: '*u8'
+  insert:
+    symbol: protea_slab_insert
+    params:
+    - - table
+      - '*u8'
+    - - value
+      - i64
+    return: i64
+  get:
+    symbol: protea_slab_get
+    params:
+    - - table
+      - '*u8'
+    - - handle
+      - i64
+    return: (i64, error?)
+  remove:
+    symbol: protea_slab_remove
+    params:
+    - - table
+      - '*u8'
+    - - handle
+      - i64
+    return: (i64, error?)
+  set:
+    symbol: protea_slab_set
+    params:
+    - - table
+      - '*u8'
+    - - handle
+      - i64
+    - - value
+      - i64
+    return: error?
+  contains:
+    symbol: protea_slab_contains
+    params:
+    - - table
+      - '*u8'
+    - - handle
+      - i64
+    return: bool
+  len:
+    symbol: protea_slab_len
+    params:
+    - - table
+      - '*u8'
+    return: i64
+  capacity:
+    symbol: protea_slab_capacity
+    params:
+    - - table
+      - '*u8'
+    return: i64
+  slot_count:
+    symbol: protea_slab_slot_count
+    params:
+    - - table
+      - '*u8'
+    return: i64
+  value_at:
+    symbol: protea_slab_value_at
+    params:
+    - - table
+      - '*u8'
+    - - slot
+      - i64
+    return: (i64, error?)
+  clear:
+    symbol: protea_slab_clear
+    params:
+    - - table
+      - '*u8'
+    return: void
+  free:
+    symbol: protea_slab_free
+    params:
+    - - table
+      - '*u8'
+    return: void

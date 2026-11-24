@@ -1,0 +1,92 @@
+module:
+  name: "std::fs_native"
+  description: "Linux x86-64 filesystem syscall primitives for std::fs (internal)."
+
+# Internal: these functions trust caller-supplied pointers and buffer sizes.
+# Public callers must use std::fs, which builds NUL-terminated paths and
+# correctly sized buffers.
+internal: true
+assembly:
+- fs_native.asm
+functions:
+  mkdir:
+    symbol: fs_mkdir
+    params:
+    - [path, '*i8']
+    - [mode, i64]
+    return: i64
+  rmdir:
+    symbol: fs_rmdir
+    params:
+    - [path, '*i8']
+    return: i64
+  unlink:
+    symbol: fs_unlink
+    params:
+    - [path, '*i8']
+    return: i64
+  rename:
+    symbol: fs_rename
+    params:
+    - [old_path, '*i8']
+    - [new_path, '*i8']
+    return: i64
+  stat:
+    symbol: fs_stat
+    params:
+    - [path, '*i8']
+    - [buffer, '*i8']
+    return: i64
+  open_dir:
+    symbol: fs_open_dir
+    params:
+    - [path, '*i8']
+    return: i64
+  getdents:
+    symbol: fs_getdents
+    params:
+    - [fd, i64]
+    - [buffer, '*i8']
+    - [capacity, i64]
+    return: i64
+  close:
+    symbol: fs_close
+    params:
+    - [fd, i64]
+    return: i64
+  create:
+    symbol: fs_create
+    params:
+    - [path, '*i8']
+    return: i64
+  readlink:
+    symbol: fs_readlink
+    params:
+    - [path, '*i8']
+    - [buffer, '*i8']
+    - [capacity, i64]
+    return: i64
+  symlink:
+    symbol: fs_symlink
+    params:
+    - [target, '*i8']
+    - [link_path, '*i8']
+    return: i64
+  chmod:
+    symbol: fs_chmod
+    params:
+    - [path, '*i8']
+    - [mode, i64]
+    return: i64
+  getcwd:
+    symbol: fs_getcwd
+    params:
+    - [buffer, '*i8']
+    - [capacity, i64]
+    return: i64
+  lstat:
+    symbol: fs_lstat
+    params:
+    - [path, '*i8']
+    - [buffer, '*i8']
+    return: i64

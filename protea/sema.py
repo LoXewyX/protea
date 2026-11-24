@@ -5,7 +5,7 @@ from copy import deepcopy
 from typing import Any
 
 from .errors import ProteaError, suggest_name
-from .intrinsics import BUILTIN_NAMES, FLOAT_INTRINSICS, INTRINSICS, SIMD_INTRINSICS
+from .intrinsics import AVX2_COMPARE_INTRINSICS, BUILTIN_NAMES, FLOAT_INTRINSICS, INTRINSICS, SIMD_INTRINSICS
 from .typesys import (
     FLOAT_TYPES,
     INTEGER_TYPES,
@@ -358,7 +358,7 @@ class SemanticAnalyzer:
             typ = "AtomicI64"
         # `&str` is the builtin immutable UTF-8 slice (pointer + byte length).
         # `String` is currently the owning UTF-8 byte-buffer representation used
-        # by std::string: the existing heap-backed i8[] handle. Keeping this
+        # by std::string: the existing i8[] handle. Keeping this
         # alias at type resolution makes String and i8[] ABI-compatible while
         # the language's nominal owning-string/drop model is developed.
         if typ == "&str":
@@ -2764,7 +2764,7 @@ class FunctionSemantics:
             elif node["name"] == "error":
                 if len(node["args"]) != 1 or node["args"][0].get("kind") != "string":
                     raise ProteaError(
-                        f"function {self.name}: error() expects exactly one string literal; errors are static and heap-free"
+                        f"function {self.name}: error() expects exactly one string literal; errors are static"
                     )
                 message = node["args"][0]["value"]
                 if "\x00" in message:
@@ -2915,6 +2915,23 @@ class FunctionSemantics:
                     )
                 node["_assert_intrinsic"] = True
                 typ = "void"
+            elif node["name"] == "panic":
+                if len(node["args"]) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: panic expects exactly one &str argument"
+                    )
+                if self.expr_type(node["args"][0]) != "&str":
+                    raise ProteaError(
+                        f"function {self.name}: panic expects &str, got {type_name(self.expr_type(node['args'][0]))}"
+                    )
+                arg = node["args"][0]
+                if isinstance(arg, dict) and arg.get("kind") == "string":
+                    location = f"{self.owner.program.get('_source_path', '')}:{self.fn.get('line', node.get('line', 0))}"
+                    arg = dict(arg)
+                    arg["value"] = f"{location}: {arg.get('value', '')}"
+                    node["args"][0] = arg
+                node["_panic_intrinsic"] = True
+                typ = "void"
             elif node["name"] in FLOAT_INTRINSICS:
                 param_type, ret_type = FLOAT_INTRINSICS[node["name"]]
                 if len(node["args"]) != 1:
@@ -3018,6 +3035,24 @@ class FunctionSemantics:
                     )
                 # These routines access four i64 elements through each pointer.
                 # The caller intentionally opts into raw-pointer semantics.
+                node["_simd_intrinsic"] = True
+                typ = spec["ret"]
+            elif node["name"] in AVX2_COMPARE_INTRINSICS:
+                spec = AVX2_COMPARE_INTRINSICS[node["name"]]
+                param_types = spec["params"]
+                if len(node["args"]) != len(param_types):
+                    raise ProteaError(
+                        f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}",
+                        hint="expected parameter types: "
+                        + ", ".join(type_name(param) for param in param_types),
+                    )
+                for arg, param_type in zip(node["args"], param_types):
+                    self.check_expected(
+                        self.expr_type(arg),
+                        param_type,
+                        f"argument to {node['name']}",
+                        arg,
+                    )
                 node["_simd_intrinsic"] = True
                 typ = spec["ret"]
             else:
@@ -6311,6 +6346,9 @@ def _rough_expr_type(
         simd_intrinsic = SIMD_INTRINSICS.get(node["name"])
         if simd_intrinsic is not None:
             return simd_intrinsic["ret"]
+        compare_intrinsic = AVX2_COMPARE_INTRINSICS.get(node["name"])
+        if compare_intrinsic is not None:
+            return compare_intrinsic["ret"]
         sig = funcs.get(node["name"]) or externs.get(node["name"])
         return sig["ret"] if sig else "i64"
     if kind == "unary":

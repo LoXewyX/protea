@@ -1,8 +1,12 @@
+mod lexer;
+mod literals;
 mod nasm;
 mod optimizer;
 mod parallel;
 mod text;
 
+use lexer::*;
+use literals::*;
 use nasm::*;
 use optimizer::*;
 use parallel::*;
@@ -36,6 +40,12 @@ fn protea_accel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(pure_expr, m)?)?;
     m.add_function(wrap_pyfunction!(scan_nasm_file, m)?)?;
     m.add_function(wrap_pyfunction!(scan_nasm_files, m)?)?;
+    m.add_function(wrap_pyfunction!(tokenize, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_number, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_string_literal, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_bytes_literal, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_char_literal, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_integer_digits_py, m)?)?;
     Ok(())
 }
 

@@ -7,7 +7,7 @@
 use std::io;
 use std::net;
 
-fn byte_count(values: &u8[]) -> i64 {
+inline fn byte_count(values: &u8[]) -> i64 {
     ret len(*values);
 }
 

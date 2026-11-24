@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from typing import Any
 
 import tomllib
 
+from . import __version__
 from .driver import main as compiler_main
 from .errors import ProteaError, render_error, render_json
 from .path_aliases import PathAlias, parse_path_aliases
@@ -142,6 +144,8 @@ def _compiler_args(
     args: argparse.Namespace,
     *,
     check: bool,
+    test_mode: bool = False,
+    test_filter: str = "",
 ) -> list[str]:
     profile, optimization, cpu = _profile_settings(project, args)
     command = [str(project.source), f"-O{optimization}", "--cpu", cpu]
@@ -153,6 +157,10 @@ def _compiler_args(
             for target in alias.targets:
                 command.extend(["--path-alias", f"{alias.pattern}={target}"])
     command.extend(["--color", args.color, "--diagnostics", args.diagnostics])
+    if test_mode:
+        command.append("--test")
+        if test_filter:
+            command.extend(["--test-filter", test_filter])
     if check:
         command.append("--check")
     else:
@@ -162,15 +170,30 @@ def _compiler_args(
     return command
 
 
-def _build(project: Project, args: argparse.Namespace, *, check: bool) -> int:
+def _build(project: Project, args: argparse.Namespace, *, check: bool, test_mode: bool = False, test_filter: str = "") -> int:
     profile, _optimization, _cpu = _profile_settings(project, args)
-    result = compiler_main(_compiler_args(project, args, check=check))
+    result = compiler_main(_compiler_args(project, args, check=check, test_mode=test_mode, test_filter=test_filter))
     if result == 0 and not check:
         print(f"Finished {profile} build for {project.name}", flush=True)
+        if getattr(args, "profile", False):
+            output = project.output_path(profile)
+            try:
+                completed = subprocess.run(
+                    ["nm", "-S", "--size-sort", str(output)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                lines = completed.stdout.splitlines()
+                print("Profile (largest symbols first):", flush=True)
+                for line in lines[-20:]:
+                    print(line, flush=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"profile: could not run nm: {exc}", file=sys.stderr)
     return result
 
 
-def _create_project(path: Path, *, name: str | None, init: bool) -> int:
+def _create_project(path: Path, *, name: str | None, init: bool, library: bool = False) -> int:
     destination = path.expanduser().resolve()
     project_name = name or destination.name
     if not _PROJECT_NAME.fullmatch(project_name):
@@ -191,15 +214,105 @@ def _create_project(path: Path, *, name: str | None, init: bool) -> int:
         f'''[package]\nname = "{project_name}"\nversion = "0.1.0"\nedition = "2025"\n\n[profile.dev]\nopt-level = 1\ncpu = "auto"\n\n[profile.release]\nopt-level = 3\ncpu = "auto"\n''',
         encoding="utf-8",
     )
-    (source_dir / "main.p").write_text(
-        """use std::io;\n\nfn main() {\n    io::println("Hello, Protea!");\n}\n""",
-        encoding="utf-8",
-    )
+    if library:
+        (source_dir / "lib.p").write_text(
+            """// Library entry point.\n\npub fn answer() -> i64 {\n    ret 42;\n}\n""",
+            encoding="utf-8",
+        )
+        (source_dir / "main.p").write_text(
+            """use std::io;\n\nfn main() {\n    io::println("Hello, Protea!");\n}\n""",
+            encoding="utf-8",
+        )
+        print(f"  library: {source_dir / 'lib.p'}")
+    else:
+        (source_dir / "main.p").write_text(
+            """use std::io;\n\nfn main() {\n    io::println("Hello, Protea!");\n}\n""",
+            encoding="utf-8",
+        )
     action = "Initialized" if init else "Created"
     print(f"{action} Protea project {project_name!r} in {destination}")
     print(f"  manifest: {manifest}")
     print(f"  source:   {source_dir / 'main.p'}")
     return 0
+
+
+def _generate_docs(project: Project) -> str:
+    import re
+
+    source = project.source.read_text(encoding="utf-8")
+    lines = source.splitlines()
+    output = [f"# {project.name}\n"]
+    i = 0
+    while i < len(lines):
+        # Collect leading // comments.
+        comments = []
+        while i < len(lines) and lines[i].strip().startswith("//"):
+            comments.append(lines[i].strip().lstrip("/").strip())
+            i += 1
+        if i >= len(lines):
+            break
+        line = lines[i].strip()
+        match = re.match(r"pub\s+(fn|type|struct|enum)\b.*", line)
+        if match:
+            if comments:
+                output.append("\n" + "\n".join(comments) + "\n")
+            output.append(f"- `{line}`\n")
+        i += 1
+    return "\n".join(output) + "\n"
+
+
+def _count_protea_braces(line: str) -> int:
+    """Count net brace depth change in a line, ignoring // comments and strings."""
+    depth = 0
+    in_string = False
+    escape = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == '/' and i + 1 < n and line[i + 1] == '/':
+            break
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+        i += 1
+    return depth
+
+
+def _format_protea_source(text: str) -> str:
+    lines = text.splitlines()
+    out: list[str] = []
+    indent = 0
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            out.append("")
+            continue
+        leading_close = 0
+        i = 0
+        while i < len(stripped) and stripped[i] == '}':
+            leading_close += 1
+            i += 1
+            while i < len(stripped) and stripped[i].isspace():
+                i += 1
+        indent = max(0, indent - leading_close)
+        out.append("    " * indent + stripped)
+        indent = max(0, indent + _count_protea_braces(stripped))
+    return "\n".join(out).rstrip("\n") + "\n"
 
 
 def _add_build_options(parser: argparse.ArgumentParser) -> None:
@@ -234,6 +347,11 @@ def _add_build_options(parser: argparse.ArgumentParser) -> None:
         default="text",
         help="diagnostic output format (default: text)",
     )
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="print a symbol size dump after building",
+    )
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -241,13 +359,16 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
         prog="protea",
         description="Create, build, check, and run Protea projects",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
 
     new = commands.add_parser("new", help="create a new project directory")
     new.add_argument("path", type=Path, help="new project directory")
+    new.add_argument("--lib", action="store_true", help="scaffold a library project")
 
     init = commands.add_parser("init", help="initialize a project in a directory")
     init.add_argument("path", type=Path, nargs="?", default=Path("."))
+    init.add_argument("--lib", action="store_true", help="scaffold a library project")
 
     build = commands.add_parser("build", help="compile the current project")
     _add_build_options(build)
@@ -262,6 +383,24 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
         nargs=argparse.REMAINDER,
         help="arguments passed to the program; put them after `--`",
     )
+
+    test = commands.add_parser("test", help="build and run the project's @test functions")
+    _add_build_options(test)
+    test.add_argument("--filter", default="", help="only run tests whose name contains this substring")
+
+    clean = commands.add_parser("clean", help="remove the build output directory")
+    clean.add_argument("--manifest-path", type=Path, help=f"path to {MANIFEST_NAME}")
+
+    doc = commands.add_parser("doc", help="extract public API documentation from source")
+    doc.add_argument("--manifest-path", type=Path, help=f"path to {MANIFEST_NAME}")
+    doc.add_argument("--output", type=Path, help="write Markdown to this file instead of stdout")
+
+    lint = commands.add_parser("lint", help="run static checks (currently wraps check)")
+    _add_build_options(lint)
+
+    fmt = commands.add_parser("fmt", help="format source files (basic normalization)")
+    fmt.add_argument("--manifest-path", type=Path, help=f"path to {MANIFEST_NAME}")
+    fmt.add_argument("--check", action="store_true", help="check formatting without writing")
     return parser.parse_args(argv)
 
 
@@ -277,15 +416,49 @@ def main(argv: list[str] | None = None) -> int:
             "never": False,
         }[getattr(args, "color", "auto")]
         if args.command == "new":
-            return _create_project(args.path, name=None, init=False)
+            return _create_project(args.path, name=None, init=False, library=getattr(args, "lib", False))
         if args.command == "init":
-            return _create_project(args.path, name=args.path.resolve().name, init=True)
+            return _create_project(args.path, name=args.path.resolve().name, init=True, library=getattr(args, "lib", False))
 
         manifest = _manifest_from(
             args.manifest_path or Path.cwd(),
             search_parents=args.manifest_path is None,
         )
         project = Project.load(manifest)
+        if args.command == "doc":
+            text = _generate_docs(project)
+            if getattr(args, "output", None):
+                args.output.write_text(text, encoding="utf-8")
+                print(f"Wrote {args.output}")
+            else:
+                print(text, end="")
+            return 0
+        if args.command == "clean":
+            target = project.target_dir
+            if target.exists():
+                shutil.rmtree(target)
+                print(f"Removed {target}")
+            else:
+                print(f"Nothing to clean: {target} does not exist")
+            return 0
+        if args.command == "lint":
+            result = _build(project, args, check=True)
+            if result == 0:
+                print("lint: ok")
+            return result
+        if args.command == "fmt":
+            source = project.source
+            original = source.read_text(encoding="utf-8")
+            normalized = _format_protea_source(original)
+            if getattr(args, "check", False):
+                if normalized != original:
+                    print(f"fmt: {source} needs formatting")
+                    return 1
+                print(f"fmt: {source} is formatted")
+                return 0
+            source.write_text(normalized, encoding="utf-8")
+            print(f"formatted {source}")
+            return 0
         if args.command == "check":
             return _build(project, args, check=True)
         if args.command == "build":
@@ -302,6 +475,16 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.flush()
             print(f"Running {executable}", flush=True)
             completed = subprocess.run([str(executable), *program_args], cwd=project.root, check=False)
+            return completed.returncode
+        if args.command == "test":
+            result = _build(project, args, check=False, test_mode=True, test_filter=getattr(args, "filter", ""))
+            if result != 0:
+                return result
+            profile, _optimization, _cpu = _profile_settings(project, args)
+            executable = project.output_path(profile)
+            sys.stdout.flush()
+            print(f"Running tests {executable}", flush=True)
+            completed = subprocess.run([str(executable)], cwd=project.root, check=False)
             return completed.returncode
         raise ProteaError(f"unknown command: {args.command}")
     except (ProteaError, OSError, subprocess.SubprocessError, ValueError) as exc:

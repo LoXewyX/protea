@@ -1792,7 +1792,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-task-pool-") as temp:
                 executable = Path(temp) / "task-pool"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1843,7 +1843,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-task-pool-batch-") as temp:
                 executable = Path(temp) / "task-pool-batch"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True, timeout=15,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1875,7 +1875,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-waitgroup-") as temp:
                 executable = Path(temp) / "waitgroup"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -1933,7 +1933,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-mpsc-capacity3-") as temp:
                 executable = Path(temp) / "mpsc-capacity3"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -1989,7 +1989,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-mpsc-close-inflight-") as temp:
                 executable = Path(temp) / "mpsc-close-inflight"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2049,7 +2049,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-mpsc-specialized-") as temp:
                 executable = Path(temp) / "mpsc-specialized"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2111,7 +2111,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-mpsc-") as temp:
                 executable = Path(temp) / "channel-mpsc"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2179,7 +2179,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-mpmc-") as temp:
                 executable = Path(temp) / "channel-mpmc"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2235,7 +2235,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-scalar-wrap-") as temp:
                 executable = Path(temp) / "channel-scalar-wrap"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -2291,7 +2291,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-batch-") as temp:
                 executable = Path(temp) / "channel-batch"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2349,7 +2349,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-channel-spsc-") as temp:
                 executable = Path(temp) / "channel-spsc"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2407,7 +2407,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-spsc-close-") as temp:
                 executable = Path(temp) / "spsc-close"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )
@@ -2465,7 +2465,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="protea-spsc-batch-") as temp:
                 executable = Path(temp) / "spsc-batch"
                 result = subprocess.run(
-                    [str(ROOT / "proteac.py"), str(source), "--heap", "-O2", "-o", str(executable)],
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
                     cwd=ROOT, check=False, capture_output=True, text=True,
                     timeout=10,
                 )

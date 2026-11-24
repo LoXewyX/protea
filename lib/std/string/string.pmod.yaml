@@ -45,6 +45,24 @@ traits:
     - - value
       - '&str'
     return: bool
+  - name: append_range
+    params:
+    - - self
+      - Self
+    - - source
+      - '&str'
+    - - start
+      - i64
+    - - end
+      - i64
+    return: bool
+  - name: truncate
+    params:
+    - - self
+      - Self
+    - - length
+      - i64
+    return: bool
   - name: append_i64
     params:
     - - self
@@ -187,6 +205,28 @@ impls:
         - i8[]
       - - value
         - '&str'
+      return: bool
+      mutates_first_arg: true
+    append_range:
+      symbol: string_append_range
+      params:
+      - - self
+        - i8[]
+      - - source
+        - '&str'
+      - - start
+        - i64
+      - - end
+        - i64
+      return: bool
+      mutates_first_arg: true
+    truncate:
+      symbol: string_truncate
+      params:
+      - - self
+        - i8[]
+      - - length
+        - i64
       return: bool
       mutates_first_arg: true
     append_i64:

@@ -67,7 +67,7 @@ class ProteaCompilerTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("already defines main", result.stderr)
 
-    def test_default_heap_free_check_accepts_arrays_strings_and_arena(self):
+    def test_check_accepts_static_arrays_strings_and_arena(self):
         source_text = """
             use std::array;
             use std::string;
@@ -81,8 +81,8 @@ class ProteaCompilerTests(unittest.TestCase):
                 io::println(values.len(), text.len());
             }
         """
-        with tempfile.TemporaryDirectory(prefix="protea-no-heap-check-") as temp:
-            source = Path(temp) / "no_heap.p"
+        with tempfile.TemporaryDirectory(prefix="protea-static-check-") as temp:
+            source = Path(temp) / "static_alloc.p"
             source.write_text(source_text, encoding="utf-8")
             result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "--check"],
@@ -91,13 +91,8 @@ class ProteaCompilerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("OK:", result.stdout)
 
-            explicit = subprocess.run(
-                [str(ROOT / "proteac.py"), str(source), "--check", "--no-heap"],
-                cwd=ROOT, check=False, text=True, capture_output=True,
-            )
-            self.assertEqual(explicit.returncode, 0, explicit.stderr)
 
-    def test_default_heap_free_check_rejects_user_assembly_that_maps_memory(self):
+    def test_check_rejects_user_assembly_that_maps_memory(self):
         assembly_text = """
             bits 64
             default rel
@@ -107,7 +102,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 syscall
                 ret
         """
-        with tempfile.TemporaryDirectory(prefix="protea-heap-free-reject-") as temp:
+        with tempfile.TemporaryDirectory(prefix="protea-static-reject-") as temp:
             tempdir = Path(temp)
             assembly = tempdir / "maps.asm"
             assembly.write_text(assembly_text, encoding="utf-8")
@@ -126,14 +121,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 cwd=ROOT, check=False, text=True, capture_output=True,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("--heap", result.stderr)
             self.assertIn("maps.asm", result.stderr)
-
-            with_heap = subprocess.run(
-                [str(ROOT / "proteac.py"), str(source), "--check", "--heap"],
-                cwd=ROOT, check=False, text=True, capture_output=True,
-            )
-            self.assertEqual(with_heap.returncode, 0, with_heap.stderr)
 
     def test_avx2_intrinsic_checks_cpu_and_os_xsave_state(self):
         asm, _imports, _ir = self.compile_text("""
@@ -5958,7 +5946,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 @unused let ptr: *i8 = value.as_ptr();
             }
         """)
-        self.assertIn("string_str_as_ptr", asm)
+        self.assertNotIn("string_str_as_ptr", asm)
 
     def test_string_as_ptr_returns_borrowed_byte_pointer(self):
         asm, imports, ir = self.compile_text("""
@@ -5994,7 +5982,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 inspect(value.as_str());
             }
         """)
-        self.assertIn("string_as_str", asm)
+        self.assertNotIn("string_as_str", asm)
         self.assertIn("inspect(value: &str)", ir)
         self.assertTrue(any(path.name == "string.asm" for path in imports))
 
@@ -6774,7 +6762,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 owned.free();
             }
         """)
-        self.assertIn("call string_as_str", asm)
+        self.assertNotIn("call string_as_str", asm)
         self.assertTrue(any(path.name == "string.asm" for path in imports))
 
     def test_string_is_ascii_autoderefs_to_str_view(self):
@@ -6961,7 +6949,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 owned.free();
             }
         """)
-        self.assertIn("string_str_byte_len", asm)
+        self.assertNotIn("string_str_byte_len", asm)
         self.assertIn("string__impl__i8____deref", ir)
         self.assertTrue(any(path.name == "string.asm" for path in imports))
 
@@ -6999,7 +6987,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 owned.free();
             }
         """)
-        self.assertIn("call string_as_str", asm)
+        self.assertNotIn("call string_as_str", asm)
         self.assertTrue(any(path.name == "string.asm" for path in imports))
 
 
@@ -7013,7 +7001,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 owned.free();
             }
         """)
-        self.assertIn("call string_as_str", asm)
+        self.assertNotIn("call string_as_str", asm)
         self.assertTrue(any(path.name == "string.asm" for path in imports))
 
     def test_string_compares_with_str_literal_in_both_operand_orders(self):
@@ -7026,7 +7014,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 owned.free();
             }
         """)
-        self.assertGreaterEqual(asm.count("call string_as_str"), 2)
+        self.assertEqual(asm.count("call string_as_str"), 0)
         self.assertTrue(any(path.name == "string.asm" for path in imports))
 
     def test_string_values_compare_by_utf8_contents_not_array_identity(self):
@@ -7043,7 +7031,7 @@ class ProteaCompilerTests(unittest.TestCase):
         """)
         # Both owning values are lowered to borrowed UTF-8 views before the
         # bytewise comparison; pointer identity is not used for String values.
-        self.assertGreaterEqual(asm.count("call string_as_str"), 3)
+        self.assertEqual(asm.count("call string_as_str"), 0)
         self.assertTrue(any(path.name == "string.asm" for path in imports))
 
     def test_string_content_equality_handles_empty_and_multibyte_utf8(self):
@@ -7063,7 +7051,7 @@ class ProteaCompilerTests(unittest.TestCase):
         """)
         # Equality is bytewise over UTF-8 views and remains valid for zero
         # length slices and multi-byte code points.
-        self.assertGreaterEqual(asm.count("call string_as_str"), 4)
+        self.assertEqual(asm.count("call string_as_str"), 0)
         self.assertIn("str_eq_loop", asm)
         self.assertTrue(any(path.name == "string.asm" for path in imports))
 
@@ -7078,7 +7066,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 owned.free();
             }
         """)
-        self.assertIn("call string_as_str", asm)
+        self.assertNotIn("call string_as_str", asm)
 
     def test_unsized_str_cannot_be_passed_by_value(self):
         with self.assertRaisesRegex(ProteaError, r"unsized str cannot be passed or returned by value"):
@@ -7105,7 +7093,7 @@ class ProteaCompilerTests(unittest.TestCase):
                 owned.free();
             }
         """)
-        self.assertIn("call string_as_str", asm)
+        self.assertNotIn("call string_as_str", asm)
 
 
 if __name__ == "__main__":

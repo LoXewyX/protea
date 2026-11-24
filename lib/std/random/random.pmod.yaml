@@ -1,0 +1,5 @@
+module:
+  name: std::random
+  description: Deterministic pseudo-random number generators.
+
+source: random.p

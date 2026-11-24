@@ -1,0 +1,8 @@
+module:
+  name: std::datetime
+  description: Date and time formatting helpers.
+
+source: datetime.p
+dependencies:
+- std::string
+- std::time

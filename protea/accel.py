@@ -91,6 +91,78 @@ def find_substring(text: str, needle: str):
     return None if idx < 0 else idx
 
 
+def lex_tokens(source: str):
+    """Tokenize ``source`` with the native lexer.
+
+    Returns ``(tokens, error)`` where ``tokens`` is a list of
+    ``(kind, value, line, col)`` tuples and ``error`` is either ``None`` or
+    ``(error_kind, snippet, line, col)``. Returns ``None`` when the native
+    extension is unavailable, so callers fall back to the Python tokenizer.
+    Error kinds: 0 is an unexpected character (``snippet`` is the text near
+    it), 1 is an unterminated raw string.
+    """
+    if _native is None:
+        return None
+    try:
+        return _native.tokenize(source)
+    except Exception:  # pragma: no cover - defensive against native mismatch
+        return None
+
+
+def decode_number(kind: str, text: str):
+    """Decode a NUMBER/FLOAT token: ``(node_kind, value, suffix)`` or ``None``.
+
+    ``None`` means the literal form is not handled natively and the caller
+    should use the Python reference decoder.
+    """
+    if _native is None:
+        return None
+    try:
+        return _native.decode_number(kind, text)
+    except Exception:  # pragma: no cover
+        return None
+
+
+def parse_integer_digits(digits: str):
+    """Parse an integer literal's digits like ``int(digits, 0)``, or ``None``."""
+    if _native is None:
+        return None
+    try:
+        return _native.parse_integer_digits_py(digits)
+    except Exception:  # pragma: no cover
+        return None
+
+
+def decode_string_literal(raw: str):
+    """Decode a string literal, or ``None`` when Python must handle the form."""
+    if _native is None:
+        return None
+    try:
+        return _native.decode_string_literal(raw)
+    except Exception:  # pragma: no cover
+        return None
+
+
+def decode_bytes_literal(raw: str):
+    """Decode a bytes literal, or ``None`` when Python must handle the form."""
+    if _native is None:
+        return None
+    try:
+        return _native.decode_bytes_literal(raw)
+    except Exception:  # pragma: no cover
+        return None
+
+
+def decode_char_literal(raw: str):
+    """Decode a char literal, or ``None`` when Python must handle the form."""
+    if _native is None:
+        return None
+    try:
+        return _native.decode_char_literal(raw)
+    except Exception:  # pragma: no cover
+        return None
+
+
 def constant_int_value(node):
     if _native is not None:
         try:

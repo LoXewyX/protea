@@ -115,7 +115,7 @@ class ArrayType:
 
 @dataclass(frozen=True)
 class DynamicArrayType:
-    """Heap-backed array handle; the value is a pointer to its runtime header.
+    """Array handle; the value is a pointer to its runtime header.
 
     ``growth`` is compile-time permission metadata, not part of the runtime
     type identity. The ABI remains the existing one-word array handle.

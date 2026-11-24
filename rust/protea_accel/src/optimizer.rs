@@ -457,6 +457,7 @@ pub fn pure_expr(node: &Bound<'_, PyAny>) -> bool {
         {
             true
         }
+
         Some("unary") => {
             let op: Option<String> = dict
                 .get_item("op")
@@ -1499,6 +1500,33 @@ fn run_block_pc<'py>(
     }
     Ok(out)
 }
+/// ``protea.optimizer._expr_names`` returns a ``set``, so extract it by
+/// iteration. Extracting it as a sequence fails and silently yields an empty
+/// set, which would classify live loop variables as dead accumulators.
+fn call_expr_names(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let Ok(module) = py.import("protea.optimizer") else {
+        return names;
+    };
+    let Ok(function) = module.getattr("_expr_names") else {
+        return names;
+    };
+    let Ok(result) = function.call1((value,)) else {
+        return names;
+    };
+    if let Ok(iter) = result.try_iter() {
+        for item in iter.flatten() {
+            if let Ok(name) = item.extract::<String>() {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
 fn is_scalar_type_pc(t: &str) -> bool {
     matches!(t, "i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|"f16"|"f32"|"f64"|"bool"|"char")
 }
@@ -1642,18 +1670,9 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
             return names;
         }
         if kind == "while" || kind == "for" || kind == "for_in" {
-            // nested loop: use expr_names (Python helper via accel? use Rust? We'll call Python _expr_names)
-            // Fallback: recursively collect via read_names? Python uses _expr_names. Use Python.
-            let py = value.py();
-            if let Ok(m) = py.import("protea.optimizer") {
-                if let Ok(f) = m.getattr("_expr_names") {
-                    if let Ok(r) = f.call1((value,)) {
-                        if let Ok(s) = r.extract::<Vec<String>>() {
-                            for n in s { names.insert(n); }
-                        }
-                    }
-                }
-            }
+            // A nested loop is a separate data-flow region: collect every
+            // reference through the Python helper, as the reference pass does.
+            names.extend(call_expr_names(value.py(), value));
             return names;
         }
         // generic
@@ -1749,11 +1768,12 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
                             m.and_then(|mm| mm.getattr("_pure_expr").ok()).and_then(|f| f.call1((v,)).ok()).and_then(|r| r.extract::<bool>().ok()).unwrap_or(false)
                         }).unwrap_or(false);
                         let self_update = dict.get_item("_self_update").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false);
-                        let value_names = dict.get_item("value").ok().flatten().map(|v| {
-                            // _expr_names
-                            let m = py.import("protea.optimizer").ok();
-                            m.and_then(|mm| mm.getattr("_expr_names").ok()).and_then(|f| f.call1((v,)).ok()).and_then(|r| r.extract::<Vec<String>>().ok()).unwrap_or_default()
-                        }).unwrap_or_default();
+                        let value_names = dict
+                            .get_item("value")
+                            .ok()
+                            .flatten()
+                            .map(|v| call_expr_names(py, &v))
+                            .unwrap_or_default();
                         if dead.contains(&tname) && ops.contains(&op.as_str()) && pure && (self_update || !value_names.contains(&tname)) {
                             return None;
                         }
@@ -1845,10 +1865,10 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
                     if !pure { ok=false; break; }
                     let self_update = wdict.get_item("_self_update").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false);
                     if !self_update {
-                        let vnames: Vec<String> = val.as_ref().map(|v| {
-                            let m = py.import("protea.optimizer").ok();
-                            m.and_then(|mm| mm.getattr("_expr_names").ok()).and_then(|f| f.call1((v,)).ok()).and_then(|r| r.extract::<Vec<String>>().ok()).unwrap_or_default()
-                        }).unwrap_or_default();
+                        let vnames = val
+                            .as_ref()
+                            .map(|v| call_expr_names(py, v))
+                            .unwrap_or_default();
                         if vnames.contains(name) { ok=false; break; }
                     }
                 }

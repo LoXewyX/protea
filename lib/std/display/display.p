@@ -39,7 +39,7 @@ fn unsigned_text(value: u64) -> String {
     ret output;
 }
 
-fn append_digits(output: *u8, length: *i64, value: i64) -> void {
+inline fn append_digits(output: *u8, length: *i64, value: i64) -> void {
     if value == 0 {
         output[*length] = 48;
         *length = *length + 1;
@@ -64,7 +64,7 @@ fn append_digits(output: *u8, length: *i64, value: i64) -> void {
 // most 15 digits and drops trailing zeros; leading zeros after the decimal
 // point are preserved. Everything is written to the caller's buffer without
 // intermediate calls, so the digit state cannot be clobbered by an append.
-fn append_fixed(output: *u8, length: *i64, magnitude: f64) -> void {
+inline fn append_fixed(output: *u8, length: *i64, magnitude: f64) -> void {
     let whole: i64 = magnitude as i64;
     append_digits(output, length, whole);
 

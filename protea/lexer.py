@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .accel import lex_tokens as _native_lex
 from .errors import ProteaError
 
 
@@ -35,6 +36,24 @@ _TOKEN_RE = re.compile(
 
 
 def tokenize(source: str) -> list[Token]:
+    """Tokenize Protea source, using the Rust lexer when it is available."""
+    native = _native_lex(source)
+    if native is not None:
+        parts, error = native
+        if error is not None:
+            error_kind, snippet, line, col = error
+            message = (
+                "unterminated raw string"
+                if error_kind == 1
+                else f"unexpected character near {snippet!r}"
+            )
+            raise ProteaError(message, line=line, col=col)
+        return [Token(kind, value, line, col) for kind, value, line, col in parts]
+    return _tokenize_python(source)
+
+
+def _tokenize_python(source: str) -> list[Token]:
+    """Pure-Python tokenizer; the reference behaviour for the native lexer."""
     out: list[Token] = []
     pos, line, col = 0, 1, 1
     while pos < len(source):

@@ -8,7 +8,7 @@ Scalar locals and fixed-size arrays live in function stack frames; string litera
 
 ## Performance and memory-safety improvements through 0.12.0
 
-- Ownership now covers heap-backed dynamic arrays and named-field types with user-defined `Drop`. Drop-managed values can move between local bindings and be reassigned; the source drop flag is cleared, the destination flag is activated, and an old destination is destroyed before replacement. Partial moves from fields are rejected.
+- Ownership now covers pool-backed dynamic arrays and named-field types with user-defined `Drop`. Drop-managed values can move between local bindings and be reassigned; the source drop flag is cleared, the destination flag is activated, and an old destination is destroyed before replacement. Partial moves from fields are rejected.
 - `Drop` runs deterministically in reverse local declaration order at function and nested lexical-scope exits, including loop-body exits caused by `break` and `skip`. Nested Drop-managed fields are also destroyed. Dead-store elimination preserves locals with observable destructors, and tail-call lowering is disabled when it would skip resource cleanup.
 - Borrow checking now tracks references to named-field type fields through their owning root and ends a local loan after its last statically observed use. This remains a conservative, partially path-insensitive analysis; raw pointers and imported assembly remain outside safe-reference guarantees.
 - The canonical compiler command is `proteac.py`, the Python package is `protea`, example/module sources use `.p`, and benchmark artifacts use Protea naming. `pebblec.py` and `.peb` source imports remain as deprecated migration compatibility paths.
@@ -196,7 +196,7 @@ The old global `print` and `println` built-ins have been removed. Import `std::i
 
 ### `std::string`
 
-Import with `use std::string;`. Strings are owned `i8[]` UTF-8 byte arrays, so they use the normal dynamic-array ownership and automatic cleanup rules. `String` is currently a source-level alias for this owned byte-buffer type; `&String` borrows the array handle, while `&str` is a pointer-plus-byte-length slice. `string::new(capacity)` creates a builder, and `string::concat(left, right)` joins two borrowed `&str` slices with one exact-size allocation. Builder methods `append_str`, `append_i64`, `append_bool`, `append_char`, and `append_error` append in place; capacity grows geometrically, and each slice is copied in a block rather than rebuilding the full string.
+Import with `use std::string;`. Strings are owned `i8[]` UTF-8 byte arrays, so they use the normal dynamic-array ownership and automatic cleanup rules. `String` is currently a source-level alias for this owned byte-buffer type; `&String` borrows the array handle, while `&str` is a pointer-plus-byte-length slice. `string::new(capacity)` creates a builder, and `string::concat(left, right)` joins two borrowed `&str` slices with one exact-size allocation. Builder methods `append_str`, `append_i64`, `append_bool`, `append_char`, and `append_error` append in place; `append_range` copies a byte range without allocating and `truncate` keeps a prefix. Capacity grows geometrically, and each slice is copied in a block rather than rebuilding the full string.
 
 `string::fmt("name={} ready={}", name, ready)` accepts a string literal with `{}` placeholders and escaped braces `{{` and `}}`. Positional placeholders `{0}`, `{1}`, etc. can reorder or repeat arguments; every supplied value must be used. Placeholder indices and types are checked at compile time; supported values are `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`. Borrow an owned string with `&value` to include it without moving it. The formatter returns an owned `i8[]`. When used directly as an argument to `io::print` or `io::println`, the compiler streams its literal and formatted pieces into the existing output buffer without allocating an intermediate string. The receiver spelling `"name={}".fmt(name)` is equivalent and requires `use std::string;`.
 
@@ -226,7 +226,7 @@ Import with `use std::array;`. Construct an array with the generic constructor `
 
 `channel::new(capacity)` creates a bounded blocking MPMC `i64` channel. Its backing ring uses the next power-of-two physical slot count, while full checks still enforce the exact requested logical capacity; scalar indices therefore wrap with a mask, and batch copies use the physical stride. The physical stride is at least two slots (so a one-slot logical ring still has a spare slot for a consumer that has claimed a position but not yet read it), and the extra backing allocation is otherwise less than the requested ring size. MPMC producers reserve ring positions with CAS on TAIL and consumers claim them with CAS on HEAD, using one cache-line-padded slot per position that holds both the payload and its sequence word; neither endpoint takes a lock on the common path, and the sequence handshake also prevents a slot from being recycled before its payload has been read. On x86-64 the aligned payload store precedes the sequence publication and a consumer reads the payload before recycling the slot, so ordinary MOV ordering is sufficient. Only the full/empty futex registration path acquires the endpoint locks (always SEND before RECV) and rechecks the queue predicate before sleeping, preserving the no-lost-wakeup handshake. At `-O2`/`-O3` the compiler inlines the uncontended `channel::send` and `channel::recv` fast paths at each call site; full, empty, null, closed, or lost-CAS cases call the runtime blocking path. The specialized `channel::mpsc_send` and `channel::mpsc_recv` calls stay in the runtime, where the single consumer publishes HEAD to release a slot and does not rewrite the per-slot sequence. MPMC notifications account for multiple sleepers: each scalar send can wake one receiver, each scalar receive can wake one sender, and batch operations wake up to the number of values published or slots freed. `channel::send(channel, value)` blocks while full and returns `false` after close. `channel::recv(channel)` returns `(value, available)` and blocks while empty; after close, queued values are drained and then `available` becomes false. For multiple producers and exactly one consumer, `channel::mpsc_new`, `channel::mpsc_send`, and `channel::mpsc_recv` use the same sequence-backed bounded ring but specialize the single consumer: `mpsc_recv` owns HEAD and advances it with a plain store instead of a CAS, and it skips `MPMC_RECV_LOCK` on the common dequeue path, acquiring that lock only for the empty-queue wait registration. Publishing HEAD also releases the consumed slot, so the receive path performs no per-slot sequence rewrite; the producer's conservative HEAD check only admits a position whose previous use the single consumer has already consumed. Generic multi-consumer channels keep the per-slot probe and recycle. Producers reserve positions with CAS on TAIL and use a short bounded adaptive spin when a reservation collides or the ring is transiently full before entering the SEND -> RECV waiter-registration and FUTEX protocol. Per-slot sequence publication is fence-free: the payload is stored before the sequence word is published, and both park paths use a bounded `FUTEX_WAIT` so a registration racing the optimistic wake check recovers on the timeout. MPSC close blocks new reservations, lets pre-close reservations publish, and wakes blocked senders/receiver; queued values are drained before `mpsc_recv` reports unavailable. Do not call `mpsc_recv` concurrently from more than one thread; use `channel::new` when multiple consumers are required. For exactly one producer and one consumer, `channel::spsc_new`, `channel::spsc_send`, and `channel::spsc_recv` use a specialized blocking SPSC ring. SPSC construction places its 512-byte cache-line-separated header and power-of-two ring slots in one contiguous mapping; SPSC runtime and inline fast paths derive the slot base with `lea`, while MPMC channels retain separate header and ring mappings. At `-O2`/`-O3`, the compiler inlines the common send/receive path at the call site; full, empty, null, or closed cases use the runtime's blocking/FUTEX path. The separate `channel::spsc_try_send` and `channel::spsc_try_recv` operations are nonblocking: they return immediately when full/empty, do not park or wake the peer, and omit the blocking waiter protocol. They are suitable for caller-managed retry loops; use `thread::spin_loop()` as a CPU hint or `thread::yield()` when appropriate. The compiler inlines the try operations at `-O2`/`-O3`. For dedicated producer/consumer threads, `channel::spsc_spin_send` and `channel::spsc_spin_recv` combine the retry loop with the inline ring operation, keeping the channel/value in registers and avoiding the blocking waiter/FUTEX protocol. The opt-in `spsc_try_send_unchecked`, `spsc_spin_send_unchecked`, and `spsc_spin_recv_unchecked` variants are intended for fixed-count SPSC transfers with externally managed lifetime. `spsc_try_send_unchecked` returns `false` for a null handle or full ring, but omits the closed-state read. `spsc_spin_send_unchecked` retains the `bool` result (false for a null handle) and waits indefinitely while the ring is full; `spsc_spin_recv_unchecked` retains the `(value, available)` result (unavailable only for a null handle) and waits indefinitely while the ring is empty. Neither spin operation observes `channel::close`. Callers must keep the opposite endpoint active until the exact transfer count completes, must not close/free the channel concurrently, and must stop both endpoints before freeing it. At `-O3`, eligible single-direction loops using one stable SPSC handle keep their own monotonic HEAD/TAIL cursor in a callee-saved register across iterations; where register pressure permits, they also keep the endpoint-local cached peer cursor in a register and refresh it only when the ring appears empty/full. Eligible loops with no opaque calls (including nested retry loops containing only `thread::spin_loop()`, which lowers to `PAUSE`, and safe `break`/`skip` control flow) can additionally preload the channel handle in `r9` and the contiguous ring base in `rdi`, so the hot path avoids reloading the channel variable, shuffling the handle through argument registers, or recomputing the ring base for each element. At `-O3`, eligible loops also preload the immutable ring mask (and sender capacity) into scratch registers, removing repeated metadata loads from the per-element path. This is enabled only when the loop's scalar lowering cannot clobber those registers and no incoming argument occupies them; otherwise the header-backed path is retained. SPSC send payloads stay in `rsi` across the inline retry path. These volatile-register preloads are disabled when the loop makes other opaque calls or `r9`/`rdi` are allocated to locals/parameters; complex/high-pressure functions retain the cache-padded header fallback. Published HEAD/TAIL values are still written to the shared header for the other endpoint. This register-cursor optimization is deliberately disabled for reassigned, aliased, escaped, mixed-direction, or otherwise ambiguous handles. Both endpoints must use the spin APIs; they busy-wait and do not wake a peer using the blocking or try API. A closed receiver drains queued values before reporting unavailable. Do not mix spin/try operations with a blocking peer that may be parked, because these operations intentionally do not wake waiters. Do not use an SPSC handle with multiple producers or consumers. `channel::close` wakes blocked senders and receivers. `channel::free` is safe only after every concurrent user has stopped. `sync::waitgroup_new/add/done/wait/free` provides a futex-backed task counter for coordinating a known number of workers.
 
-The direct `std::thread` and `std::async` APIs use one Linux thread per spawned task (1:1), with a fixed 1 MiB stack per task (taken from a static pool of 32 stacks that `join` returns for reuse in the default heap-free profile) and a CPU-affinity-based concurrency cap. `std::thread::task` is a separate bounded pool layered over those native threads: it reuses a fixed set of workers and queues accepted tasks, but does not implement an M:N task scheduler, work stealing, stack growth, or language-level preemption. `maxprocs` caps active Protea child OS threads, including pool workers, rather than setting a pool size. CPU IDs refer to Linux logical CPU IDs in the system affinity mask, not a dense index into `num_cpus()`. Use channels or wait groups to coordinate tasks, check spawn handles for `null`, and always join handles before freeing shared state. See `examples/cpu_affinity.p` for explicit CPU pinning.
+The direct `std::thread` and `std::async` APIs use one Linux thread per spawned task (1:1), with a fixed 1 MiB stack per task (taken from a static pool of 32 stacks that `join` returns for reuse) and a CPU-affinity-based concurrency cap. `std::thread::task` is a separate bounded pool layered over those native threads: it reuses a fixed set of workers and queues accepted tasks, but does not implement an M:N task scheduler, work stealing, stack growth, or language-level preemption. `maxprocs` caps active Protea child OS threads, including pool workers, rather than setting a pool size. CPU IDs refer to Linux logical CPU IDs in the system affinity mask, not a dense index into `num_cpus()`. Use channels or wait groups to coordinate tasks, check spawn handles for `null`, and always join handles before freeing shared state. See `examples/cpu_affinity.p` for explicit CPU pinning.
 
 ### `std::time`
 
@@ -247,6 +247,23 @@ the `TMPDIR` fallback. `os::platform()` returns `"linux"`, `os::arch()`
 returns `"x86_64"`, and `os::exit(status)` terminates immediately. Paths are
 limited to 4095 bytes and the environment snapshot to 32768 bytes. See
 `examples/os.p`.
+
+### `std::fs`
+
+Import with `use std::fs;`. The module wraps Linux x86-64 filesystem syscalls
+in the internal `std::fs_native` module and needs no libc. `fs::mkdir(path)`
+creates a directory with mode `0755`, `fs::create(path)` creates or truncates a
+regular file with mode `0644`, `fs::remove(path)` deletes a file,
+`fs::rmdir(path)` removes an empty directory, and `fs::rename(from, to)` moves
+or renames an entry. These return `error?` with a static message on failure.
+`fs::exists(path)`, `fs::is_file(path)`, and `fs::is_dir(path)` return `false`
+when the path cannot be inspected, and `fs::size(path)` returns
+`(bytes, error?)`. `fs::read_dir(path)` returns the entry names joined by
+newlines, omits `.` and `..`, appends no trailing newline, and returns an empty
+string when the directory cannot be opened. Entries are bare names, not joined
+with the parent path. Paths are limited to 4095 bytes so they can be
+NUL-terminated in a fixed buffer; the module does not expose permission,
+ownerership, timestamp, or symlink metadata yet.
 
 ### `std::net`
 
@@ -307,6 +324,91 @@ literals for responses. Strings decode `\n`, `\t`, `\"`, `\\`, `\/`, `\b`,
 `\f`, `\r`, and `\uXXXX` (including surrogate pairs); `i64_value` accepts only
 integer syntax, `f64_value` also accepts fractions and exponents, and nesting
 is limited to 64 levels. See `examples/json.p`.
+
+### `std::map`
+
+Import with `use std::map;`. A map is a canonical JSON object held in an owned
+`String`, so `std::json` can read it directly: `json::has_key`,
+`json::raw_value`, `json::i64_value`, `json::has_path`, and the `*_at`
+accessors all work on the same text. `map::new()` creates a dynamic map whose
+`set_*` functions grow the buffer as needed; `map::new_static(capacity)`
+reserves a fixed capacity, and the `try_set_*` functions never reallocate it,
+reporting an error when the new document would not fit. `map::set_raw` stores
+any valid JSON value, so nested objects and arrays are supported, while
+`map::get_*_at` reads them with dotted paths. `map::set<T>`, `set_raw`,
+`set<T>`, `set_raw`, and `set_null` insert typed values; `map::add_null` and
+`try_add_null` insert a null member idempotently in one scan. `map::get_*` return
+the same typed views as `std::json`. `map::len`, `map::has`, `map::has_path`,
+`map::keys_json` (a JSON array in insertion order), `map::remove`, and
+`map::clear` complete the surface. New keys append in place, while replacements
+and removals rebuild the object compactly and keep insertion order; every
+operation is O(n) in the member count, and keys may contain dots because map
+operations address top-level keys literally. See
+`examples/map.p`.
+
+### `std::set`
+
+Import with `use std::set;`. A set is a `std::map` whose members are stored as
+`null` values, so the text is a JSON object such as
+`{"a":null,"b":null}` that `std::json` can inspect with `has_key`.
+`set::new()` and `set::new_static(capacity)` mirror the map constructors, and
+`set::add`/`try_add`, `set::has`, `set::remove`, `set::len`, `set::clear`, and
+`set::values_json` (a JSON array in insertion order) operate on it.
+`set::union(target, other)` adds every member of `other`, and
+`set::intersection(target, other)` keeps only members present in both; both
+build a temporary hash index of decoded keys and run in O(n+m) expected time.
+`set::parse`, `set::from_json`, and `set::is_set` accept any JSON object,
+ignoring its values. Adding an existing member is a no-op; removing an absent
+member reports an error. See `examples/set.p`.
+
+### `std::hashset`
+
+Import with `use std::hashset;`. A `HashSet` is a hash-table set backed by an
+arena, with keys of up to 4 bytes stored inline, so `add`, `has`, and `remove`
+are O(1) expected time and building n members is O(n) expected time. It is the fast container when the JSON object
+does not need to be the live representation; use `std::set` when insertion
+order and direct `std::json` access matter.
+
+`hashset::new()`, `hashset::with_capacity(capacity)`, and
+`hashset::new_capacity(slots)` create a set; `with_capacity` sizes it for a
+member count, and `hashset::reserve(target, additional)` grows an existing set
+without rehashing. `hashset::add`, `has`, `remove`, `len`, `clear`, `union`,
+and `intersection` operate on the handle. `values_json` and `to_json` produce
+JSON
+on demand, and `from_json`/`parse` accept any JSON object, so a hash set can
+still cross the `std::json` boundary. Iteration follows table order, not
+insertion order. A hash set owns raw memory and must be released with
+`hashset::free`. See `examples/hashset.p`.
+
+### `std::slab`
+
+Import with `use std::slab;`. A slab is a generational slot table for
+entity-like records: values live in reusable slots and every insertion returns
+an `i64` handle that stays stable while other entries are removed, because the
+handle carries both a slot index (low 32 bits) and the generation that owns it
+(high 32 bits). A handle to a removed slot is rejected instead of silently
+aliasing the next occupant, including after `slab::clear`.
+
+`slab::new(capacity)` returns a table handle (`null` when the static pool is
+exhausted, `0` selects the default capacity) and `slab::insert(table, value)`
+returns a handle, or `0` on failure. `slab::get`, `slab::remove`, and
+`slab::set` return `(value, error?)`/`error?` with `slab: null table`,
+`slab: stale handle`, or `slab: slot out of range` diagnostics. `slab::contains`,
+`slab::len`, `slab::capacity`, `slab::slot_count`, `slab::value_at`,
+`slab::clear`, and `slab::free` complete the surface; `value_at` walks the
+touched slots for a dense scan and reports a free slot as an error, so a loop
+over `slot_count` can skip removed entries without a second lookup.
+
+Insertion and removal are O(1): removal pushes the slot onto an intrusive free
+list, so a table that churns at a fixed live count never grows, leaves no
+tombstones, and reuses its slots in LIFO order. The slot block grows
+geometrically and, while it is the newest static-pool reservation, extends in
+place with no copy and no second block. Slot storage is `capacity * 16` bytes
+for the value plus its generation word, so 512 live entities occupy 8 KiB.
+`free` is a no-op like the other static-runtime handles. A 20,000-round
+spawn/read/despawn benchmark of 512 entities completes with four syscalls total
+(`write`, `execve`, two `clock_gettime`) and no mapping calls. See
+`examples/slab.p`.
 
 ## Requirements on Arch Linux
 
@@ -497,6 +599,9 @@ lib/std/<module>/       one directory per standard module: manifest, sources, te
 lib/std/io/io.asm       Buffered Linux x86-64 I/O runtime
 lib/std/array/array.asm Width-aware scalar dynamic-array runtime
 lib/std/time/time.asm   Linux x86-64 wall-clock and monotonic time functions
+lib/std/fs/fs.p         Filesystem helpers (Protea source over fs_native)
+lib/std/map/map.p       JSON-object maps with dynamic and fixed-capacity modes
+lib/std/set/set.p       JSON-object sets over std::map
 lib/std/net/net.asm     Linux x86-64 TCP socket and poll runtime
 lib/std/http/http.p     HTTP/1.1 server helpers (Protea source module)
 examples/               language examples
@@ -549,7 +654,7 @@ fn main() {
 }
 ```
 
-Available operations are `avx_and_i64x4`, `avx_or_i64x4`, `avx_xor_i64x4`, `avx2_add_i64x4`, `avx2_sub_i64x4`, `avx2_and_i64x4`, `avx2_or_i64x4`, and `avx2_xor_i64x4`. Each takes `(dst: *i64, lhs: *i64, rhs: *i64)` and writes four lanes to `dst`. They use unaligned vector loads/stores, so 32-byte alignment is not required. These are raw-pointer intrinsics: each pointer must be valid for four consecutive `i64` values; partial overlapping ranges are unsupported. Exact in-place operation (`dst == lhs` or `dst == rhs`) is supported. Integer addition and subtraction wrap modulo 2^64, matching Protea's `i64` arithmetic.
+Available operations are `avx_and_i64x4`, `avx_or_i64x4`, `avx_xor_i64x4`, `avx2_add_i64x4`, `avx2_sub_i64x4`, `avx2_and_i64x4`, `avx2_or_i64x4`, `avx2_xor_i64x4`, and `avx2_cmpeq_mask_i64x4`. The last compares four `i64` lanes and returns a four-bit equality mask. Each takes `(dst: *i64, lhs: *i64, rhs: *i64)` and writes four lanes to `dst`. They use unaligned vector loads/stores, so 32-byte alignment is not required. These are raw-pointer intrinsics: each pointer must be valid for four consecutive `i64` values; partial overlapping ranges are unsupported. Exact in-place operation (`dst == lhs` or `dst == rhs`) is supported. Integer addition and subtraction wrap modulo 2^64, matching Protea's `i64` arithmetic.
 
 The AVX-only bitwise functions use packed-double AVX bitwise instructions on the raw 256-bit patterns; they do not interpret the lanes as floating-point values. The current language does not yet have first-class vector values or floating-point vector arithmetic.
 
@@ -578,7 +683,7 @@ An explicit cast uses `value as Type`. Casts are available between fixed-width i
 | `error?` | optional `error`: `null` means "no error", a value means failure | 8 bytes |
 | `T[N]` | fixed-size array of `N` elements | inline |
 | `T[N][M]` | fixed-size array of `N` rows, each containing `M` elements | inline, row-major |
-| `T[]` | growable scalar dynamic array handle (static `.bss` pool by default, mmap-backed with `--heap`) | 8-byte handle |
+| `T[]` | growable scalar dynamic array handle (static `.bss` pool) | 8-byte handle |
 | `Range<T>` | integer or `char` range with start, end, and inclusivity | 24-byte inline descriptor |
 | `&str[]` | immutable process argument slice accepted by `main` | 8-byte handle |
 
@@ -790,7 +895,7 @@ The current ABI does not pass fixed arrays by value as function parameters or re
 
 Constant out-of-range indices are compile-time errors. Dynamic indices into fixed-size arrays get a run-time bounds check; a failed check exits the process with status 101. Raw-pointer indexing has no length information, so it cannot be bounds-checked, but it does receive a null check and exits with status 102 if the pointer is null. Safe references point to one element and cannot be used for pointer arithmetic or indexing.
 
-Dynamic arrays are supported for scalar element types (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f16`/`f32`/`f64`, `bool`, `char`, and `error`) through the Linux x86-64 `lib/std/array/array.asm` runtime, which the compiler links automatically when `std::array` is imported. A dynamic array is written `T[]` (for example, `i64[]` or `f32[]`); it is a handle to a 32-byte header containing length, capacity, data pointer, and element width. The header address stays stable when the data mapping grows; in the default heap-free profile both header and data live in a static pool, and `--heap` restores the mapping-backed header. Element storage uses the scalar's native width (1, 2, 4, or 8 bytes), and capacity grows automatically on `push` and `insert`. Struct, enum, and string-slice elements are not supported by this runtime yet.
+Dynamic arrays are supported for scalar element types (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f16`/`f32`/`f64`, `bool`, `char`, and `error`) through the Linux x86-64 `lib/std/array/array.asm` runtime, which the compiler links automatically when `std::array` is imported. A dynamic array is written `T[]` (for example, `i64[]` or `f32[]`); it is a handle to a 32-byte header containing length, capacity, data pointer, and element width. The header address stays stable when the data mapping grows; both header and data live in a static pool. Element storage uses the scalar's native width (1, 2, 4, or 8 bytes), and capacity grows automatically on `push` and `insert`. Struct, enum, and string-slice elements are not supported by this runtime yet.
 
 ### Ownership of dynamic arrays
 
@@ -903,22 +1008,20 @@ These checks prevent null dereferences, **not every invalid-pointer bug**. A `*T
 
 ### Arenas and custom allocation
 
-`std::arena` provides an explicit Linux x86-64 bump arena for workloads that need custom allocation policy. `arena::new(capacity)` reserves one mapping, `arena::alloc(arena, size, alignment)` returns aligned raw storage, and `arena::mark`/`arena::rewind` support stack-like temporary regions. `arena::reset`, `arena::used`, `arena::remaining`, and `arena::contains` provide lifecycle and diagnostic operations; `arena::free` releases the mapping. Allocation fails with `null` when the size, alignment, or remaining capacity is invalid.
+`std::arena` provides an explicit Linux x86-64 bump arena for workloads that need custom allocation policy. `arena::new(capacity)` reserves its capacity (plus a 32-byte header) from a shared 64 MiB static pool, `arena::alloc(arena, size, alignment)` returns aligned raw storage, and `arena::mark`/`arena::rewind` support stack-like temporary regions. `arena::reset`, `arena::used`, `arena::remaining`, and `arena::contains` provide lifecycle and diagnostic operations; `arena::free` only marks the end of use, because the static slice is reclaimed when the process exits. Allocation fails with `null` when the size, alignment, or remaining capacity is invalid, and `arena::new` fails once the pool is exhausted.
 
 The arena is intentionally outside safe ownership tracking: allocations are raw pointers, are not dynamic-array owners, and do not receive automatic per-allocation drops. Free the arena exactly once, preferably from a `Drop`-managed wrapper whose destructor calls `arena::free`. This is the supported low-level custom allocator hook; it does not replace the standard dynamic-array runtime or let arrays select a user allocator.
 
-### Heap-free builds (default)
+### Heap-free builds
 
-Builds are heap-free by default: dynamic arrays, strings, and `std::arena` draw on statically reserved `.bss` storage instead of `mmap`/`mremap`/`munmap`. In this profile the generated program issues no memory-mapping syscalls at all, including the `argv` slice: the startup wrapper writes it into a fixed static buffer. Array growth copies into a new static block, and `free()` becomes a no-op because the reservation is reclaimed when the process exits. Arrays and strings draw on a 256 MiB shared pool plus eight 16 MiB per-thread shards keyed to the first eight static thread stacks: a spawned thread allocates from its shard without taking the lock and falls back to the shared pool when the shard is exhausted, while the main thread always uses the shared pool. Arenas use a separate 64 MiB pool. Allocation fails cleanly (`null`, a failed `push`, or a failed `insert`) when every region serving the caller is exhausted. The shared array/string pool and the arena pool take a spinlock per allocation, so arrays, strings, and arenas can be created from several threads; mutating one array handle from several threads still needs external synchronization, and each arena remains single-owner as documented. `benchmarks/heapless_pool/` measures both the lock and the shard speedup (see `benchmarks/heapless_pool/RESULTS.md`); CI runs it through `make bench-pools`, whose `--check` mode fails below a 3x shard speedup or above 150% uncontended lock overhead.
+Builds are heap-free: dynamic arrays, strings, and `std::arena` draw on statically reserved `.bss` storage instead of `mmap`/`mremap`/`munmap`. A generated program issues no memory-mapping syscalls at all, including the `argv` slice: the startup wrapper writes it into a fixed static buffer. Array growth extends the current block in place while it is still the newest reservation of its region, so a geometric growth step costs neither a copy nor a second block; once another allocation has followed it, growth reserves a fresh static block and copies. `free()` is a no-op because the reservation is reclaimed when the process exits. Arrays and strings draw on a 256 MiB shared pool plus sixteen 16 MiB per-thread shards keyed to the first sixteen static thread stacks: a spawned thread allocates from its shard without taking the lock and falls back to the shared pool when the shard is exhausted, while the main thread always uses the shared pool. Arenas use a separate 64 MiB pool. Allocation fails cleanly (`null`, a failed `push`, or a failed `insert`) when every region serving the caller is exhausted. The shared array/string pool and the arena pool take a spinlock per allocation, so arrays, strings, and arenas can be created from several threads; mutating one array handle from several threads still needs external synchronization, and each arena remains single-owner as documented. `benchmarks/heapless_pool/` measures both the lock and the shard speedup (see `benchmarks/heapless_pool/RESULTS.md`); CI runs it through `make bench-pools`, whose `--check` mode fails below a 3x shard speedup or above 150% uncontended lock overhead.
 
-The profile has no heap allocator, but the bundled concurrency modules work in it. `std::thread`, `std::async`, and `std::thread::task` take thread stacks, thread-scope handles, and task-pool control blocks from static pools: a spawn returns `null` once the 32-stack pool is exhausted, and `join` returns the stack for reuse. `std::sync` handles come from a 64-slot pool, and a `sync::*_new` call returns `null` when it is exhausted. `std::channel` headers, rings, and MPSC sequence arrays come from one 8 MiB static region; `free` only marks the end of use, and a constructor returns `null` when the region is exhausted. Imported assembly that maps memory is rejected at compile time. A module opts in to the profile with the marker comment `; protea-no-heap: supported`, as `array.asm`, `arena.asm`, `channel.asm`, `thread.asm`, and `sync.asm` do; files without the marker are scanned for `mmap`, `munmap`, or `mremap` and produce a diagnostic. `std::io`, `std::string`, `std::json`, `std::net`, `std::os`, and `std::time` do not map memory and remain available.
+There is no heap allocator, but the bundled concurrency modules work anyway. `std::thread`, `std::async`, and `std::thread::task` take thread stacks, thread-scope handles, and task-pool control blocks from static pools: a spawn returns `null` once the 32-stack pool is exhausted, and `join` returns the stack for reuse. `std::sync` handles come from a 128-slot pool, and a `sync::*_new` call returns `null` when it is exhausted. `std::channel` headers, rings, and MPSC sequence arrays come from one 8 MiB static region; `free` only marks the end of use, and a constructor returns `null` when the region is exhausted. Imported assembly that maps memory is rejected at compile time: files are scanned for `mmap`, `munmap`, or `mremap` and produce a diagnostic. `std::io`, `std::string`, `std::json`, `std::net`, `std::os`, and `std::time` do not map memory and remain available.
 
-Pass `--heap` to link the mmap-backed runtime instead; it gives channels, threads, task pools, and synchronization objects their own mappings and reclaims them on free, which matters for long-running programs that create and free many of them. `--no-heap` is still accepted and selects the default profile explicitly.
 
 ```sh
-./proteac.py app.p -O2 -o app                 # heap-free (default)
-./proteac.py workers.p --heap -O2 -o workers  # mmap-backed runtime
-./proteac.py tests.p --test -o tests          # heap-free tests
+./proteac.py app.p -O2 -o app                 # static pools, no allocator
+./proteac.py tests.p --test -o tests          # same for test binaries
 ```
 
 ```protea
@@ -1280,7 +1383,7 @@ Protea's `-O2`/`-O3` optimizer automatically expands small pure scalar functions
 
 When a program's only output operations are `std::io::print`/`println` calls whose arguments are all string literals, Protea lowers the complete UTF-8 byte sequence (including a requested newline) to static read-only data and emits Linux `write(1, ...)` syscalls directly. The fast path retries interrupted and partial writes, uses no formatter or buffered-I/O runtime, and omits the `std::io`/array assembly objects from the final link. It is deliberately disabled when the program contains other calls that could interact with buffered output, preserving output ordering.
 
-String literals have type `&str`: an immutable UTF-8 slice represented as a pointer plus byte length. Byte literals such as `b"\x00\xff"` have type `&[u8]`: the same pointer-plus-count representation over static bytes that need not be valid UTF-8. Neither form is heap-allocated, and both lengths are measured in bytes. `String` remains the owning, heap-backed type; the literal-output optimization does not change that distinction.
+String literals have type `&str`: an immutable UTF-8 slice represented as a pointer plus byte length. Byte literals such as `b"\x00\xff"` have type `&[u8]`: the same pointer-plus-count representation over static bytes that need not be valid UTF-8. Neither form is heap-allocated, and both lengths are measured in bytes. `String` remains the owning, pool-backed type; the literal-output optimization does not change that distinction.
 
 
 ### MPSC affinity diagnostics

@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from protea import __version__
 from protea.cli import main
+from protea.driver import main as compiler_main
 
 
 @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
@@ -75,4 +77,22 @@ class ProteaProjectCliTests(unittest.TestCase):
                 [str(executable)], capture_output=True, text=True, check=True
             )
             self.assertEqual(completed.stdout, "Hello, Protea!\n")
+
+
+class ProteaVersionTests(unittest.TestCase):
+    def test_project_cli_reports_version(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as raised:
+                main(["--version"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn(__version__, output.getvalue())
+
+    def test_compiler_cli_reports_version(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as raised:
+                compiler_main(["--version"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn(__version__, output.getvalue())
 

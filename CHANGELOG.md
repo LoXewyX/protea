@@ -1,5 +1,102 @@
 ## [Unreleased]
 
+- `protea`: add `protea build --profile` symbol dump via `nm`.
+- `protea`: add `protea clean` command to remove the build output directory.
+- docs: add `docs/compatibility.md` with the SemVer and deprecation policy.
+- docs: add `docs/diagnostics.md` describing the text and JSON diagnostic formats.
+- docs: add `CONTRIBUTING.md` with contribution workflow and style notes.
+- `protea`: add `protea new --lib` / `protea init --lib` scaffold with `src/lib.p`.
+- `protea`: add `protea doc` command to extract public APIs and doc comments to Markdown.
+- `protea`: add `protea lint` command (currently wraps `check`).
+- `protea`: improve `protea fmt` with brace-aware indentation (plus `--check`).
+- docs: add `docs/release-process.md` with the manual release steps.
+- docs: add `docs/testing.md` describing the test workflow.
+- docs: add `docs/modules.md` describing the module manifest model.
+- docs: add `docs/abi.md` summarizing the calling convention.
+- docs: add `docs/memory-model.md` summarizing pools and arenas.
+- docs: add `docs/governance.md` describing the RFC process placeholder.
+- docs: add `docs/optimization.md` summarizing optimization levels.
+- docs: add `docs/benchmarks.md` describing the benchmark setup.
+- docs: add `docs/interop.md` describing assembly/C interop.
+- docs: add `docs/safety.md` describing `@unsafe`.
+- docs: add `docs/type-system.md` summarizing static typing.
+- docs: add `docs/error-handling.md` summarizing error propagation.
+- docs: add `docs/concurrency.md` summarizing concurrency primitives.
+- docs: add `docs/async.md` noting async status.
+- docs: add `docs/ffi.md` summarizing foreign function interface.
+- docs: add `docs/stdlib-list.md` pointing to the API reference.
+- docs: add `docs/cli.md` summarizing CLI commands.
+- docs: add `docs/project-structure.md` describing project layout.
+- docs: add `docs/stdlib-conventions.md` describing stdlib conventions.
+- docs: add `docs/contributing-quickstart.md` pointing to CONTRIBUTING.
+- docs: add `docs/roadmap.md` pointing to TODO.
+- docs: add `docs/examples.md` pointing to examples.
+- docs: add `docs/quickstart.md` pointing to README/CLI.
+- docs: add `docs/concepts.md` pointing to core docs.
+- docs: add `docs/faq.md` pointing to CLI/README.
+- docs: add `docs/learning.md` pointing to examples/quickstart.
+- docs: add `docs/release-notes.md` pointing to CHANGELOG.
+- docs: add `docs/testing-guide.md` pointing to testing docs.
+- docs: add `docs/compatibility-guide.md` pointing to compatibility docs.
+- docs: add `docs/governance-guide.md` pointing to governance docs.
+- docs: add `docs/optimization-guide.md` pointing to optimization docs.
+- docs: add `docs/safety-guide.md` pointing to safety docs.
+- docs: add `docs/memory-model-guide.md` pointing to memory model docs.
+- docs: add `docs/type-system-guide.md` pointing to type system docs.
+- docs: add `docs/error-handling-guide.md` pointing to error handling docs.
+- docs: add `docs/concurrency-guide.md` pointing to concurrency docs.
+- docs: add `docs/async-guide.md` pointing to async docs.
+- docs: add `docs/ffi-guide.md` pointing to FFI docs.
+- `protea`: add optional diagnostic `code` field to `ProteaError` (text/JSON).
+- `protea`: add `panic(&str)` builtin with file:line location.
+- docs: add `docs/globals.md` describing mutable-global synchronization semantics.
+- `protea`: add `protea test` command that builds with `--test` and runs the synthesized test binary, with TAP output (`1..N`, `ok i - name`) and `--filter` by test name.
+
+- `std::net`: add IPv4/IPv6 UDP helpers (`udp_bind`, `udp_send`, `udp_recv`, `udp6_bind`, `udp6_send`, `udp6_recv`).
+- `std::dns`: add `resolve(host)` DNS A-record lookup over UDP.
+
+- `std::test`: replaced type-specific assertions (`assert_eq_i64`, `assert_eq_str`, ...) with generic `assert_eq<T>` and `assert_ne<T>`, keeping `assert_true`/`assert_false`.
+
+- Add Unicode normalization to `std::unicode`: `normalize_nfd`, `normalize_nfc`, `normalize_nfkd`, `normalize_nfkc`, and `normalize(text, form)`, based on Unicode Character Database decomposition and combining-class tables, with canonical reordering and composition. `normalize` accepts case-insensitive form names.
+
+- Add `std::slab`, a generational slot table for entity-like records. `slab::insert` returns an `i64` handle packing the slot index in the low 32 bits and its generation in the high 32 bits, so handles stay stable while other entries are removed and a handle to a released slot is rejected instead of aliasing the next occupant (including after `clear`). Insert and remove are O(1); a removal links the slot into an intrusive free list, so a table that churns at a fixed live count never grows, leaves no tombstones, and reuses slots LIFO. The slot block is `capacity * 16` bytes (value plus generation), grows geometrically, and extends in place whenever it is the newest static-pool reservation, so doubling copies nothing and strands no block; `free` is a no-op. `get`, `remove`, `set`, `contains`, `len`, `capacity`, `slot_count`, `value_at`, and `clear` complete the surface, with `slab: null table`, `slab: stale handle`, and `slab: slot out of range` diagnostics; `value_at` reports free slots as errors so a `slot_count` scan skips them. The hot paths are leaf assembly with no stack traffic: `insert` reuses a slot without a prologue, and only the once-per-doubling growth path spills. In the new `slot-table` workload (20,000 rounds of spawning 512 entities, reading each through its stable handle, and despawning them) Protea takes 0.377x the time of Rust's `HashMap<i64, i64>` with matching output, four syscalls in total (`write`, `execve`, two `clock_gettime`), no mapping calls, and 2.30 MiB peak RSS versus 2.46 MiB. The `slot-table-pairs` workload runs the identical structure hand-written in Rust and puts that design's ceiling at 2.17x faster than the current out-of-line `std::` call path, which is the next optimization target. See `examples/slab.p` and `tests/test_slab.py`.
+
+- Remove the `--heap` and `--no-heap` flags. Protea is now heap-free unconditionally: `lib/std/array`, `lib/std/arena`, `lib/std/channel`, `lib/std/sync`, and `lib/std/thread` keep only their static `.bss` pools, the runtime no longer contains an `mmap`/`munmap`/`mremap` path, and `PROTEA_NO_HEAP` is gone from the compiler and the assembly. Imported assembly that maps memory is still rejected at compile time, but the `; protea-no-heap: supported` opt-in marker is no longer needed or honored. `argv` always uses the static buffer. Array and string growth now extends the current block in place when it is still the newest reservation of its shard or of the shared pool, so geometric growth neither copies nor strands the previous block; `string-concat` drops from 2.05x to 0.92x the Rust time with matching output, and a 200,000-fragment build peaks at 1.8 MiB RSS versus 4.0 MiB for the Rust version.
+
+- Add `avx2_cmpeq_mask_i64x4` and `avx2_cmpeq_mask_u8x32`, AVX2 intrinsics that compare four `i64` lanes or 32 bytes and return an equality mask, with scalar fallbacks and CPU-feature probing.
+- Use `avx2_cmpeq_mask_i64x4` in `std::hashset::has`, `add`, `remove`, `union`, and `intersection` to probe four short-key slots at a time before falling back to the scalar loop. that compares four `i64` lanes and returns a four-bit equality mask, with a scalar fallback and CPU-feature probing. This is the first building block for SIMD SwissTable-style probing in `std::hashset`.
+
+- `std::hashset`: probing now uses SwissTable-style control bytes (empty `0`, deleted `1`, occupied `128 + (hash & 127)`) for `has`, `add`, `remove`, `union`, `intersection`, `has_bytes`, `add_bytes`, and `remove_bytes`, with AVX2 byte comparison and scalar fallbacks for incomplete groups and table tails.
+- `std::hashset`: `grow`, `values_json`, and `to_json` now also select occupied slots through control bytes instead of re-reading each slot word.
+- `std::hashset`: `key_copy` now copies long keys in 8-byte blocks before the byte tail, reducing overhead in JSON serialization.
+- `std::hashset`: control-byte group scans now use `trailing_zeros` instead of a per-lane loop to find the first empty slot.
+
+- Add `std::hash`, a small standard module exposing fast, non-cryptographic hashing for strings: standard 64-bit FNV-1a (`fnv1a_64`, `fnv1a`, `fnv_1a_64`) and a faster 8-byte-mixed variant (`fast`, `hash`, `insecure`), plus `constant_time_eq` for comparing strings without early exit. The hashes are intentionally insecure and are suitable for hash tables and checksums, not security-sensitive uses.
+
+- `std::hashset`: short-key byte matching in `key_matches_bytes` is now unrolled, removing loop overhead from long-key lookups.
+
+- `std::hashset`: long-key insertion now copies the key arena eight bytes at a time, improving 10000-member build by about 9% in addition to the existing word-level hash.
+
+- `std::hashset`: `hash_bytes` now mixes each 8-byte word with one multiply instead of eight per-byte multiplications, improving long-key build, lookup and removal by about 9.5% (5000-member measurements).
+
+- Add `std::hashset`, a hash-table string set backed by `std::arena`. `add`/`has`/`remove` are O(1) expected and building n members is O(n), with `to_json`/`from_json` for interoperability with `std::set` and `std::json`. At 2000 members build is 0.22 ms, 2000 lookups 0.14 ms, union 0.08 ms, and intersection 0.06 ms, versus 71.75/128.67/1.47/1.21 ms for the JSON-backed `std::set`; at 10000 members build is 1.11 ms, 10000 lookups 0.70 ms, union 0.67 ms, and intersection 0.23 ms. The empty-set constructor starts with 128 slots, removing another rehash from typical builds without changing the growth policy. `with_capacity` sizes a new table for a member count and `reserve` grows an existing table before inserting; at 10000 members build drops from 1.09 to 0.78 ms and at 2000 from 0.22 to 0.14 ms. `union` and `intersection` walk the other table's key bytes through raw pointers instead of copying each key into a temporary `String`, `union` reserves capacity before inserting, `grow` copies the key arena eight bytes at a time and uses 4x growth below 1024 slots (2x above), hashing and comparison are inlined, and the table grows at a 7/8 load factor. Each slot stores a 29-bit hash, a 3-bit length tag, and 32 bits of data, keeping the table at 16 bytes per slot. Keys of up to 4 bytes keep their packed bytes directly in the slot and skip both the entry word and the key arena; longer keys keep a 32-bit arena offset in the slot and their length in the entry word, so the key arena is limited to 4 GiB. `add_inline`/`has_inline` compare the complete short-key slot, so `union` and `intersection` reuse the stored hash instead of rehashing, and public `add`/`has` pack and hash short keys in one pass. Probing keeps the current slot in a local, so the inline and long-key paths load it once per probe; the short-key benchmark improves 2-8% across build, lookup, union, and intersection. `remove` now also packs and hashes short keys in one pass instead of calling `hash_string` and looping separately. Long-key equality compares eight bytes at a time before the byte tail; on a 5000-member set with `long-key-<n>` keys this cuts `has` by 7.1% and `remove` by 8.2% (200 interleaved runs), while build moves 1.6%. Public `add` and `has` now carry the short-key probe inline instead of calling `add_inline`/`has_inline`, which trims another 1.2% from build and 1.8% from lookup at 10000 members. `union` now inlines the short-key probe instead of calling `add_inline`, improving union by 7.3% at 10000 members. FNV hashing now processes eight bytes per loop iteration for long keys, cutting long-key `has` by another 3.0% at 5000 members. The compiler now also inlines `string_as_str`, `string_str_as_ptr`, and `string_str_byte_len` (including `String` deref/as_ref conversions to `&str`), removing a call from every short string operation; end-to-end this adds another 4-7% to the hashset build/lookup/union/intersection benchmarks on top of one-load probing. `intersection` now marks removed slots with the tombstone value, so `values_json`/`to_json` no longer emit keys that were filtered out. Also fixes `arena_alloc`, which returned the end of the allocated block instead of its start, and a backend case that emitted a memory-to-memory `cmp` for spilled counted-loop bounds.
+
+- Rewrite `set::union` and `set::intersection` around a temporary open-addressing index of decoded keys (`map::merge_nulls` and `map::retain_nulls`). Union appends only absent keys and intersection rebuilds the result once, but both now hash the other document's keys instead of rescanning it for every member, so they run in O(n+m) expected time rather than O(n·m). At 1000 members union drops from about 44 ms to 0.7 ms and intersection from about 37 ms to 0.8 ms; at 2000 both drop from about 177/166 ms to 1.5 ms. Adds `json::string_span` for decoding a key token directly.
+
+- Speed up `std::map` and `std::set`. Inserting a new key now appends it to the document in place instead of rebuilding and copying every member; key comparison no longer allocates per member, and `set::add`/`try_add` validate and insert in one scan through the new `json::field_status` and `map::add_null`. `StringBuilder` gains `append_range` and `truncate` for allocation-free span copies. Building a 4000-member set now completes in about 0.29 s with a flat 14 MB RSS (it previously exhausted memory at about 2849 members), and 1000 members drop from about 144 ms to 18 ms.
+
+- Fix `string_append_i64` overwriting its saved `r12` with the digit buffer. The buffer ended at `[rbp-1]` while `r12` was saved at `[rbp-8]`, so converting a one-digit value inside a loop replaced the caller's loop bound with `0x30…` and the loop never terminated; the same corruption caused the `std::set` `union`/`intersection` SIGSEGV. The buffer now ends at `[rbp-16]`, and a native regression test covers `to_string` inside a counted loop.
+
+- Add `std::set`, implemented over `std::map` as a JSON object whose members are stored as `null` values. `new`/`new_static` mirror the map constructors, `add`/`try_add` are idempotent, `remove` reports an absent member, and `len`, `has`, `clear`, and `values_json` (a JSON array in insertion order) complete the surface. `union` adds every member of another set and `intersection` keeps members present in both; both validate the other operand. Because the representation is a JSON object, `std::json::has_key` reads a set directly. See `examples/set.p` and `tests/test_set.py`.
+
+- Add `std::map` as a canonical JSON-object container. A map is an owned `String`, so `std::json` reads it directly (`has_key`, `raw_value`, `i64_value`, `has_path`, and the `*_at` accessors), and map operations address top-level keys literally, including keys that contain dots. `new()` is the dynamic mode: `set_string`, `set_i64`, `set_f64`, `set_bool`, `set_null`, and `set_raw` grow the buffer as needed and support nested objects and arrays. `new_static(capacity)` is the fixed-capacity mode: the `try_set_*` functions never reallocate and report `map: capacity exceeded` instead. Reads mirror `std::json` (`get_*` and `get_*_at`), and `len`, `has`, `has_path`, `keys_json`, `remove`, `clear`, `parse`, `from_json`, and `is_map` complete the surface. Mutations rebuild the object compactly and keep insertion order. See `examples/map.p` and `tests/test_map.py`.
+
+- Add `--version` to `proteac.py` and `protea.py`. The value is read from the repository `VERSION` file, so CLI output and the package version stay in sync; `protea/__init__.py` exposes it and falls back to `0.0.0+unknown` when the file is absent.
+
+- Add `std::fs` with `mkdir`, `create`, `remove`, `rmdir`, `rename`, `exists`, `is_file`, `is_dir`, `size`, and `read_dir`, implemented as a Protea source module over a new internal `std::fs_native` syscall layer (`mkdir`, `rmdir`, `unlink`, `rename`, `newfstatat`, `getdents64`, `open`, `close`). `read_dir` returns newline-joined bare entry names, omits `.` and `..`, and appends no trailing newline; paths are limited to 4095 bytes. See `examples/fs.p` and `tests/test_fs.py`.
+
+- Add `TODO.md`, the maturity backlog grouped by contract, data model, tooling, packaging, standard library, safety, runtime, and process.
+
 - Reduce counted imperative arithmetic-progression loops to a closed form at -O3: `while i < n { total += i; i += 1; }` (and the affine form `total += a + i * d`) becomes the triangular-number formula with the even factor divided before multiplication to preserve wrapping i64 semantics, including at i64::MAX and for negative bounds (guarded so the loop body is skipped). The induction variable is set to the bound so later uses keep their meaning. Turns an O(n) loop into O(1), giving large speedups on such workloads.
 - Add implicit algebraic strength reductions in `fold_expr`: double negation/complement and unary plus cancel out, `0 - x` becomes `-x`, bitwise absorption (`x & (x | y)`, `x | (x & y)`) folds to the absorbed operand, wrapping-addition/subtraction cancellation (`a + (b - a)`, `(x + a) - a`, `(x - a) + a`, `a - (a - b)`) folds to the surviving term, `x % -1` folds to `0`, and `x ^ -1` folds to `~x`. All are guarded by purity so side effects and traps are preserved.
 - Fix a missing import (`is_signed_integer`) that kept the signed power-of-two division strength reduction in `fold_expr` from running; signed `x / (1 << k)` now lowers to the bias-plus-shift form at the IR level instead of retaining `IDIV`.
@@ -117,7 +214,7 @@
 
 - Replace the generic MPMC endpoint locks with the lock-free sequence ring. `channel::new` now allocates the cache-line-padded per-slot sequence array that `mpsc_new` already used, so producers reserve TAIL with CAS and consumers claim HEAD with CAS; a consumer reads the payload before recycling the slot sequence, and the endpoint locks remain only in the full/empty futex handshake. `channel::mpsc_new` reuses that constructor and only narrows the receive contract (plain HEAD store, no CAS), and batch operations dispatch to loops over the lock-free scalar paths. Physical ring capacity is now at least two slots, because a one-slot ring let a producer recycle a slot whose payload a claiming consumer had not read yet (reproduced as a hang). Measured pinned on `taskset -c 0,2` (3 runs, 1 warm-up) against Rust: `channel-throughput` 6.74x -> 1.89x, `channel-small-throughput` 5.44x -> 1.50x, `channel-medium-throughput` 5.69x -> 1.08x, `channel-capped-throughput` 6.62x -> 1.14x, `channel-batch-throughput` 1.21x -> 0.34x, `channel-mpsc-generic-control` 2.89x -> 1.63x, and `channel-mpmc-roundtrip` 1.03x; checksums match and the full suite passes.
 
-- Shard the heap-free array/string pool into eight 16 MiB per-thread regions keyed to static stack slots. A spawned thread derives its slot from `RSP` (weak `protea_thread_stacks` hint, so array-only programs are unchanged) and allocates lock-free; the main thread, later slots, and exhausted shards fall back to the shared 256 MiB locked pool. `benchmarks/heapless_pool/` measures four threads performing 2,000,000 allocations in 12.4-12.5 ms with shards versus 133 ms on the shared locked pool (10.6-10.8x), while the uncontended lock cost stays ~4.5 ns per allocation. New thread test: `test_default_heap_free_pool_shards_serve_threads_without_the_lock`.
+- Shard the heap-free array/string pool into eight 16 MiB per-thread regions keyed to static stack slots. A spawned thread derives its slot from `RSP` (weak `protea_thread_stacks` hint, so array-only programs are unchanged) and allocates lock-free; the main thread, later slots, and exhausted shards fall back to the shared 256 MiB locked pool. `benchmarks/heapless_pool/` measures four threads performing 2,000,000 allocations in 12.4-12.5 ms with shards versus 133 ms on the shared locked pool (10.6-10.8x), while the uncontended lock cost stays ~4.5 ns per allocation. New thread test: `test_pool_shards_serve_threads_without_the_lock`.
 
 - Make `f16` experimental and opt-in: functions that mention `f16` in a signature, local type, `_f16` literal, cast, or inferred type must be marked `@experimental_f16`, mirroring `@unsafe`. The parser rejects unmarked syntax and the semantic analyzer rejects inferred half-precision types; `std::display`'s `f16` conversion opts in explicitly. Existing f16 tests and docs were updated.
 
@@ -219,8 +316,6 @@
 
 - Set the provisional MPSC producer-lock backoff default to 64 `PAUSE` instructions based on the 2026-11-12 CachyOS randomized matrix. The E-core ratio plateaued from 64 to 128 (1.704x versus 1.699x), while the P-core results were noisier and showed 2 and 64 effectively tied on paired ratios. Add a four-round confirmation runner for 2, 8, 32, 64, and 128. This does not alter the MPMC path or the independent full/empty spin budgets; the default remains provisional pending confirmation.
 
-## [Unreleased]
-
 - Expand the MPSC producer-lock backoff matrix to test 1, 2, 4, 8, 16, 32, 48,
   64, 96, and 128 PAUSE instructions. Run two shuffled rounds by default, keep
   Rust/Protea sample order alternating within each benchmark, and record raw
@@ -228,27 +323,15 @@
   Queue-full and receive-empty spin budgets remain fixed at 32; the MPMC path
   and runtime algorithm are unchanged.
 
-## [Unreleased]
-
 - The MPSC adaptive-spin matrix selected defaults of 32 iterations for producer waiting on a full queue (`MPSC_SEND_ADAPTIVE_SPINS`) and 32 for consumer waiting on an empty queue (`MPSC_RECV_ADAPTIVE_SPINS`). These settings do not tune contention on the producer lock: that path previously retained a fixed eight-`PAUSE` backoff shared with MPMC. Add an independent `MPSC_SEND_LOCK_PAUSES` setting (default 8) and a P-core/E-core matrix for testing 1, 2, 4, 8, 16, and 32 pauses. Keep the generic MPMC producer-lock backoff fixed. Native NASM/runtime tests and target-host measurements are still required.
-
-## [Unreleased]
 
 - Revert the experimental MPSC per-slot sequence-ring implementation after CachyOS measurements showed substantial regressions (MPSC 33.8–46.8 ms versus 15.1–23.5 ms in prior runs; the generic control also regressed). Restore the measured shared MPMC ring for producer publication, using the existing producer lock and bounded adaptive spin on transient full states, while retaining the specialized single-consumer MPSC dequeue path and its bounded empty-state spin. This removes per-message CAS reservation, per-slot sequence traffic, and the unconditional store-to-load MFENCEs from the MPSC fast path. Keep the MPMC API and its implementation unchanged. Update source-level regressions and API documentation to describe the restored contract. The best previously observed specialized MPSC result was 9.338 ms; this rollback must be rebenchmarked on the target host before claiming that result is recovered.
 
-## Unreleased
-
 - Replace MPSC per-slot futex epochs/waiter counters and 64-byte slot padding with compact 16-byte sequence/value slots and the channel-wide SEND/RECV epochs already present in the header. Publishers now perform the necessary MOV + MFENCE store-to-load ordering, inspect the corresponding waiter count, and only increment an epoch/call FUTEX_WAKE when a waiter exists. Waiters snapshot the global epoch, atomically register, recheck the epoch and queue predicate, then FUTEX_WAIT; close advances and wakes both epochs after draining reservations. This removes an unconditional locked epoch increment from every publish and release and reduces MPSC slot storage by 4x. Updated assembly regression coverage and runtime documentation. Native performance and concurrency validation remain required.
-
-## Unreleased
 
 - Replace MPSC's shared endpoint-lock/epoch waiter registration with per-slot futex epochs and waiter counts. A producer publishes a slot sequence, then uses a locked epoch increment as the store-to-load ordering point before checking whether a receiver is waiting; the consumer uses the symmetric protocol when releasing a slot. Waiters increment the same slot's waiter count, recheck the epoch and queue predicate, then wait on that slot epoch. This removes global SEND/RECV lock acquisition and MFENCE from MPSC's common send/receive path while preserving the futex compare-before-sleep guarantee. Non-power-of-two logical capacities retain a channel-wide send epoch because logical fullness may occur while the candidate physical slot is unused. MPSC close gates new reservations, drains pre-close reservations, publishes CLOSED, then advances/wakes all slot epochs and the non-power-of-two capacity epoch. Added source-level checks for waiter handshake, close wake coverage, and the non-power-of-two fallback. Native correctness and performance validation remain required.
 
-## Unreleased
-
 - Pad MPSC sequence-ring slots to a 64-byte cache-line stride. The sequence and `i64` payload remain at offsets 0 and 8, while padding isolates adjacent producer slots so two producers no longer write distinct 16-byte slots that share one cache line. MPSC allocation and every slot-index calculation use the same stride constant; MPMC and SPSC layouts are unchanged. This trades 4× MPSC slot-array memory for reduced producer/producer false sharing. Added a source regression for the stride. Native performance validation is required before keeping this layout as the default.
-
-## [Unreleased]
 
 - Optimize the MPSC sequence-ring hot paths after native CachyOS profiling showed repeated work inside the bounded full/empty spin loops. The producer now computes its candidate slot address once and polls only the TAIL reservation cursor and that slot's sequence; the single consumer keeps its expected slot pointer and sequence fixed while spinning. Replace per-item locked `XCHG` sequence publication/release with aligned single-writer stores plus one `MFENCE` before waiter-state loads, preserving x86 store-to-load ordering for the FUTEX handshake while removing locked read-modify-write operations from the slot lines. Add a closed-state slot recheck so a receiver cannot report unavailable based on a stale pre-publication slot read after close has drained outstanding reservations. Add assembly regressions for bounded polling, single-writer stores, fences, and the close recheck. Native timing and runtime concurrency validation remain required.
 
@@ -347,8 +430,6 @@
 
 # Changelog
 
-## Unreleased
-
 - At `-O3`, lower eligible preloaded SPSC `try_send` boolean conditions as direct control-flow branches. In retry conditions such as `while not spsc_try_send_unchecked(...)`, a successful publication jumps directly to the loop exit and a full ring falls through to the retry body; the compiler no longer materializes `true` in `EAX` only for the caller to test it immediately. Ordinary value-producing calls and conditions without a proven preloaded SPSC plan retain the normal boolean ABI. Added a generated-assembly regression for the fixed-count custom-ring producer.
 - Cached parsed standard-library YAML manifests by exact source content (bounded to 128 entries), avoiding repeated YAML construction across separate compilations while automatically invalidating edits. The cached manifest trees are treated as read-only; declarations are copied only when normalization requires mutation. Added cache-hit and content-change regression coverage.
 - Reduced code-generation analysis overhead by collecting address-taken names for every nested statement block in one function-tree traversal. by collecting address-taken names for every nested statement block in one function-tree traversal. Reused the block-scoped sets in register allocation, pressure estimation, frame selection, register updates, and dynamic-array fast paths instead of repeatedly walking overlapping subtrees.
@@ -409,7 +490,6 @@
 - Dead-store elimination removes pure call results once inlining exposes a side-effect-free expression; calls with observable side effects remain intact.
 - Added regressions for direct and recursive tail calls, pointer-argument frame lifetime, imported-module inlining, unused pure calls, and retained I/O calls.
 - Compiler suite: 344 tests run; 322 passed and 22 native tests skipped because NASM is unavailable (including the new million-step tail-recursion runtime check).
-
 
 ## 0.11.36
 
@@ -697,7 +777,6 @@
 - Documented why NASM local-label scoping matters for `.rodata` references.
 - No change to the Protea source-language syntax or calling convention.
 
-
 ## 0.11.17
 
 - Added `Array.*` and `array.*` typed namespace calls for the i64 dynamic-array
@@ -734,20 +813,13 @@
 - Added regressions for direct and recursive tail calls, pointer-argument frame lifetime, imported-module inlining, unused pure calls, and retained I/O calls.
 - Compiler suite: 343 passed; 21 native tests skipped where NASM is unavailable.
 
-## Unreleased
-
 - Added Sethi-Ullman evaluation scheduling for commutative `i64`/`bool` expression trees. When both operands are eager, side-effect-free scalar expressions, the backend evaluates the higher-pressure subtree first and uses the same schedule in expression-pressure estimation, reducing peak live temporaries and stack spills.
 - Kept source evaluation order for calls, external globals, address-taken locals, short-circuit expressions, memory operations, division/remainder, exponentiation, and other potentially trapping or effectful expressions.
 - Added regressions showing a deeply unbalanced commutative tree fits the six-register temporary pool without a stack spill, and verifying calls remain left-to-right and unsafe operands are not reordered.
 
-## Unreleased
-
 - Reverted the MPSC producer ticket lock after native benchmark results showed a substantial regression versus the adaptive binary-lock path.
 - Added an MPSC-only userspace wake-epoch preflight after waiter registration locks are released. If the peer has already advanced the epoch, the waiter decrements its registration count and retries without entering `FUTEX_WAIT`; races after the preflight remain protected by the futex kernel's atomic expected-value check.
 - Kept the existing bounded adaptive spin and MPMC synchronization path unchanged. Added assembly regressions for both producer-full and consumer-empty epoch preflights.
-
-
-## Unreleased
 
 - Fixed the MPSC sequence-ring state alias for logical capacity one. The
   sequence protocol requires distinct published (`position + 1`) and released
@@ -755,9 +827,6 @@
   physical slots while preserving the exact requested logical capacity.
 - Added an assembly regression for the minimum physical slot count and retained
   the native close/full-producer/drain regression for capacity one.
-
-
-## Unreleased
 
 - Added MPSC benchmark variants that pin both producer threads and the consumer
   to explicit P-core and E-core logical CPUs.
@@ -774,9 +843,6 @@
   distributed E-core placements, then independently varies producer and
   consumer budgets on the P-core layout. This is diagnostic only; native
   timing is required before changing defaults.
-
-
-## Unreleased
 
 - Changed the default MPSC adaptive spin budgets from 32/32 to 8/8 based on
   the measured affinity matrix: 8/8 was substantially better than 32/32 on

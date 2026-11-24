@@ -84,11 +84,27 @@ FLOAT_INTRINSICS = {
     "from_bits_f32": ("u32", "f32"),
 }
 
+AVX2_COMPARE_INTRINSICS = {
+    "avx2_cmpeq_mask_i64x4": {
+        "params": ("*i64", "*i64"),
+        "ret": "i64",
+        "feature": "avx2",
+    },
+    "avx2_cmpeq_mask_u8x32": {
+        "params": ("*u8", "*u8"),
+        "ret": "i64",
+        "feature": "avx2",
+    },
+}
+
 BUILTIN_NAMES = frozenset(INTRINSICS) | frozenset(SIMD_INTRINSICS) | frozenset(
+    AVX2_COMPARE_INTRINSICS
+) | frozenset(
     FLOAT_INTRINSICS
 ) | frozenset(
     {
         "assert",
+        "panic",
         "error",
         "type",
         "len",

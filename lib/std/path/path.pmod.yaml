@@ -1,0 +1,5 @@
+module:
+  name: std::path
+  description: Path manipulation helpers.
+
+source: path.p

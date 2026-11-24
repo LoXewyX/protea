@@ -1,0 +1,5 @@
+module:
+  name: std::unicode
+  description: UTF-8 validation, code point helpers, and Unicode normalization.
+
+source: unicode.p

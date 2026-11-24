@@ -66,6 +66,33 @@ class ProteaAccelTests(unittest.TestCase):
         self.assertIsInstance(accel.available(), bool)
         self.assertEqual(accel.parallel_sum([1, 2]), 3)
 
+    def test_tokenize_matches_python_fallback(self):
+        from protea import lexer
+        from protea.errors import ProteaError
+
+        def run(fn, source):
+            try:
+                return fn(source)
+            except ProteaError as error:
+                return (error.message, error.line, error.col)
+
+        samples = [
+            "fn main() {\n    var x: i64 = 42;\n}\n",
+            "// note\n@unsafe fn f() {}\n",
+            "var a: f64 = 1.5e-10f64;\nvar b = 0x_FF_u8;\nvar c = 0b1010_i16;\nvar d = 0o777_u64;\n",
+            "var t = 1_000_000i64 + 2_5u32 + 1_;\n",
+            "var s = \"esc \\\" \\\\ \\n\";\nvar b = b\"bytes\\x00\";\nvar r = r#\"raw \"q\" # text\"#;\n",
+            "var ch = 'a';\nvar e = '\\n';\nvar u = '\\u0041';\n",
+            "fn f<'a>(x: &'a i64) -> &'a i64 { x }\n",
+            "a <<= b; c >>>= d; e >>= f; g ..= h; i :: j; k -> l; m => n; o |> p; q <| r;\n",
+            "s ++ t; u -- v; w += 1; x ** 4; y >>> 2; z .. 4; == != <= >= && ||\n",
+            "var weird = 'ab';\n",
+            "var unterminated = \"abc\n",
+        ]
+        for source in samples:
+            expected = run(lexer._tokenize_python, source)
+            self.assertEqual(run(lexer.tokenize, source), expected, source)
+
 
 class ProteaAccelPassTests(unittest.TestCase):
     def _stmts(self):

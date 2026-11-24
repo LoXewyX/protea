@@ -95,7 +95,7 @@ A standard module is resolved from the configured library root at `std/<module>/
 | `std::atomic::AtomicI64` | Compiler-provided atomic cell with one `value: i64` field |
 | `T[N]` | Fixed-size inline array of `N` elements |
 | `T[N][M]` | Fixed-size inline array of `N` rows with `M` elements each; row-major |
-| `T[]` | Heap-backed dynamic array handle for supported scalar element types |
+| `T[]` | Pool-backed dynamic array handle for supported scalar element types |
 | `Range<T>` | First-class integer or character range value |
 | `fn(A, B) -> R` | Function-value type |
 
@@ -384,6 +384,8 @@ Import with `use std::string;`. String builders are owned `i8[]` UTF-8 byte arra
 | `string::new(capacity)` | `i64 -> i8[]`; creates an empty builder |
 | `string::concat(left, right)` | `(&str, &str) -> i8[]`; allocates once for both slices |
 | `builder.append_str(value)` | `(&str) -> bool`; appends bytes in place |
+| `builder.append_range(source, start, end)` | `(&str, i64, i64) -> bool`; copies a byte range without allocating |
+| `builder.truncate(length)` | `(i64) -> bool`; keeps the first `length` bytes |
 | `builder.append_i64(value)` | `(i64) -> bool` |
 | `builder.append_bool(value)` | `(bool) -> bool` |
 | `builder.append_char(value)` | `(char) -> bool`; encodes UTF-8 |
@@ -422,7 +424,7 @@ Each constructor takes an initial capacity and returns a typed dynamic array han
 | Constructor | Result type |
 |---|---|
 | `array::new<T>(capacity)` | `T[]` (generic; `T` one of the supported scalar element types) |
-| `array::allocation_count()` | `i64`; storage mappings created so far (headers, data buffers, fresh growth) |
+| `array::allocation_count()` | `i64`; storage blocks reserved so far (headers, data buffers, growth blocks that could not be extended in place) |
 | `array::growth_count()` | `i64`; growth operations so far, in place or allocate-and-copy |
 
 ### Array methods
@@ -656,7 +658,7 @@ At `-O3`, Protea hoists the read-only dynamic-array methods `len()` and `capacit
 
 ## 6.1. `std::arena`
 
-Import with `use std::arena;` for an explicit Linux x86-64 bump arena. The arena reserves one mapping and serves aligned raw-pointer slices from it until reset or rewind.
+Import with `use std::arena;` for an explicit Linux x86-64 bump arena. `arena::new` takes its capacity from a shared 64 MiB static pool and serves aligned raw-pointer slices from it until reset or rewind; `arena::free` only marks the slice as no longer in use, because the pool is reclaimed when the process exits.
 
 | Function | Signature | Description |
 |---|---|---|
@@ -721,10 +723,24 @@ must be released with `close` exactly once.
 | `net::set_nodelay(connection)` | `i64 -> bool`; disables Nagle's algorithm |
 | `net::close(connection)` | `i64 -> void` |
 | `net::shutdown(connection)` | `i64 -> void`; `SHUT_RDWR` |
+| `net::udp_bind(port)` | `i64 -> (fd, error?)`; IPv4 UDP socket bound to `0.0.0.0:port` |
+| `net::udp_send(socket, ip, port, text)` | `(i64, i64, i64, &str) -> (bytes, error?)`; `ip` is IPv4 in host byte order |
+| `net::udp_recv(socket, buffer, length)` | `(i64, *u8, i64) -> (bytes, error?)` |
+| `net::udp6_bind(port)` | `i64 -> (fd, error?)`; IPv6 UDP socket bound to `::port` |
+| `net::udp6_send(socket, ip, port, text)` | `(i64, *u8, i64, &str) -> (bytes, error?)`; `ip` points to 16 bytes |
+| `net::udp6_recv(socket, buffer, length)` | `(i64, *u8, i64) -> (bytes, error?)` |
 
 `poll_fds` watches 1 to 256 descriptors. Indices with pending input or hangup
 are written to `ready` in descriptor order. Negative descriptors are ignored by
 `poll`, so an unused array slot can be marked `-1`.
+
+## 7.1b. `std::dns`
+
+Import with `use std::dns;`. DNS A-record lookup over UDP.
+
+| Function | Signature / behavior |
+|---|---|
+| `dns::resolve(host)` | `&str -> (i64, error?)`; returns an IPv4 address in host byte order |
 
 ## 7.2. `std::http`
 
@@ -800,6 +816,8 @@ the language has no sum types or dynamic arrays of structs yet.
 | Function | Signature / behavior |
 |---|---|
 | `json::valid(text)` | `(&str) -> bool`; exactly one JSON value, surrounding whitespace allowed, trailing content rejected |
+| `json::field_status(document, key)` | `(&str, &str) -> i64`; `0` present, `-1` absent, `-2` invalid object |
+| `json::string_span(text, start, end)` | `(&str, i64, i64) -> String`; decodes a quoted string token |
 | `json::has_key(document, key)` | `(&str, &str) -> bool`; key present in the top-level object |
 | `json::string_value(document, key)` | `(&str, &str) -> String`; decoded string, empty when absent or not a string |
 | `json::i64_value(document, key)` | `(&str, &str) -> (i64, error?)`; integer syntax only |
@@ -863,7 +881,33 @@ the call returns an empty string rather than a partial value. Paths passed to
 `chdir` are limited to 4095 bytes so they can be NUL-terminated in the fixed
 buffer. The uname fields are read with one `uname(2)` call per query.
 
-## 7.5. `std::mem`
+## 7.5. `std::fs`
+
+Import with `use std::fs;`. The public module is written in Protea and wraps
+the Linux x86-64 syscalls in `std::fs_native`; no libc is required.
+
+| Function | Signature / behavior |
+|---|---|
+| `fs::mkdir(path)` | `(&str) -> error?`; creates a directory with mode `0755` |
+| `fs::create(path)` | `(&str) -> error?`; creates or truncates a regular file with mode `0644` |
+| `fs::remove(path)` | `(&str) -> error?`; deletes a file (not a directory) |
+| `fs::rmdir(path)` | `(&str) -> error?`; removes an empty directory |
+| `fs::rename(from, to)` | `(&str, &str) -> error?`; renames or moves an entry |
+| `fs::exists(path)` | `(&str) -> bool`; false when the path cannot be inspected |
+| `fs::is_file(path)` | `(&str) -> bool`; true for regular files |
+| `fs::is_dir(path)` | `(&str) -> bool`; true for directories |
+| `fs::size(path)` | `(&str) -> (i64, error?)`; `st_size` in bytes |
+| `fs::read_dir(path)` | `(&str) -> String`; entry names joined by `\n` |
+
+`read_dir` omits `.` and `..`, appends no trailing newline, returns bare entry
+names (not joined with the parent path), and returns an empty string when the
+directory cannot be opened. `exists`, `is_file`, `is_dir`, and `size` follow
+symbolic links through `newfstatat(AT_FDCWD, path, ..., 0)`. Paths are limited
+to 4095 bytes. Permission, ownership, timestamp, and symlink metadata are not
+exposed yet, and `read_dir` does not report an error separately from an empty
+directory.
+
+## 7.6. `std::mem`
 
 Import with `use std::mem;`. These helpers operate on borrowed values or
 dynamic arrays and do not allocate:
@@ -882,7 +926,7 @@ The `u8` helpers derive their count from `len(*values)`, not from a
 caller-supplied pointer/count pair. `copy_u8` returns false instead of writing
 past the destination length.
 
-## 7.6. `std::buffer`
+## 7.7. `std::buffer`
 
 Import with `use std::buffer;`. This module provides both dynamic-array and
 slice wrappers over the raw pointer/length APIs in `std::net` and `std::io`.
@@ -901,6 +945,135 @@ be given a count larger than the allocation.
 
 An empty receive buffer returns an error instead of passing a zero length to
 `net::recv`; an empty send/write is a successful zero-byte operation.
+
+## 7.8. `std::map`
+
+Import with `use std::map;`. A map is a canonical JSON object held in an owned
+`String`; it is not a separate value type. `std::json` reads it directly, and
+map operations address top-level keys literally (dots included), while the
+`*_at` functions use `std::json`'s dotted paths.
+
+| Function | Signature / behavior |
+|---|---|
+| `map::new()` | `() -> String`; empty dynamic map |
+| `map::new_static(capacity)` | `(i64) -> String`; pre-sized map for `try_set_*` |
+| `map::from_json(out, text)` | `(&mut String, &str) -> error?`; replace `out` |
+| `map::is_map(text)` | `(&str) -> bool`; true for a valid JSON object |
+| `map::to_json(map)` | `(&str) -> &str`; the map text itself |
+| `map::len(map)` | `(&str) -> i64`; top-level member count |
+| `map::has(map, key)` / `has_path(map, path)` | `(&str, &str) -> bool` |
+| `map::keys_json(map)` | `(&str) -> String`; JSON array in insertion order |
+| `map::get_raw` / `get_str` / `get_i64` / `get_f64` / `get_bool` | top-level readers; typed readers return `(T, error?)` |
+| `map::get_*_at` | dotted-path readers |
+| `map::set_raw(map, key, raw)` | `(&mut String, &str, &str) -> error?`; any valid JSON value |
+| `map::set<T>` / `set_raw` / `set_null` | generic, raw and null dynamic writers |
+| `map::add_null` / `try_add_null` | idempotent one-scan insert of a `null` member |
+| `map::merge_nulls(target, other)` / `retain_nulls` | hash-indexed set union / intersection, O(n+m) expected |
+| `map::try_set<T>` / `try_set_raw` / `try_set_null` | fixed-capacity writers; never reallocate |
+| `map::remove(map, key)` / `clear(map)` | delete a member / remove all members |
+
+New keys append in place; replacements and removals rebuild the object
+compactly and keep insertion order. Every operation is O(n) in the member
+count; this is not a hash table. `parse`
+returns an empty string for invalid input, so use `is_map` when empty and
+invalid must be distinguished, or `from_json` when an error value is wanted.
+
+## 7.9. `std::set`
+
+Import with `use std::set;`. A set is a `std::map` whose members are stored as
+`null` values, so it is a JSON object and `std::json` can inspect it. Members
+keep insertion order; add/has/len are O(n), while union/intersection build a
+temporary hash index of decoded keys and run in O(n+m) expected time.
+
+| Function | Signature / behavior |
+|---|---|
+| `set::new()` | `() -> String`; empty dynamic set |
+| `set::new_static(capacity)` | `(i64) -> String`; pre-sized set for `try_add` |
+| `set::parse(text)` | `(&str) -> String`; validated copy, empty when invalid |
+| `set::from_json(out, text)` | `(&mut String, &str) -> error?`; replace `out` |
+| `set::is_set(text)` | `(&str) -> bool` |
+| `set::add(target, value)` / `try_add` | `(&mut String, &str) -> error?`; idempotent |
+| `set::has(target, value)` | `(&str, &str) -> bool` |
+| `set::remove(target, value)` | `(&mut String, &str) -> error?`; error when absent |
+| `set::len(target)` | `(&str) -> i64` |
+| `set::values_json(target)` | `(&str) -> String`; JSON array in insertion order |
+| `set::clear(target)` | `(&mut String) -> void` |
+| `set::union(target, other)` | `(&mut String, &str) -> error?`; adds every member of `other` |
+| `set::intersection(target, other)` | `(&mut String, &str) -> error?`; keeps members present in both |
+
+Any JSON object is accepted as a set; its values are ignored.
+
+
+## 7.10. `std::regex`
+
+Import with `use std::regex;`. Byte-oriented regular expressions compiled to an
+NFA and matched with epsilon closure. Matching is linear in the input for the
+supported operators; a step limit guards pathological patterns.
+
+| Function | Signature / behavior |
+|---|---|
+| `regex::is_match(text, pattern)` | `(&str, &str) -> bool`; full-string match |
+| `regex::search(text, pattern)` | `(&str, &str) -> bool`; substring search |
+
+Supported syntax: `.`, `*`, `+`, `?`, `|`, `(` `)`, `[` `]`, `^`, `$`, and
+escapes `\d`, `\w`, `\s` plus backslash escapes for metacharacters.
+
+
+## 7.11. `std::hashset`
+
+Import with `use std::hashset;`. A `HashSet` is an open-addressing hash table
+backed by `std::arena`. Unlike `std::set`, the live representation is not a
+JSON object: `add`, `has`, and `remove` are O(1) expected time and building n
+members is O(n) expected time. Keys of up to 4 bytes are stored inline in the table; longer keys are copied into the set's arena. Iteration
+follows table order, not insertion order. The handle owns raw memory and must
+be released with `free`.
+
+| Function | Signature / behavior |
+|---|---|
+| `hashset::new()` | `() -> HashSet`; empty dynamic set |
+| `hashset::with_capacity(capacity)` | `(i64) -> HashSet`; sized for at least `capacity` members |
+| `hashset::new_capacity(capacity)` | `(i64) -> HashSet`; rounded-up pre-sized set by slots |
+| `hashset::reserve(target, additional)` | `(&mut HashSet, i64) -> error?`; reserve slots for more members |
+| `hashset::add(target, value)` | `(&mut HashSet, &str) -> error?`; idempotent |
+| `hashset::has(target, value)` | `(&HashSet, &str) -> bool` |
+| `hashset::remove(target, value)` | `(&mut HashSet, &str) -> error?`; error when absent |
+| `hashset::len(target)` / `slot_count(target)` | `(&HashSet) -> i64`; members / allocated slots |
+| `hashset::clear(target)` | `(&mut HashSet) -> void`; keeps the allocation |
+| `hashset::values_json(target)` | `(&HashSet) -> String`; JSON array in table order |
+| `hashset::to_json(target)` | `(&HashSet) -> String`; JSON object with `null` values |
+| `hashset::from_json(out, text)` | `(&mut HashSet, &str) -> error?`; replace from any JSON object |
+| `hashset::parse(text)` | `(&str) -> HashSet`; empty when invalid |
+| `hashset::union(target, other)` | `(&mut HashSet, &HashSet) -> error?`; O(n+m) expected |
+| `hashset::intersection(target, other)` | `(&mut HashSet, &HashSet) -> error?`; O(n+m) expected |
+| `hashset::free(target)` | `(&mut HashSet) -> void`; release the arena |
+
+Use `with_capacity` when the member count is known, or `reserve` before a
+batch of inserts, to avoid rehashing; `new_capacity` takes slots directly.
+
+Use `std::set` when the JSON object must be the live value, and `std::hashset`
+when membership speed matters; `to_json`/`from_json` convert between them.
+
+## 7.12. `std::unicode`
+
+Import with `use std::unicode;`. UTF-8 validation and code point helpers, plus
+Unicode normalization (NFC, NFD, NFKC, NFKD) based on the Unicode Character
+Database decomposition and combining-class data.
+
+| Function | Signature / behavior |
+|---|---|
+| `unicode::is_valid(text)` | `(&str) -> bool` |
+| `unicode::code_point_count(text)` | `(&str) -> i64` |
+| `unicode::next_code_point(text, index)` | `(&str, i64) -> (i64, i64)` |
+| `unicode::to_code_points(text)` | `(&str) -> u32[]` |
+| `unicode::from_code_point(code_point)` | `(i64) -> String` |
+| `unicode::normalize_nfd(text)` | `(&str) -> String` |
+| `unicode::normalize_nfc(text)` | `(&str) -> String` |
+| `unicode::normalize_nfkd(text)` | `(&str) -> String` |
+| `unicode::normalize_nfkc(text)` | `(&str) -> String` |
+| `unicode::normalize(text, form)` | `(&str, &str) -> String`; `form` is `"NFC"`, `"NFD"`, `"NFKC"`, or `"NFKD"` |
+
+Normalization covers canonical and compatibility decompositions, canonical
+combining-class reordering, and canonical composition.
 
 ## 8. Concurrency APIs
 
@@ -1053,7 +1226,7 @@ fn operation(dst: *i64, lhs: *i64, rhs: *i64) -> void;
 Available functions:
 
 - AVX: `avx_and_i64x4`, `avx_or_i64x4`, `avx_xor_i64x4`.
-- AVX2: `avx2_add_i64x4`, `avx2_sub_i64x4`, `avx2_and_i64x4`, `avx2_or_i64x4`, `avx2_xor_i64x4`.
+- AVX2: `avx2_add_i64x4`, `avx2_sub_i64x4`, `avx2_and_i64x4`, `avx2_or_i64x4`, `avx2_xor_i64x4`, and `avx2_cmpeq_mask_i64x4` (returns a four-bit equality mask for four `i64` lanes).
 
 Each pointer must address four valid consecutive `i64` elements. Unaligned loads/stores are used, so 32-byte alignment is not required. Exact in-place use (`dst == lhs` or `dst == rhs`) is supported; partially overlapping regions are not. AVX and AVX2 operations have scalar fallback implementations when the required CPU/OS support is unavailable. The AVX-only operations are bitwise operations on raw lane bits; they are not floating-point vector arithmetic.
 

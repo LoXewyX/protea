@@ -1,0 +1,9 @@
+module:
+  name: std::test
+  description: Lightweight assertion helpers for Protea programs.
+
+source: test.p
+dependencies:
+- std::io
+- std::os
+- std::string

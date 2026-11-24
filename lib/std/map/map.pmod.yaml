@@ -1,0 +1,5 @@
+module:
+  name: std::map
+  description: JSON-object maps with dynamic and fixed-capacity modes.
+
+source: map.p

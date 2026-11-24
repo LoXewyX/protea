@@ -1,0 +1,5 @@
+module:
+  name: std::regex
+  description: Byte-oriented regular expressions with linear NFA simulation.
+
+source: regex.p

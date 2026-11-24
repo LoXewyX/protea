@@ -1,0 +1,5 @@
+module:
+  name: std::hash
+  description: Fast non-cryptographic hash functions.
+
+source: hash.p

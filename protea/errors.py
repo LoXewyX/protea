@@ -74,8 +74,8 @@ _HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
         "guard the divisor with a non-zero check",
     ),
     (
-        ("heap-free profile",),
-        "pass --heap or use a module marked '; protea-no-heap: supported'",
+        ("imported assembly module",),
+        "remove the mapping syscall",
     ),
     (("must use the .p extension",), "rename the source file so it ends in .p"),
     (
@@ -130,6 +130,7 @@ class ProteaError(Exception):
         col: int | None = None,
         hint: str | None = None,
         source: str | None = None,
+        code: str | None = None,
     ) -> None:
         self.message = str(message)
         self.path = os.fspath(path) if path is not None else None
@@ -137,6 +138,7 @@ class ProteaError(Exception):
         self.col = col
         self.hint = hint
         self.source = source
+        self.code = code
         self._normalize_location_prefix()
         super().__init__(self.message)
 
@@ -159,6 +161,7 @@ class ProteaError(Exception):
         col: int | None = None,
         hint: str | None = None,
         source: str | None = None,
+        code: str | None = None,
     ) -> ProteaError:
         """Fill in missing location/hint details without overwriting known ones."""
         self._normalize_location_prefix()
@@ -172,6 +175,8 @@ class ProteaError(Exception):
             self.hint = hint
         if self.source is None and source is not None:
             self.source = source
+        if self.code is None and code is not None:
+            self.code = code
         return self
 
     def __str__(self) -> str:
@@ -186,6 +191,7 @@ class ProteaError(Exception):
             "line": self.line,
             "column": self.col,
             "hint": self.hint or default_hint(self.message),
+            "code": self.code,
         }
 
     def render(self, *, color: bool = False) -> str:
@@ -196,6 +202,8 @@ class ProteaError(Exception):
             return f"\x1b[{code}m{text}\x1b[0m" if color else text
 
         label = paint("1;31", "error")
+        if self.code:
+            label += paint("1;31", f"[{self.code}]")
         help_label = paint("1;32", "help")
 
         if self.line is None:

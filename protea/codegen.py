@@ -12,6 +12,7 @@ from .intrinsics import (
     FEATURE_FLAGS,
     FLOAT_INTRINSICS,
     INTRINSICS,
+    AVX2_COMPARE_INTRINSICS,
     SIMD_INTRINSICS,
 )
 from .registers import (
@@ -1330,7 +1331,7 @@ class FunctionCompiler:
                         target = target.get("base", {})
                     if isinstance(target, dict) and target.get("kind") == "var":
                         name = target.get("name")
-                        if isinstance(name, str):
+                        if isinstance(name, str) and not is_raw_pointer_type(target.get("_type")):
                             for block_id in active_blocks:
                                 result[block_id].add(name)
                 for child in node.values():
@@ -1356,7 +1357,11 @@ class FunctionCompiler:
                     target = node.get("value", {})
                     while isinstance(target, dict) and target.get("kind") == "index":
                         target = target.get("base", {})
-                    if isinstance(target, dict) and target.get("kind") == "var":
+                    if (
+                        isinstance(target, dict)
+                        and target.get("kind") == "var"
+                        and not is_raw_pointer_type(target.get("_type"))
+                    ):
                         names.add(target.get("name"))
                 for child in node.values():
                     walk(child)
@@ -2165,12 +2170,14 @@ class FunctionCompiler:
             # For source locals, occurrences include the declaration itself;
             # require at least two real uses. Parameters have no declaration.
             minimum_occurrences = 2 if info.get("param") else 3
-            # A pointer parameter is cheap to reload from its frame slot;
-            # hot arithmetic scalars in the same function usually benefit more
-            # from the scarce preserved register.
+            # A pointer parameter is cheap to reload from its frame slot in a
+            # leaf; but when the function contains calls it is live across
+            # those calls, so keeping it in a callee-saved register avoids a
+            # per-node frame reload (e.g. bintrees traversal base pointer).
             if (
                 info.get("param")
                 and is_raw_pointer_type(info.get("type"))
+                and not function_has_call
                 and "nonnull" not in (self.fn.get("attributes") or [])
             ):
                 score -= 2
@@ -3196,8 +3203,10 @@ class FunctionCompiler:
         self.emit("mov r8, rsi")
         self.emit("test r9, r9")
         self.emit(f"jz {slow}")
-        self.emit("cmp qword [r9 + 80], 3")  # CHANNEL_MODE; only MPMC inlines here
-        self.emit(f"jne {slow}")  # SPSC/MPSC/locked use the runtime
+        self.emit("cmp qword [r9 + 80], 2")
+        self.emit(f"jb {slow}")  # mode < 2 use the runtime
+        self.emit("cmp qword [r9 + 80], 3")
+        self.emit(f"ja {slow}")  # mode > 3 use the runtime
         self.emit("mov r10, qword [r9 + 192]")  # producer-owned TAIL
         self.emit("bt r10, 63")
         self.emit(f"jc {slow}")  # closed: runtime returns false
@@ -3216,13 +3225,15 @@ class FunctionCompiler:
         self.emit("and rcx, qword [r9 + 96]")  # physical ring mask
         self.emit("mov r11, qword [r9 + 104]")  # packed payload+sequence slots
         self.emit("mov rax, rcx")
-        self.emit("shl rax, 6")
+        self.emit("mov rcx, qword [r9 + 120]")  # per-channel slot stride shift
+        self.emit("shl rax, cl")
         self.emit("add r11, rax")
-        # The default 64-slot ring uses the producer-owned sequence variant:
-        # consumers publish HEAD only after reading the payload, so the
-        # capacity check is sufficient. Larger rings keep the recycled-
-        # sequence handshake, which measured faster once the producer runs
-        # far ahead.
+        self.emit("mov rcx, r10")
+        # Mode-2 (MPSC) slots are not recycled by the receiver, so skip the
+        # sequence probe entirely. Mode-3 keeps the recycled-sequence handshake
+        # for rings larger than the default 64 slots.
+        self.emit("cmp qword [r9 + 80], 2")
+        self.emit(f"je {slot_ready}")
         self.emit("cmp qword [r9 + 0], 64")
         self.emit(f"je {slot_ready}")
         self.emit("cmp qword [r11], r10")
@@ -3297,15 +3308,19 @@ class FunctionCompiler:
         self.emit("mov r9, rdi")
         self.emit("test r9, r9")
         self.emit(f"jz {slow}")
-        self.emit("cmp qword [r9 + 80], 3")  # CHANNEL_MODE; only MPMC inlines here
-        self.emit(f"jne {slow}")  # SPSC/MPSC/locked use the runtime
+        self.emit("cmp qword [r9 + 80], 2")
+        self.emit(f"jb {slow}")
+        self.emit("cmp qword [r9 + 80], 3")
+        self.emit(f"ja {slow}")
         self.emit("mov rax, qword [r9 + 128]")  # consumer-claimed HEAD
         self.emit("mov rcx, rax")
         self.emit("and rcx, qword [r9 + 96]")
         self.emit("mov r11, qword [r9 + 104]")
         self.emit("mov r10, rcx")
-        self.emit("shl r10, 6")
+        self.emit("mov rcx, qword [r9 + 120]")
+        self.emit("shl r10, cl")
         self.emit("add r11, r10")
+        self.emit("mov rcx, rax")
         self.emit("lea rdx, [rax + 1]")
         self.emit("cmp qword [r11], rdx")
         self.emit(f"jne {slow}")  # empty: runtime blocks
@@ -5224,7 +5239,9 @@ class FunctionCompiler:
                 self.emit(f"mov r10, {immediate}")
                 self.emit(f"cmp {left_value}, r10")
         else:
-            if left_kind == "mem" and right_kind == "mem":
+            if (left_kind == "mem" and right_kind == "mem") or (
+                "[" in str(left_value) and "[" in str(right_value)
+            ):
                 self.emit(f"mov r10, {left_value}")
                 self.emit(f"cmp r10, {right_value}")
             else:
@@ -6201,8 +6218,18 @@ class FunctionCompiler:
             source.pop("_string_to_str_view", None)
             source.pop("_coerce_to", None)
             self.gen_expr(source)
-            self.emit("mov rdi, rax")
-            self.call("string_as_str")
+            empty_label = self.label("str_as_str_empty")
+            done_label = self.label("str_as_str_done")
+            self.emit("test rax, rax")
+            self.emit(f"jz {empty_label}")
+            self.emit("mov r11, rax")
+            self.emit("mov rax, qword [r11 + 16]")
+            self.emit("mov rdx, qword [r11]")
+            self.emit(f"jmp {done_label}")
+            self.emit(f"{empty_label}:")
+            self.emit("xor eax, eax")
+            self.emit("xor edx, edx")
+            self.emit(f"{done_label}:")
             return
         k = node["kind"]
         affine_step = node.get("_affine_state_step_expr")
@@ -6873,7 +6900,9 @@ class FunctionCompiler:
             else:
                 self.emit("mov r10, " + str(immediate))
                 self.emit(f"cmp {left_value}, r10")
-        elif lhs[0] == "mem" and rhs[0] == "mem":
+        elif (lhs[0] == "mem" and rhs[0] == "mem") or (
+            "[" in str(left_value) and "[" in str(right_value)
+        ):
             self.emit(f"mov r10, {left_value}")
             self.emit(f"cmp r10, {right_value}")
         else:
@@ -7162,6 +7191,38 @@ class FunctionCompiler:
         name = node["name"]
         args = node["args"]
         pool_op = node.get("_pool_op")
+        # Trivial accessors for the two-word &str representation. Inlining them
+        # removes a call from every short string operation.
+        _is_str_view_accessor = (
+            name == "string_as_str"
+            or name.endswith("__as_str")
+            or name.endswith("string_as_str")
+            or (len(args) == 1 and isinstance(self.expr_type(args[0]), (ArrayType, DynamicArrayType)) and self.expr_type(args[0]).element == "i8" and (name.endswith("____as_ref") or name.endswith("____deref")))
+        )
+        if _is_str_view_accessor and len(args) == 1:
+            arg_type = self.expr_type(args[0])
+            if isinstance(arg_type, (ArrayType, DynamicArrayType)):
+                self.gen_expr(args[0])
+                empty_label = self.label("str_as_str_empty")
+                done_label = self.label("str_as_str_done")
+                self.emit("test rax, rax")
+                self.emit(f"jz {empty_label}")
+                self.emit("mov r11, rax")
+                self.emit("mov rax, qword [r11 + 16]")
+                self.emit("mov rdx, qword [r11]")
+                self.emit(f"jmp {done_label}")
+                self.emit(f"{empty_label}:")
+                self.emit("xor eax, eax")
+                self.emit("xor edx, edx")
+                self.emit(f"{done_label}:")
+                return
+        if (name in ("string_str_as_ptr", "string_str_byte_len") or name.endswith("__str__as_ptr") or name.endswith("__str__byte_len")) and len(args) == 1:
+            arg_type = self.expr_type(args[0])
+            if is_str_type(arg_type):
+                self.gen_expr(args[0])
+                if name == "string_str_byte_len" or name.endswith("__str__byte_len"):
+                    self.emit("mov rax, rdx")
+                return
         if pool_op is not None:
             if pool_op == "push":
                 self._gen_pool_push(node)
@@ -7386,6 +7447,19 @@ class FunctionCompiler:
             self.emit("test rax, rax")
             self.emit(f"jnz {ok}")
             self.emit(f"jmp {self.assert_fail_label}")
+        if name == "panic" or node.get("_panic_intrinsic"):
+            if len(args) != 1:
+                raise ProteaError("panic expects exactly one argument")
+            self.gen_expr(args[0])
+            self.emit("mov rsi, rax")
+            self.emit("mov rdi, 2")
+            self.emit("mov rax, 1")
+            self.emit("syscall")
+            self.emit("mov rax, 60")
+            self.emit("mov rdi, 101")
+            self.emit("syscall")
+            self.emit("ud2")
+            return
             self.assert_fail_used = True
             self.emit(ok + ":")
             self.emit("xor eax, eax")
@@ -7413,6 +7487,12 @@ class FunctionCompiler:
             return
         if name in SIMD_INTRINSICS:
             self.gen_simd_intrinsic(name, args)
+            return
+        if name in AVX2_COMPARE_INTRINSICS:
+            if name == "avx2_cmpeq_mask_u8x32":
+                self.gen_avx2_byte_compare_intrinsic(name, args)
+            else:
+                self.gen_avx2_compare_intrinsic(name, args)
             return
         indirect = bool(node.get("_indirect"))
         if indirect:
@@ -7995,6 +8075,30 @@ class FunctionCompiler:
             mnemonic = {"+": "add", "*": "imul", "&": "and", "|": "or", "^": "xor"}[op]
             self.emit(f"{mnemonic} rax, {direct_lhs}")
             return
+        # When the LHS already lives in a callee-saved register and the RHS
+        # contains a call, evaluate the RHS first and combine it with the LHS
+        # register directly.  This avoids spilling the LHS to a temporary
+        # register across the call (e.g. bintrees ``acc + check(...)``).
+        if (
+            direct_lhs is not None
+            and operand_type == "i64"
+            and op in ("+", "*", "&", "|", "^")
+            and direct_lhs in {"rbx", "r12", "r13", "r14", "r15"}
+            and direct_lhs in (self.local_regs + list(self.loop_constant_regs.values()))
+        ):
+            def _contains_call(value: Any) -> bool:
+                if isinstance(value, dict):
+                    if value.get("kind") == "call":
+                        return True
+                    return any(_contains_call(child) for child in value.values())
+                if isinstance(value, (list, tuple)):
+                    return any(_contains_call(child) for child in value)
+                return False
+            if _contains_call(right):
+                self.gen_expr(right)
+                mnemonic = {"+": "add", "*": "imul", "&": "and", "|": "or", "^": "xor"}[op]
+                self.emit(f"{mnemonic} rax, {direct_lhs}")
+                return
         if direct_rhs is not None and op in ("==", "!=", "<", "<=", ">", ">="):
             self.gen_expr(node["left"])
             self.emit(f"cmp rax, {direct_rhs}")
@@ -8296,6 +8400,95 @@ class FunctionCompiler:
         if self.compiler.probe_cpu:
             self.emit(done + ":")
         self.emit("xor eax, eax")
+
+    def gen_avx2_compare_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
+        """Compare four i64 lanes and return a four-bit equality mask."""
+        spec = AVX2_COMPARE_INTRINSICS[name]
+        if len(args) != 2:
+            raise ProteaError(f"intrinsic {name} expects exactly two pointer arguments")
+        for arg, expected in zip(args, spec["params"]):
+            self.check_expected(self.expr_type(arg), expected, f"argument to {name}", arg)
+            self.gen_expr(arg)
+            self.push_rax()
+        self.pop("rsi")
+        self.pop("rdi")
+        for pointer_reg in ("rdi", "rsi"):
+            self.emit(f"test {pointer_reg}, {pointer_reg}")
+            self.emit(f"jz {self.null_fail_label}")
+            self.null_fail_used = True
+
+        fallback = self.label(f"{name}_scalar")
+        done = self.label(f"{name}_done")
+        if self.compiler.probe_cpu:
+            flag = FEATURE_FLAGS[spec["feature"]]
+            self.emit(f"cmp byte [rel {flag}], 0")
+            self.emit(f"je {fallback}")
+            self.emit("vmovdqu ymm0, [rdi]")
+            self.emit("vpcmpeqq ymm0, ymm0, [rsi]")
+            self.emit("vmovmskpd eax, ymm0")
+            self.emit("vzeroupper")
+            self.emit(f"jmp {done}")
+            self.emit(fallback + ":")
+
+        self.emit("xor eax, eax")
+        for lane in range(4):
+            offset = lane * 8
+            src_a = f"[rdi + {offset}]" if offset else "[rdi]"
+            src_b = f"[rsi + {offset}]" if offset else "[rsi]"
+            lane_done = self.label(f"{name}_lane_{lane}_done")
+            self.emit(f"mov r10, qword {src_a}")
+            self.emit(f"cmp r10, qword {src_b}")
+            self.emit(f"jne {lane_done}")
+            self.emit(f"or eax, {1 << lane}")
+            self.emit(lane_done + ":")
+
+        if self.compiler.probe_cpu:
+            self.emit(done + ":")
+        self.emit("movzx rax, al")
+
+    def gen_avx2_byte_compare_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
+        """Compare 32 bytes and return a 32-bit equality mask."""
+        spec = AVX2_COMPARE_INTRINSICS[name]
+        if len(args) != 2:
+            raise ProteaError(f"intrinsic {name} expects exactly two pointer arguments")
+        for arg, expected in zip(args, spec["params"]):
+            self.check_expected(self.expr_type(arg), expected, f"argument to {name}", arg)
+            self.gen_expr(arg)
+            self.push_rax()
+        self.pop("rsi")
+        self.pop("rdi")
+        for pointer_reg in ("rdi", "rsi"):
+            self.emit(f"test {pointer_reg}, {pointer_reg}")
+            self.emit(f"jz {self.null_fail_label}")
+            self.null_fail_used = True
+
+        fallback = self.label(f"{name}_scalar")
+        done = self.label(f"{name}_done")
+        if self.compiler.probe_cpu:
+            flag = FEATURE_FLAGS[spec["feature"]]
+            self.emit(f"cmp byte [rel {flag}], 0")
+            self.emit(f"je {fallback}")
+            self.emit("vmovdqu ymm0, [rdi]")
+            self.emit("vpcmpeqb ymm0, ymm0, [rsi]")
+            self.emit("vpmovmskb eax, ymm0")
+            self.emit("vzeroupper")
+            self.emit(f"jmp {done}")
+            self.emit(fallback + ":")
+
+        self.emit("xor eax, eax")
+        for byte_index in range(32):
+            offset = byte_index
+            src_a = f"[rdi + {offset}]" if offset else "[rdi]"
+            src_b = f"[rsi + {offset}]" if offset else "[rsi]"
+            lane_done = self.label(f"{name}_byte_{byte_index}_done")
+            self.emit(f"mov r10b, byte {src_a}")
+            self.emit(f"cmp r10b, byte {src_b}")
+            self.emit(f"jne {lane_done}")
+            self.emit(f"or eax, {1 << byte_index}")
+            self.emit(lane_done + ":")
+
+        if self.compiler.probe_cpu:
+            self.emit(done + ":")
 
     def emit_cmp_imm(self, reg: str, value: int) -> None:
         if -(1 << 31) <= value < (1 << 31):
@@ -9473,7 +9666,11 @@ class FunctionCompiler:
             right = "0"
         else:
             right = str(int(bound.get("value", 0)))
-        self.emit(f"cmp {left}, {right}")
+        if left.startswith("qword [") and right.startswith("qword ["):
+            self.emit(f"mov r10, {left}")
+            self.emit(f"cmp r10, {right}")
+        else:
+            self.emit(f"cmp {left}, {right}")
         self.emit(f"jne {start}")
         return True
 
@@ -11605,7 +11802,7 @@ class FunctionCompiler:
         its eight bytes into frame padding, so local offsets keep pointing at
         the same addresses.
         """
-        if self.has_call or not self.temp_regs:
+        if not self.temp_regs:
             return
         removable: list[str] = []
         for reg in self._saved_temp_regs():
@@ -11621,10 +11818,14 @@ class FunctionCompiler:
         self.temp_regs = [reg for reg in self.temp_regs if reg not in removable]
         new_saved = len(self._saved_local_regs()) + len(self.loop_constant_regs) + len(self._saved_temp_regs())
         old_frame = self.frame_size
-        # Call-free leaf frames reserve no alignment padding, so a removed
-        # save only needs to be given back as frame space when the frame holds
-        # locals at fixed RBP-relative offsets.
-        new_frame = old_frame + (old_saved - new_saved) * 8 if old_frame else 0
+        if self.frameless:
+            # Frameless functions only use the frame for call-alignment
+            # padding, so recompute it from the new saved-register count.
+            new_frame = 8 if (new_saved % 2 == 0) else 0
+        else:
+            # Keep RBP-relative local offsets stable by turning removed saves
+            # into frame padding.
+            new_frame = old_frame + (old_saved - new_saved) * 8 if old_frame else 0
         old_lea = f"lea rsp, [rbp - {old_saved * 8}]"
         new_lea = f"lea rsp, [rbp - {new_saved * 8}]"
 
@@ -12067,12 +12268,10 @@ class Compiler:
         program: dict[str, Any],
         *,
         cpu_mode: str = "auto",
-        no_heap: bool = True,
     ):
         if cpu_mode not in ("auto", "baseline"):
             raise ProteaError("CPU mode must be 'auto' or 'baseline'")
         self.cpu_mode = cpu_mode
-        self.no_heap = no_heap
         self.program = program
         self.required_features = self._required_cpu_features(program)
         # Runtime probing is only emitted when the optimized program actually
@@ -12831,6 +13030,8 @@ class Compiler:
                     required.add(INTRINSICS[value["name"]][2])
                 elif kind == "call" and value.get("name") in SIMD_INTRINSICS:
                     required.add(SIMD_INTRINSICS[value["name"]]["feature"])
+                elif kind == "call" and value.get("name") in AVX2_COMPARE_INTRINSICS:
+                    required.add(AVX2_COMPARE_INTRINSICS[value["name"]]["feature"])
                 elif kind == "binary" and value.get("op") in shift_ops:
                     # Immediate shifts already have a baseline encoding. BMI2 is
                     # useful only when the shift count is computed at runtime.
@@ -13379,56 +13580,17 @@ class Compiler:
                 "    mov r12, qword [rsp]",
                 "    lea r13, [rsp + 8]",
             ]
-            if self.no_heap:
-                lines += [
-                    "    ; heap-free profile: argv uses a static .bss buffer instead of mmap.",
-                    "    mov rax, 4096",
-                    "    cmp r12, rax",
-                    "    ja .L_protea_args_alloc_fail",
-                    "    lea r14, [rel __protea_args_header]",
-                    "    mov qword [r14], r12",
-                    "    mov qword [r14 + 8], r12",
-                    "    lea r15, [rel __protea_args_data]",
-                    "    mov qword [r14 + 16], r15",
-                ]
-            else:
-                lines += [
-                    "    ; Allocate the 24-byte array header: len, capacity, data pointer.",
-                    "    mov eax, 9",
-                    "    xor edi, edi",
-                    "    mov esi, 24",
-                    "    mov edx, 3",
-                    "    mov r10d, 0x22",
-                    "    mov r8, -1",
-                    "    xor r9d, r9d",
-                    "    syscall",
-                    "    test rax, rax",
-                    "    js .L_protea_args_alloc_fail",
-                    "    mov r14, rax",
-                    "    mov qword [r14], r12",
-                    "    mov qword [r14 + 8], r12",
-                    "    ; Allocate 16 bytes per argument (pointer + length); keep a valid empty mapping for argc=0.",
-                    "    mov rax, 0x0ffffffffffffff",
-                    "    cmp r12, rax",
-                    "    ja .L_protea_args_alloc_fail",
-                    "    mov rsi, r12",
-                    "    shl rsi, 4",
-                    "    test rsi, rsi",
-                    "    jnz .L_protea_args_data_size_ready",
-                    "    mov esi, 16",
-                    ".L_protea_args_data_size_ready:",
-                    "    mov eax, 9",
-                    "    xor edi, edi",
-                    "    mov edx, 3",
-                    "    mov r10d, 0x22",
-                    "    mov r8, -1",
-                    "    xor r9d, r9d",
-                    "    syscall",
-                    "    test rax, rax",
-                    "    js .L_protea_args_alloc_fail",
-                    "    mov r15, rax",
-                    "    mov qword [r14 + 16], r15",
-                ]
+            lines += [
+                "    ; argv uses a static .bss buffer.",
+                "    mov rax, 4096",
+                "    cmp r12, rax",
+                "    ja .L_protea_args_alloc_fail",
+                "    lea r14, [rel __protea_args_header]",
+                "    mov qword [r14], r12",
+                "    mov qword [r14 + 8], r12",
+                "    lea r15, [rel __protea_args_data]",
+                "    mov qword [r14 + 16], r15",
+            ]
             lines += [
                 "    xor ebx, ebx",
                 ".L_protea_args_copy_loop:",
@@ -13581,7 +13743,7 @@ class Compiler:
                     to_f16=needs_f32_to_f16,
                 ),
             ]
-        if self.no_heap and main_has_args:
+        if main_has_args:
             lines += [
                 "section .bss",
                 "align 16",

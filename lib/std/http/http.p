@@ -42,7 +42,7 @@ const MAX_RESPONSE_BYTES: i64 = 1024;
 const MAX_BODY_BYTES: i64 = 8192;
 
 // Reason phrase for the status codes this module emits.
-fn status_text(status: i64) -> &str {
+inline fn status_text(status: i64) -> &str {
     match status {
         201 => "201 Created",
         204 => "204 No Content",
@@ -895,7 +895,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
 }
 
 // Numeric value of one hexadecimal digit, or -1 when `byte` is not one.
-fn hex_digit(byte: u8) -> i64 {
+inline fn hex_digit(byte: u8) -> i64 {
     if byte >= 48 && byte <= 57 {
         ret (byte as i64) - 48;
     }

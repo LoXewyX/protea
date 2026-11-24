@@ -834,6 +834,21 @@ fn lookup_span(document: &str, path: &str, end_pointer: *i64) -> i64 {
     ret path_span(document.as_ptr(), document.byte_len(), path, end_pointer);
 }
 
+// Status of a top-level field: 0 when present, -1 when absent, and -2 when
+// `document` is not a valid JSON object. Validates the whole document.
+pub fn field_status(document: &str, key: &str) -> i64 {
+    var value_start: i64 = 0;
+    var value_end: i64 = 0;
+    ret field_span(
+        document.as_ptr(),
+        document.byte_len(),
+        key.as_ptr(),
+        key.byte_len(),
+        &raw value_start,
+        &raw value_end
+    );
+}
+
 // True when the top-level object contains `key`.
 pub fn has_key(document: &str, key: &str) -> bool {
     var value_start: i64 = 0;
@@ -851,6 +866,10 @@ pub fn has_key(document: &str, key: &str) -> bool {
 
 // Decoded string value of a field, or an empty string when the field is
 // absent or is not a JSON string.
+pub fn str_value(document: &str, key: &str) -> String {
+    ret string_value(document, key);
+}
+
 pub fn string_value(document: &str, key: &str) -> String {
     let source: *i8 = document.as_ptr();
     let length: i64 = document.byte_len();
@@ -1160,8 +1179,26 @@ pub fn raw_at(document: &str, path: &str) -> String {
     ret copy_span(source, length, found, path_end);
 }
 
+// Decode a quoted JSON string token in [start, end). Returns an empty string
+// when the span is not a string token.
+pub fn string_span(text: &str, start: i64, end: i64) -> String {
+    let source: *i8 = text.as_ptr();
+    let length: i64 = text.byte_len();
+    if start < 0 || end > length || start >= end {
+        ret string::new(0);
+    }
+    if byte_at(source, length, start) != 34 {
+        ret string::new(0);
+    }
+    ret decode_string(source, length, start + 1, end - 1);
+}
+
 // Decoded string at `path`, or an empty string when absent, invalid, or not a
 // JSON string.
+pub fn str_at(document: &str, path: &str) -> String {
+    ret string_at(document, path);
+}
+
 pub fn string_at(document: &str, path: &str) -> String {
     let source: *i8 = document.as_ptr();
     let length: i64 = document.byte_len();

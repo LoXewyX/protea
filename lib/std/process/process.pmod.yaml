@@ -1,13 +1,17 @@
 module:
-  name: "std::process"
-  description: "Process termination primitives."
+  name: std::process
+  description: Process spawning, waiting, signaling, and exit.
 
-# Process termination primitives.
+source: process.p
 assembly:
-  - process.asm
+- process.asm
+dependencies:
+- std::process_native
+- std::io
 functions:
   exit:
     symbol: protea_process_exit
     params:
-      - [status, i64]
+    - - status
+      - i64
     return: void

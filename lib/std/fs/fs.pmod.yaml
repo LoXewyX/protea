@@ -1,0 +1,5 @@
+module:
+  name: std::fs
+  description: Filesystem queries and directory operations.
+
+source: fs.p

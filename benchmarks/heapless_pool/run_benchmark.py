@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure the heap-free array/string pool.
+"""Measure the static array/string pool.
 
 Three comparisons run here:
 
@@ -42,16 +42,27 @@ THREADS = 4
 SINGLE_ALLOCATIONS = 2 * SINGLE_ROUNDS
 THREADED_ALLOCATIONS = 2 * THREADS * THREAD_ROUNDS
 
-LOCK_BLOCK = """    mov eax, 1
+LOCK_BLOCK = """    xor r8d, r8d
+.static_alloc_spin:
+    mov eax, 1
     xchg eax, [rel array_static_lock]
     test eax, eax
     jz .static_alloc_locked
     pause
+    inc r8d
+    cmp r8d, 64
+    jb .static_alloc_spin
+    mov rax, protea_thread_yield
+    test rax, rax
+    jz .static_alloc_shared
+    call rax
     jmp .static_alloc_shared
 """
 LOCK_RELEASE = "    mov dword [rel array_static_lock], 0\n"
 THREAD_STACK_HINT = "extern protea_thread_stacks:weak\n"
 NO_THREAD_STACK_HINT = "%define protea_thread_stacks 0\n"
+FORCE_SHARED_HINT = "extern protea_pool_force_shared:weak\n"
+FORCE_SHARED_DEFINE = "%define protea_pool_force_shared 1\n"
 
 
 def available_cpus() -> list[int]:
@@ -82,7 +93,10 @@ def patched_std(destination: Path, *, unlock: bool = False, shared_only: bool = 
     if shared_only:
         if THREAD_STACK_HINT not in text:
             raise SystemExit("unexpected array.asm layout while disabling the shards")
+        if FORCE_SHARED_HINT not in text:
+            raise SystemExit("unexpected array.asm layout while forcing the shared pool")
         text = text.replace(THREAD_STACK_HINT, NO_THREAD_STACK_HINT)
+        text = text.replace(FORCE_SHARED_HINT, FORCE_SHARED_DEFINE)
     array_asm.write_text(text, encoding="utf-8")
 
 
@@ -157,14 +171,16 @@ def main() -> int:
         work = Path(temp)
         unlocked_std = work / "lib_unlocked"
         shared_std = work / "lib_shared_only"
-        patched_std(unlocked_std, unlock=True)
+        single_std = work / "lib_single"
+        patched_std(unlocked_std, unlock=True, shared_only=True)
         patched_std(shared_std, shared_only=True)
+        patched_std(single_std, shared_only=True)
 
         single_locked = work / "single_locked"
         single_unlocked = work / "single_unlocked"
         threaded_shards = work / "threaded_shards"
         threaded_shared = work / "threaded_shared"
-        build(BENCH / "benchmark_single.p", single_locked)
+        build(BENCH / "benchmark_single.p", single_locked, single_std)
         build(BENCH / "benchmark_single.p", single_unlocked, unlocked_std)
         build(BENCH / "benchmark_threads.p", threaded_shards)
         build(BENCH / "benchmark_threads.p", threaded_shared, shared_std)
@@ -192,7 +208,7 @@ def main() -> int:
     shared_rate = THREADED_ALLOCATIONS / (shared[0] / 1000.0)
     speedup = shared[0] / shards[0]
 
-    print("Heap-free array/string pool benchmark")
+    print("Static array/string pool benchmark")
     print(f"  host CPUs: {len(cpus)}")
     print(f"  pinning: single {single_cpus or 'none'}, "
           f"four threads {threaded_cpus or 'none'}")

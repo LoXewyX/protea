@@ -97,18 +97,28 @@ WORKLOADS = {
         "checksum": 1_999_996_276_224,
         "description": "dynamic-array construction, owned iteration, XOR mixing, and automatic cleanup",
     },
+    "slot-table": {
+        "rust": HERE / "benchmark_slab_map.rs",
+        "protea": HERE / "benchmark_slab.p",
+        "checksum": 333_004_398_887,
+        "description": "20,000 rounds of spawning 512 entities, reading each one through a stable handle, and despawning them (std::slab vs Rust HashMap)",
+    },
+    "slot-table-pairs": {
+        "rust": HERE / "benchmark_slab_pairs.rs",
+        "protea": HERE / "benchmark_slab.p",
+        "checksum": 333_004_398_887,
+        "description": "Same entity-table churn against the identical generational slot table hand-written in Rust (the design's ceiling)",
+    },
     "binary-tree": {
         "rust": HERE / "benchmark_tree.rs",
         "protea": HERE / "benchmark_tree.p",
         "checksum": -5_552_509_426_315_130_416,
-        "heap": False,
         "description": "800 rounds building and recursively summing a 65,535-node fixed-array binary tree (depth 15) entirely on the stack",
     },
     "binary-tree-pool": {
         "rust": HERE / "benchmark_tree.rs",
         "protea": HERE / "benchmark_tree_pool.p",
         "checksum": -5_552_509_426_315_130_416,
-        "heap": False,
         "description": "800 rounds building and summing a 65,535-node binary tree in a reserved struct pool with stable push references",
     },
     "string-concat": {
@@ -691,8 +701,6 @@ def run_workload(
         sys.executable, str(ROOT / "proteac.py"), str(protea_source),
         "-O3", "--cpu", "baseline",
     ]
-    if config.get("heap", True):
-        protea_command.insert(-2, "--heap")
     if args.std_path is not None:
         protea_command.extend(["--std-path", str(args.std_path)])
     protea_command.extend(["-o", str(protea_exe)])

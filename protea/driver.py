@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from . import __version__
 from .accel import fnv1a_64, scan_nasm_files, split_lines
 from .cfg import CfgContext
 from .codegen import Compiler as AssemblyCompiler
@@ -145,8 +146,8 @@ def compile_source(
     cpu_mode: str = "auto",
     std_path: Path | None = None,
     cfg: list[str] | None = None,
-    no_heap: bool = True,
     test_mode: bool = False,
+    test_filter: str = "",
     project_root: Path | None = None,
     paths: tuple[PathAlias, ...] = (),
 ) -> tuple[str, list[Path], str | None]:
@@ -169,12 +170,22 @@ def compile_source(
         raise
     if test_mode:
         tests = [function["name"] for function in parsed.get("funcs", []) if "test" in function.get("attributes", [])]
+        test_filter = test_filter or ""
+        if test_filter:
+            tests = [name for name in tests if test_filter.lower() in name.lower()]
         if not tests:
             raise ProteaError("--test: no @test functions found")
         if any(function["name"] == "main" for function in parsed.get("funcs", [])):
             raise ProteaError("--test: source already defines main; remove it so the test runner can synthesize one")
-        calls = "\n".join(f"    {name}();" for name in tests)
-        source = f"{source}\nfn main() {{\n{calls}\n}}\n"
+        calls = "\n".join(
+            f"    {name}();\n    std::io::println(\"ok {index} - {name}\");"
+            for index, name in enumerate(tests, 1)
+        )
+        source = (
+            f"{source}\nfn main() {{\n"
+            f"    std::io::println(\"1..{len(tests)}\");\n"
+            f"{calls}\n}}\n"
+        )
         try:
             parsed = Parser(tokenize(source), cfg=cfg_context, path=source_path).parse()
         except ProteaError as exc:
@@ -191,6 +202,7 @@ def compile_source(
         )
         parsed = synthesize_attributes(parsed)
         parsed = prune_unused_module_functions(parsed)
+        parsed["_source_path"] = str(source_path)
         checked = SemanticAnalyzer(parsed).run()
         checked = prune_unused_module_declarations(checked)
         ir = lower_to_ir(checked, take_ownership=True)
@@ -206,7 +218,7 @@ def compile_source(
     compiler_program = ir.to_dict()
     compiler_program["_asm_globals"] = checked.get("_asm_globals", {})
     compiler_program["_opt_level"] = optimize_level
-    compiler = AssemblyCompiler(compiler_program, cpu_mode=cpu_mode, no_heap=no_heap)
+    compiler = AssemblyCompiler(compiler_program, cpu_mode=cpu_mode)
     try:
         assembly = compiler.compile()
     except ProteaError as exc:
@@ -243,29 +255,20 @@ def split_asm_sections(text: str) -> str:
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
 
 
-_NO_HEAP_MARKER = "protea-no-heap: supported"
-_HEAP_MEMORY_SYSCALL = re.compile(r"\bSYS_MMAP\b|\bSYS_MUNMAP\b|\bSYS_MREMAP\b|\bmov\s+eax\s*,\s*(?:9|11|25)\b")
+_MAPPING_SYSCALL = re.compile(r"\bSYS_MMAP\b|\bSYS_MUNMAP\b|\bSYS_MREMAP\b|\bmov\s+eax\s*,\s*(?:9|11|25)\b")
 
 
-def validate_no_heap_imports(imports: list[Path]) -> None:
-    """Reject imported assembly that still asks the kernel for memory mappings.
-
-    A runtime file opts in to the heap-free profile with the marker comment
-    ``protea-no-heap: supported``; files without it are scanned for mmap and
-    friends so user assembly cannot silently defeat the profile.
-    """
+def validate_static_imports(imports: list[Path]) -> None:
+    """Reject imported assembly that asks the kernel for memory mappings."""
     for path in imports:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             raise ProteaError(f"cannot read imported assembly {path}: {exc}") from exc
-        if _NO_HEAP_MARKER in text:
-            continue
-        if _HEAP_MEMORY_SYSCALL.search(text):
+        if _MAPPING_SYSCALL.search(text):
             raise ProteaError(
-                f"heap-free profile: imported assembly module {path} allocates memory "
-                "with a mapping syscall; pass --heap to link the mmap-backed runtime, "
-                "or use a module marked '; protea-no-heap: supported'"
+                f"imported assembly module {path} allocates memory "
+                "with a mapping syscall; remove the mapping"
             )
 
 
@@ -310,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
                 3: "fixed point, affine recurrence exponentiation, strength reduction, safe LICM, and fixed-array/pointer-slice SSE2 reductions",
             }[level],
         )
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     ap.set_defaults(optimize_level=1)
     ap.add_argument(
         "--cpu",
@@ -346,25 +350,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=("compile with --cfg test, synthesize main from the @test functions, and run the resulting binary"),
     )
-    profile_group = ap.add_mutually_exclusive_group()
-    profile_group.add_argument(
-        "--heap",
-        action="store_true",
-        help=(
-            "link the mmap-backed runtime instead of the default heap-free .bss "
-            "pools; required for std::thread (including its task submodule), std::channel, and std::sync"
-        ),
-    )
-    profile_group.add_argument(
-        "--no-heap",
-        action="store_true",
-        help=(
-            "select the default heap-free profile explicitly: arrays, strings, and "
-            "std::arena use static .bss pools and mapping-based imports are rejected"
-        ),
+    ap.add_argument(
+        "--test-filter",
+        default="",
+        metavar="PATTERN",
+        help="only run @test functions whose name contains PATTERN",
     )
     args = ap.parse_args(argv)
-    no_heap = not args.heap
 
     source_path = Path(args.source).resolve()
     try:
@@ -383,13 +375,12 @@ def main(argv: list[str] | None = None) -> int:
             cpu_mode=args.cpu,
             std_path=args.std_path,
             cfg=args.cfg,
-            no_heap=no_heap,
             test_mode=args.test,
+            test_filter=args.test_filter,
             project_root=project_root,
             paths=path_aliases,
         )
-        if no_heap:
-            validate_no_heap_imports(imports)
+        validate_static_imports(imports)
         if ir_text is not None:
             print(ir_text)
         if args.check:
@@ -415,8 +406,6 @@ def main(argv: list[str] | None = None) -> int:
             tempdir = Path(temp)
             objects: list[str] = []
             nasm_flags = ["-f", "elf64"]
-            if no_heap:
-                nasm_flags.append("-DPROTEA_NO_HEAP")
             generated_obj = tempdir / "program.o"
             generated_asm = tempdir / "program.asm"
             generated_asm.write_text(split_asm_sections(asm_text), encoding="utf-8")

@@ -1381,7 +1381,6 @@ class NativeBuiltinTests(unittest.TestCase):
                 destination.free();
             }
             """,
-            extra_args=["--heap"],
         )
         self.assertEqual(result.stdout.splitlines(), ["true", "65", "67", "3", "3"])
 

@@ -1,6 +1,6 @@
 module:
   name: "std::net"
-  description: "TCP networking primitives."
+  description: "TCP and UDP networking primitives."
 
 # Protea standard-library module manifest (YAML 1.2)
 assembly:
@@ -106,3 +106,61 @@ functions:
     - - connection
       - i64
     return: void
+  udp_bind:
+    symbol: net_udp_bind
+    params:
+    - - port
+      - i64
+    return: (i64, error?)
+  udp_send:
+    symbol: net_udp_send
+    params:
+    - - socket
+      - i64
+    - - ip
+      - i64
+    - - port
+      - i64
+    - - text
+      - '&str'
+    return: (i64, error?)
+  udp_recv:
+    unsafe: true
+    symbol: net_udp_recv
+    params:
+    - - socket
+      - i64
+    - - buffer
+      - '*u8'
+    - - length
+      - i64
+    return: (i64, error?)
+  udp6_bind:
+    symbol: net_udp6_bind
+    params:
+    - - port
+      - i64
+    return: (i64, error?)
+  udp6_send:
+    symbol: net_udp6_send
+    params:
+    - - socket
+      - i64
+    - - ip
+      - '*u8'
+    - - port
+      - i64
+    - - text
+      - '&str'
+    return: (i64, error?)
+  udp6_recv:
+    unsafe: true
+    symbol: net_udp6_recv
+    params:
+    - - socket
+      - i64
+    - - buffer
+      - '*u8'
+    - - length
+      - i64
+    return: (i64, error?)

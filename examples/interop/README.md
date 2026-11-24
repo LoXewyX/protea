@@ -69,8 +69,8 @@ How it works:
 - The only symbols left undefined are the compiler-generated
   `memcpy`/`memmove`/`memset`/`bcmp` calls; `build.sh` appends small stubs for
   them to the export.
-- The program is compiled with `--heap`, because the allocator maps pages and
-  the heap-free profile rejects mapping imports.
+- The program can no longer be compiled with Protea's removed `--heap` profile;
+  the crate's allocator maps pages, which the heap-free language rejects.
 
 Limits: the exported assembly is about 1 MB and must be a single file; every
 allocation leaks (`dealloc` is a no-op in the demo); panics abort by spinning;

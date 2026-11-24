@@ -146,7 +146,7 @@ def main() -> None:
             "benchmark_bintrees_implicit",
         ),
     ):
-        print(f"Building {label} (-O3, heap-free)...")
+        print(f"Building {label} (-O3, static pools)...")
         executable = TARGET / executable_name
         run_checked([
             sys.executable,

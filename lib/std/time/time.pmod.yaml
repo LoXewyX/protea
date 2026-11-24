@@ -22,5 +22,29 @@ functions:
     symbol: time_print_utc
     params: []
     return: (i64, error?)
+  sleep:
+    symbol: time_sleep
+    params:
+    - - duration
+      - i64
+    return: (i64, error?)
+  sleep_ms:
+    symbol: time_sleep_ms
+    params:
+    - - duration
+      - i64
+    return: (i64, error?)
+  sleep_us:
+    symbol: time_sleep_us
+    params:
+    - - duration
+      - i64
+    return: (i64, error?)
+  sleep_ns:
+    symbol: time_sleep_ns
+    params:
+    - - duration
+      - i64
+    return: (i64, error?)
 dependencies:
 - std::io

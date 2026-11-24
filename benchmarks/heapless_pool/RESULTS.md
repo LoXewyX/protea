@@ -69,7 +69,7 @@ Medians move by about 0.2 ms between runs.
   design of every other heap-free pool.
 - The unlocked four-thread configuration without shards is not measured: it
   hands overlapping blocks to different threads, which is exactly what
-  `test_default_heap_free_array_pool_is_thread_safe` detects.
+  `test_array_pool_is_thread_safe` detects.
 
 ## CI regression gate
 

@@ -133,6 +133,5 @@ fn main() {
 }
 EOF
 
-# --heap: the crate's allocator maps pages, which the heap-free profile rejects.
-"$PYTHON" "$ROOT/proteac.py" "$TMP/probe.p" --heap -O2 -o "$TMP/probe"
+"$PYTHON" "$ROOT/proteac.py" "$TMP/probe.p" -O2 -o "$TMP/probe"
 "$TMP/probe"
