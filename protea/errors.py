@@ -85,6 +85,53 @@ _HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
+# Stable diagnostic codes. Each family is a lower-cased regular expression and
+# the first match wins, so the most specific family must come first. A message
+# that matches nothing keeps no code, which leaves the JSON record shape
+# unchanged for diagnostics that have not been classified yet. Codes are part
+# of the public contract: never renumber one, add a new code instead, and keep
+# the table in docs/diagnostics.md in sync.
+_CODE_RULES: tuple[tuple[str, str], ...] = (
+    ("E0001", r"internal compiler error"),
+    ("E0002", r"internal ir error"),
+    ("E0003", r"internal codegen error"),
+    ("E0101", r"unexpected character"),
+    ("E0102", r"unterminated"),
+    ("E0103", r"invalid escape"),
+    ("E0104", r"invalid literal"),
+    ("E0201", r"unexpected token"),
+    ("E0202", r"(?<!un)expected\b"),
+    ("E0301", r"unknown variable"),
+    ("E0302", r"unknown function"),
+    ("E0303", r"unknown type"),
+    ("E0304", r"unknown method"),
+    ("E0305", r"duplicate"),
+    ("E0306", r"reserved"),
+    ("E0401", r"\bexpects\b.*\bgot\b"),
+    ("E0402", r"cannot convert"),
+    ("E0403", r"type mismatch"),
+    ("E0501", r"borrow"),
+    ("E0502", r"read before it is initialized"),
+    ("E0503", r" has been moved"),
+    ("E0601", r"@unsafe"),
+    ("E0602", r"is priv"),
+    ("E0701", r"cannot find protea module"),
+    ("E0702", r"cannot find standard module"),
+    ("E0703", r"cannot find imported assembly"),
+    ("E0704", r"not public or does not exist"),
+    ("E0801", r"division or remainder by zero"),
+)
+
+
+def diagnostic_code(message: str) -> str | None:
+    """Return the stable code for a diagnostic message, or ``None``."""
+    lowered = message.lower()
+    for code, pattern in _CODE_RULES:
+        if re.search(pattern, lowered):
+            return code
+    return None
+
+
 def suggest_name(name: str, candidates: object, *, limit: int = 3) -> str | None:
     """Return a ``did you mean`` hint for a misspelled identifier."""
     try:
@@ -112,6 +159,36 @@ def default_hint(message: str) -> str | None:
     return None
 
 
+_WARNINGS: list[ProteaWarning] = []
+
+
+def emit_warning(
+    message: str,
+    *,
+    path: str | os.PathLike[str] | None = None,
+    line: int | None = None,
+    col: int | None = None,
+    hint: str | None = None,
+    code: str | None = None,
+) -> ProteaWarning:
+    """Record a non-fatal diagnostic for the current compilation."""
+    warning = ProteaWarning(
+        message, path=path, line=line, col=col, hint=hint, code=code
+    )
+    _WARNINGS.append(warning)
+    return warning
+
+
+def pending_warnings() -> list[ProteaWarning]:
+    """Return the warnings accumulated since the last compile started."""
+    return list(_WARNINGS)
+
+
+def clear_warnings() -> None:
+    """Drop accumulated warnings, normally at the start of a compilation."""
+    _WARNINGS.clear()
+
+
 class ProteaError(Exception):
     """A user-facing Protea compilation error.
 
@@ -131,7 +208,9 @@ class ProteaError(Exception):
         hint: str | None = None,
         source: str | None = None,
         code: str | None = None,
+        severity: str = "error",
     ) -> None:
+        self.severity = severity
         self.message = str(message)
         self.path = os.fspath(path) if path is not None else None
         self.line = line
@@ -140,6 +219,8 @@ class ProteaError(Exception):
         self.source = source
         self.code = code
         self._normalize_location_prefix()
+        if self.code is None and self.severity == "error":
+            self.code = diagnostic_code(self.message)
         super().__init__(self.message)
 
     def _normalize_location_prefix(self) -> None:
@@ -189,7 +270,7 @@ class ProteaError(Exception):
         consumers see the same shape documented in ``docs/diagnostics.md``.
         """
         record: dict[str, object | None] = {
-            "severity": "error",
+            "severity": self.severity,
             "message": self.message,
             "path": self.path,
             "line": self.line,
@@ -207,9 +288,10 @@ class ProteaError(Exception):
         def paint(code: str, text: str) -> str:
             return f"\x1b[{code}m{text}\x1b[0m" if color else text
 
-        label = paint("1;31", "error")
+        label_color = "1;33" if self.severity == "warning" else "1;31"
+        label = paint(label_color, self.severity)
         if self.code:
-            label += paint("1;31", f"[{self.code}]")
+            label += paint(label_color, f"[{self.code}]")
         help_label = paint("1;32", "help")
 
         if self.line is None:
@@ -251,6 +333,14 @@ class ProteaError(Exception):
         if hint:
             text += f"\n{gutter} |\n{help_label}: {hint}"
         return text
+
+
+class ProteaWarning(ProteaError):
+    """A non-fatal diagnostic that still carries a code and a location."""
+
+    def __init__(self, message: str, **kwargs: object) -> None:
+        kwargs.setdefault("severity", "warning")
+        super().__init__(message, **kwargs)
 
 
 def render_json(error: BaseException) -> str:

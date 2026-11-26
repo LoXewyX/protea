@@ -4,7 +4,7 @@ import math
 from copy import deepcopy
 from typing import Any
 
-from .errors import ProteaError, suggest_name
+from .errors import ProteaError, emit_warning, suggest_name
 from .intrinsics import AVX2_COMPARE_INTRINSICS, BUILTIN_NAMES, FLOAT_INTRINSICS, INTRINSICS, SIMD_INTRINSICS
 from .typesys import (
     FLOAT_TYPES,
@@ -1059,11 +1059,18 @@ class SemanticAnalyzer:
             if not item.get("_imported_module")
         }
         for name, declaration in declared_types.items():
-            if (
-                name in names
-                or name.startswith("__protea_inline_")
-                or "unused" in (declaration.get("attributes") or [])
-            ):
+            if name.startswith("__protea_inline_"):
+                continue
+            marked = "unused" in (declaration.get("attributes") or [])
+            if name in names:
+                if marked:
+                    emit_warning(
+                        f"type {name}: @unused is unnecessary; the type is used",
+                        path=declaration.get("path"),
+                        code="W0101",
+                    )
+                continue
+            if marked:
                 continue
             raise ProteaError(
                 f"type {name}: is never used; mark it @unused to keep an unused type",
@@ -1080,10 +1087,16 @@ class SemanticAnalyzer:
                 if declaration.get("_imported_module"):
                     continue
                 name = declaration["name"]
-                if (
-                    name in referenced
-                    or "unused" in (declaration.get("attributes") or [])
-                ):
+                marked = "unused" in (declaration.get("attributes") or [])
+                if name in referenced:
+                    if marked:
+                        emit_warning(
+                            f"{kind} {name}: @unused is unnecessary; it is used",
+                            path=declaration.get("path"),
+                            code="W0101",
+                        )
+                    continue
+                if marked:
                     continue
                 raise ProteaError(
                     f"{kind} {name}: is never used; mark it @unused to keep an unused {kind}",
@@ -1146,17 +1159,28 @@ class SemanticAnalyzer:
                 or fn.get("declaration_only")
                 or "__" in name
                 or "test" in attributes
-                or "unused" in attributes
             ):
                 continue
-            if name not in referenced:
-                raise ProteaError(
-                    f"function {name}: is never used; mark it @unused to keep an "
-                    "unused function",
-                    path=fn.get("path"),
-                    line=fn.get("line"),
-                    col=fn.get("col"),
-                )
+            if name in referenced:
+                if "unused" in attributes:
+                    emit_warning(
+                        f"function {name}: @unused is unnecessary; the function "
+                        "is used",
+                        path=fn.get("path"),
+                        line=fn.get("line"),
+                        col=fn.get("col"),
+                        code="W0101",
+                    )
+                continue
+            if "unused" in attributes:
+                continue
+            raise ProteaError(
+                f"function {name}: is never used; mark it @unused to keep an "
+                "unused function",
+                path=fn.get("path"),
+                line=fn.get("line"),
+                col=fn.get("col"),
+            )
 
     def _validate_thread_entry_points(self) -> None:
         """Validate `@thread_entry` as a zero-cost spawn-compatible entry point.
@@ -1470,6 +1494,7 @@ class FunctionSemantics:
                 if decl is not None and decl["init"] is None:
                     initial.add(name)
         self._check_unused_bindings()
+        self._check_unreachable()
         self._definite_init_block(self.fn["body"], initial)
         self._ownership_check()
         self._resource_scope_check()
@@ -1571,14 +1596,57 @@ class FunctionSemantics:
 
         walk(self.fn["body"])
         for name, declaration in declared:
-            if name.startswith("_") or name in used:
+            if name.startswith("_"):
                 continue
-            if "unused" in (declaration.get("attributes") or []):
+            marked = "unused" in (declaration.get("attributes") or [])
+            if name in used:
+                if marked:
+                    emit_warning(
+                        f"function {self.name}: @unused on local variable {name!r} "
+                        "is unnecessary; the binding is used",
+                        code="W0101",
+                    )
+                continue
+            if marked:
                 continue
             raise ProteaError(
                 f"function {self.name}: local variable {name!r} is never used; "
                 "mark its declaration @unused"
             )
+
+    def _check_unreachable(self) -> None:
+        """Warn about statements that follow an unconditional jump.
+
+        Only the statement list that contains the jump is inspected: a `ret`
+        inside one branch of an `if` does not make the code after the `if`
+        unreachable, so nested lists are checked on their own.
+        """
+        terminal = {"ret", "break", "skip"}
+
+        def walk(items: list[dict[str, Any]]) -> None:
+            for index, st in enumerate(items):
+                if st.get("kind") in terminal and index + 1 < len(items):
+                    following = items[index + 1]
+                    emit_warning(
+                        f"function {self.name}: statement after `{st['kind']}` "
+                        "is unreachable",
+                        path=following.get("path"),
+                        line=following.get("line"),
+                        col=following.get("col"),
+                        code="W0301",
+                    )
+                    break
+                if st.get("kind") == "if":
+                    walk(st["yes"])
+                    walk(st["no"])
+                elif st.get("kind") in ("while", "block", "for_in"):
+                    walk(st["body"])
+                elif st.get("kind") == "for":
+                    walk(st.get("init", []))
+                    walk(st["body"])
+                    walk(st.get("post", []))
+
+        walk(self.fn["body"])
 
     def _find_decl(self, name: str) -> dict[str, Any] | None:
         def walk(items: list[dict[str, Any]]) -> dict[str, Any] | None:

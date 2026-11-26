@@ -44,3 +44,43 @@ return immediately and leave the park or yield policy to the caller.
 Reproduce the syscall figures with `python
 benchmarks/rust_protea/syscall_report.py --workload channel-mpmc-throughput`
 after building the pair through `run_benchmarks.py`.
+
+## Channel patterns
+
+**Blocking handoff.** The default: `send` and `recv` wait for space or data.
+Use it when the producer can afford to be paced by the consumer.
+
+```
+var queue: *u8 = channel::new(64);
+// producer: channel::send(queue, value);
+// consumer: value, ok = channel::recv(queue);
+```
+
+**Non-blocking with your own backoff.** `send_try` and `recv_try` never wait.
+They return `false` instead, so the caller decides whether to yield, sleep, or
+do other work first. Combine them with a bounded wait so a spinning caller
+cannot starve its own peer on a single core.
+
+```
+while not channel::send_try(queue, value) {
+    thread::yield();          // or sleep, or poll another channel
+}
+```
+
+**Ordered shutdown.** `close` stops new values but still delivers the ones
+already accepted. Producers check `is_closed` before admitting more work, and
+the consumer drains until `recv` reports `false`.
+
+```
+if channel::is_closed(queue) { ret; }   // producer stops early
+channel::close(queue);                  // owner closes after the drain goal
+```
+
+**Wait policy.** Leave the default where the endpoints have their own cores;
+the spin path is what buys the throughput. On a shared core, or when a
+deployment changes affinity at runtime, call `set_park(queue, true)` so the
+endpoints park instead of competing for the same slice.
+
+**Batch transfer.** `send_batch_slice` and `recv_batch_slice` move many values
+with one publication and one receiver wake. Use them when the values arrive
+together; batching single values one at a time adds a copy for no benefit.

@@ -32,6 +32,7 @@ class Project:
     std_path: Path | None
     paths: tuple[PathAlias, ...]
     profiles: dict[str, dict[str, Any]]
+    warnings: dict[str, str]
 
     @classmethod
     def load(cls, manifest: Path) -> Project:
@@ -91,6 +92,21 @@ class Project:
                 raise ProteaError(f"profile.{profile_name}.cpu must be 'auto' or 'baseline'")
             profiles[profile_name] = {"opt-level": optimization, "cpu": cpu}
 
+        raw_warnings = data.get("warnings", {})
+        if not isinstance(raw_warnings, dict):
+            raise ProteaError("[warnings] must be a TOML table")
+        warnings: dict[str, str] = {}
+        for code, level in raw_warnings.items():
+            if not isinstance(code, str) or not re.fullmatch(r"[EW]\d{4}", code):
+                raise ProteaError(
+                    f"warnings.{code} must be a diagnostic code such as W0301"
+                )
+            if level not in ("allow", "warn", "deny"):
+                raise ProteaError(
+                    f"warnings.{code} must be 'allow', 'warn', or 'deny'"
+                )
+            warnings[code] = str(level)
+
         if not source.is_file():
             raise ProteaError(f"project source not found: {source}")
         return cls(
@@ -102,6 +118,7 @@ class Project:
             std_path=std_path,
             paths=paths,
             profiles=profiles,
+            warnings=warnings,
         )
 
     def output_path(self, profile: str) -> Path:
@@ -157,6 +174,10 @@ def _compiler_args(
             for target in alias.targets:
                 command.extend(["--path-alias", f"{alias.pattern}={target}"])
     command.extend(["--color", args.color, "--diagnostics", args.diagnostics])
+    if getattr(args, "deny_warnings", False):
+        command.append("--deny-warnings")
+    for code, level in sorted(project.warnings.items()):
+        command.extend(["--warn", f"{code}={level}"])
     if test_mode:
         command.append("--test")
         if test_filter:
@@ -351,6 +372,11 @@ def _add_build_options(parser: argparse.ArgumentParser) -> None:
         "--profile",
         action="store_true",
         help="print a symbol size dump after building",
+    )
+    parser.add_argument(
+        "--deny-warnings",
+        action="store_true",
+        help="treat compilation warnings as errors",
     )
 
 

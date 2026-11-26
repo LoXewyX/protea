@@ -4593,13 +4593,29 @@ class ProteaCompilerTests(unittest.TestCase):
                 fn main() { var box: Box = Box { value: 1 }; 2 |> box.scale(3); }
             """)
 
-    def test_continue_keyword_was_renamed_to_skip(self):
-        with self.assertRaisesRegex(ProteaError, "'continue' was renamed to 'skip'"):
+    def test_continue_is_rejected_with_the_skip_hint(self):
+        with self.assertRaisesRegex(
+            ProteaError, "'continue' is not a keyword in Protea; use 'skip'"
+        ):
             self.compile_text("fn main() -> i64 { var i: i64 = 0; while i < 2 { continue; } 0 }")
 
-    def test_return_keyword_was_renamed_to_ret(self):
-        with self.assertRaisesRegex(ProteaError, "'return' was renamed to 'ret'"):
+    def test_return_is_rejected_with_the_ret_hint(self):
+        with self.assertRaisesRegex(
+            ProteaError, "'return' is not a keyword in Protea; use 'ret'"
+        ):
             self.compile_text("fn pair() -> (i64, i64) { return 1, 2; } fn main() { let (a, b) = pair(); }")
+
+    def test_continue_and_return_are_valid_identifiers(self):
+        asm, _imports, _ir = self.compile_text("""
+            use std::io;
+            fn pick() -> i64 {
+                var continue: i64 = 3;
+                var return: i64 = 4;
+                ret continue + return;
+            }
+            fn main() { io::println(pick()); }
+        """)
+        self.assertIn("pick:", asm)
 
     def test_power_of_two_multiplication_uses_shift(self):
         asm, _, _ = self.compile_text("fn scale(value: i64) -> i64 { value * 16 } fn main() -> i64 { scale(3) }")

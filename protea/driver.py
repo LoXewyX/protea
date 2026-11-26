@@ -12,7 +12,7 @@ from . import __version__
 from .accel import fnv1a_64, scan_nasm_files, split_lines
 from .cfg import CfgContext
 from .codegen import Compiler as AssemblyCompiler
-from .errors import ProteaError, render_error, render_json
+from .errors import ProteaError, clear_warnings, pending_warnings, render_error, render_json
 from .ir import format_ir, lower_to_ir
 from .lexer import tokenize
 from .modules import (
@@ -150,6 +150,8 @@ def compile_source(
     test_filter: str = "",
     project_root: Path | None = None,
     paths: tuple[PathAlias, ...] = (),
+    deny_warnings: bool = False,
+    warn_levels: dict[str, str] | None = None,
 ) -> tuple[str, list[Path], str | None]:
     if source_path.suffix != ".p":
         raise ProteaError("Protea source files must use the .p extension")
@@ -203,6 +205,7 @@ def compile_source(
         parsed = synthesize_attributes(parsed)
         parsed = prune_unused_module_functions(parsed)
         parsed["_source_path"] = str(source_path)
+        clear_warnings()
         checked = SemanticAnalyzer(parsed).run()
         checked = prune_unused_module_declarations(checked)
         ir = lower_to_ir(checked, take_ownership=True)
@@ -232,7 +235,42 @@ def compile_source(
         assembly,
         std_assembly_imports - explicit_assembly_imports,
     )
+    report_warnings(deny_warnings, warn_levels)
     return assembly, imports, ir_text
+
+
+def report_warnings(
+    deny: bool = False, levels: dict[str, str] | None = None
+) -> None:
+    """Print the warnings of the last compile and clear them.
+
+    ``levels`` maps a diagnostic code to ``allow``, ``warn`` or ``deny``, from
+    either the project manifest or ``--warn``. ``deny`` turns every warning
+    that was not explicitly allowed into a build failure.
+    """
+    levels = levels or {}
+    printed = 0
+    denied: list[str] = []
+    for warning in pending_warnings():
+        level = levels.get(warning.code or "", "warn")
+        if level == "allow":
+            continue
+        print(render_error(warning, color=False), file=sys.stderr)
+        printed += 1
+        if level == "deny":
+            denied.append(warning.code or "unknown")
+    clear_warnings()
+    if denied:
+        unique = ", ".join(sorted(set(denied)))
+        raise ProteaError(
+            f"{len(denied)} warning(s) denied by [warnings]: {unique}",
+            hint="fix the warning or set its level to allow or warn",
+        )
+    if deny and printed:
+        raise ProteaError(
+            f"{printed} warning(s) treated as errors by --deny-warnings",
+            hint="fix the warnings or drop --deny-warnings",
+        )
 
 
 def split_asm_sections(text: str) -> str:
@@ -293,6 +331,18 @@ def main(argv: list[str] | None = None) -> int:
         "--check",
         action="store_true",
         help="check source and imports without assembling or linking",
+    )
+    ap.add_argument(
+        "--deny-warnings",
+        action="store_true",
+        help="report warnings and then fail the compilation",
+    )
+    ap.add_argument(
+        "--warn",
+        action="append",
+        default=[],
+        metavar="CODE=LEVEL",
+        help="set a diagnostic code to allow, warn, or deny; repeat per code",
     )
     ap.add_argument(
         "--dump-ir",
@@ -368,6 +418,20 @@ def main(argv: list[str] | None = None) -> int:
             raw_paths.setdefault(pattern, []).append(target)
         path_aliases = parse_path_aliases(raw_paths, source="--path-alias")
         project_root = args.project_root.resolve() if args.project_root is not None else None
+        warn_levels: dict[str, str] = {}
+        for entry in args.warn:
+            code, separator, level = entry.partition("=")
+            code = code.strip()
+            level = level.strip()
+            if (
+                not separator
+                or not re.fullmatch(r"[EW]\d{4}", code)
+                or level not in ("allow", "warn", "deny")
+            ):
+                raise ProteaError(
+                    "--warn expects CODE=LEVEL, for example W0301=allow"
+                )
+            warn_levels[code] = level
         asm_text, imports, ir_text = compile_source(
             source_path,
             optimize_level=args.optimize_level,
@@ -379,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
             test_filter=args.test_filter,
             project_root=project_root,
             paths=path_aliases,
+            deny_warnings=args.deny_warnings,
+            warn_levels=warn_levels,
         )
         validate_static_imports(imports)
         if ir_text is not None:

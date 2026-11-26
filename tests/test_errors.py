@@ -85,7 +85,7 @@ class GoStyleErrorTests(unittest.TestCase):
         rendered = str(raised.exception)
         self.assertIn(str(path), rendered)
         self.assertIn(":2:", rendered)
-        self.assertIn("error:", rendered)
+        self.assertIn("error", rendered)
         self.assertIn("help:", rendered)
 
     def test_lexer_error_reports_line_and_column(self):
@@ -116,7 +116,7 @@ class GoStyleErrorTests(unittest.TestCase):
             source="fn main() {\n    \n}\n",
         )
         rendered = str(error)
-        self.assertIn("error: expected an expression", rendered)
+        self.assertIn("expected an expression", rendered)
         self.assertIn("--> demo.p:2:5", rendered)
         self.assertIn("2 |", rendered)
         self.assertIn("^", rendered)

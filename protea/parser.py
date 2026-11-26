@@ -2533,10 +2533,16 @@ class Parser:
             return {"kind": kind, "label": label}
         if self.at("continue"):
             token = self.tok()
-            raise ProteaError(f"{token.line}:{token.col}: 'continue' was renamed to 'skip'")
+            raise ProteaError(
+                f"{token.line}:{token.col}: 'continue' is not a keyword in Protea; "
+                "use 'skip' to continue the loop"
+            )
         if self.at("return"):
             token = self.tok()
-            raise ProteaError(f"{token.line}:{token.col}: 'return' was renamed to 'ret'")
+            raise ProteaError(
+                f"{token.line}:{token.col}: 'return' is not a keyword in Protea; "
+                "use 'ret' to return from a function"
+            )
         if self.tok().kind == "LIFETIME" and self.peek().value == ":":
             return self._parse_labeled_loop()
         if self.at("if"):

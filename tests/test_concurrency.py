@@ -216,6 +216,151 @@ class StandardConcurrencyTests(unittest.TestCase):
         finally:
             source.unlink(missing_ok=True)
 
+    def test_channel_mixed_batch_and_try_under_park(self):
+        source = ROOT / "tests" / "_generated_channel_mixed.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+            use std::thread;
+
+            @thread_entry
+            fn batch_producer(queue: *u8) {
+                var values: i64[8] = [0; 8];
+                var batch: i64 = 0;
+                while batch < 8 {
+                    var index: i64 = 0;
+                    while index < 8 {
+                        values[index] = 4;
+                        index += 1;
+                    }
+                    if channel::send_batch_slice(queue, &values) < 8 { ret; }
+                    batch += 1;
+                }
+            }
+
+            @thread_entry
+            fn try_producer(queue: *u8) {
+                var value: i64 = 0;
+                while value < 64 {
+                    if channel::is_closed(queue) { ret; }
+                    if channel::send_try(queue, value) { value += 1; }
+                }
+            }
+
+            fn main() {
+                var queue: *u8 = channel::new(8);
+                channel::set_park(queue, true);
+                var batcher: *u8 = thread::spawn_ptr(batch_producer, queue);
+                var tryer: *u8 = thread::spawn_ptr(try_producer, queue);
+                var values: i64[8] = [0; 8];
+                var received: i64 = 0;
+                var total: i64 = 0;
+                var count: i64;
+                var index: i64;
+                while received < 128 {
+                    count = channel::recv_batch_slice(queue, &mut values);
+                    if count <= 0 { break; }
+                    index = 0;
+                    while index < count {
+                        total += values[index];
+                        index += 1;
+                    }
+                    received += count;
+                }
+                channel::close(queue);
+                io::println(received);
+                io::println(total);
+                if batcher != null { thread::join(batcher); }
+                if tryer != null { thread::join(tryer); }
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-channel-mixed-") as temp:
+                executable = Path(temp) / "channel-mixed"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=30,
+                )
+                self.assertEqual(run.returncode, 0)
+                # 64 batch values of 4 plus 0..63: both producers must finish
+                # even though the batch defers its wake and the ring is small.
+                expected = "128" + chr(10) + "2272" + chr(10)
+                self.assertEqual(run.stdout, expected)
+        finally:
+            source.unlink(missing_ok=True)
+
+    def test_channel_is_closed_drives_an_ordered_shutdown(self):
+        source = ROOT / "tests" / "_generated_channel_shutdown.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+            use std::thread;
+
+            @thread_entry
+            fn producer(queue: *u8) {
+                var value: i64 = 0;
+                while value < 200 {
+                    if channel::is_closed(queue) { ret; }
+                    if channel::send_try(queue, value) {
+                        value += 1;
+                    }
+                }
+            }
+
+            fn main() {
+                var queue: *u8 = channel::new(8);
+                var first: *u8 = thread::spawn_ptr(producer, queue);
+                var second: *u8 = thread::spawn_ptr(producer, queue);
+                var received: i64 = 0;
+                var total: i64 = 0;
+                var value: i64;
+                var ok: bool;
+                while received < 400 {
+                    value, ok = channel::recv(queue);
+                    if not ok { break; }
+                    total += value;
+                    received += 1;
+                }
+                channel::close(queue);
+                io::println(channel::is_closed(queue));
+                io::println(received);
+                io::println(total);
+                ok = channel::send(queue, 1);
+                io::println(ok);
+                value, ok = channel::recv(queue);
+                io::println(ok);
+                if first != null { thread::join(first); }
+                if second != null { thread::join(second); }
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-channel-shutdown-") as temp:
+                executable = Path(temp) / "channel-shutdown"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=30,
+                )
+                self.assertEqual(run.returncode, 0)
+                # Two producers of 0..199 arrive exactly once, close is visible,
+                # and a closed, drained channel refuses both directions.
+                self.assertEqual(
+                    run.stdout, "true\n400\n39800\nfalse\nfalse\n"
+                )
+        finally:
+            source.unlink(missing_ok=True)
+
     def test_channel_is_closed_follows_close_for_both_kinds(self):
         source = ROOT / "tests" / "_generated_channel_closed.p"
         source.write_text("""
