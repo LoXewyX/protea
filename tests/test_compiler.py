@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import tempfile
 import platform
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -1870,9 +1870,8 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_numeric_type_aliases_are_rejected(self):
         for alias in ("int", "uint", "float", "double", "short", "byte", "isize", "usize", "long", "ulong", "sbyte", "ushort", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"):
-            with self.subTest(alias=alias):
-                with self.assertRaisesRegex(ProteaError, f"unknown type '{alias}'"):
-                    self.compile_text(f"fn main() {{ @unused let value: {alias} = 1; }}")
+            with self.subTest(alias=alias), self.assertRaisesRegex(ProteaError, f"unknown type '{alias}'"):
+                self.compile_text(f"fn main() {{ @unused let value: {alias} = 1; }}")
 
 
     def test_type_alias_resolves_in_function_signatures(self):
@@ -2168,9 +2167,8 @@ class ProteaCompilerTests(unittest.TestCase):
             "class Runnable { fn run(self: &Self); } fn main() {}",
             "type Point { x: i64 } iface Runnable { fn run(self: &Self); } impl Runnable for Point { fn run(self: &Point) {} } fn main() {}",
         ):
-            with self.subTest(source=source):
-                with self.assertRaises(ProteaError):
-                    self.compile_text(source)
+            with self.subTest(source=source), self.assertRaises(ProteaError):
+                self.compile_text(source)
 
     def test_derive_partial_eq_generates_a_fieldwise_eq_method(self):
         asm, _imports, _ir = self.compile_text("""
@@ -2578,7 +2576,8 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("pop rcx", body)
 
     def test_commutative_reordering_rejects_effectful_and_trapping_operands(self):
-        scalar = lambda name: {"kind": "var", "name": name, "_type": "i64"}
+        def scalar(name):
+            return {"kind": "var", "name": name, "_type": "i64"}
         division = {
             "kind": "binary", "op": "/", "_type": "i64",
             "left": scalar("b"),
@@ -2744,6 +2743,80 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("imul", body)
         self.assertIn("test rdi, 1", body)
 
+    def test_o3_folds_descending_triangular_sum_to_a_formula(self):
+        asm, _, ir = self.compile_text("""
+            fn sum_loop(n: i64) -> i64 {
+                var sum: i64 = 0;
+                var i: i64 = n;
+                while i != 0 {
+                    sum = sum + i;
+                    i = i - 1;
+                }
+                sum
+            }
+            fn main() { println(sum_loop(10)); }
+        """, optimize_level=3)
+        body = asm.split("sum_loop:", 1)[1].split("main:", 1)[0]
+        self.assertNotIn("!= 0", ir)
+        self.assertIn("imul", body)
+        self.assertNotIn("jmp .L_sum_loop_while", body)
+
+    def test_o3_folds_descending_triangular_sum_with_affine_addend(self):
+        asm, _, ir = self.compile_text("""
+            fn sum_loop(n: i64) -> i64 {
+                var sum: i64 = 0;
+                var i: i64 = n;
+                while i != 0 {
+                    sum = sum + i * 3 + 2;
+                    i = i - 1;
+                }
+                sum
+            }
+            fn main() { println(sum_loop(10)); }
+        """, optimize_level=3)
+        body = asm.split("sum_loop:", 1)[1].split("main:", 1)[0]
+        self.assertNotIn("!= 0", ir)
+        self.assertIn("imul", body)
+        self.assertNotIn("jmp .L_sum_loop_while", body)
+
+    def test_o3_keeps_the_descending_counter_at_zero_for_later_uses(self):
+        _, _, ir = self.compile_text("""
+            fn sum_loop(n: i64) -> i64 {
+                var sum: i64 = 0;
+                var i: i64 = n;
+                while i != 0 {
+                    sum = sum + i;
+                    i = i - 1;
+                }
+                sum + i
+            }
+            fn main() { println(sum_loop(10)); }
+        """, optimize_level=3)
+        self.assertNotIn("!= 0", ir)
+        self.assertIn("i:i64 = 0", ir)
+
+    def test_o3_folds_inclusive_and_strided_progressions(self):
+        _, _, ir = self.compile_text("""
+            fn sum_le(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i <= n { s = s + i; i = i + 1; } s }
+            fn sum_ne(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i != n { s = s + i; i = i + 1; } s }
+            fn sum_step(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i < n { s = s + i * 3 + 5; i = i + 2; } s }
+            fn sum_step_le(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i <= n { s = s + i; i = i + 2; } s }
+            fn sum_down_step(n: i64) -> i64 { var s: i64 = 0; var i: i64 = n; while i != 0 { s = s + i; i = i - 2; } s }
+            fn main() { println(sum_le(3)); println(sum_ne(3)); println(sum_step(9)); println(sum_step_le(9)); println(sum_down_step(10)); }
+        """, optimize_level=3)
+        self.assertNotIn("while (", ir)
+
+    def test_o3_folds_sum_of_squares_and_cubes(self):
+        asm, _, ir = self.compile_text("""
+            fn squares(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i < n { s = s + i * i; i = i + 1; } s }
+            fn squares_down(n: i64) -> i64 { var s: i64 = 0; var i: i64 = n; while i != 0 { s = s + i * i; i = i - 1; } s }
+            fn cubes(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i < n { s = s + i * i * i; i = i + 1; } s }
+            fn main() { println(squares(9)); println(squares_down(9)); println(cubes(9)); }
+        """, optimize_level=3)
+        self.assertNotIn("while (", ir)
+        body = asm.split("squares:", 1)[1].split("main:", 1)[0]
+        self.assertIn("imul", body)
+
     def test_nested_call_arguments_keep_conservative_stack_staging(self):
         asm, _, _ = self.compile_text("""
             fn increment(value: i64) -> i64 { value + 1 }
@@ -2802,9 +2875,10 @@ class ProteaCompilerTests(unittest.TestCase):
             "fn main(args: i64[]) {}",
             "fn main(argc: i64, argv: &str[]) {}",
         ):
-            with self.subTest(source=source):
-                with self.assertRaisesRegex(ProteaError, "main accepts either no parameters"):
-                    self.compile_text(source)
+            with self.subTest(source=source), self.assertRaisesRegex(
+                ProteaError, "main accepts either no parameters"
+            ):
+                self.compile_text(source)
 
     def test_len_accepts_fixed_and_dynamic_arrays_only(self):
         asm, _imports, _ir = self.compile_text("fn main() { var fixed: i64[3] = [1, 2, 3]; println(len(fixed)); }")
@@ -3528,7 +3602,7 @@ class ProteaCompilerTests(unittest.TestCase):
             }
             fn main() -> i64 { workload(100) }
         """, optimize_level=3)
-        body = asm.split("workload:", 1)[1].split("main:", 1)[0]
+        asm.split("workload:", 1)[1].split("main:", 1)[0]
         self.assertNotIn("__protea_affine_power_multiplier", ir)
         self.assertNotIn("iterations:i64 / 8", ir)
 
@@ -5180,6 +5254,108 @@ class ProteaCompilerTests(unittest.TestCase):
             fn main() -> i64 { workload(10) }
         """, optimize_level=3)
         self.assertNotIn("__protea_licm_", ir)
+
+    def test_O3_does_not_hoist_cheap_invariant_in_loop_with_call(self):
+        _asm, _, ir = self.compile_text("""
+            noinline fn step(value: i64) -> i64 { value + 1 }
+            fn workload(base: i64, count: i64) -> i64 {
+                @unused var total: i64 = 0;
+                var i: i64 = 0;
+                while i < count {
+                    total += (base + 1) + step(i);
+                    i += 1;
+                }
+                total
+            }
+            fn main() -> i64 { workload(7, 10) }
+        """, optimize_level=3)
+        self.assertNotIn("__protea_licm_", ir)
+
+    def test_O3_still_hoists_expensive_invariant_in_loop_with_call(self):
+        asm, _, ir = self.compile_text("""
+            noinline fn step(value: i64) -> i64 { value + 1 }
+            fn workload(base: i64, factor: i64, count: i64) -> i64 {
+                @unused var total: i64 = 0;
+                var i: i64 = 0;
+                while i < count {
+                    total += (base * factor + 7) + step(i);
+                    i += 1;
+                }
+                total
+            }
+            fn main() -> i64 { workload(13, 17, 10) }
+        """, optimize_level=3)
+        self.assertIn("__protea_licm_", ir)
+        function = asm.split("workload:", 1)[1].split("main:", 1)[0]
+        loop_start = function.index(".L_workload_while_")
+        self.assertIn("imul", function[:loop_start])
+        self.assertNotIn("imul", function[loop_start:])
+
+    def test_O3_still_hoists_len_call_in_loop_with_other_call(self):
+        asm, _, ir = self.compile_text("""
+            use std::array;
+            noinline fn step(value: i64) -> i64 { value + 1 }
+            fn main() {
+                @unused var values: i64[] = array::new<i64>(10);
+                @unused var total: i64 = 0;
+                var index: i64 = 0;
+                while index < values.len() {
+                    total += step(index);
+                    index += 1;
+                }
+                values.free();
+            }
+        """, optimize_level=3, cpu_mode="baseline")
+        self.assertIn("__protea_licm_", ir)
+        loops = self._backward_loop_spans(asm, "main")
+        self.assertTrue(loops)
+        self.assertTrue(all(not re.search(r"\bcall\s+array_len\b", loop) for loop in loops))
+
+    def test_O3_uses_r10_scratch_and_keeps_loop_value_in_register(self):
+        asm, _, _ = self.compile_text("""
+            noinline fn walk(depth: i64, seed: i64) -> i64 {
+                var a: i64 = seed;
+                var b: i64 = seed ^ 23130;
+                var c: i64 = seed + 3;
+                var d: i64 = seed * 7;
+                var index: i64 = 0;
+                while index < 4 {
+                    a = (a * 3) + (index ^ (a >> 29));
+                    b = b ^ (a + index);
+                    c = c + (b >> 7);
+                    d = (d * 5) + c;
+                    if depth > 0 {
+                        d = d + walk(depth - 1, a ^ b);
+                    }
+                    index += 1;
+                }
+                a + b + c + d
+            }
+            fn main() -> i64 { walk(2, 1) }
+        """, optimize_level=3, cpu_mode="baseline")
+        function = asm.split("walk:", 1)[1].split("main:", 1)[0]
+        loop = function[function.index(".L_walk_while_") :]
+        self.assertIn("mov r10, rax", loop)
+        self.assertNotIn("mov qword [rbp", loop)
+        self.assertNotIn("push rax", loop)
+
+    def test_O3_does_not_use_r10_across_call_in_binary_rhs(self):
+        asm, _, _ = self.compile_text("""
+            noinline fn step(value: i64) -> i64 { value + 1 }
+            fn workload(base: i64, count: i64) -> i64 {
+                @unused var total: i64 = 0;
+                var i: i64 = 0;
+                while i < count {
+                    total += (base * 3) + step(i);
+                    i += 1;
+                }
+                total
+            }
+            fn main() -> i64 { workload(3, 4) }
+        """, optimize_level=3, cpu_mode="baseline")
+        function = asm.split("workload:", 1)[1].split("main:", 1)[0]
+        loop = function[function.index(".L_workload_while_") :]
+        self.assertNotIn("mov r10, rax", loop)
 
     def test_optimizer_levels_are_independent(self):
         source = "fn main() -> i64 { @unused var unused: i64 = 4321; 0 }"

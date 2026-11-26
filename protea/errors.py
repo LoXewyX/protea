@@ -183,16 +183,22 @@ class ProteaError(Exception):
         return self.render(color=False)
 
     def to_dict(self) -> dict[str, object | None]:
-        """Return a stable machine-readable diagnostic record."""
-        return {
+        """Return a stable machine-readable diagnostic record.
+
+        ``code`` is omitted when no stable diagnostic code was assigned, so
+        consumers see the same shape documented in ``docs/diagnostics.md``.
+        """
+        record: dict[str, object | None] = {
             "severity": "error",
             "message": self.message,
             "path": self.path,
             "line": self.line,
             "column": self.col,
             "hint": self.hint or default_hint(self.message),
-            "code": self.code,
         }
+        if self.code is not None:
+            record["code"] = self.code
+        return record
 
     def render(self, *, color: bool = False) -> str:
         """Render the diagnostic as plain text or with ANSI colors."""

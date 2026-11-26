@@ -47,7 +47,7 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
             }
         """)
         self.assertEqual(imports, [])
-        expected = "-123|true|λ|42\n".encode("utf-8")
+        expected = "-123|true|λ|42\n".encode()
         byte_list = ", ".join(str(byte) for byte in expected)
         self.assertIn(f"__protea_output_0: db {byte_list}", assembly)
         # Multiple display calls are coalesced into one static output blob.

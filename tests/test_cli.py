@@ -82,17 +82,15 @@ class ProteaProjectCliTests(unittest.TestCase):
 class ProteaVersionTests(unittest.TestCase):
     def test_project_cli_reports_version(self):
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            with self.assertRaises(SystemExit) as raised:
-                main(["--version"])
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            main(["--version"])
         self.assertEqual(raised.exception.code, 0)
         self.assertIn(__version__, output.getvalue())
 
     def test_compiler_cli_reports_version(self):
         output = io.StringIO()
-        with contextlib.redirect_stdout(output):
-            with self.assertRaises(SystemExit) as raised:
-                compiler_main(["--version"])
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            compiler_main(["--version"])
         self.assertEqual(raised.exception.code, 0)
         self.assertIn(__version__, output.getvalue())
 

@@ -84,7 +84,7 @@ def _tokenize_python(source: str) -> list[Token]:
                             break
                     j += 1
                 if close is None:
-                    raise ProteaError(f"unterminated raw string", line=start_line, col=start_col)
+                    raise ProteaError("unterminated raw string", line=start_line, col=start_col)
                 j, end = close
                 value = source[pos:end]
                 out.append(Token("STRING", value, start_line, start_col))

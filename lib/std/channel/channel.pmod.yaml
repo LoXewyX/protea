@@ -192,11 +192,39 @@ functions:
     - - max_count
       - i64
     return: i64
+  send_try:
+    symbol: protea_channel_send_try
+    params:
+    - - channel
+      - '*u8'
+    - - value
+      - i64
+    return: bool
+  recv_try:
+    symbol: protea_channel_recv_try
+    params:
+    - - channel
+      - '*u8'
+    return: (i64, bool)
+  is_closed:
+    symbol: protea_channel_is_closed
+    params:
+    - - channel
+      - '*u8'
+    return: bool
   close:
     symbol: protea_channel_close
     params:
     - - channel
       - '*u8'
+    return: void
+  set_park:
+    symbol: protea_channel_set_park
+    params:
+    - - channel
+      - '*u8'
+    - - park
+      - bool
     return: void
   free:
     symbol: protea_channel_free

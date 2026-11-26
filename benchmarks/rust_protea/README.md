@@ -1,6 +1,6 @@
 # Rust vs Protea microbenchmarks
 
-This directory contains forty-two independent Rust/Protea workloads. They are
+This directory contains independent Rust/Protea workloads. They are
 intended to test specific compiler paths, not to rank the languages overall.
 
 ## Workloads
@@ -22,6 +22,7 @@ intended to test specific compiler paths, not to rank the languages overall.
 | `string-concat` | 200,000 UTF-8 fragments appended into a geometrically grown string buffer | `27200113` |
 | `string-concat-reserved` | Same append workload with 1.6 MB capacity reserved up front in both languages | `27200113` |
 | `register-pressure` | 8M iterations with four independent carried states and mixed shifts/XORs | `-4329707022258827072` |
+| `recursive-loop` | Recursive walk whose 8-iteration loop body calls itself; four carried values stay live across the call | `3338033484201498988` |
 | `nested-loops` | 6M nested-loop iterations with two induction variables and mixed arithmetic | `380872878528` |
 | `nested-loops-low` | 10,000 nested-loop iterations for low-trip-count overhead | `23773568` |
 | `threads` | 1,024 native thread creations, joins, and no-op task bodies | `1024` |
@@ -93,6 +94,14 @@ runner verifies that all runs produce the expected matching checksum.
   `for value in values` iteration. The recurrence is a true dependency chain,
   so neither compiler can vectorize or hoist it; this is what the earlier
   reduction-style loop benchmarks could not guarantee.
+- `recursive-loop` runs an eight-iteration loop inside a recursive function
+  whose body calls the function again, so four carried values must survive the
+  call. Protea takes 1.31x Rust's time (min of 9 runs, 1.309x median), down
+  from about 2.2x. Two changes account for it: the optimizer stopped hoisting
+  one-operation invariants out of loops that contain calls, which freed a
+  callee-saved register for the carried values, and a safe `r10` scratch keeps
+  the carried `c` in a register instead of storing and reloading it around the
+  call. Rust additionally unrolls the fixed trip count.
 
 - `tail-recursive-sum` is an algorithmic-optimization test: Protea recognizes a
   narrow tail-recursive triangular-sum pattern and replaces it with a closed

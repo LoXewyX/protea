@@ -337,7 +337,7 @@ class NativeSlabTests(unittest.TestCase):
             lines.append(f"    if err{index} != null {{ ret err{index}; }}")
             lines.append(f"    io::println(value{index});")
             expected.append(str(values[index]))
-        for index, value in enumerate(removed):
+        for index, _value in enumerate(removed):
             lines.append(f"    let _dead{index}, dead_err{index} = slab::get(table, handles[{index}]);")
         lines.append("    var sum: i64 = 0;")
         lines.append("    var s: i64 = 0;")

@@ -111,10 +111,7 @@ def fuzz_valid(rng: random.Random, cases: int) -> tuple[int, int]:
     failures = 0
     crashes = 0
     for i in range(cases):
-        if rng.random() < 0.5:
-            text = random_jsonish(rng, 6)
-        else:
-            text = random_string(rng)
+        text = random_jsonish(rng, 6) if rng.random() < 0.5 else random_string(rng)
         if "\x00" in text:
             continue
         rc, out, err = run_bin(FUZZ_BIN, text)
@@ -261,10 +258,7 @@ def fuzz_values(rng: random.Random, cases: int) -> tuple[int, int]:
             crashes += 1
             continue
         protea_bool = out.strip()
-        if isinstance(vobj, bool):
-            expected_bool = "true" if vobj else "false"
-        else:
-            expected_bool = "ERR"
+        expected_bool = ("true" if vobj else "false") if isinstance(vobj, bool) else "ERR"
         if protea_bool != expected_bool:
             failures += 1
             if failures <= 20:
@@ -278,10 +272,7 @@ def fuzz_values(rng: random.Random, cases: int) -> tuple[int, int]:
             continue
         # io::println adds one trailing newline.
         protea_str = out[:-1] if out.endswith("\n") else out
-        if isinstance(vobj, str):
-            expected_str = vobj
-        else:
-            expected_str = ""
+        expected_str = vobj if isinstance(vobj, str) else ""
         if protea_str != expected_str:
             failures += 1
             if failures <= 20:

@@ -104,24 +104,27 @@ class ProteaAccelPassTests(unittest.TestCase):
         ]
 
     def test_eliminate_dead_stores_equivalence(self):
-        from protea.optimizer import eliminate_dead_stores as py_fn
         import copy
+
+        from protea.optimizer import eliminate_dead_stores as py_fn
         a = py_fn(copy.deepcopy(self._stmts()), set())
         if accel.available():
             b = accel.eliminate_dead_stores(copy.deepcopy(self._stmts()), [])
             self.assertEqual(a, b)
 
     def test_propagate_constants_equivalence(self):
-        from protea.optimizer import propagate_constants as py_fn
         import copy
+
+        from protea.optimizer import propagate_constants as py_fn
         a = py_fn(copy.deepcopy(self._stmts()))
         if accel.available():
             b = accel.propagate_constants(copy.deepcopy(self._stmts()))
             self.assertEqual(a, b)
 
     def test_eliminate_dead_loop_accumulators_equivalence(self):
-        from protea.optimizer import eliminate_dead_loop_accumulators as py_fn
         import copy
+
+        from protea.optimizer import eliminate_dead_loop_accumulators as py_fn
         stmts = [{"kind": "while", "cond": {"kind": "var", "name": "i", "_type": "i64"}, "body": [
             {"kind": "assign", "target": {"kind": "var", "name": "acc", "_type": "i64"}, "op": "+=", "value": {"kind": "var", "name": "i", "_type": "i64"}, "_self_update": True},
         ]}]

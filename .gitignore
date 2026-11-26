@@ -9,7 +9,10 @@ benchmarks/**/target/
 
 # compiler outputs
 *.o
+# Generated assembly is written next to built binaries; the hand-written
+# standard-library sources under lib/std are tracked instead.
 *.asm
+!lib/std/**/*.asm
 
 # interop demo: exported assembly, cargo build directory, and the binary
 examples/interop/native/*.s

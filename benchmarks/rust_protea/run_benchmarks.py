@@ -139,6 +139,12 @@ WORKLOADS = {
         "checksum": -4_329_707_022_258_827_072,
         "description": "8M-iteration loop with four independent carried states and mixed shifts/XORs",
     },
+    "recursive-loop": {
+        "rust": HERE / "benchmark_recursive_loop.rs",
+        "protea": HERE / "benchmark_recursive_loop.p",
+        "checksum": 3_338_033_484_201_498_988,
+        "description": "recursive walk whose 8-iteration loop body calls the function again, keeping four carried values live across the call",
+    },
     "nested-loops": {
         "rust": HERE / "benchmark_nested.rs",
         "protea": HERE / "benchmark_nested.p",

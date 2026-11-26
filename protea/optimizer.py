@@ -923,7 +923,11 @@ def unroll_periodic_bit_branch_by_mask(
                 prefix = body[:-1]
                 mask_candidates: set[int] = set()
 
-                def find_masks(node: Any) -> None:
+                def find_masks(
+                    node: Any,
+                    counter_name: str | None = counter_name,
+                    mask_candidates: set[int] = mask_candidates,
+                ) -> None:
                     if isinstance(node, dict):
                         if (
                             node.get("kind") == "binary"
@@ -1362,7 +1366,11 @@ def unroll_simple_counted_while_by2(
                                     return tuple(advance_counter_refs(value, name) for value in node)
                                 return node
 
-                            def replace_state_refs(node: Any, replacement: dict[str, Any]) -> Any:
+                            def replace_state_refs(
+                                node: Any,
+                                replacement: dict[str, Any],
+                                state_name: str = state_name,
+                            ) -> Any:
                                 if isinstance(node, dict):
                                     if node.get("kind") == "var" and node.get("name") == state_name:
                                         return deepcopy(replacement)
@@ -2018,7 +2026,11 @@ def strength_reduce_induction_affine_expressions(
                     found: set[tuple[int, int]] = set()
                     candidates: list[tuple[int, int]] = []
 
-                    def find(node: Any) -> None:
+                    def find(
+                        node: Any,
+                        counter_name: str | None = counter_name,
+                        candidates: list[tuple[int, int]] = candidates,
+                    ) -> None:
                         if isinstance(node, dict):
                             matched = _match_induction_affine_expression(node, counter_name)
                             if matched is not None:
@@ -2371,7 +2383,7 @@ def inline_small_functions(program: IRProgram) -> int:
 
         inlined_this_round = 0
 
-        def rewrite(value: Any) -> Any:
+        def rewrite(value: Any, candidates: dict[str, Any] = candidates) -> Any:
             nonlocal inlined_this_round
             if isinstance(value, list):
                 return [rewrite(item) for item in value]
@@ -2390,10 +2402,10 @@ def inline_small_functions(program: IRProgram) -> int:
                         and all(_pure_expr(arg) for arg in args)
                         and all(
                             _expression_stats(arg)[0] <= 2 or use_counts.get(param, 0) <= 1
-                            for param, arg in zip(params, args)
+                            for param, arg in zip(params, args, strict=False)
                         )
                     ):
-                        replacements = dict(zip(params, args))
+                        replacements = dict(zip(params, args, strict=False))
 
                         def substitute(node: Any) -> Any:
                             if isinstance(node, list):
@@ -2765,10 +2777,12 @@ def optimize_tail_recursive_triangular_sums(program: IRProgram) -> int:
 def optimize_imperative_triangular_sums(program: IRProgram) -> int:
     """Replace a counted ``while i < n { total += i; i += 1; }`` with a formula.
 
-    Only the exact two-statement body is accepted.  The induction variable must
-    be a local starting at zero and the bound a pure i64 value.  The final
-    value of the induction variable is preserved (set to the bound) so later
-    uses keep their meaning.
+    Only the exact two-statement body is accepted.  The ascending form needs an
+    induction variable starting at zero and a pure i64 bound; the descending
+    form ``while i != 0 { total += i; i -= 1; }`` reads the live counter, so it
+    cannot go stale when the counter is reassigned before the loop.  The final
+    value of the induction variable is preserved (the bound when ascending,
+    zero when descending) so later uses keep their meaning.
     """
     import copy as _copy
     changed = 0
@@ -2795,15 +2809,78 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
         return isinstance(node, dict) and node.get("kind") == "int" and (value is None or node.get("value") == value)
 
     def comparison_parts(condition):
-        if condition.get("kind") == "binary" and condition.get("op") == "<":
-            return condition.get("left", {}), condition.get("right", {})
+        if condition.get("kind") == "binary" and condition.get("op") in ("<", "<=", "!="):
+            return condition.get("left", {}), condition.get("right", {}), condition.get("op")
         if (
             condition.get("kind") == "compare_chain"
-            and condition.get("ops") == ["<"]
+            and len(condition.get("ops", [])) == 1
+            and condition.get("ops", [""])[0] in ("<", "<=", "!=")
             and len(condition.get("operands", [])) == 2
         ):
-            return condition["operands"][0], condition["operands"][1]
+            return condition["operands"][0], condition["operands"][1], condition["ops"][0]
         return None
+
+    def descending_parts(condition):
+        if condition.get("kind") == "binary" and condition.get("op") == "!=":
+            left, right = condition.get("left", {}), condition.get("right", {})
+        elif (
+            condition.get("kind") == "compare_chain"
+            and condition.get("ops") == ["!="]
+            and len(condition.get("operands", [])) == 2
+        ):
+            left, right = condition["operands"][0], condition["operands"][1]
+        else:
+            return None
+        if is_int(right, 0):
+            return left, right
+        if is_int(left, 0):
+            return right, left
+        return None
+
+    def product_factors(node):
+        if node.get("kind") == "binary" and node.get("op") == "*":
+            left = product_factors(node.get("left", {}))
+            right = product_factors(node.get("right", {}))
+            if left is None or right is None:
+                return None
+            return left + right
+        return [node]
+
+    def mod_equals(expr, modulus, residue):
+        return {
+            "kind": "binary",
+            "op": "==",
+            "left": _binary_expr("%", _deepcopy_expr(expr), _int_expr(modulus)),
+            "right": _int_expr(residue),
+            "_type": "bool",
+        }
+
+    def scale_expr(expr, factor):
+        if factor == 1:
+            return expr
+        return _binary_expr("*", _int_expr(factor), expr)
+
+    def add_branch(total_name, condition, yes_expr, no_expr):
+        return {
+            "kind": "if",
+            "cond": condition,
+            "yes": [
+                {
+                    "kind": "assign",
+                    "op": "=",
+                    "target": _var_expr(total_name),
+                    "value": _binary_expr("+", _var_expr(total_name), yes_expr),
+                }
+            ],
+            "no": [
+                {
+                    "kind": "assign",
+                    "op": "=",
+                    "target": _var_expr(total_name),
+                    "value": _binary_expr("+", _var_expr(total_name), no_expr),
+                }
+            ],
+        }
 
     def address_taken(items):
         return _address_taken(items)
@@ -2840,52 +2917,115 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
 
             reduced = False
             if kind == "while":
-                parts = comparison_parts(st.get("cond", {}))
+                condition = st.get("cond", {})
+                ascending_flow = comparison_parts(condition)
+                descending_flow = descending_parts(condition)
                 body = st.get("body", [])
-                if parts is not None and len(body) == 2:
-                    ind, bound = parts
+                ind = None
+                bound = None
+                descending = False
+                op_kind = "<"
+                if ascending_flow is not None:
+                    candidate_ind, candidate_bound, op_kind = ascending_flow
+                    candidate_name = candidate_ind.get("name") if is_var(candidate_ind) else None
+                    candidate_info = visible.get(candidate_name) if candidate_name else None
+                    zero_start = (
+                        candidate_info is not None
+                        and candidate_info.get("init", {}).get("kind") == "int"
+                        and candidate_info["init"].get("value") == 0
+                    )
+                    if descending_flow is not None and not zero_start:
+                        descending = True
+                        ind, bound = descending_flow
+                    else:
+                        ind, bound = candidate_ind, candidate_bound
+                elif descending_flow is not None:
+                    descending = True
+                    ind, bound = descending_flow
+                if ind is not None and len(body) == 2:
                     ind_name = ind.get("name") if is_var(ind) else None
                     info = visible.get(ind_name) if ind_name else None
                     if (
                         ind_name is not None
                         and info is not None
                         and info.get("type") == "i64"
-                        and info.get("init", {}).get("kind") == "int"
-                        and info["init"].get("value") == 0
                         and bound.get("kind") in ("var", "int")
                         and ind_name not in at
+                        and (
+                            descending
+                            or info.get("init", {}).get("kind") == "int"
+                            and info["init"].get("value") == 0
+                        )
                     ):
                         inc = body[-1]
                         update = body[0]
                         inc_target = inc.get("target", {}) if inc.get("kind") == "assign" else {}
                         inc_value = inc.get("value", {})
-                        canonical_inc = (
+                        step = 1
+                        canonical_inc = False
+                        if (
                             inc.get("kind") == "assign"
                             and inc.get("op", "=") == "="
                             and is_var(inc_target, ind_name)
                             and inc_value.get("kind") == "binary"
-                            and inc_value.get("op") == "+"
+                            and inc_value.get("op") == ("-" if descending else "+")
                             and is_var(inc_value.get("left"), ind_name)
-                            and is_int(inc_value.get("right"), 1)
-                        )
+                            and is_int(inc_value.get("right"))
+                        ):
+                            candidate_step = inc_value["right"].get("value", 0)
+                            if candidate_step >= 1:
+                                step = candidate_step
+                                canonical_inc = True
+                        if not descending and op_kind == "!=" and step != 1:
+                            canonical_inc = False
                         upd_target = update.get("target", {}) if update.get("kind") == "assign" else {}
                         total_name = upd_target.get("name") if is_var(upd_target) else None
                         total_info = visible.get(total_name) if total_name else None
-                        addend = None
+                        addend_kind = None
                         affine_a = 0
                         affine_d = 1
+                        power_degree = 0
+                        power_coefficient = 1
                         if canonical_inc and total_name is not None and total_name != ind_name and total_info is not None and total_info.get("type") == "i64":
+                            addend = None
                             val = update.get("value", {})
                             if update.get("kind") == "assign" and update.get("op", "=") in ("=", "+="):
                                 if update.get("op", "=") == "+=":
                                     addend = val
-                                else:
-                                    if val.get("kind") == "binary" and val.get("op") == "+":
-                                        if is_var(val.get("left"), total_name):
-                                            addend = val.get("right", {})
-                                        elif is_var(val.get("right"), total_name):
-                                            addend = val.get("left", {})
-                                if addend is not None:
+                                elif val.get("kind") == "binary" and val.get("op") == "+":
+                                    if is_var(val.get("left"), total_name):
+                                        addend = val.get("right", {})
+                                    elif is_var(val.get("right"), total_name):
+                                        addend = val.get("left", {})
+                                    else:
+                                        inner = val.get("left", {})
+                                        if (
+                                            inner.get("kind") == "binary"
+                                            and inner.get("op") == "+"
+                                            and is_var(inner.get("left"), total_name)
+                                        ):
+                                            addend = _binary_expr(
+                                                "+",
+                                                _deepcopy_expr(inner.get("right", {})),
+                                                _deepcopy_expr(val.get("right", {})),
+                                            )
+                            if addend is not None:
+                                factors = product_factors(addend)
+                                degree = 0
+                                coefficient = 1
+                                for factor in factors:
+                                    if is_var(factor, ind_name):
+                                        degree += 1
+                                    elif is_int(factor):
+                                        coefficient *= factor.get("value", 1)
+                                    else:
+                                        degree = -1
+                                        break
+                                if degree >= 2 and (not descending or step == 1):
+                                    addend_kind = "power"
+                                    power_degree = degree
+                                    power_coefficient = coefficient
+                                if addend_kind is None:
                                     ok = False
                                     if is_var(addend, ind_name):
                                         affine_a, affine_d = 0, 1
@@ -2895,85 +3035,261 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
                                         ok = True
                                     elif addend.get("kind") == "binary":
                                         if addend.get("op") == "+":
-                                            l, r = addend.get("left", {}), addend.get("right", {})
-                                            if is_var(l, ind_name) and is_int(r):
-                                                affine_a, affine_d = r.get("value", 0), 1
+                                            lhs, rhs = addend.get("left", {}), addend.get("right", {})
+                                            if is_var(lhs, ind_name) and is_int(rhs):
+                                                affine_a, affine_d = rhs.get("value", 0), 1
                                                 ok = True
-                                            elif is_var(r, ind_name) and is_int(l):
-                                                affine_a, affine_d = l.get("value", 0), 1
-                                                ok = True
-                                            elif is_int(l) and is_var(r, ind_name):
-                                                affine_a, affine_d = l.get("value", 0), 1
+                                            elif (is_var(rhs, ind_name) and is_int(lhs)) or (is_int(lhs) and is_var(rhs, ind_name)):
+                                                affine_a, affine_d = lhs.get("value", 0) if is_int(lhs) else rhs.get("value", 0), 1
                                                 ok = True
                                         if addend.get("op") == "*":
-                                            l, r = addend.get("left", {}), addend.get("right", {})
-                                            if is_var(l, ind_name) and is_int(r):
-                                                affine_a, affine_d = 0, r.get("value", 1)
+                                            lhs, rhs = addend.get("left", {}), addend.get("right", {})
+                                            if is_var(lhs, ind_name) and is_int(rhs):
+                                                affine_a, affine_d = 0, rhs.get("value", 1)
                                                 ok = True
-                                            elif is_var(r, ind_name) and is_int(l):
-                                                affine_a, affine_d = 0, l.get("value", 1)
+                                            elif is_var(rhs, ind_name) and is_int(lhs):
+                                                affine_a, affine_d = 0, lhs.get("value", 1)
                                                 ok = True
-                                        # a + ind*d
                                         if not ok and addend.get("op") == "+":
-                                            l, r = addend.get("left", {}), addend.get("right", {})
-                                            for side_const, side_ind in ((l, r), (r, l)):
+                                            lhs, rhs = addend.get("left", {}), addend.get("right", {})
+                                            for side_const, side_ind in ((lhs, rhs), (rhs, lhs)):
                                                 if is_int(side_const):
                                                     inner = side_ind
                                                     if inner.get("kind") == "binary" and inner.get("op") == "*":
-                                                        il, ir_ = inner.get("left", {}), inner.get("right", {})
-                                                        if is_var(il, ind_name) and is_int(ir_):
-                                                            affine_a, affine_d = side_const.get("value", 0), ir_.get("value", 1)
+                                                        inner_lhs, inner_rhs = inner.get("left", {}), inner.get("right", {})
+                                                        if is_var(inner_lhs, ind_name) and is_int(inner_rhs):
+                                                            affine_a, affine_d = side_const.get("value", 0), inner_rhs.get("value", 1)
                                                             ok = True
                                                             break
-                                                        if is_var(ir_, ind_name) and is_int(il):
-                                                            affine_a, affine_d = side_const.get("value", 0), il.get("value", 1)
+                                                        if is_var(inner_rhs, ind_name) and is_int(inner_lhs):
+                                                            affine_a, affine_d = side_const.get("value", 0), inner_lhs.get("value", 1)
                                                             ok = True
                                                             break
-                                    bound_ok = bound.get("kind") in ("var", "int")
-                                    if ok and bound_ok and total_name not in at and ind_name not in at:
-                                        n_expr = _deepcopy_expr(bound)
-                                        m_expr = _binary_expr("-", _deepcopy_expr(n_expr), _int_expr(1))
-                                        parity = _binary_expr("&", _deepcopy_expr(m_expr), _int_expr(1))
-                                        even_cond = {
-                                            "kind": "binary",
-                                            "op": "==",
-                                            "left": parity,
-                                            "right": _int_expr(0),
-                                            "_type": "bool",
-                                        }
-                                        even_tri = _binary_expr(
-                                            "*",
-                                            _binary_expr("/", _deepcopy_expr(m_expr), _int_expr(2)),
-                                            _binary_expr("+", _deepcopy_expr(m_expr), _int_expr(1)),
+                                    if ok:
+                                        addend_kind = "affine"
+                        if addend_kind is not None and total_name not in at and ind_name not in at:
+                            if descending:
+                                n_expr = _var_expr(ind_name)
+                                count_expr = (
+                                    _deepcopy_expr(n_expr)
+                                    if step == 1
+                                    else _binary_expr("/", _deepcopy_expr(n_expr), _int_expr(step))
+                                )
+                            else:
+                                n_expr = _deepcopy_expr(bound)
+                                if op_kind == "<=":
+                                    count_expr = (
+                                        _binary_expr("+", _deepcopy_expr(n_expr), _int_expr(1))
+                                        if step == 1
+                                        else _binary_expr(
+                                            "+",
+                                            _binary_expr("/", _deepcopy_expr(n_expr), _int_expr(step)),
+                                            _int_expr(1),
                                         )
-                                        odd_tri = _binary_expr(
-                                            "*",
-                                            _deepcopy_expr(m_expr),
-                                            _binary_expr("+", _binary_expr("/", _deepcopy_expr(m_expr), _int_expr(2)), _int_expr(1)),
-                                        )
-                                        term_a_n = _binary_expr("*", _int_expr(affine_a), _deepcopy_expr(n_expr)) if affine_a != 0 else _int_expr(0)
-                                        if affine_d == 1:
-                                            term_d_tri_even = even_tri
-                                            term_d_tri_odd = odd_tri
-                                        else:
-                                            term_d_tri_even = _binary_expr("*", _int_expr(affine_d), _deepcopy_expr(even_tri))
-                                            term_d_tri_odd = _binary_expr("*", _int_expr(affine_d), _deepcopy_expr(odd_tri))
-                                        addend_even = _binary_expr("+", _deepcopy_expr(term_a_n), _deepcopy_expr(term_d_tri_even))
-                                        addend_odd = _binary_expr("+", _deepcopy_expr(term_a_n), _deepcopy_expr(term_d_tri_odd))
-                                        guard = _comparison(_deepcopy_expr(n_expr), ">", _int_expr(0))
-                                        inner_if = {
-                                            "kind": "if",
-                                            "cond": even_cond,
-                                            "yes": [{"kind": "assign", "op": "=", "target": _var_expr(total_name),
-                                                     "value": _binary_expr("+", _var_expr(total_name), addend_even)}],
-                                            "no": [{"kind": "assign", "op": "=", "target": _var_expr(total_name),
-                                                    "value": _binary_expr("+", _var_expr(total_name), addend_odd)}],
-                                        }
-                                        assign_i = {"kind": "assign", "op": "=", "target": _var_expr(ind_name), "value": _deepcopy_expr(n_expr)}
-                                        guard_stmt = {"kind": "if", "cond": guard, "yes": [inner_if, assign_i], "no": []}
-                                        output.append(guard_stmt)
-                                        reduced = True
-                                        changed += 1
+                                    )
+                                elif step == 1:
+                                    count_expr = _deepcopy_expr(n_expr)
+                                else:
+                                    count_expr = _binary_expr(
+                                        "/",
+                                        _binary_expr("+", _deepcopy_expr(n_expr), _int_expr(step - 1)),
+                                        _int_expr(step),
+                                    )
+                            m_expr = (
+                                _deepcopy_expr(n_expr)
+                                if descending
+                                else _binary_expr("-", _deepcopy_expr(count_expr), _int_expr(1))
+                            )
+                            body_statements = []
+                            if addend_kind == "affine":
+                                if descending:
+                                    half_even = _binary_expr(
+                                        "*",
+                                        _binary_expr("/", _deepcopy_expr(count_expr), _int_expr(2)),
+                                        _binary_expr("+", _deepcopy_expr(n_expr), _int_expr(step)),
+                                    )
+                                    # (n + step) / 2 without overflowing at i64::MAX:
+                                    # n / 2 + (step + 1) / 2 equals (n + step) / 2 when
+                                    # the count is odd, which is when this branch runs.
+                                    half_odd = _binary_expr(
+                                        "*",
+                                        _deepcopy_expr(count_expr),
+                                        _binary_expr(
+                                            "+",
+                                            _binary_expr("/", _deepcopy_expr(n_expr), _int_expr(2)),
+                                            _int_expr((step + 1) // 2),
+                                        ),
+                                    )
+                                    half_scale = affine_d
+                                else:
+                                    half_even = _binary_expr(
+                                        "*",
+                                        _binary_expr("/", _deepcopy_expr(count_expr), _int_expr(2)),
+                                        _binary_expr("-", _deepcopy_expr(count_expr), _int_expr(1)),
+                                    )
+                                    half_odd = _binary_expr(
+                                        "*",
+                                        _deepcopy_expr(count_expr),
+                                        _binary_expr(
+                                            "/",
+                                            _binary_expr("-", _deepcopy_expr(count_expr), _int_expr(1)),
+                                            _int_expr(2),
+                                        ),
+                                    )
+                                    half_scale = affine_d * step
+                                yes_term = scale_expr(half_even, half_scale)
+                                no_term = scale_expr(half_odd, half_scale)
+                                if affine_a != 0:
+                                    base = _binary_expr("*", _int_expr(affine_a), _deepcopy_expr(count_expr))
+                                    yes_term = _binary_expr("+", _deepcopy_expr(base), yes_term)
+                                    no_term = _binary_expr("+", _deepcopy_expr(base), no_term)
+                                body_statements.append(
+                                    add_branch(
+                                        total_name,
+                                        mod_equals(count_expr, 2, 0),
+                                        yes_term,
+                                        no_term,
+                                    )
+                                )
+                            elif power_degree == 2:
+                                factors = (
+                                    _deepcopy_expr(m_expr),
+                                    _binary_expr("+", _deepcopy_expr(m_expr), _int_expr(1)),
+                                    _binary_expr(
+                                        "+",
+                                        _binary_expr("*", _int_expr(2), _deepcopy_expr(m_expr)),
+                                        _int_expr(1),
+                                    ),
+                                )
+                                thirds = {0: 0, 1: 2, 2: 1}
+                                power_scale = power_coefficient * (step ** 2)
+                                branches = []
+                                for residue in (0, 1, 2):
+                                    halves = []
+                                    for two_index in (0, 1):
+                                        pieces = []
+                                        for index, factor in enumerate(factors):
+                                            piece = _deepcopy_expr(factor)
+                                            if index == 0 and two_index == 0:
+                                                piece = _binary_expr("/", piece, _int_expr(2))
+                                            elif index == 1 and two_index == 1:
+                                                # (m + 1) / 2 written as m / 2 + 1 so the
+                                                # odd factor never overflows at i64::MAX.
+                                                piece = _binary_expr(
+                                                    "+",
+                                                    _binary_expr("/", _deepcopy_expr(m_expr), _int_expr(2)),
+                                                    _int_expr(1),
+                                                )
+                                            if index == thirds[residue]:
+                                                if residue == 1:
+                                                    # (2m + 1) / 3 written as
+                                                    # 2 * ((m - 1) / 3) + 1, exact because
+                                                    # m % 3 == 1 here and never overflowing.
+                                                    piece = _binary_expr(
+                                                        "+",
+                                                        _binary_expr(
+                                                            "*",
+                                                            _int_expr(2),
+                                                            _binary_expr(
+                                                                "/",
+                                                                _binary_expr(
+                                                                    "-", _deepcopy_expr(m_expr), _int_expr(1)
+                                                                ),
+                                                                _int_expr(3),
+                                                            ),
+                                                        ),
+                                                        _int_expr(1),
+                                                    )
+                                                else:
+                                                    piece = _binary_expr("/", piece, _int_expr(3))
+                                            pieces.append(piece)
+                                        product = pieces[0]
+                                        for piece in pieces[1:]:
+                                            product = _binary_expr("*", product, piece)
+                                        halves.append(scale_expr(product, power_scale))
+                                    branches.append(
+                                        add_branch(total_name, mod_equals(m_expr, 2, 0), halves[0], halves[1])
+                                    )
+                                body_statements.append(
+                                    {
+                                        "kind": "if",
+                                        "cond": mod_equals(m_expr, 3, 0),
+                                        "yes": [branches[0]],
+                                        "no": [
+                                            {
+                                                "kind": "if",
+                                                "cond": mod_equals(m_expr, 3, 1),
+                                                "yes": [branches[1]],
+                                                "no": [branches[2]],
+                                            }
+                                        ],
+                                    }
+                                )
+                            if power_degree == 3 and addend_kind == "power":
+                                tri_even = _binary_expr(
+                                    "*",
+                                    _binary_expr("/", _deepcopy_expr(m_expr), _int_expr(2)),
+                                    _binary_expr("+", _deepcopy_expr(m_expr), _int_expr(1)),
+                                )
+                                tri_odd = _binary_expr(
+                                    "*",
+                                    _deepcopy_expr(m_expr),
+                                    _binary_expr(
+                                        "+",
+                                        _binary_expr("/", _deepcopy_expr(m_expr), _int_expr(2)),
+                                        _int_expr(1),
+                                    ),
+                                )
+                                power_scale = power_coefficient * (step ** 3)
+                                body_statements.append(
+                                    add_branch(
+                                        total_name,
+                                        mod_equals(m_expr, 2, 0),
+                                        scale_expr(
+                                            _binary_expr("*", _deepcopy_expr(tri_even), _deepcopy_expr(tri_even)),
+                                            power_scale,
+                                        ),
+                                        scale_expr(
+                                            _binary_expr("*", _deepcopy_expr(tri_odd), _deepcopy_expr(tri_odd)),
+                                            power_scale,
+                                        ),
+                                    )
+                                )
+                            if descending:
+                                assign_i = {
+                                    "kind": "assign",
+                                    "op": "=",
+                                    "target": _var_expr(ind_name),
+                                    "value": _int_expr(0),
+                                }
+                                guards = [_comparison(_deepcopy_expr(n_expr), ">", _int_expr(0))]
+                                if step != 1:
+                                    guards.append(mod_equals(n_expr, step, 0))
+                            else:
+                                assign_i = {
+                                    "kind": "assign",
+                                    "op": "=",
+                                    "target": _var_expr(ind_name),
+                                    "value": (
+                                        _binary_expr("*", _deepcopy_expr(count_expr), _int_expr(step))
+                                        if step != 1
+                                        else _deepcopy_expr(count_expr)
+                                    ),
+                                }
+                                guards = [_comparison(_deepcopy_expr(count_expr), ">", _int_expr(0))]
+                            guarded = body_statements + [assign_i]
+                            if len(guards) == 2:
+                                guard_stmt = {
+                                    "kind": "if",
+                                    "cond": guards[0],
+                                    "yes": [{"kind": "if", "cond": guards[1], "yes": guarded, "no": []}],
+                                    "no": [],
+                                }
+                            else:
+                                guard_stmt = {"kind": "if", "cond": guards[0], "yes": guarded, "no": []}
+                            output.append(guard_stmt)
+                            reduced = True
+                            changed += 1
 
             if not reduced:
                 output.append(st)
@@ -3000,7 +3316,7 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
         optimize_tail_recursive_accumulator(program) if level >= 3 else 0
     )
     triangular_sums_optimized = optimize_tail_recursive_triangular_sums(program) if level >= 3 else 0
-    imperative_triangular_sums_optimized = optimize_imperative_triangular_sums(program) if level >= 3 else 0
+    optimize_imperative_triangular_sums(program) if level >= 3 else 0
     inlined_calls = inline_small_functions(program) if level >= 2 else 0
     read_only_globals = _read_only_globals_by_function(program)
     known_functions = frozenset(fn.name for fn in program.functions)
@@ -3504,19 +3820,18 @@ def _licm_loop_writes(value: Any) -> set[str]:
                 target = node.get("target", {})
                 if target.get("kind") == "var":
                     written.add(target.get("name"))
-            elif kind == "call" and node.get("_method"):
-                if node.get("_method_name") in {
-                    "push",
-                    "set",
-                    "pop",
-                    "insert",
-                    "remove",
-                    "clear",
-                    "free",
-                }:
-                    args = node.get("args", [])
-                    if args and args[0].get("kind") == "var":
-                        written.add(args[0].get("name"))
+            elif kind == "call" and node.get("_method") and node.get("_method_name") in {
+                "push",
+                "set",
+                "pop",
+                "insert",
+                "remove",
+                "clear",
+                "free",
+            }:
+                args = node.get("args", [])
+                if args and args[0].get("kind") == "var":
+                    written.add(args[0].get("name"))
             for child in node.values():
                 walk(child)
         elif isinstance(node, (list, tuple)):
@@ -3805,19 +4120,29 @@ def loop_invariant_code_motion(
         declared: set[str],
         found: dict[str, dict[str, Any]],
         hoistable_globals: frozenset[str] | set[str] = frozenset(),
+        skip_cheap: bool = False,
     ) -> None:
         if isinstance(value, dict):
             if _licm_candidate(value, written, declared, address_taken, hoistable_globals):
                 # A maximal invariant subtree is preferable to hoisting all of
                 # its children separately.
-                if _expr_names(value) and _licm_expression_cost(value) > 0:
+                cost = _licm_expression_cost(value)
+                # A call in the loop makes every live invariant compete with a
+                # callee-saved value that must survive the call. Recomputing a
+                # one-operation expression is cheaper than pinning a register
+                # across the loop (measured on a recursive loop benchmark).
+                if (
+                    _expr_names(value)
+                    and cost > 0
+                    and not (skip_cheap and cost <= 1 and value.get("kind") != "call")
+                ):
                     found.setdefault(_structural_repr(value), deepcopy(value))
                 return
             for child in value.values():
-                collect_candidates(child, written, declared, found, hoistable_globals)
+                collect_candidates(child, written, declared, found, hoistable_globals, skip_cheap)
         elif isinstance(value, (list, tuple)):
             for child in value:
-                collect_candidates(child, written, declared, found, hoistable_globals)
+                collect_candidates(child, written, declared, found, hoistable_globals, skip_cheap)
 
     def replace_candidates(value: Any, replacements: dict[str, str]) -> Any:
         if isinstance(value, list):
@@ -3892,7 +4217,10 @@ def loop_invariant_code_motion(
             if hoistable_globals and _has_unknown_call(hot_region, known_functions or frozenset()):
                 hoistable_globals = frozenset()
             candidates: dict[str, dict[str, Any]] = {}
-            collect_candidates(hot_region, written, declared, candidates, hoistable_globals)
+            loop_has_call = _has_unknown_call(hot_region, frozenset())
+            collect_candidates(
+                hot_region, written, declared, candidates, hoistable_globals, loop_has_call
+            )
             if not candidates:
                 output.append(st)
                 continue
@@ -3975,9 +4303,8 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     parity.pop(st.get("name"), None)
                 else:
                     parity[st.get("name")] = declared_parity
-                if isinstance(st["type"], ArrayType):
-                    if st["init"]["kind"] == "arraylit":
-                        st["init"]["items"] = [fold_expr(x) for x in st["init"]["items"]]
+                if isinstance(st["type"], ArrayType) and st["init"]["kind"] == "arraylit":
+                    st["init"]["items"] = [fold_expr(x) for x in st["init"]["items"]]
         elif kind == "assign":
             st["target"] = fold_expr(st["target"])
             st["value"] = fold_expr(st["value"])
@@ -4304,9 +4631,7 @@ def _is_non_negative_expr(node: Any, non_negative: set[str] | frozenset[str]) ->
         # A non-negative constant mask clears the sign bit of the result.
         if isinstance(right, dict) and right.get("kind") == "int" and right.get("value", -1) >= 0:
             return True
-        if isinstance(left, dict) and left.get("kind") == "int" and left.get("value", -1) >= 0:
-            return True
-        return False
+        return bool(isinstance(left, dict) and left.get("kind") == "int" and left.get("value", -1) >= 0)
     if op == ">>":
         # Arithmetic shift right preserves sign; non-negative in => non-negative out.
         return _is_non_negative_expr(left, non_negative)
@@ -5008,7 +5333,10 @@ def common_subexpression_elimination(
             root = statement_root(st)
             prelude: list[dict[str, Any]] = []
 
-            def rewrite_node(node: Any) -> Any:
+            def rewrite_node(
+                node: Any,
+                prelude: list[dict[str, Any]] = prelude,
+            ) -> Any:
                 nonlocal eliminated
                 if isinstance(node, list):
                     return [rewrite_node(item) for item in node]
@@ -5622,7 +5950,7 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 break
         if values:
             tests = []
-            for op, left, right in zip(node["ops"], values, values[1:]):
+            for op, left, right in zip(node["ops"], values, values[1:], strict=False):
                 tests.append(
                     {
                         "<": left < right,
@@ -5966,46 +6294,78 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
         typ = node.get("_type")
         if typ in int_types and _pure_expr(left) and _pure_expr(right):
             # Absorption: x & (x | y) == x and x | (x & y) == x.
-            if op == "&" and right.get("kind") == "binary" and right.get("op") == "|":
-                if _structural_repr(left) == _structural_repr(right.get("left")) or _structural_repr(
-                    left
-                ) == _structural_repr(right.get("right")):
-                    return left
-            if op == "&" and left.get("kind") == "binary" and left.get("op") == "|":
-                if _structural_repr(right) == _structural_repr(left.get("left")) or _structural_repr(
-                    right
-                ) == _structural_repr(left.get("right")):
-                    return right
-            if op == "|" and right.get("kind") == "binary" and right.get("op") == "&":
-                if _structural_repr(left) == _structural_repr(right.get("left")) or _structural_repr(
-                    left
-                ) == _structural_repr(right.get("right")):
-                    return left
-            if op == "|" and left.get("kind") == "binary" and left.get("op") == "&":
-                if _structural_repr(right) == _structural_repr(left.get("left")) or _structural_repr(
-                    right
-                ) == _structural_repr(left.get("right")):
-                    return right
+            if (
+                op == "&"
+                and right.get("kind") == "binary"
+                and right.get("op") == "|"
+                and (
+                    _structural_repr(left) == _structural_repr(right.get("left"))
+                    or _structural_repr(left) == _structural_repr(right.get("right"))
+                )
+            ):
+                return left
+            if (
+                op == "&"
+                and left.get("kind") == "binary"
+                and left.get("op") == "|"
+                and (
+                    _structural_repr(right) == _structural_repr(left.get("left"))
+                    or _structural_repr(right) == _structural_repr(left.get("right"))
+                )
+            ):
+                return right
+            if (
+                op == "|"
+                and right.get("kind") == "binary"
+                and right.get("op") == "&"
+                and (
+                    _structural_repr(left) == _structural_repr(right.get("left"))
+                    or _structural_repr(left) == _structural_repr(right.get("right"))
+                )
+            ):
+                return left
+            if (
+                op == "|"
+                and left.get("kind") == "binary"
+                and left.get("op") == "&"
+                and (
+                    _structural_repr(right) == _structural_repr(left.get("left"))
+                    or _structural_repr(right) == _structural_repr(left.get("right"))
+                )
+            ):
+                return right
             # 0 - x == -x.
             if op == "-" and left.get("kind") == "int" and left.get("value") == 0:
                 return {"kind": "unary", "op": "-", "value": right, "_type": typ}
             # Cancellation in wrapping arithmetic: a + (b - a) == b.
-            if op == "+" and right.get("kind") == "binary" and right.get("op") == "-":
-                if _structural_repr(left) == _structural_repr(right.get("right")):
-                    return right.get("left")
-            if op == "+" and left.get("kind") == "binary" and left.get("op") == "-":
-                if _structural_repr(right) == _structural_repr(left.get("right")):
-                    return left.get("left")
+            if (
+                op == "+"
+                and right.get("kind") == "binary"
+                and right.get("op") == "-"
+                and _structural_repr(left) == _structural_repr(right.get("right"))
+            ):
+                return right.get("left")
+            if (
+                op == "+"
+                and left.get("kind") == "binary"
+                and left.get("op") == "-"
+                and _structural_repr(right) == _structural_repr(left.get("right"))
+            ):
+                return left.get("left")
             # (x + a) - a == x  and  (x - a) + a == x.
             if op == "-" and left.get("kind") == "binary" and left.get("op") == "+":
                 if _structural_repr(left.get("right")) == _structural_repr(right):
                     return left.get("left")
-                if _structural_repr(left.get("left")) == _structural_repr(right):
+                elif _structural_repr(left.get("left")) == _structural_repr(right):
                     return left.get("right")
             # a - (a - b) == b.
-            if op == "-" and right.get("kind") == "binary" and right.get("op") == "-":
-                if _structural_repr(left) == _structural_repr(right.get("left")):
-                    return right.get("right")
+            if (
+                op == "-"
+                and right.get("kind") == "binary"
+                and right.get("op") == "-"
+                and _structural_repr(left) == _structural_repr(right.get("left"))
+            ):
+                return right.get("right")
             # x % -1 == 0 (remainder is always zero).
             if op == "%" and right.get("kind") == "int" and right.get("value") == -1:
                 return {"kind": "int", "value": 0, "_type": typ}

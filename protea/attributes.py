@@ -13,7 +13,7 @@ the manifest instead of being written in Python.
 from __future__ import annotations
 
 import re
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -200,9 +200,8 @@ def _parse(parts: list[tuple[str, str]]) -> list[Any]:
             node: list[Any] = []
             stack[-1].append(("section", value, node))
             stack.append(node)
-        elif kind == "close":
-            if len(stack) > 1:
-                stack.pop()
+        elif kind == "close" and len(stack) > 1:
+            stack.pop()
     return root
 
 
@@ -227,7 +226,7 @@ def _render(nodes: list[Any], context: dict[str, Any]) -> str:
     return "".join(out)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _compiled_template(path: str) -> list[Any]:
     return _parse(_split(Path(path).read_text(encoding="utf-8")))
 

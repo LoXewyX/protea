@@ -285,7 +285,7 @@ class SemanticAnalyzer:
                 parameter_lifetimes.update(names)
             used.update(_explicit_lifetimes(fn.get("ret")))
 
-            def visit(value: Any) -> None:
+            def visit(value: Any, used: set[str] = used) -> None:
                 if isinstance(value, dict):
                     if "type" in value:
                         used.update(_explicit_lifetimes(value["type"]))
@@ -533,7 +533,7 @@ class SemanticAnalyzer:
             raise ProteaError(
                 f"generic method {method_name!r} must declare an explicit return type"
             )
-        substitutions = dict(zip(params, resolved_args))
+        substitutions = dict(zip(params, resolved_args, strict=False))
         fn = deepcopy(template)
         self._generic_counter += 1
         fn["name"] = f"__protea_generic_{self._generic_counter}"
@@ -592,7 +592,7 @@ class SemanticAnalyzer:
             raise ProteaError(
                 f"generic function {func_name!r} must declare an explicit return type"
             )
-        substitutions = dict(zip(params, resolved_args))
+        substitutions = dict(zip(params, resolved_args, strict=False))
         fn = deepcopy(template)
         self._generic_counter += 1
         fn["name"] = f"__protea_generic_{self._generic_counter}"
@@ -907,7 +907,11 @@ class SemanticAnalyzer:
                         f"{', '.join(sorted(extra_associated))}"
                     )
 
-                def resolve_trait_type(raw_type: Any) -> Any:
+                def resolve_trait_type(
+                    raw_type: Any,
+                    impl_associated: dict[str, Any] = impl_associated,
+                    target_type: Any = target_type,
+                ) -> Any:
                     if isinstance(raw_type, str):
                         if raw_type in impl_associated:
                             raw_type = impl_associated[raw_type]
@@ -1397,7 +1401,7 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: destructuring declaration has {len(names)} names but the call returns {len(value_type.items)} values"
                         )
-                    for name, typ in zip(names, value_type.items):
+                    for name, typ in zip(names, value_type.items, strict=False):
                         if (
                             isinstance(
                                 typ,
@@ -2754,7 +2758,7 @@ class FunctionSemantics:
                             f"{type_name(function_type.ret)}"
                         ),
                     )
-                for arg, param_type in zip(node["args"], function_type.params):
+                for arg, param_type in zip(node["args"], function_type.params, strict=False):
                     self.check_expected(
                         self.expr_type(arg), param_type, "function value argument", arg
                     )
@@ -2857,7 +2861,7 @@ class FunctionSemantics:
                             f"function {self.name}: {descriptor.get('module', 'display')} formatter "
                             f"does not support {type_name(arg_type)}"
                         )
-                    direct_formatted_bytes = (
+                    (
                         isinstance(arg_type, DynamicArrayType)
                         and arg_type.element == "i8"
                         and arg.get("kind") == "call"
@@ -3010,7 +3014,7 @@ class FunctionSemantics:
                         hint="expected parameter types: "
                         + ", ".join(type_name(param) for param in param_types),
                     )
-                for arg, param_type in zip(node["args"], param_types):
+                for arg, param_type in zip(node["args"], param_types, strict=False):
                     self.check_expected(
                         self.expr_type(arg),
                         param_type,
@@ -3026,7 +3030,7 @@ class FunctionSemantics:
                         hint="expected parameter types: "
                         + ", ".join(type_name(param) for param in param_types),
                     )
-                for arg, param_type in zip(node["args"], param_types):
+                for arg, param_type in zip(node["args"], param_types, strict=False):
                     self.check_expected(
                         self.expr_type(arg),
                         param_type,
@@ -3046,7 +3050,7 @@ class FunctionSemantics:
                         hint="expected parameter types: "
                         + ", ".join(type_name(param) for param in param_types),
                     )
-                for arg, param_type in zip(node["args"], param_types):
+                for arg, param_type in zip(node["args"], param_types, strict=False):
                     self.check_expected(
                         self.expr_type(arg),
                         param_type,
@@ -3066,7 +3070,7 @@ class FunctionSemantics:
                         inferred: dict[str, Any] = {}
                         if len(node["args"]) == len(template.get("params", [])):
                             for (_pname, ptype), arg in zip(
-                                template["params"], node["args"]
+                                template["params"], node["args"], strict=False
                             ):
                                 if isinstance(ptype, str) and ptype in type_params:
                                     at = self.expr_type(arg)
@@ -3144,7 +3148,7 @@ class FunctionSemantics:
                             f"{type_name(sig['ret'])}"
                         ),
                     )
-                for arg, (_param_name, param_type) in zip(node["args"], sig["params"]):
+                for arg, (_param_name, param_type) in zip(node["args"], sig["params"], strict=False):
                     got = self.expr_type(arg)
                     self.check_expected(
                         got, param_type, f"argument to {node['name']}", arg
@@ -3225,7 +3229,7 @@ class FunctionSemantics:
             operand_types = [self.expr_type(item) for item in operands]
             fixed_types = [
                 value_type
-                for item, value_type in zip(operands, operand_types)
+                for item, value_type in zip(operands, operand_types, strict=False)
                 if not is_numeric_literal_expression(item)
             ]
             if fixed_types:
@@ -3244,7 +3248,7 @@ class FunctionSemantics:
                 raise ProteaError(
                     f"function {self.name}: chained comparisons require operands of one ordered numeric/character type"
                 )
-            for item, value_type in zip(operands, operand_types):
+            for item, value_type in zip(operands, operand_types, strict=False):
                 if value_type != first_type:
                     if not can_coerce(value_type, first_type, item):
                         raise ProteaError(
@@ -4119,7 +4123,7 @@ class FunctionSemantics:
                     f"function {self.name}: multiple assignment requires exactly two destinations"
                 )
             seen: set[str] = set()
-            for target, result_type in zip(st["targets"], value_type.items):
+            for target, result_type in zip(st["targets"], value_type.items, strict=False):
                 if target.get("kind") != "var":
                     raise ProteaError(
                         f"function {self.name}: multiple assignment destinations must be local variables or '_' "
@@ -4164,7 +4168,7 @@ class FunctionSemantics:
                         f"function {self.name}: multiple implicit ret values require a `(T, U)` ret signature"
                     )
                 for index, (value, expected) in enumerate(
-                    zip(values, declared.items), 1
+                    zip(values, declared.items, strict=False), 1
                 ):
                     self.check_expected(
                         self.expr_type(value),
@@ -4237,7 +4241,7 @@ class FunctionSemantics:
                         f"function {self.name}: expected two return values"
                     )
                 for index, (value, expected) in enumerate(
-                    zip(values, declared.items), 1
+                    zip(values, declared.items, strict=False), 1
                 ):
                     self.check_expected(
                         self.expr_type(value),
@@ -4737,7 +4741,7 @@ class FunctionSemantics:
                         f"function {self.name}: internal error: type literal has a non-record type"
                     )
                 for (_field_name, field_type, _offset), value in zip(
-                    struct_type.fields, node.get("_field_values", [])
+                    struct_type.fields, node.get("_field_values", []), strict=False
                 ):
                     # Constructing an owning struct transfers each owning
                     # field into the new value. Scalar fields remain ordinary
@@ -4852,11 +4856,14 @@ class FunctionSemantics:
                             and target["base"].get("name") == owner_name
                         ):
                             return True
-                    if value.get("kind") == "unary" and value.get("op") == "&mut":
-                        if self._borrow_root(value.get("value", {})) == owner_name:
-                            # A mutable alias created in the loop body could
-                            # mutate the iterated storage through another call.
-                            return True
+                    if (
+                        value.get("kind") == "unary"
+                        and value.get("op") == "&mut"
+                        and self._borrow_root(value.get("value", {})) == owner_name
+                    ):
+                        # A mutable alias created in the loop body could mutate
+                        # the iterated storage through another call.
+                        return True
                     if value.get("kind") == "call" and value.get("args"):
                         target = value["args"][0]
                         target_name = (
@@ -5238,12 +5245,13 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: cannot mutably reborrow through shared reference {parent_ref!r}"
                         )
-                    if parent_ref in decls:
-                        owner = decls[parent_ref][1]
-                    else:
-                        # A reference parameter has no local loan record, but
-                        # still needs a stable identity for conflict checks.
-                        owner = f"@reference:{parent_ref}"
+                    # A reference parameter has no local loan record, but still
+                    # needs a stable identity for conflict checks.
+                    owner = (
+                        decls[parent_ref][1]
+                        if parent_ref in decls
+                        else f"@reference:{parent_ref}"
+                    )
                 else:
                     place = self._borrow_place(init["value"])
                     owner = place[0] if place is not None else None
@@ -5790,15 +5798,14 @@ class FunctionSemantics:
                     if parent_ref is None:
                         continue
                     child = path_active.get(ref_name)
-                    if child is not None and child[1] and parent_ref in reads:
-                        if not (
-                            st["kind"] == "var"
-                            and st.get("name") in decls
-                            and decls[st["name"]][3] == parent_ref
-                        ):
-                            raise ProteaError(
-                                f"function {self.name}: cannot use mutable reference {parent_ref!r} while it is reborrowed"
-                            )
+                    if child is not None and child[1] and parent_ref in reads and not (
+                        st["kind"] == "var"
+                        and st.get("name") in decls
+                        and decls[st["name"]][3] == parent_ref
+                    ):
+                        raise ProteaError(
+                            f"function {self.name}: cannot use mutable reference {parent_ref!r} while it is reborrowed"
+                        )
 
     def _check_thread_entry_call(self, node, sig, link_name: str) -> None:
         """Require `@thread_entry` for directly named spawn targets.
@@ -5928,7 +5935,7 @@ class FunctionSemantics:
                     raise ProteaError(
                         f"function {self.name}: call to {call['name']} borrows and transfers ownership of {owner!r} at the same time"
                     )
-            for other_position, other_owner, other_mutable, other_place in borrow_args:
+            for other_position, _other_owner, other_mutable, other_place in borrow_args:
                 if position >= other_position or not self._borrow_places_overlap(
                     place, other_place
                 ):
@@ -6040,7 +6047,7 @@ class FunctionSemantics:
         if first[0] != second[0]:
             return False
         left, right = first[1], second[1]
-        for left_part, right_part in zip(left, right):
+        for left_part, right_part in zip(left, right, strict=False):
             if left_part[0] != right_part[0]:
                 return True
             if left_part[1] == "*" or right_part[1] == "*":
@@ -6245,7 +6252,7 @@ def _const_bool(node: dict[str, Any]) -> bool | None:
         values = [_const_int(item) for item in node["operands"]]
         if any(value is None for value in values):
             return None
-        for op, left, right in zip(node["ops"], values, values[1:]):
+        for op, left, right in zip(node["ops"], values, values[1:], strict=False):
             if not {
                 "<": left < right,
                 "<=": left <= right,

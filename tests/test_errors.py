@@ -624,7 +624,7 @@ class GoStyleErrorTests(unittest.TestCase):
             fn fail() -> error? { error("falló") }
             fn main() -> i64 { if fail() != null { 1 } else { 0 } }
         """)
-        encoded = ", ".join(str(byte) for byte in "falló".encode("utf-8"))
+        encoded = ", ".join(str(byte) for byte in "falló".encode())
         self.assertIn(f"db {encoded}, 0", asm)
 
 

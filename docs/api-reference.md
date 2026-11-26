@@ -797,8 +797,11 @@ buffer, and a `Transfer-Encoding: chunked` body is decoded with validation of
 chunk sizes, extensions, trailers, and the final empty chunk. Bodies up to 8192
 bytes are passed to the handler; a larger declared or decoded body gets
 `413 Payload Too Large` and the connection is closed, and malformed chunk
-framing also closes it. Requests without a body, and requests whose body was
-fully read, keep the connection alive. `serve_routes` still does not expose
+framing also closes it. A declared length that overflows `i64`, repeats with a
+different value, carries trailing junk, or appears together with
+`Transfer-Encoding` makes the request unacceptable instead of being parsed.
+Requests without a body, and requests whose body was fully read, keep the
+connection alive. `serve_routes` still does not expose
 bodies: a `Content-Length` body is not read, so that connection is
 closed after the response because the unread body would otherwise be parsed as
 the next request, while a chunked body is discarded incrementally so that
@@ -1155,6 +1158,10 @@ Import with `use std::channel;`. Channels are bounded, blocking queues of `i64` 
 | `channel::send_batch(channel, values, count)` | `(*u8, *i64, i64) -> i64` | Copy values from a valid raw slice, blocking as needed; returns the accepted count and may be partial after close |
 | `channel::recv(channel)` | `(*u8) -> (i64, bool)` | Receive; blocks while empty; bool indicates whether a value was received |
 | `channel::recv_batch(channel, values, max_count)` | `(*u8, *i64, i64) -> i64` | Block while empty, then copy up to `max_count` queued values into a valid raw destination slice; returns the count, or zero after close and drain |
+| `channel::send_try(channel, value)` | `(*u8, i64) -> bool` | Enqueue without waiting for space; `false` when the queue is full or closed |
+| `channel::recv_try(channel)` | `(*u8) -> (i64, bool)` | Dequeue without waiting for data; `false` when the queue is empty or closed |
+| `channel::set_park(channel, park)` | `(*u8, bool) -> void` | Park instead of spinning when the queue is empty or full (`true`), or restore the default spin budgets (`false`) |
+| `channel::is_closed(channel)` | `(*u8) -> bool` | Whether `close` has been requested; accepted values are still delivered |
 | `channel::close(channel)` | `(*u8) -> void` | Close and wake blocked senders/receivers |
 | `channel::free(channel)` | `(*u8) -> void` | Release channel storage after all users have stopped |
 

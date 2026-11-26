@@ -8,11 +8,11 @@ from typing import Any
 
 from .errors import ProteaError, suggest_name
 from .intrinsics import (
+    AVX2_COMPARE_INTRINSICS,
     BUILTIN_NAMES,
     FEATURE_FLAGS,
     FLOAT_INTRINSICS,
     INTRINSICS,
-    AVX2_COMPARE_INTRINSICS,
     SIMD_INTRINSICS,
 )
 from .registers import (
@@ -42,7 +42,6 @@ from .typesys import (
     is_signed_integer,
     is_str_type,
     is_unsigned_integer,
-    pointee_type,
     scalar_size,
     type_align,
     type_name,
@@ -491,24 +490,32 @@ class FunctionCompiler:
                     link_name = self._external_link_name(value)
                     args = value.get("args", [])
                     if link_name in fast_links:
-                        if args and isinstance(args[0], dict) and args[0].get("kind") == "var":
-                            selected_calls.append((fast_links[link_name], args[0].get("name"), top_index))
-                        else:
-                            selected_calls.append((fast_links[link_name], "", top_index))
-                    elif link_name.startswith("protea_channel_spsc_"):
-                        if args and isinstance(args[0], dict) and args[0].get("kind") == "var":
-                            other_spsc_accesses.append((link_name, args[0].get("name")))
-                    elif link_name not in lifecycle_or_spawn_calls:
-                        # Passing the handle to an opaque function could mutate
-                        # HEAD/TAIL behind the cached cursor. The thread-spawn
-                        # handoff and lifecycle calls are known and do not mutate
-                        # this endpoint's local sequence.
-                        if any(
-                            contains_channel_var(arg, name)
-                            for arg in args
-                            for _direction, name, _index in selected_calls
-                        ):
-                            opaque_channel_escape = True
+                        selected_calls.append(
+                            (
+                                fast_links[link_name],
+                                args[0].get("name")
+                                if args and isinstance(args[0], dict) and args[0].get("kind") == "var"
+                                else "",
+                                top_index,
+                            )
+                        )
+                    elif (
+                        link_name.startswith("protea_channel_spsc_")
+                        and args
+                        and isinstance(args[0], dict)
+                        and args[0].get("kind") == "var"
+                    ):
+                        other_spsc_accesses.append((link_name, args[0].get("name")))
+                    # Passing the handle to an opaque function could mutate
+                    # HEAD/TAIL behind the cached cursor. The thread-spawn
+                    # handoff and lifecycle calls are known and do not mutate
+                    # this endpoint's local sequence.
+                    elif link_name not in lifecycle_or_spawn_calls and any(
+                        contains_channel_var(arg, name)
+                        for arg in args
+                        for _direction, name, _index in selected_calls
+                    ):
+                        opaque_channel_escape = True
                 next_depth = loop_depth + (1 if kind in ("while", "for", "for_in") else 0)
                 for child in value.values():
                     walk(child, next_depth, top_index)
@@ -551,9 +558,12 @@ class FunctionCompiler:
         def has_channel_alias(value: Any) -> bool:
             if isinstance(value, dict):
                 kind = value.get("kind")
-                if kind == "var" and value.get("name") != channel_name:
-                    if is_direct_channel_alias(value.get("init")):
-                        return True
+                if (
+                    kind == "var"
+                    and value.get("name") != channel_name
+                    and is_direct_channel_alias(value.get("init"))
+                ):
+                    return True
                 if kind == "assign":
                     target = value.get("target", {})
                     if (
@@ -1454,6 +1464,56 @@ class FunctionCompiler:
         return False
 
     @staticmethod
+    def _r10_safe_expression(node: Any) -> bool:
+        """Whether evaluating this subtree leaves R10 untouched.
+
+        R10 is caller-saved scratch, so it can hold a binary-expression
+        temporary only when the other side cannot emit a call, division,
+        variable shift, array access, or a 64-bit immediate load. The subset
+        below is deliberately narrow: it covers the integer arithmetic that
+        dominates tight loops without changing the conservative path used by
+        calls and aggregate lowering.
+        """
+        if not isinstance(node, dict):
+            return False
+        kind = node.get("kind")
+        if kind in ("int", "bool", "char"):
+            return True
+        if kind == "var":
+            return node.get("_type") in ("i64", "u64", "bool")
+        if kind == "unary":
+            return node.get("op") in ("+", "-", "~", "!") and FunctionCompiler._r10_safe_expression(
+                node.get("value")
+            )
+        if kind != "binary":
+            return False
+        op = node.get("op")
+        left = node.get("left")
+        right = node.get("right")
+        if op in ("+", "-", "*", "&", "|", "^"):
+            for operand in (left, right):
+                if (
+                    isinstance(operand, dict)
+                    and operand.get("kind") in ("int", "char")
+                    and not -(1 << 31) <= int(operand["value"]) < (1 << 31)
+                ):
+                    return False
+            return FunctionCompiler._r10_safe_expression(left) and FunctionCompiler._r10_safe_expression(right)
+        if op in ("<<", ">>", ">>>"):
+            return (
+                FunctionCompiler._r10_safe_expression(left)
+                and isinstance(right, dict)
+                and right.get("kind") in ("int", "char")
+            )
+        if op in ("==", "!=", "<", "<=", ">", ">="):
+            return FunctionCompiler._r10_safe_expression(left) and FunctionCompiler._r10_safe_expression(right)
+        return False
+
+    def _r10_temp_usable(self) -> bool:
+        """R10 is free scratch only outside the inline SPSC cursor plan."""
+        return self.has_call and getattr(self, "spsc_cursor_plan", None) is None
+
+    @staticmethod
     def _direct_comparison_condition(node: Any) -> bool:
         if not isinstance(node, dict):
             return False
@@ -2011,15 +2071,26 @@ class FunctionCompiler:
         uses_non_scalar_values = False
         has_affine_exponentiation = False
         uses_power_of_two_division = False
+        r10_pressure_unsafe = False
 
         def inspect_function(node: Any) -> None:
             nonlocal function_has_call, uses_division, uses_string_values, uses_r8_r9_scratch
             nonlocal uses_non_scalar_values, has_affine_exponentiation, uses_power_of_two_division
+            nonlocal r10_pressure_unsafe
             if isinstance(node, dict):
                 if node.get("_affine_exponentiation"):
                     has_affine_exponentiation = True
                 if node.get("kind") == "call":
                     function_has_call = True
+                if node.get("kind") in ("match", "for_in", "index", "arraylit") or (
+                    node.get("kind") == "binary" and node.get("op") in ("**", "in")
+                ):
+                    r10_pressure_unsafe = True
+                if node.get("kind") == "compare_chain" and any(
+                    not self._r10_safe_expression(operand)
+                    for operand in node.get("operands", [])[1:]
+                ):
+                    r10_pressure_unsafe = True
                 if (node.get("kind") == "binary" and node.get("op") in ("/", "%")) or (
                     node.get("kind") == "assign" and node.get("op") in ("/=", "%=")
                 ):
@@ -2114,6 +2185,22 @@ class FunctionCompiler:
         base_pressure = min(
             self._pressure_with_register_locals(statements, set(), address_taken_cache),
             len(CALLEE_SAVED_TEMP_REGS),
+        )
+        # R10 can satisfy one expression temporary when the evaluated side is
+        # the narrow integer subset in _r10_safe_expression. Counting that slot
+        # lets a loop-carried local take the last callee-saved register without
+        # forcing every temporary through the stack.
+        spsc_plan_candidate = self._find_spsc_cursor_plan(statements) is not None
+        r10_expression_slots = (
+            1
+            if function_has_call
+            and not r10_pressure_unsafe
+            and not uses_division
+            and not uses_string_values
+            and not uses_non_scalar_values
+            and not uses_r8_r9_scratch
+            and not spsc_plan_candidate
+            else 0
         )
         const_counts = self._loop_constant_counts(statements)
         # Tiny leaf functions with parameters only should keep arguments in
@@ -2298,7 +2385,7 @@ class FunctionCompiler:
                     continue
                 available_temps = len(CALLEE_SAVED_TEMP_REGS) - sum(
                     1 for used_reg in trial_regs if used_reg in CALLEE_SAVED_TEMP_REGS
-                )
+                ) + r10_expression_slots
                 if adjusted <= available_temps:
                     chosen_reg = reg
                     required_temps = adjusted
@@ -2331,7 +2418,7 @@ class FunctionCompiler:
                 )
                 available_temps = len(CALLEE_SAVED_TEMP_REGS) - sum(
                     1 for used_reg in trial_regs if used_reg in CALLEE_SAVED_TEMP_REGS
-                )
+                ) + r10_expression_slots
                 if adjusted <= available_temps:
                     chosen_reg = reg
                     required_temps = adjusted
@@ -2451,9 +2538,7 @@ class FunctionCompiler:
             return False
         if any(reg not in CALLEE_SAVED_TEMP_REGS for reg in self.loop_constant_regs.values()):
             return False
-        if any(reg not in CALLEE_SAVED_TEMP_REGS for reg in self.temp_regs):
-            return False
-        return True
+        return not any(reg not in CALLEE_SAVED_TEMP_REGS for reg in self.temp_regs)
 
     def emit(self, line: str = "") -> None:
         self.lines.append("    " + line if line and not line.endswith(":") else line)
@@ -2742,7 +2827,7 @@ class FunctionCompiler:
                     and value.get("_native_lowering") == "display"
                     and not value.get("_standalone_syscall")
                 ):
-                    for argument, argument_type in zip(value.get("args", []), value.get("_format_types", [])):
+                    for argument, argument_type in zip(value.get("args", []), value.get("_format_types", []), strict=False):
                         if isinstance(argument_type, StructType):
                             # A named-field value evaluates to its address, but
                             # the address cannot stay in a register across the
@@ -2768,7 +2853,11 @@ class FunctionCompiler:
                             argument["_struct_print_base_name"] = new_print_slot()
                             nested: list[str] = []
 
-                            def collect_nested(t: StructType, depth: int = 0) -> None:
+                            def collect_nested(
+                                t: StructType,
+                                depth: int = 0,
+                                nested: list[int] = nested,
+                            ) -> None:
                                 if depth > 16:
                                     raise ProteaError(
                                         f"function {self.name}: named-field type {type_name(t)} nests too deeply to display"
@@ -2913,7 +3002,7 @@ class FunctionCompiler:
             key=lambda item: type_size(item[1].get("type")),
             reverse=True,
         )
-        for name, info in ordered_vars:
+        for _name, info in ordered_vars:
             if info.get("reg") or info.get("arg_reg") or info.get("external_global"):
                 continue
             typ = info["type"]
@@ -2990,8 +3079,19 @@ class FunctionCompiler:
         self.emit(f"pop {reg}")
         self.stack_depth -= 8
 
-    def save_rax_temp(self) -> tuple[str, str | None]:
+    def save_rax_temp(self, allow_r10: bool = False) -> tuple[str, str | None]:
         used_regs = {reg for kind, reg in self.active_temps if kind == "reg"}
+        if (
+            allow_r10
+            and self._r10_temp_usable()
+            and "r10" not in used_regs
+            and "r10" not in self.local_regs
+            and "r10" not in self.loop_constant_regs.values()
+        ):
+            self.emit("mov r10, rax")
+            ref = ("reg", "r10")
+            self.active_temps.append(ref)
+            return ref
         for reg in self.temp_regs:
             if reg not in used_regs:
                 self.emit(f"mov {reg}, rax")
@@ -3003,7 +3103,7 @@ class FunctionCompiler:
         self.active_temps.append(ref)
         return ref
 
-    def release_temp(self, ref: tuple[str, str | None], stack_target: str = "rcx") -> str:
+    def release_temp(self, ref: tuple[str, str | None], stack_target: str | None = None) -> str:
         if not self.active_temps or self.active_temps[-1] != ref:
             raise ProteaError(f"internal compiler error: non-LIFO temporary release in {self.name}")
         self.active_temps.pop()
@@ -3011,8 +3111,23 @@ class FunctionCompiler:
         if kind == "reg":
             assert reg is not None
             return reg
-        self.pop(stack_target)
-        return stack_target
+        target = stack_target or "rcx"
+        if stack_target is None:
+            # A spilled temporary must not land in a register that already
+            # holds an earlier temporary.  `a * (2 * (b / 3) + 1)` with a
+            # computed `a` stages the outer left operand in RCX and the inner
+            # constant on the stack; popping both into RCX dropped the outer
+            # operand and multiplied by the constant instead.
+            busy = {temp_reg for temp_kind, temp_reg in self.active_temps if temp_kind == "reg"}
+            busy |= set(self.loop_constant_regs.values())
+            busy |= set(self.local_regs)
+            if target in busy:
+                for candidate in ("r11", "r10", "rdx"):
+                    if candidate not in busy:
+                        target = candidate
+                        break
+        self.pop(target)
+        return target
 
     def _emit_spsc_send_inline(self, name: str) -> None:
         """Inline the uncontended SPSC send path; retain the blocking slow path.
@@ -3774,7 +3889,7 @@ class FunctionCompiler:
         args = node.get("args", [])
         if len(params) != len(args):
             return None
-        for arg, (_param_name, param_type) in zip(args, params):
+        for arg, (_param_name, param_type) in zip(args, params, strict=False):
             if not self._tail_scalar_type(param_type):
                 return None
             try:
@@ -4251,10 +4366,9 @@ class FunctionCompiler:
             and is_integer_type(target_type)
             and scalar_size(target_type) == 8
             and value.get("kind") in ("var", "member", "index")
-        ):
-            if value.get("kind") != "var" or self.lookup(value["name"]).get("reg"):
-                self.gen_expr(value)
-                return
+        ) and (value.get("kind") != "var" or self.lookup(value["name"]).get("reg")):
+            self.gen_expr(value)
+            return
         self.gen_expr(node["value"])
         if node.get("_pointer_cast") or source_type == target_type:
             return
@@ -4413,26 +4527,40 @@ class FunctionCompiler:
         elif op == "*":
             self.emit(f"imul rax, {left_reg}")
         elif op in ("/", "%"):
-            self.emit("mov r11, rax")
+            # RAX holds the divisor and left_reg the dividend.  Pick a scratch
+            # register that is neither of them and not live: hardcoding R11
+            # clobbered the dividend when left_reg itself was R11.
+            busy = {temp_reg for temp_kind, temp_reg in self.active_temps if temp_kind == "reg"}
+            busy |= set(self.local_regs)
+            busy |= set(self.loop_constant_regs.values())
+            divisor_reg = None
+            for candidate in ("r11", "rcx", "r10", "rdx"):
+                if candidate != left_reg and candidate not in busy:
+                    divisor_reg = candidate
+                    break
+            if divisor_reg is None:
+                divisor_reg = "r11" if left_reg != "r11" else "rcx"
+            constant_reg = "r10" if divisor_reg != "r10" else "rdx"
+            self.emit(f"mov {divisor_reg}, rax")
             self.emit(f"mov rax, {left_reg}")
-            self.emit("test r11, r11")
+            self.emit(f"test {divisor_reg}, {divisor_reg}")
             self.emit(f"jz {self.arithmetic_fail_label}")
             if is_signed_integer(typ):
                 if bits == 64:
-                    self.emit("mov r10, 0x8000000000000000")
+                    self.emit(f"mov {constant_reg}, 0x8000000000000000")
                 else:
-                    self.emit(f"mov r10, {-(1 << (bits - 1))}")
+                    self.emit(f"mov {constant_reg}, {-(1 << (bits - 1))}")
                 safe = self.label("typed_division_safe")
-                self.emit("cmp rax, r10")
+                self.emit(f"cmp rax, {constant_reg}")
                 self.emit(f"jne {safe}")
-                self.emit("cmp r11, -1")
+                self.emit(f"cmp {divisor_reg}, -1")
                 self.emit(f"je {self.arithmetic_fail_label}")
                 self.emit(safe + ":")
                 self.emit("cqo")
-                self.emit("idiv r11")
+                self.emit(f"idiv {divisor_reg}")
             else:
                 self.emit("xor edx, edx")
-                self.emit("div r11")
+                self.emit(f"div {divisor_reg}")
             self.arithmetic_fail_used = True
             if op == "%":
                 self.emit("mov rax, rdx")
@@ -4520,10 +4648,7 @@ class FunctionCompiler:
             self._normalize_register(info["reg"], typ)
             return
         width = scalar_size(typ)
-        if info.get("arg_reg"):
-            addr = None
-        else:
-            addr = f"[rbp - {info['offset']}]"
+        addr = None if info.get("arg_reg") else f"[rbp - {info['offset']}]"
         suffix = {1: "byte", 2: "word", 4: "dword", 8: "qword"}[width]
         source_part = {1: 0, 2: 1, 4: 2, 8: None}[width]
         operand = source if source_part is None else self.REG_PARTS[source][source_part]
@@ -5685,14 +5810,19 @@ class FunctionCompiler:
                         jump_on_zero = (node["op"] == "==") == jump_when_true
                         self.emit(f"{'jz' if jump_on_zero else 'jnz'} {target}")
                         return
-        if kind == "compare_chain" and len(node.get("ops", [])) == 1 and len(node.get("operands", [])) == 2:
-            if self._emit_comparison_branch(
+        if (
+            kind == "compare_chain"
+            and len(node.get("ops", [])) == 1
+            and len(node.get("operands", [])) == 2
+            and self._emit_comparison_branch(
                 node["operands"][0], node["operands"][1], node["ops"][0], target, jump_when_true
-            ):
-                return
-        elif kind == "binary" and node.get("op") in ("<", "<=", ">", ">=", "==", "!="):
-            if self._emit_comparison_branch(node["left"], node["right"], node["op"], target, jump_when_true):
-                return
+            )
+        ) or (
+            kind == "binary"
+            and node.get("op") in ("<", "<=", ">", ">=", "==", "!=")
+            and self._emit_comparison_branch(node["left"], node["right"], node["op"], target, jump_when_true)
+        ):
+            return
         self.gen_expr(node)
         self.emit("test rax, rax")
         self.emit(f"{'jnz' if jump_when_true else 'jz'} {target}")
@@ -6592,7 +6722,7 @@ class FunctionCompiler:
         self.emit("inc qword [rax]")
         if all(self._scalar_value_preserves_r11(value) for value in field_values):
             for (_field_name, field_type, field_offset), field_value in zip(
-                element.fields, field_values
+                element.fields, field_values, strict=False
             ):
                 self.gen_expr(field_value)
                 width = scalar_size(field_type)
@@ -6607,7 +6737,7 @@ class FunctionCompiler:
         self.push_reg("r11")
         slot_valid = True
         for (_field_name, field_type, field_offset), field_value in zip(
-            element.fields, field_values
+            element.fields, field_values, strict=False
         ):
             self.gen_expr(field_value)
             if not self._scalar_value_preserves_r11(field_value):
@@ -7290,7 +7420,7 @@ class FunctionCompiler:
                 self.emit("xor eax, eax")
                 return
             arg_types = node.get("_format_types", [])
-            for arg, arg_type in zip(args, arg_types):
+            for arg, arg_type in zip(args, arg_types, strict=False):
                 if arg.get("_native_lowering") == "format":
                     self._gen_format_output(arg)
                     continue
@@ -7439,7 +7569,7 @@ class FunctionCompiler:
             label = self.compiler.string_labels[message]
             self.emit(f"lea rax, [rel {label}]")
             return
-        if name == "assert":
+        if name == "assert" or node.get("_assert_intrinsic"):
             if len(args) != 1:
                 raise ProteaError("assert expects exactly one argument")
             self.gen_expr(args[0])
@@ -7447,6 +7577,13 @@ class FunctionCompiler:
             self.emit("test rax, rax")
             self.emit(f"jnz {ok}")
             self.emit(f"jmp {self.assert_fail_label}")
+            # The failure label and its exit status are emitted after the
+            # function body, so record the use now and continue on the
+            # success edge instead of falling through to call resolution.
+            self.assert_fail_used = True
+            self.emit(ok + ":")
+            self.emit("xor eax, eax")
+            return
         if name == "panic" or node.get("_panic_intrinsic"):
             if len(args) != 1:
                 raise ProteaError("panic expects exactly one argument")
@@ -7459,10 +7596,6 @@ class FunctionCompiler:
             self.emit("mov rdi, 101")
             self.emit("syscall")
             self.emit("ud2")
-            return
-            self.assert_fail_used = True
-            self.emit(ok + ":")
-            self.emit("xor eax, eax")
             return
         if name in FLOAT_INTRINSICS:
             self.gen_float_intrinsic(name, args)
@@ -7510,7 +7643,7 @@ class FunctionCompiler:
         if len(args) != len(sig["params"]):
             raise ProteaError(f"function {self.name}: {name} expects {len(sig['params'])} arguments, got {len(args)}")
         slot_types: list[Any] = []
-        for _arg, (_param_name, param_type) in zip(args, sig["params"]):
+        for _arg, (_param_name, param_type) in zip(args, sig["params"], strict=False):
             if is_str_type(param_type):
                 # System V represents a two-word &str as pointer and length.
                 slot_types.extend(["ptr", "len"])
@@ -7519,7 +7652,7 @@ class FunctionCompiler:
         if len(slot_types) > len(self.ARG_REGS):
             raise ProteaError(f"call to {name} uses {len(slot_types)} ABI argument registers; Protea supports six")
 
-        for arg, (_param_name, param_type) in zip(args, sig["params"]):
+        for arg, (_param_name, param_type) in zip(args, sig["params"], strict=False):
             got = self.expr_type(arg)
             self.check_expected(got, param_type, f"argument to {name}", arg)
 
@@ -7547,7 +7680,7 @@ class FunctionCompiler:
             and len(slot_types) == len(args)
             and all(
                 not isinstance(param_type, (ArrayType, StructType)) and not is_str_type(param_type)
-                for _arg, (_param_name, param_type) in zip(args, sig["params"])
+                for _arg, (_param_name, param_type) in zip(args, sig["params"], strict=False)
             )
         )
         link_name = self._external_link_name(node) if not indirect else ""
@@ -7621,7 +7754,7 @@ class FunctionCompiler:
             # System V AMD64 uses independent GP and SSE argument-register
             # sequences. Stage values first so nested calls cannot clobber
             # already assigned argument registers.
-            for arg, (_param_name, _param_type) in zip(args, sig["params"]):
+            for arg, (_param_name, _param_type) in zip(args, sig["params"], strict=False):
                 self.gen_expr(arg)
                 self.push_rax()
             gp_index = 0
@@ -7645,7 +7778,7 @@ class FunctionCompiler:
         else:
             # General path: preserve every value because strings, nested
             # calls, and complex expressions may clobber caller-save regs.
-            for arg, (_param_name, param_type) in zip(args, sig["params"]):
+            for arg, (_param_name, param_type) in zip(args, sig["params"], strict=False):
                 self.gen_expr(arg)
                 if is_str_type(param_type):
                     self.push_rax()
@@ -8137,7 +8270,7 @@ class FunctionCompiler:
                 # fewer intermediate alive while the shallow side runs.
                 left_node, right_node = right_node, left_node
         self.gen_expr(left_node)
-        left_temp = self.save_rax_temp()
+        left_temp = self.save_rax_temp(allow_r10=self._r10_safe_expression(right_node))
         self.gen_expr(right_node)
         left_reg = self.release_temp(left_temp)
         if op == "+":
@@ -8150,19 +8283,33 @@ class FunctionCompiler:
         elif op in ("/", "%"):
             # Guard both architectural IDIV traps: divisor zero and
             # INT64_MIN / -1 (quotient does not fit in signed 64 bits).
-            self.emit("mov r11, rax")  # divisor
+            # RAX holds the divisor and left_reg the numerator, so the divisor
+            # scratch must be neither: a fixed R11 overwrote the numerator
+            # whenever left_reg was already R11.
+            busy = {temp_reg for temp_kind, temp_reg in self.active_temps if temp_kind == "reg"}
+            busy |= set(self.local_regs)
+            busy |= set(self.loop_constant_regs.values())
+            divisor_reg = None
+            for candidate in ("r11", "rcx", "r10", "rdx"):
+                if candidate != left_reg and candidate not in busy:
+                    divisor_reg = candidate
+                    break
+            if divisor_reg is None:
+                divisor_reg = "r11" if left_reg != "r11" else "rcx"
+            constant_reg = "r10" if divisor_reg != "r10" else "rdx"
+            self.emit(f"mov {divisor_reg}, rax")  # divisor
             self.emit(f"mov rax, {left_reg}")  # numerator
-            self.emit("test r11, r11")
+            self.emit(f"test {divisor_reg}, {divisor_reg}")
             self.emit(f"jz {self.arithmetic_fail_label}")
-            self.emit("mov r10, 0x8000000000000000")
+            self.emit(f"mov {constant_reg}, 0x8000000000000000")
             safe_div = self.label("division_safe")
-            self.emit("cmp rax, r10")
+            self.emit(f"cmp rax, {constant_reg}")
             self.emit(f"jne {safe_div}")
-            self.emit("cmp r11, -1")
+            self.emit(f"cmp {divisor_reg}, -1")
             self.emit(f"je {self.arithmetic_fail_label}")
             self.emit(safe_div + ":")
             self.emit("cqo")
-            self.emit("idiv r11")
+            self.emit(f"idiv {divisor_reg}")
             self.arithmetic_fail_used = True
             if op == "%":
                 self.emit("mov rax, rdx")
@@ -8205,7 +8352,8 @@ class FunctionCompiler:
             raise ProteaError("internal IR error: malformed comparison chain")
 
         self.gen_expr(operands[0])
-        previous_ref = self.save_rax_temp()
+        next_operands_safe = all(self._r10_safe_expression(operand) for operand in operands[1:])
+        previous_ref = self.save_rax_temp(allow_r10=next_operands_safe)
         if previous_ref[0] != "reg":
             # The chain keeps one value live for the entire expression. Pressure
             # planning should reserve a callee-saved register for it.
@@ -8222,7 +8370,7 @@ class FunctionCompiler:
             ">": "jbe" if unsigned else "jle",
             ">=": "jb" if unsigned else "jl",
         }
-        for op, operand in zip(operators, operands[1:]):
+        for op, operand in zip(operators, operands[1:], strict=False):
             self.gen_expr(operand)
             if is_float_type(value_type):
                 if value_type == "f16":
@@ -8355,7 +8503,7 @@ class FunctionCompiler:
 
         # Evaluate left-to-right and stage values on the stack. This preserves
         # argument values even when an argument expression itself uses RDI/RSI/RDX.
-        for arg, expected in zip(args, spec["params"]):
+        for arg, expected in zip(args, spec["params"], strict=False):
             self.check_expected(self.expr_type(arg), expected, f"argument to {name}", arg)
             self.gen_expr(arg)
             self.push_rax()
@@ -8406,7 +8554,7 @@ class FunctionCompiler:
         spec = AVX2_COMPARE_INTRINSICS[name]
         if len(args) != 2:
             raise ProteaError(f"intrinsic {name} expects exactly two pointer arguments")
-        for arg, expected in zip(args, spec["params"]):
+        for arg, expected in zip(args, spec["params"], strict=False):
             self.check_expected(self.expr_type(arg), expected, f"argument to {name}", arg)
             self.gen_expr(arg)
             self.push_rax()
@@ -8451,7 +8599,7 @@ class FunctionCompiler:
         spec = AVX2_COMPARE_INTRINSICS[name]
         if len(args) != 2:
             raise ProteaError(f"intrinsic {name} expects exactly two pointer arguments")
-        for arg, expected in zip(args, spec["params"]):
+        for arg, expected in zip(args, spec["params"], strict=False):
             self.check_expected(self.expr_type(arg), expected, f"argument to {name}", arg)
             self.gen_expr(arg)
             self.push_rax()
@@ -8810,10 +8958,7 @@ class FunctionCompiler:
             # Dispatch on the union's tag (rdx) instead of its payload.
             self.emit("mov rax, rdx")
         scrutinee = self.save_rax_temp()
-        if scrutinee[0] == "stack":
-            reg = "r11"
-        else:
-            reg = scrutinee[1]
+        reg = "r11" if scrutinee[0] == "stack" else scrutinee[1]
         unsigned = (
             is_unsigned_integer(value_type)
             or isinstance(value_type, EnumType)
@@ -8831,7 +8976,7 @@ class FunctionCompiler:
             return
 
         # Dispatch section. A failed arm guard jumps to the next arm's tests.
-        for arm_index, (arm, arm_label) in enumerate(zip(node["arms"], arm_labels)):
+        for arm_index, (arm, arm_label) in enumerate(zip(node["arms"], arm_labels, strict=False)):
             self.emit(test_labels[arm_index] + ":")
             if scrutinee[0] == "stack":
                 # Guards may call functions or use caller-saved registers; reload
@@ -8866,7 +9011,7 @@ class FunctionCompiler:
         self.emit(f"jmp {no_match}")
 
         # Arm bodies. If a guard fails, dispatch continues at the next arm.
-        for index, (arm, arm_label) in enumerate(zip(node["arms"], arm_labels)):
+        for index, (arm, arm_label) in enumerate(zip(node["arms"], arm_labels, strict=False)):
             self.emit(arm_label + ":")
             binding = arm.get("_binding")
             if binding is not None:
@@ -9124,7 +9269,7 @@ class FunctionCompiler:
                 raise ProteaError("internal compiler error: unsupported affine SIMD factor")
             self.emit(f"paddq {dest_reg}, {base_reg}")
 
-        for affine_reg, shifted_reg in zip(range(4, 8), range(8, 12)):
+        for affine_reg, shifted_reg in zip(range(4, 8), range(8, 12), strict=False):
             affine = f"xmm{affine_reg}"
             shifted = f"xmm{shifted_reg}"
             emit_affine("xmm12", affine, "xmm14")
@@ -9149,7 +9294,7 @@ class FunctionCompiler:
         broadcast_i64("xmm13", 8 << shift)
 
         self.emit(loop + ":")
-        for affine_reg, shifted_reg, accumulator_reg in zip(range(4, 8), range(8, 12), range(4)):
+        for affine_reg, shifted_reg, accumulator_reg in zip(range(4, 8), range(8, 12), range(4), strict=False):
             affine = f"xmm{affine_reg}"
             shifted = f"xmm{shifted_reg}"
             self.emit("movdqa xmm12, " + affine)
@@ -9887,7 +10032,7 @@ class FunctionCompiler:
             scratch = "r10" if source != "r10" and target_reg != "r10" else "r11"
             self.emit(f"mov {scratch}, {index}")
             index = scratch
-        if target_reg == source or target_reg == index:
+        if target_reg in (source, index):
             return False
         if scale == 1:
             if factor == 7 and not source.startswith("qword [") and source != index:
@@ -10205,7 +10350,7 @@ class FunctionCompiler:
     def _emit_struct_initializer(
         self, struct_type: StructType, base_offset: int, field_values: list[dict[str, Any]]
     ) -> None:
-        for (_field_name, field_type, field_offset), value in zip(struct_type.fields, field_values):
+        for (_field_name, field_type, field_offset), value in zip(struct_type.fields, field_values, strict=False):
             absolute = base_offset - field_offset
             if isinstance(field_type, StructType):
                 nested_values = value.get("_field_values")
@@ -10408,7 +10553,7 @@ class FunctionCompiler:
                 "protea_channel_spsc_spin_recv",
                 "protea_channel_spsc_spin_recv_unchecked",
             }
-        for target, source_reg in zip(st["targets"], ("rax", "rdx")):
+        for target, source_reg in zip(st["targets"], ("rax", "rdx"), strict=False):
             if target["name"] == "_":
                 continue
             info = self.lookup(target["name"])
@@ -11074,37 +11219,39 @@ class FunctionCompiler:
                     self.gen_cond_jump(st["cond"], start, True)
                 self.emit(end + ":")
             else:
-                if not self._emit_spsc_try_send_retry_while(st, start, end):
-                    if not self._emit_spsc_try_recv_break_retry_loop(st, start, end):
-                        self.emit(start + ":")
-                        self.gen_cond_jump(st["cond"], end, False)
-                        self._push_loop(end, start, st.get("label"))
-                        self.loop_scope_depths.append(len(self.scope_cleanup_stack))
-                        _cond = st.get("cond", {})
-                        _rf_name = None
-                        _rf_end = None
-                        if _cond.get("kind") == "compare_chain" and _cond.get("ops") == ["<"] and len(_cond.get("operands", [])) == 2:
-                            _l, _r = _cond["operands"]
-                            if isinstance(_l, dict) and _l.get("kind") == "var":
-                                _rf_name = _l.get("name")
-                            if isinstance(_r, dict) and _r.get("kind") == "int":
-                                _rf_end = _r
-                        elif _cond.get("kind") == "binary" and _cond.get("op") == "<":
-                            _l = _cond.get("left", {})
-                            _r = _cond.get("right", {})
-                            if isinstance(_l, dict) and _l.get("kind") == "var":
-                                _rf_name = _l.get("name")
-                            if isinstance(_r, dict) and _r.get("kind") == "int":
-                                _rf_end = _r
-                        if _rf_name is not None:
-                            self.range_for_in_bounds.append((_rf_name, _rf_end))
-                        self._gen_scoped_statements(st["body"])
-                        if _rf_name is not None:
-                            self.range_for_in_bounds.pop()
-                        self.loop_scope_depths.pop()
-                        self._pop_loop()
-                        self.emit(f"jmp {start}")
-                        self.emit(end + ":")
+                retry_emitted = self._emit_spsc_try_send_retry_while(st, start, end)
+                if not retry_emitted:
+                    retry_emitted = self._emit_spsc_try_recv_break_retry_loop(st, start, end)
+                if not retry_emitted:
+                    self.emit(start + ":")
+                    self.gen_cond_jump(st["cond"], end, False)
+                    self._push_loop(end, start, st.get("label"))
+                    self.loop_scope_depths.append(len(self.scope_cleanup_stack))
+                    _cond = st.get("cond", {})
+                    _rf_name = None
+                    _rf_end = None
+                    if _cond.get("kind") == "compare_chain" and _cond.get("ops") == ["<"] and len(_cond.get("operands", [])) == 2:
+                        _l, _r = _cond["operands"]
+                        if isinstance(_l, dict) and _l.get("kind") == "var":
+                            _rf_name = _l.get("name")
+                        if isinstance(_r, dict) and _r.get("kind") == "int":
+                            _rf_end = _r
+                    elif _cond.get("kind") == "binary" and _cond.get("op") == "<":
+                        _l = _cond.get("left", {})
+                        _r = _cond.get("right", {})
+                        if isinstance(_l, dict) and _l.get("kind") == "var":
+                            _rf_name = _l.get("name")
+                        if isinstance(_r, dict) and _r.get("kind") == "int":
+                            _rf_end = _r
+                    if _rf_name is not None:
+                        self.range_for_in_bounds.append((_rf_name, _rf_end))
+                    self._gen_scoped_statements(st["body"])
+                    if _rf_name is not None:
+                        self.range_for_in_bounds.pop()
+                    self.loop_scope_depths.pop()
+                    self._pop_loop()
+                    self.emit(f"jmp {start}")
+                    self.emit(end + ":")
         if hoisted_reduction:
             self._emit_hoisted_dynamic_simd_epilogue(hoisted_reduction["accumulator"])
         if hoisted_fixed_reduction:
@@ -11725,19 +11872,32 @@ class FunctionCompiler:
         elif op == "*":
             self.emit(f"imul rax, {left_reg}")
         elif op in ("/", "%"):
-            self.emit("mov r11, rax")
+            # The divisor scratch must differ from both RAX (divisor source)
+            # and left_reg (numerator): a fixed R11 clobbered the numerator.
+            busy = {temp_reg for temp_kind, temp_reg in self.active_temps if temp_kind == "reg"}
+            busy |= set(self.local_regs)
+            busy |= set(self.loop_constant_regs.values())
+            divisor_reg = None
+            for candidate in ("r11", "rcx", "r10", "rdx"):
+                if candidate != left_reg and candidate not in busy:
+                    divisor_reg = candidate
+                    break
+            if divisor_reg is None:
+                divisor_reg = "r11" if left_reg != "r11" else "rcx"
+            constant_reg = "r10" if divisor_reg != "r10" else "rdx"
+            self.emit(f"mov {divisor_reg}, rax")
             self.emit(f"mov rax, {left_reg}")
-            self.emit("test r11, r11")
+            self.emit(f"test {divisor_reg}, {divisor_reg}")
             self.emit(f"jz {self.arithmetic_fail_label}")
-            self.emit("mov r10, 0x8000000000000000")
+            self.emit(f"mov {constant_reg}, 0x8000000000000000")
             safe_div = self.label("division_safe")
-            self.emit("cmp rax, r10")
+            self.emit(f"cmp rax, {constant_reg}")
             self.emit(f"jne {safe_div}")
-            self.emit("cmp r11, -1")
+            self.emit(f"cmp {divisor_reg}, -1")
             self.emit(f"je {self.arithmetic_fail_label}")
             self.emit(safe_div + ":")
             self.emit("cqo")
-            self.emit("idiv r11")
+            self.emit(f"idiv {divisor_reg}")
             self.arithmetic_fail_used = True
             if op == "%":
                 self.emit("mov rax, rdx")
@@ -11923,7 +12083,7 @@ class FunctionCompiler:
             if self.vars[cursor_channel].get("param"):
                 self._emit_spsc_cursor_init(parameter=True)
 
-        for name, info in self.vars.items():
+        for _name, info in self.vars.items():
             if info["param"]:
                 continue
             typ = info["type"]
@@ -11934,7 +12094,11 @@ class FunctionCompiler:
                 if self._emit_rep_zero_fill(typ, info["offset"]):
                     continue
 
-                def zero_array(array_type: ArrayType, add: int = 0) -> None:
+                def zero_array(
+                    array_type: ArrayType,
+                    add: int = 0,
+                    info: dict[str, Any] = info,
+                ) -> None:
                     element_type = array_type.element
                     element_size = type_size(element_type)
                     for index in range(array_type.count):
@@ -12358,7 +12522,11 @@ class Compiler:
             body = function.get("body", [])
             declarations: dict[str, list[tuple[dict[str, Any], int]]] = {}
 
-            def collect_locals(items: list[dict[str, Any]], depth: int = 0) -> None:
+            def collect_locals(
+                items: list[dict[str, Any]],
+                depth: int = 0,
+                declarations: dict[str, list[tuple[dict[str, Any], int]]] = declarations,
+            ) -> None:
                 for statement in items:
                     if statement.get("kind") == "var":
                         declarations.setdefault(statement.get("name", ""), []).append((statement, depth))
@@ -12370,7 +12538,10 @@ class Compiler:
             collect_locals(body)
             assigned: set[str] = set()
 
-            def collect_assignments(value: Any) -> None:
+            def collect_assignments(
+                value: Any,
+                assigned: set[str] = assigned,
+            ) -> None:
                 if isinstance(value, dict):
                     if value.get("kind") in ("assign", "postfix"):
                         target = value.get("target", {})
@@ -12430,7 +12601,11 @@ class Compiler:
             if constants:
                 used_as_display_constant: set[str] = set()
 
-                def rewrite_display_calls(value: Any) -> None:
+                def rewrite_display_calls(
+                    value: Any,
+                    constants: dict[str, dict[str, Any]] = constants,
+                    used_as_display_constant: set[str] = used_as_display_constant,
+                ) -> None:
                     if isinstance(value, dict):
                         if value.get("kind") == "call" and value.get("_native_lowering") == "display":
                             rewritten_args = []
@@ -12535,7 +12710,11 @@ class Compiler:
             assigned: set[str] = set()
             address_taken: set[str] = set()
 
-            def collect_static_candidates(items: list[dict[str, Any]], depth: int = 0) -> None:
+            def collect_static_candidates(
+                items: list[dict[str, Any]],
+                depth: int = 0,
+                declarations: dict[str, list[tuple[dict[str, Any], int]]] = declarations,
+            ) -> None:
                 for statement in items:
                     if statement.get("kind") == "var":
                         declarations.setdefault(str(statement.get("name", "")), []).append((statement, depth))
@@ -12544,7 +12723,11 @@ class Compiler:
                         if isinstance(child, list):
                             collect_static_candidates(child, depth + 1)
 
-            def collect_mutations(value: Any) -> None:
+            def collect_mutations(
+                value: Any,
+                assigned: set[str] = assigned,
+                address_taken: set[str] = address_taken,
+            ) -> None:
                 if isinstance(value, dict):
                     if value.get("kind") in ("assign", "postfix"):
                         target = value.get("target", {})
@@ -12575,7 +12758,11 @@ class Compiler:
             static_bindings: dict[str, dict[str, Any]] = {}
             used_static_bindings: set[str] = set()
 
-            def substitute_display_bindings(value: Any) -> Any:
+            def substitute_display_bindings(
+                value: Any,
+                static_bindings: dict[str, dict[str, Any]] = static_bindings,
+                used_static_bindings: set[str] = used_static_bindings,
+            ) -> Any:
                 if isinstance(value, list):
                     return [substitute_display_bindings(child) for child in value]
                 if not isinstance(value, dict):

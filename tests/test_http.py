@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import shutil
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -58,6 +60,110 @@ class HttpModuleCompileTests(unittest.TestCase):
             assembly, _imports, _ir = compile_source(source, optimize_level=2)
         self.assertIn("__protea_mod_std__http__res__a1", assembly)
         self.assertIn("__protea_mod_std__http__res__a2", assembly)
+
+
+class HttpFramingHardeningTests(unittest.TestCase):
+    """Ambiguous or overflowing body framing must be rejected, not parsed."""
+
+    @staticmethod
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    @staticmethod
+    def _probe(port: int, request: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            sock.sendall(request)
+            sock.settimeout(2)
+            chunks: list[bytes] = []
+            while True:
+                try:
+                    data = sock.recv(65536)
+                except TimeoutError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+
+    def test_oversized_and_ambiguous_framing_is_rejected(self):
+        port = self._free_port()
+        source_text = f"""
+            use std::http;
+
+            @route("/")
+            fn index() -> String {{ ret http::res("ok"); }}
+
+            fn main() -> error? {{
+                let (status, server_error) = http::serve({port}, routes);
+                if status < 0 {{ ret server_error; }}
+                ret server_error;
+            }}
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-http-framing-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "server.p"
+            executable = tempdir / "server"
+            source.write_text(source_text, encoding="utf-8")
+            build = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if build.returncode:
+                raise AssertionError(build.stderr)
+            server = subprocess.Popen(
+                [str(executable)], cwd=ROOT,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                deadline = time.time() + 5
+                while True:
+                    try:
+                        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                            break
+                    except OSError:
+                        if time.time() > deadline:
+                            raise AssertionError("server did not start") from None
+                        time.sleep(0.05)
+
+                huge_cl = (
+                    b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: "
+                    + b"9" * 40 + b"\r\n\r\n"
+                )
+                self.assertTrue(
+                    self._probe(port, huge_cl).startswith(b"HTTP/1.1 413")
+                )
+
+                huge_chunk = (
+                    b"POST / HTTP/1.1\r\nHost: x\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                    + b"F" * 40 + b"\r\n"
+                )
+                self.assertTrue(
+                    self._probe(port, huge_chunk).startswith(b"HTTP/1.1 413")
+                )
+
+                ambiguous = (
+                    b"POST / HTTP/1.1\r\nHost: x\r\n"
+                    b"Content-Length: 5, 5\r\n\r\nhello"
+                )
+                self.assertTrue(
+                    self._probe(port, ambiguous).startswith(b"HTTP/1.1 413")
+                )
+
+                conflict = (
+                    b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\nhello"
+                )
+                self.assertEqual(self._probe(port, conflict), b"")
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
 
 
 class HttpRouteAttributeTests(unittest.TestCase):
@@ -552,3 +658,208 @@ class NativeHttpQueryTests(unittest.TestCase):
             }
         """)
         self.assertEqual(output, "q=a&b&x=1 2\nname=Jürgen\n%zz%4\n\n")
+
+
+@unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
+class NativeHttpLongInputTests(unittest.TestCase):
+    def compile_and_run(self, source_text: str) -> str:
+        with tempfile.TemporaryDirectory(prefix="protea-http-long-") as temp:
+            directory = Path(temp)
+            source = directory / "main.p"
+            executable = directory / "main"
+            source.write_text(source_text, encoding="utf-8")
+            built = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            result = subprocess.run(
+                [str(executable)],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=20,
+            )
+            return result.stdout
+
+    def test_query_value_handles_values_longer_than_the_old_staging_buffer(self):
+        # The old implementation copied each value into a fixed 2048-byte stack
+        # buffer with no bound check, so this input overwrote the frame.
+        payload = "a" * 5000
+        output = self.compile_and_run(f"""
+            use std::http;
+            use std::io;
+
+            fn main() {{
+                var value: String = http::query_value("name={payload}", "name");
+                io::println(len(value));
+            }}
+        """)
+        self.assertEqual(output.strip(), "5000")
+
+    def test_decode_query_and_path_param_return_long_values_whole(self):
+        payload = "b" * 3000
+        output = self.compile_and_run(f"""
+            use std::http;
+            use std::io;
+
+            fn main() {{
+                var decoded: String = http::decode_query("{payload}");
+                io::println(len(decoded));
+                var captured: String = http::path_param(
+                    "/files/*rest",
+                    "/files/{payload}",
+                    "rest"
+                );
+                io::println(len(captured));
+            }}
+        """)
+        self.assertEqual(output, "3000\n3000\n")
+
+
+class HttpSmugglingHardeningTests(unittest.TestCase):
+    """Framing another parser could read differently must be rejected."""
+
+    @staticmethod
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    @staticmethod
+    def _probe(port: int, request: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+            try:
+                sock.sendall(request)
+            except OSError:
+                return b""
+            sock.settimeout(1.5)
+            chunks: list[bytes] = []
+            while True:
+                try:
+                    data = sock.recv(65536)
+                except (TimeoutError, OSError):
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+
+    def _run_server(self, port: int):
+        source_text = f"""
+            use std::http;
+
+            @route("/")
+            fn index() -> String {{ ret http::res("ok"); }}
+
+            fn main() -> error? {{
+                let (status, server_error) = http::serve({port}, routes);
+                if status < 0 {{ ret server_error; }}
+                ret server_error;
+            }}
+        """
+        temp = tempfile.TemporaryDirectory(prefix="protea-http-smuggling-")
+        tempdir = Path(temp.name)
+        source = tempdir / "server.p"
+        executable = tempdir / "server"
+        source.write_text(source_text, encoding="utf-8")
+        build = subprocess.run(
+            [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+            cwd=ROOT, check=False, text=True, capture_output=True,
+        )
+        if build.returncode:
+            temp.cleanup()
+            raise AssertionError(build.stderr)
+        server = subprocess.Popen(
+            [str(executable)], cwd=ROOT,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        deadline = time.time() + 5
+        while True:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                if time.time() > deadline:
+                    server.kill()
+                    server.wait()
+                    temp.cleanup()
+                    raise AssertionError("server did not start") from None
+                time.sleep(0.05)
+        return server, temp
+
+    def test_ambiguous_framing_is_rejected(self):
+        port = self._free_port()
+        server, temp = self._run_server(port)
+        try:
+            rejected = [
+                # Any coding other than chunked changes where the body ends.
+                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n",
+                # chunked must be the only coding, not merely present.
+                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n",
+                # Repeated framing fields are ambiguous between parsers.
+                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
+                b"Transfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
+                # Whitespace before the colon hides the field from this parser.
+                b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello",
+                # obs-fold continuation lines are forbidden by RFC 7230.
+                b"POST / HTTP/1.1\r\nHost: x\r\nX: y\r\n folded\r\n\r\n",
+            ]
+            for request in rejected:
+                self.assertEqual(self._probe(port, request), b"", request)
+
+            # Chunk data must be followed by exactly CRLF; anything else is
+            # malformed framing and the connection is closed without a body.
+            self.assertEqual(
+                self._probe(
+                    port,
+                    b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    b"5\r\nhelloX0\r\n\r\n",
+                ),
+                b"",
+            )
+
+            rejected_with_status = [
+                # A second Content-Length value inside the same field.
+                b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5 5\r\n\r\nhello",
+            ]
+            for request in rejected_with_status:
+                self.assertTrue(
+                    self._probe(port, request).startswith(b"HTTP/1.1 413"), request
+                )
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            temp.cleanup()
+
+    def test_keep_alive_survives_an_idle_poll_tick(self):
+        port = self._free_port()
+        server, temp = self._run_server(port)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
+                sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                sock.settimeout(1.5)
+                first = sock.recv(65536)
+                self.assertTrue(first.startswith(b"HTTP/1.1 200"), first)
+                # The loop now wakes every POLL_TICK_MS; an idle keep-alive
+                # connection must not be dropped by that timeout path.
+                time.sleep(2.2)
+                sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                second = sock.recv(65536)
+                self.assertTrue(second.startswith(b"HTTP/1.1 200"), second)
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            temp.cleanup()

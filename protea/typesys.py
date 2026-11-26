@@ -396,19 +396,14 @@ def can_coerce(got: Any, expected: Any, node: dict[str, Any] | None = None) -> b
             return True
         # A tagged union stores its payload in the first word, so reading
         # it as any integer/float member type just reinterprets that word.
-        if (is_integer_type(expected) or is_float_type(expected)) and any(
-            is_integer_type(m) or is_float_type(m) for m in got.members
-        ):
-            return True
-        return False
+        return bool((is_integer_type(expected) or is_float_type(expected)) and any(is_integer_type(m) or is_float_type(m) for m in got.members))
     # The current owning String representation is i8[]. Borrowing it as &str
     # is a zero-copy view conversion performed by std::string.string_as_str.
     if got == DynamicArrayType("i8") and expected == "&str":
         return True
     if got == "null" and (
         is_raw_pointer_type(expected)
-        or isinstance(expected, DynamicArrayType)
-        or isinstance(expected, NullableType)
+        or isinstance(expected, (DynamicArrayType, NullableType))
     ):
         return True
     if isinstance(expected, NullableType) and (
@@ -446,6 +441,4 @@ def can_coerce(got: Any, expected: Any, node: dict[str, Any] | None = None) -> b
             return 0 <= value < (1 << bits)
     if got == "u8" and expected == "i64":
         return True
-    if is_mut_ref_type(got) and expected == "&" + pointee_type(got):
-        return True
-    return False
+    return bool(is_mut_ref_type(got) and expected == "&" + pointee_type(got))

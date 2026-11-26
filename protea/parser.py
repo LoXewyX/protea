@@ -224,10 +224,8 @@ class Parser:
         tok = self.peek()
         if tok.value in ("fn", "*", "&", "(", "["):
             return True
-        if tok.kind == "ID":
-            # `null` and any user-defined type name can start a type.
-            return True
-        return False
+        # `null` and any user-defined type name can start a type.
+        return tok.kind == "ID"
 
     def parse_type(self) -> Any:
         result = self._parse_type_atom()
@@ -255,10 +253,7 @@ class Parser:
                 elif nulls and len(non_nulls) == 1 and isinstance(non_nulls[0], UnionType):
                     result = NullableType(non_nulls[0])
                 elif not nulls:
-                    if len(members) == 1:
-                        result = members[0]
-                    else:
-                        result = UnionType(tuple(members))
+                    result = members[0] if len(members) == 1 else UnionType(tuple(members))
                 else:
                     result = UnionType(tuple(members))
             else:
@@ -352,34 +347,12 @@ class Parser:
         if token.kind == "ID" and token.value == "null":
             self.take()
             return "null"
-        valid = (
-            "i8",
-            "i16",
-            "i32",
-            "i64",
-            "u8",
-            "u16",
-            "u32",
-            "u64",
-            "f16",
-            "f32",
-            "f64",
-            "char",
-            "bool",
-            "error",
-            "void",
-            "str",
-            "Self",
-        )
         if token.kind != "ID":
             raise ProteaError(
                 f"{token.line}:{token.col}: expected a numeric, bool, char, error, void, type, enum, function, &str, or pointer/reference type"
             )
-        if token.value not in valid:
-            # User-defined type and enum names are resolved during semantic analysis.
-            base = self.take().value
-        else:
-            base = self.take().value
+        # User-defined type and enum names are resolved during semantic analysis.
+        base = self.take().value
         if base == "f16":
             self._require_f16_experimental(token)
         qualified_atomic = False
@@ -518,9 +491,10 @@ class Parser:
                 raise ProteaError(
                     "multiple ret values must be scalar values; &str, slices, and arrays are not supported in a multi-ret signature"
                 )
-        error_like = lambda t: (
-            t == "error" or (isinstance(t, NullableType) and getattr(t, "element", None) == "error")
-        )
+        def error_like(t):
+            return (
+                    t == "error" or (isinstance(t, NullableType) and getattr(t, "element", None) == "error")
+                )
         if any(error_like(t) for t in items) and not error_like(items[1]):
             raise ProteaError("when present, error must be the final function result (Go-style convention)")
         return MultiReturnType(tuple(items))
@@ -1185,10 +1159,7 @@ class Parser:
         name = f"__protea_lambda_{self.lambda_id}"
         explicit_ret = self.at("->")
         ret = self.parse_return_type("infer", allow_bare_multi=True)
-        if self.at("{"):
-            body = self.parse_block(allow_tail=True)
-        else:
-            body = [{"kind": "tail", "value": self.parse_expr()}]
+        body = self.parse_block(allow_tail=True) if self.at("{") else [{"kind": "tail", "value": self.parse_expr()}]
         self.generated_functions.append(
             {
                 "name": name,
@@ -2272,10 +2243,7 @@ class Parser:
         no: list[dict[str, Any]] = []
         if self.at("else"):
             self.take()
-            if self.at("if"):
-                no = [self.parse_if_statement()]
-            else:
-                no = self.parse_block()
+            no = [self.parse_if_statement()] if self.at("if") else self.parse_block()
         return {
             "kind": "if",
             "cond": self._pattern_test_expr(patterns, value),
@@ -2303,10 +2271,7 @@ class Parser:
         no: list[dict[str, Any]] = []
         if self.at("else"):
             self.take()
-            if self.at("if"):
-                no = [self.parse_if_statement()]
-            else:
-                no = self.parse_block(allow_tail=True)
+            no = [self.parse_if_statement()] if self.at("if") else self.parse_block(allow_tail=True)
         return {"kind": "if", "cond": cond, "yes": yes, "no": no}
 
     def _make_assignment(self, target: dict[str, Any], op: str, value: dict[str, Any]) -> dict[str, Any]:

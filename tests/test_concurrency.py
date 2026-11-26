@@ -5,10 +5,10 @@ import runpy
 import shutil
 import subprocess
 import tempfile
-import yaml
 import unittest
 from pathlib import Path
 
+import yaml
 from protea.driver import compile_source
 from protea.errors import ProteaError
 
@@ -16,6 +16,322 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class StandardConcurrencyTests(unittest.TestCase):
+    def test_channel_sequence_layout_packs_four_counters_per_cache_line(self):
+        asm = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(
+            encoding="utf-8"
+        )
+        # Four sequence counters per 64-byte line; a 64-byte stride moved a
+        # fresh line per message and measured ~26% slower on the generic path.
+        self.assertIn("%define MPSC_SEQ_STRIDE         16", asm)
+        self.assertIn("%define MPSC_SEQ_SHIFT           4", asm)
+        # mpsc_new keeps the shared block instead of allocating a duplicate.
+        self.assertIn(
+            "cmp dword [rbx + CHANNEL_MPSC_SEQ_SHIFT], MPSC_SEQ_SHIFT_MPSC", asm
+        )
+
+    def test_channel_receiver_fuses_lock_and_waiter_check(self):
+        asm = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(
+            encoding="utf-8"
+        )
+        # RECV_LOCK (320) and SEND_WAITERS (324) share one 8-byte word, so the
+        # post-claim wake check is a single load and a single branch.
+        self.assertIn("mov rax, qword [r9 + MPMC_RECV_LOCK]", asm)
+        self.assertNotIn(
+            "cmp dword [r9 + MPMC_RECV_LOCK], 0\n    jne .mc_recv_signal_senders",
+            asm,
+        )
+
+    def test_channel_park_policy_keeps_blocking_transfers_correct(self):
+        source = ROOT / "tests" / "_generated_channel_park.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+            use std::thread;
+
+            @thread_entry
+            fn producer(queue: *u8) {
+                var value: i64 = 0;
+                while value < 100 {
+                    channel::send(queue, value);
+                    value += 1;
+                }
+                channel::close(queue);
+            }
+
+            fn main() {
+                var queue: *u8 = channel::new(4);
+                channel::set_park(queue, true);
+                var worker: *u8 = thread::spawn_ptr(producer, queue);
+                var received: i64 = 0;
+                var total: i64 = 0;
+                @unused var value: i64;
+                var ok: bool;
+                while received < 100 {
+                    value, ok = channel::recv(queue);
+                    if not ok { ret; }
+                    total += value;
+                    received += 1;
+                }
+                if worker != null { thread::join(worker); }
+                io::println(received);
+                io::println(total);
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-channel-park-") as temp:
+                executable = Path(temp) / "channel-park"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=20,
+                )
+                self.assertEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, "100\n4950\n")
+        finally:
+            source.unlink(missing_ok=True)
+
+    def test_channel_parked_batch_signals_once_and_keeps_every_value(self):
+        source = ROOT / "tests" / "_generated_channel_batch_park.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+            use std::thread;
+
+            @unsafe
+            noinline fn fill(values: *i64, value: i64) {
+                var index: i64 = 0;
+                while index < 8 {
+                    values[index] = value;
+                    index += 1;
+                }
+            }
+
+            @unsafe
+            noinline fn sum(values: *i64, count: i64) -> i64 {
+                var index: i64 = 0;
+                var total: i64 = 0;
+                while index < count {
+                    total += values[index];
+                    index += 1;
+                }
+                ret total;
+            }
+
+            @thread_entry
+            fn producer(queue: *u8) {
+                var values: i64[8] = [0; 8];
+                var base: i64 = 0;
+                var sent: i64;
+                while base < 8 {
+                    fill(&raw values[0], base + 1);
+                    sent = channel::send_batch_slice(queue, &values);
+                    if sent < 8 { ret; }
+                    base += 1;
+                }
+                channel::close(queue);
+            }
+
+            fn main() {
+                var values: i64[8] = [0; 8];
+                var count: i64;
+                var received: i64 = 0;
+                var total: i64 = 0;
+                var queue: *u8 = channel::new(8);
+                channel::set_park(queue, true);
+                var worker: *u8 = thread::spawn_ptr(producer, queue);
+                while received < 64 {
+                    count = channel::recv_batch_slice(queue, &mut values);
+                    if count <= 0 { ret; }
+                    total += sum(&raw values[0], count);
+                    received += count;
+                }
+                if worker != null { thread::join(worker); }
+                io::println(received);
+                io::println(total);
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-channel-batch-park-") as temp:
+                executable = Path(temp) / "channel-batch-park"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=20,
+                )
+                self.assertEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, "64\n288\n")
+        finally:
+            source.unlink(missing_ok=True)
+
+    def test_channel_try_variants_never_wait_for_space_or_data(self):
+        source = ROOT / "tests" / "_generated_channel_try.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+
+            fn main() {
+                var queue: *u8 = channel::new(2);
+                var ok: bool;
+                @unused var value: i64;
+                ok = channel::send_try(queue, 11);
+                io::println(ok);
+                ok = channel::send_try(queue, 12);
+                io::println(ok);
+                ok = channel::send_try(queue, 13);
+                io::println(ok);
+                value, ok = channel::recv_try(queue);
+                io::println(value);
+                io::println(ok);
+                value, ok = channel::recv_try(queue);
+                io::println(value);
+                value, ok = channel::recv_try(queue);
+                io::println(ok);
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-channel-try-") as temp:
+                executable = Path(temp) / "channel-try"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=20,
+                )
+                self.assertEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, "true\ntrue\nfalse\n11\ntrue\n12\nfalse\n")
+        finally:
+            source.unlink(missing_ok=True)
+
+    def test_channel_is_closed_follows_close_for_both_kinds(self):
+        source = ROOT / "tests" / "_generated_channel_closed.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+
+            fn main() {
+                var queue: *u8 = channel::new(4);
+                io::println(channel::is_closed(queue));
+                channel::close(queue);
+                io::println(channel::is_closed(queue));
+                channel::free(queue);
+
+                var single: *u8 = channel::spsc_new(4);
+                io::println(channel::is_closed(single));
+                channel::close(single);
+                io::println(channel::is_closed(single));
+                channel::free(single);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-channel-closed-") as temp:
+                executable = Path(temp) / "channel-closed"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=20,
+                )
+                self.assertEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, "false\ntrue\nfalse\ntrue\n")
+        finally:
+            source.unlink(missing_ok=True)
+
+    def test_channel_try_senders_and_parked_receiver_keep_every_value(self):
+        source = ROOT / "tests" / "_generated_channel_try_park.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+            use std::thread;
+
+            @thread_entry
+            fn producer(queue: *u8) {
+                var value: i64 = 0;
+                while value < 500 {
+                    var sent: bool = channel::send_try(queue, value);
+                    if sent { value += 1; }
+                }
+            }
+
+            fn main() {
+                var queue: *u8 = channel::new(16);
+                channel::set_park(queue, true);
+                var first: *u8 = thread::spawn_ptr(producer, queue);
+                var second: *u8 = thread::spawn_ptr(producer, queue);
+                var received: i64 = 0;
+                var total: i64 = 0;
+                @unused var value: i64;
+                var ok: bool;
+                while received < 1000 {
+                    value, ok = channel::recv(queue);
+                    if not ok { ret; }
+                    total += value;
+                    received += 1;
+                }
+                if first != null { thread::join(first); }
+                if second != null { thread::join(second); }
+                io::println(received);
+                io::println(total);
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-channel-try-park-") as temp:
+                executable = Path(temp) / "channel-try-park"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=30,
+                )
+                self.assertEqual(run.returncode, 0)
+                # Two producers of 0..499: every value arrives exactly once, so
+                # a lost wake (the receiver parked forever) or a duplicated
+                # value both change these numbers.
+                self.assertEqual(run.stdout, "1000\n249500\n")
+        finally:
+            source.unlink(missing_ok=True)
+
+    def test_channel_wait_policy_is_per_channel_and_affinity_aware(self):
+        asm = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(
+            encoding="utf-8"
+        )
+        # Defaults come from the shared constants, the hot paths read the
+        # per-channel budget, the constructor probes the affinity mask, and the
+        # policy can be changed through set_park.
+        self.assertIn("mov dword [r13 + CHANNEL_SPIN_SEND], MPSC_SEND_ADAPTIVE_SPINS", asm)
+        self.assertIn("mov ecx, dword [r9 + CHANNEL_SPIN_SEND]", asm)
+        self.assertIn("mov edi, dword [r9 + CHANNEL_SPIN_RECV]", asm)
+        self.assertIn("SYS_SCHED_GETAFFINITY", asm)
+        self.assertIn("protea_channel_set_park", asm)
+        # A batch defers the receiver wake and signals once when it ends.
+        self.assertIn("lock inc dword [r12 + CHANNEL_SIGNAL_DEFER]", asm)
+        self.assertIn("cmp dword [r9 + CHANNEL_SIGNAL_DEFER], 0", asm)
+        self.assertIn("call protea_channel_mpsc_signal", asm)
+        # The non-blocking escape hatch exists for both channel kinds.
+        self.assertIn("protea_channel_mc_try_send", asm)
+        self.assertIn("protea_channel_send_try", asm)
+        self.assertIn("protea_channel_recv_try", asm)
+        self.assertIn("protea_channel_is_closed", asm)
     def compile_text(self, source: str):
         # A unique directory per call keeps concurrent test workers from
         # racing on one generated file.

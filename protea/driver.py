@@ -99,7 +99,7 @@ def prune_unused_std_assembly(imports: list[Path], assembly: str, std_assembly_i
     # Parallel scan of all candidate modules (rayon-backed when available).
     global_lists = scan_nasm_files([str(p) for p in candidates], "global")
     extern_lists = scan_nasm_files([str(p) for p in candidates], "extern")
-    for path, exports_raw, externs_raw in zip(candidates, global_lists, extern_lists):
+    for path, exports_raw, externs_raw in zip(candidates, global_lists, extern_lists, strict=False):
         exports = set(exports_raw)
         module_externs[path] = set(externs_raw)
         if not exports:

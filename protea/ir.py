@@ -265,7 +265,7 @@ def _format_expr(node: dict[str, Any]) -> str:
         return f"({_format_expr(node['left'])} {node['op']} {_format_expr(node['right'])}):{type_name(node.get('_type', '?'))}"
     if kind == "compare_chain":
         text = _format_expr(node["operands"][0])
-        for op, operand in zip(node["ops"], node["operands"][1:]):
+        for op, operand in zip(node["ops"], node["operands"][1:], strict=False):
             text += f" {op} {_format_expr(operand)}"
         return f"({text}):{type_name(node.get('_type', '?'))}"
     if kind == "call":

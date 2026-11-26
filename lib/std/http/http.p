@@ -20,6 +20,15 @@
 // not interpreted, and pipelined requests in a single read are not split. A
 // client that waits for each response (the normal keep-alive pattern) is
 // handled correctly.
+//
+// Framing is validated strictly before a request is answered. A request that
+// repeats Transfer-Encoding, lists any coding other than a single final
+// `chunked`, states Content-Length together with chunked, puts whitespace
+// before a framing field's colon, or continues a header on an obs-fold line is
+// rejected instead of guessed at, so a proxy in front of this server cannot
+// disagree about where the body ends. Chunk data must be followed by exactly
+// CRLF, and a connection that holds partial request bytes without making
+// progress is closed after POLL_TICK_MS * IDLE_LIMIT_TICKS milliseconds.
 
 use std::array;
 use std::net;
@@ -40,6 +49,11 @@ const MAX_PATH_BYTES: i64 = 128;
 const MAX_RESPONSE_BYTES: i64 = 1024;
 // Largest request body collected for a handler. Larger bodies get 413.
 const MAX_BODY_BYTES: i64 = 8192;
+// Milliseconds the event loop waits in poll(2) before it re-checks clients
+// whose request is incomplete, and how many ticks such a client may hold a
+// slot. Without a bound a slowloris client pins every slot forever.
+const POLL_TICK_MS: i64 = 1000;
+const IDLE_LIMIT_TICKS: i64 = 30;
 
 // Reason phrase for the status codes this module emits.
 inline fn status_text(status: i64) -> &str {
@@ -77,6 +91,240 @@ fn build_response(status: i64, content_type: &str, body: &str) -> String {
 fn response_status(status: i64, body: &str) -> String {
     build_response(status, "text/plain; charset=utf-8", body)
 }
+
+// Case-insensitive comparison of the header name or token in `[start, end)`
+// against `wanted`.
+fn token_equals(source: *u8, start: i64, end: i64, wanted: &str) -> bool {
+    let wanted_ptr: *i8 = wanted.as_ptr();
+    let wanted_length: i64 = wanted.byte_len();
+    if end - start != wanted_length {
+        ret false;
+    }
+    var index: i64 = 0;
+    while index < wanted_length {
+        var byte: i64 = source[start + index] as i64;
+        if byte < 0 {
+            byte += 256;
+        }
+        if byte >= 65 && byte <= 90 {
+            byte += 32;
+        }
+        var expected: i64 = wanted_ptr[index] as i64;
+        if expected < 0 {
+            expected += 256;
+        }
+        if byte != expected {
+            ret false;
+        }
+        index += 1;
+    }
+    ret true;
+}
+
+// End of the header field name starting at `line_start`: the colon, a space or
+// tab, or the end of the line.
+fn header_name_end(source: *u8, line_start: i64, line_end: i64) -> i64 {
+    var index: i64 = line_start;
+    while index < line_end
+        && source[index] != 58
+        && source[index] != 32
+        && source[index] != 9
+    {
+        index += 1;
+    }
+    ret index;
+}
+
+// Classify one Transfer-Encoding value: 1 when its only coding is `chunked`,
+// and -1 when the field is unsupported or ambiguous.
+fn transfer_encoding_value_state(source: *u8, start: i64, end: i64) -> i64 {
+    var index: i64 = start;
+    var codings: i64 = 0;
+
+    while index < end {
+        while index < end
+            && (source[index] == 32 || source[index] == 9 || source[index] == 44)
+        {
+            index += 1;
+        }
+        var token_start: i64 = index;
+        while index < end && source[index] != 44 && source[index] != 13 {
+            index += 1;
+        }
+        var token_end: i64 = index;
+        while token_end > token_start
+            && (source[token_end - 1] == 32 || source[token_end - 1] == 9)
+        {
+            token_end -= 1;
+        }
+        if token_end > token_start {
+            codings += 1;
+            if !token_equals(source, token_start, token_end, "chunked") {
+                // Any coding other than chunked moves where the body ends.
+                ret -1;
+            }
+        }
+        if index < end && source[index] == 13 {
+            index += 1;
+        }
+    }
+
+    if codings != 1 {
+        ret -1;
+    }
+    ret 1;
+}
+
+// Framing state of the Transfer-Encoding header: 0 when the request has none,
+// 1 when its only coding is `chunked`, and -1 when the field is present but
+// unsupported or ambiguous (repeated fields, several codings, parameters, or
+// chunked not the only coding). A -1 request is rejected instead of being
+// treated as body-less: a proxy that honours the header would frame it
+// differently, which is the classic request-smuggling setup.
+fn transfer_encoding_state(source: *u8, length: i64) -> i64 {
+    var state: i64 = 0;
+    var seen: i64 = 0;
+    var line_start: i64 = 0;
+
+    while line_start < length {
+        var line_end: i64 = line_start;
+        while line_end < length && source[line_end] != 10 {
+            line_end += 1;
+        }
+
+        let name_end: i64 = header_name_end(source, line_start, line_end);
+        if name_end < line_end
+            && source[name_end] == 58
+            && token_equals(source, line_start, name_end, "transfer-encoding")
+        {
+            seen += 1;
+            if seen > 1 {
+                ret -1;
+            }
+            state = transfer_encoding_value_state(source, name_end + 1, line_end);
+            if state < 0 {
+                ret -1;
+            }
+        }
+
+        line_start = line_end + 1;
+    }
+
+    ret state;
+}
+
+// True when the header block contains a line that names a framing field with
+// syntax another parser may read differently: an obs-fold continuation line,
+// or whitespace before the colon. Silently ignoring such a field lets an
+// upstream proxy and this server disagree about where the body ends, so the
+// whole request is rejected.
+fn has_malformed_framing_header(source: *u8, length: i64) -> bool {
+    var line_start: i64 = 0;
+    while line_start < length {
+        var line_end: i64 = line_start;
+        while line_end < length && source[line_end] != 10 {
+            line_end += 1;
+        }
+        if source[line_start] == 32 || source[line_start] == 9 {
+            ret true;
+        }
+        let name_end: i64 = header_name_end(source, line_start, line_end);
+        if name_end < line_end && source[name_end] != 58 {
+            if token_equals(source, line_start, name_end, "content-length")
+                || token_equals(source, line_start, name_end, "transfer-encoding")
+            {
+                ret true;
+            }
+        }
+        line_start = line_end + 1;
+    }
+    ret false;
+}
+
+// Body bytes declared by the request headers: a non-negative Content-Length,
+// or -1 when the request declares no body. A malformed Content-Length forces
+// a close.
+fn declared_body_length(source: *u8, length: i64) -> i64 {
+    var declared: i64 = -1;
+    var line_start: i64 = 0;
+
+    while line_start < length {
+        var line_end: i64 = line_start;
+        while line_end < length && source[line_end] != 10 {
+            line_end += 1;
+        }
+
+        let name_end: i64 = header_name_end(source, line_start, line_end);
+        if name_end < line_end
+            && source[name_end] == 58
+            && token_equals(source, line_start, name_end, "content-length")
+        {
+            var digit_index: i64 = name_end + 1;
+            while digit_index < line_end
+                && (source[digit_index] == 32 || source[digit_index] == 9)
+            {
+                digit_index += 1;
+            }
+
+            var value: i64 = 0;
+            var digits: i64 = 0;
+            var invalid_tail: bool = false;
+            while digit_index < line_end {
+                var byte: i64 = source[digit_index] as i64;
+                if byte < 0 {
+                    byte += 256;
+                }
+                if byte < 48 || byte > 57 {
+                    break;
+                }
+                // Accumulate only while the value still fits the body cap.
+                // Anything above MAX_BODY_BYTES is rejected below, so this
+                // keeps an absurd Content-Length from wrapping i64 while
+                // preserving the exact value for the common case.
+                if value <= MAX_BODY_BYTES {
+                    value = value * 10 + (byte - 48);
+                }
+                digits += 1;
+                digit_index += 1;
+            }
+            // Only optional trailing OWS and CR may follow the value. A second
+            // value (`5 5`), a comma list (`5, 5`), or any other suffix is
+            // ambiguous between parsers, so reject the whole request instead
+            // of accepting a length an upstream proxy may not agree with.
+            while digit_index < line_end {
+                var trailing: i64 = source[digit_index] as i64;
+                if trailing < 0 {
+                    trailing += 256;
+                }
+                if trailing == 13 || trailing == 32 || trailing == 9 {
+                    digit_index += 1;
+                } else {
+                    invalid_tail = true;
+                    digit_index = line_end;
+                }
+            }
+
+            var parsed: i64 = value;
+            if digits == 0 || invalid_tail || value > MAX_BODY_BYTES {
+                // A missing or oversized length cannot describe a body this
+                // server accepts; force the caller to reject or close.
+                parsed = MAX_BODY_BYTES + 1;
+            }
+            if declared >= 0 && declared != parsed {
+                // Conflicting Content-Length fields are a request-smuggling
+                // primitive; make the whole request unacceptable.
+                declared = MAX_BODY_BYTES + 1;
+            } else {
+                declared = parsed;
+            }
+        }
+
+        line_start = line_end + 1;
+    }
+
+    ret declared;
+}
+
 
 // Build the complete HTTP/1.1 200 response used by `serve`.
 pub fn res(body: &str) -> String {
@@ -144,13 +392,29 @@ pub fn serve_connection(connection: i64, response_text: &str) {
                 }
 
                 if header_end > 0 {
-                    var sent: i64;
-                    var send_error: error?;
-                    sent, send_error = net::send(connection, response_text);
-                    if send_error != null || sent <= 0 {
+                    // This helper answers with one fixed response and never
+                    // reads a body. Answering a request that declares a body
+                    // and then keeping the socket open would parse the unread
+                    // body bytes as the next request.
+                    let declared: i64 = declared_body_length(&raw buffer[0], header_end);
+                    let transfer_state: i64 = transfer_encoding_state(&raw buffer[0], header_end);
+                    if has_malformed_framing_header(&raw buffer[0], header_end)
+                        || transfer_state < 0
+                        || declared > MAX_BODY_BYTES
+                        || (declared >= 0 && transfer_state == 1)
+                    {
                         open = false;
                     } else {
-                        buffered = 0;
+                        var sent: i64;
+                        var send_error: error?;
+                        sent, send_error = net::send(connection, response_text);
+                        if send_error != null || sent <= 0 {
+                            open = false;
+                        } else if declared > 0 || transfer_state == 1 || buffered > header_end {
+                            open = false;
+                        } else {
+                            buffered = 0;
+                        }
                     }
                 }
             }
@@ -194,108 +458,6 @@ fn header_line_matches(source: *u8, start: i64, end: i64, name: &str) -> bool {
     ret true;
 }
 
-// Body bytes declared by the request headers: a non-negative Content-Length,
-// or -1 when the request declares no body. A malformed Content-Length forces
-// a close.
-fn declared_body_length(source: *u8, length: i64) -> i64 {
-    var declared: i64 = -1;
-    var line_start: i64 = 0;
-
-    while line_start < length {
-        var line_end: i64 = line_start;
-        while line_end < length && source[line_end] != 10 {
-            line_end += 1;
-        }
-
-        if header_line_matches(source, line_start, line_end, "content-length") {
-            var digit_index: i64 = line_start + 15;
-            while digit_index < line_end
-                && (source[digit_index] == 32 || source[digit_index] == 9)
-            {
-                digit_index += 1;
-            }
-
-            var value: i64 = 0;
-            var digits: i64 = 0;
-            while digit_index < line_end {
-                var byte: i64 = source[digit_index] as i64;
-                if byte < 0 {
-                    byte += 256;
-                }
-                if byte < 48 || byte > 57 {
-                    digit_index = line_end;
-                } else {
-                    value = value * 10 + (byte - 48);
-                    digits += 1;
-                    digit_index += 1;
-                }
-            }
-
-            if digits > 0 {
-                declared = value;
-            } else {
-                declared = 1;
-            }
-        }
-
-        line_start = line_end + 1;
-    }
-
-    ret declared;
-}
-
-// True when a Transfer-Encoding header lists the chunked coding.
-fn has_chunked_encoding(source: *u8, length: i64) -> bool {
-    let needle_ptr: *i8 = "chunked".as_ptr();
-    let needle_length: i64 = 7;
-
-    var line_start: i64 = 0;
-    while line_start < length {
-        var line_end: i64 = line_start;
-        while line_end < length && source[line_end] != 10 {
-            line_end += 1;
-        }
-
-        if header_line_matches(source, line_start, line_end, "transfer-encoding") {
-            var scan: i64 = line_start + 18;
-            while scan + needle_length <= line_end {
-                var matches: bool = true;
-                var index: i64 = 0;
-                while index < needle_length {
-                    var byte: i64 = source[scan + index] as i64;
-                    if byte < 0 {
-                        byte += 256;
-                    }
-                    if byte >= 65 && byte <= 90 {
-                        byte += 32;
-                    }
-
-                    var wanted: i64 = needle_ptr[index] as i64;
-                    if wanted < 0 {
-                        wanted += 256;
-                    }
-                    if byte != wanted {
-                        matches = false;
-                        index = needle_length;
-                    } else {
-                        index += 1;
-                    }
-                }
-
-                if matches {
-                    ret true;
-                }
-                scan += 1;
-            }
-            ret false;
-        }
-
-        line_start = line_end + 1;
-    }
-
-    ret false;
-}
-
 // Discard chunked body bytes. The caller stores the state: 1 reads a chunk
 // size (started at -1 so a size of 0 is distinguishable from no digits),
 // 2 skips chunk extensions, 3 consumes chunk data, 4 waits for the CRLF after
@@ -335,13 +497,15 @@ fn discard_chunked(
             if digit >= 0 {
                 if *size < 0 {
                     *size = digit;
-                } else {
+                } else if *size <= MAX_BODY_BYTES {
+                    // A chunk larger than the body cap is never accepted, and
+                    // stopping accumulation avoids i64 wraparound here too.
                     *size = *size * 16 + digit;
                 }
             } else if byte == 59 {
                 *state = 2;
             } else if byte == 10 {
-                if *size < 0 {
+                if *size < 0 || *size > MAX_BODY_BYTES {
                     ret false;
                 }
                 if *size == 0 {
@@ -357,7 +521,7 @@ fn discard_chunked(
             }
         } else if phase == 2 {
             if byte == 10 {
-                if *size < 0 {
+                if *size < 0 || *size > MAX_BODY_BYTES {
                     ret false;
                 }
                 if *size == 0 {
@@ -377,9 +541,19 @@ fn discard_chunked(
                 }
             }
         } else if phase == 4 {
+            // Chunk data must be followed by exactly CRLF. Accepting a bare LF
+            // lets a proxy and this server disagree where the next size starts.
+            if byte == 13 {
+                *state = 6;
+            } else {
+                ret false;
+            }
+        } else if phase == 6 {
             if byte == 10 {
                 *state = 1;
                 *size = -1;
+            } else {
+                ret false;
             }
         } else if phase == 5 {
             if byte == 10 {
@@ -441,7 +615,10 @@ fn read_chunked(
             if digit >= 0 {
                 if *value < 0 {
                     *value = digit;
-                } else {
+                } else if *value <= MAX_BODY_BYTES {
+                    // Cap the accumulator: a single chunk larger than the
+                    // body limit can never be accepted, and stopping here
+                    // prevents i64 wraparound on a long hex size.
                     *value = *value * 16 + digit;
                 }
             } else if byte == 59 {
@@ -449,6 +626,9 @@ fn read_chunked(
             } else if byte == 10 {
                 if *value < 0 {
                     ret -1;
+                }
+                if *value > MAX_BODY_BYTES {
+                    ret -2;
                 }
                 if *value == 0 {
                     *state = 5;
@@ -463,6 +643,9 @@ fn read_chunked(
             if byte == 10 {
                 if *value < 0 {
                     ret -1;
+                }
+                if *value > MAX_BODY_BYTES {
+                    ret -2;
                 }
                 if *value == 0 {
                     *state = 5;
@@ -484,9 +667,19 @@ fn read_chunked(
                 }
             }
         } else if phase == 4 {
+            // Chunk data must be followed by exactly CRLF; a bare LF would let
+            // an upstream proxy frame the next chunk differently.
+            if byte == 13 {
+                *state = 6;
+            } else {
+                ret -1;
+            }
+        } else if phase == 6 {
             if byte == 10 {
                 *state = 1;
                 *value = -1;
+            } else {
+                ret -1;
             }
         } else if phase == 5 {
             if byte == 10 {
@@ -638,14 +831,26 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
     let missing_length: i64 = len(missing_owner);
     var missing_response: u8[1024];
     var missing_copy: i64 = 0;
-    while missing_copy < missing_length {
+    while missing_copy < missing_length && missing_copy < 1024 {
         missing_response[missing_copy] = missing_ptr[missing_copy] as u8;
         missing_copy += 1;
+    }
+
+    // Prebuild the 413 response used for oversized or malformed framing.
+    var too_large_owner: String = response_status(413, "Payload Too Large");
+    let too_large_ptr: *i8 = too_large_owner.as_ptr();
+    let too_large_length: i64 = len(too_large_owner);
+    var too_large_response: u8[1024];
+    var too_large_copy: i64 = 0;
+    while too_large_copy < too_large_length && too_large_copy < 1024 {
+        too_large_response[too_large_copy] = too_large_ptr[too_large_copy] as u8;
+        too_large_copy += 1;
     }
 
     // Poll slot 0 is the listener; slots 1..=MAX_CONNECTIONS are clients.
     var fds: i64[63];
     var counts: i64[63];
+    var idle_ticks: i64[63];
     @uninit var buffers: u8[63][2048];
     var ready: u8[63];
     var chunk_states: i64[63];
@@ -662,10 +867,32 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
     while true {
         var ready_count: i64;
         var poll_error: error?;
-        ready_count, poll_error = net::poll_fds(&raw fds[0], 63, -1, &raw ready[0]);
+        ready_count, poll_error = net::poll_fds(&raw fds[0], 63, POLL_TICK_MS, &raw ready[0]);
         if poll_error != null {
             net::close(listener);
             ret -1, poll_error;
+        }
+
+        if ready_count == 0 {
+            // No client made progress during this tick. A connection that is
+            // still holding partial request bytes is a slowloris candidate.
+            var idle_slot: i64 = 1;
+            while idle_slot < 63 {
+                if fds[idle_slot] >= 0
+                    && (counts[idle_slot] > 0 || chunk_states[idle_slot] != 0)
+                {
+                    idle_ticks[idle_slot] += 1;
+                    if idle_ticks[idle_slot] > IDLE_LIMIT_TICKS {
+                        net::close(fds[idle_slot]);
+                        fds[idle_slot] = -1;
+                        counts[idle_slot] = 0;
+                        chunk_states[idle_slot] = 0;
+                    }
+                } else {
+                    idle_ticks[idle_slot] = 0;
+                }
+                idle_slot += 1;
+            }
         }
 
         var ready_index: i64 = 0;
@@ -696,6 +923,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
                         chunk_states[free_slot] = 0;
                         chunk_remaining[free_slot] = 0;
                         chunk_sizes[free_slot] = 0;
+                        idle_ticks[free_slot] = 0;
                     } else {
                         net::close(accepted_connection);
                     }
@@ -703,6 +931,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
             } else {
                 let client: i64 = fds[slot];
                 let used: i64 = counts[slot];
+                idle_ticks[slot] = 0;
 
                 if chunk_states[slot] != 0 {
                     // Discard the rest of a chunked request body before treating new bytes
@@ -780,21 +1009,52 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
                                 &raw buffers[slot][0],
                                 header_end
                             );
-                            var request_chunked: bool = false;
-                            if request_body_length <= 0 {
-                                request_chunked = has_chunked_encoding(
-                                    &raw buffers[slot][0],
-                                    header_end
+                            let transfer_state: i64 = transfer_encoding_state(
+                                &raw buffers[slot][0],
+                                header_end
+                            );
+                            let request_chunked: bool = transfer_state == 1;
+
+                            // Reject anything this server cannot frame the same
+                            // way a proxy would: malformed field syntax,
+                            // unsupported or ambiguous codings, and
+                            // Content-Length disagreeing with chunked.
+                            if has_malformed_framing_header(&raw buffers[slot][0], header_end)
+                                || transfer_state < 0
+                                || (request_body_length >= 0 && request_chunked)
+                            {
+                                net::close(client);
+                                fds[slot] = -1;
+                                counts[slot] = 0;
+                                skip;
+                            }
+                            if request_body_length > MAX_BODY_BYTES {
+                                var large_sent: i64;
+                                var large_error: error?;
+                                large_sent, large_error = net::send_bytes(
+                                    client,
+                                    &raw too_large_response[0],
+                                    too_large_length
                                 );
+                                net::close(client);
+                                fds[slot] = -1;
+                                counts[slot] = 0;
+                                skip;
                             }
 
                             var method_end: i64 = 0;
-                            while method_end < total && buffers[slot][method_end] != 32 {
+                            while method_end < total
+                                && buffers[slot][method_end] != 32
+                                && buffers[slot][method_end] != 13
+                            {
                                 method_end += 1;
                             }
                             var target_start: i64 = method_end + 1;
                             var target_end: i64 = target_start;
-                            while target_end < total && buffers[slot][target_end] != 32 {
+                            while target_end < total
+                                && buffers[slot][target_end] != 32
+                                && buffers[slot][target_end] != 13
+                            {
                                 target_end += 1;
                             }
                             var query_start: i64 = target_start;
@@ -836,9 +1096,37 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
                                 route_index += 1;
                             }
 
+                            var chunk_rejected: bool = false;
+                            if request_chunked {
+                                chunk_states[slot] = 1;
+                                chunk_remaining[slot] = 0;
+                                chunk_sizes[slot] = -1;
+                                let buffered_body: i64 = total - header_end;
+                                if buffered_body > 0 {
+                                    let buffered_ok: bool = discard_chunked(
+                                        &raw buffers[slot][header_end],
+                                        buffered_body,
+                                        &raw chunk_states[slot],
+                                        &raw chunk_remaining[slot],
+                                        &raw chunk_sizes[slot]
+                                    );
+                                    if !buffered_ok {
+                                        chunk_rejected = true;
+                                    }
+                                }
+                            }
+
                             var sent: i64;
                             var send_error: error?;
-                            if matched >= 0 {
+                            if chunk_rejected {
+                                // Invalid chunk framing is answered with 413
+                                // and the connection is closed.
+                                sent, send_error = net::send_bytes(
+                                    client,
+                                    &raw too_large_response[0],
+                                    too_large_length
+                                );
+                            } else if matched >= 0 {
                                 sent, send_error = net::send_bytes(
                                     client,
                                     &raw route_responses[matched][0],
@@ -852,35 +1140,18 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
                                 );
                             }
 
-                            if send_error != null || sent <= 0 || request_body_length > 0 {
+                            if send_error != null
+                                || sent <= 0
+                                || chunk_rejected
+                                || request_body_length > 0
+                            {
                                 net::close(client);
                                 fds[slot] = -1;
                                 counts[slot] = 0;
                             } else if request_chunked {
-                                chunk_states[slot] = 1;
-                                chunk_remaining[slot] = 0;
-                                chunk_sizes[slot] = -1;
-
-                                let buffered_body: i64 = total - header_end;
-                                var buffered_parse_ok: bool = true;
-                                if buffered_body > 0 {
-                                    buffered_parse_ok = discard_chunked(
-                                        &raw buffers[slot][header_end],
-                                        buffered_body,
-                                        &raw chunk_states[slot],
-                                        &raw chunk_remaining[slot],
-                                        &raw chunk_sizes[slot]
-                                    );
-                                }
-
-                                if buffered_parse_ok {
-                                    counts[slot] = 0;
-                                } else {
-                                    net::close(client);
-                                    fds[slot] = -1;
-                                    counts[slot] = 0;
-                                    chunk_states[slot] = 0;
-                                }
+                                // The buffered part was validated before the
+                                // response; the rest is discarded as it arrives.
+                                counts[slot] = 0;
                             } else {
                                 counts[slot] = 0;
                             }
@@ -911,42 +1182,49 @@ inline fn hex_digit(byte: u8) -> i64 {
 // Decode application/x-www-form-urlencoded bytes: `+` becomes a space and
 // `%XX` becomes one byte. Invalid escapes stay literal. Bytes are copied
 // unchanged, so UTF-8 sequences survive decoding.
-fn decode_bytes(source: *u8, length: i64) -> String {
-    var decoded: u8[2048];
-    var count: i64 = 0;
-    var index: i64 = 0;
+fn decode_bytes(source: *u8, start: i64, length: i64) -> String {
+    // Decoding appends in chunks, so the result is neither truncated at a
+    // fixed buffer size nor open to a stack overflow on a long value.
+    var result: String = string::new(length);
+    var chunk: u8[512];
+    var used: i64 = 0;
+    var index: i64 = start;
+    let end: i64 = start + length;
 
-    while index < length && count < 2048 {
+    while index < end {
         let byte: i64 = source[index] as i64;
+        var produced: i64 = -1;
 
         if byte == 43 {
             // '+': form-encoded space.
-            decoded[count] = 32;
-            count += 1;
+            produced = 32;
             index += 1;
         } else {
-            var escaped: bool = false;
-            if byte == 37 && index + 2 < length {
+            if byte == 37 && index + 2 < end {
                 let high: i64 = hex_digit(source[index + 1]);
                 let low: i64 = hex_digit(source[index + 2]);
                 if high >= 0 && low >= 0 {
-                    decoded[count] = (high * 16 + low) as u8;
-                    count += 1;
+                    produced = high * 16 + low;
                     index += 3;
-                    escaped = true;
                 }
             }
-
-            if !escaped {
-                decoded[count] = byte as u8;
-                count += 1;
+            if produced < 0 {
+                produced = byte;
                 index += 1;
             }
         }
+
+        chunk[used] = produced as u8;
+        used += 1;
+        if used == 512 {
+            array::append_bytes(result, &raw chunk[0], used);
+            used = 0;
+        }
     }
 
-    var result: String = string::new(count);
-    array::append_bytes(result, &raw decoded[0], count);
+    if used > 0 {
+        array::append_bytes(result, &raw chunk[0], used);
+    }
     ret result;
 }
 
@@ -956,7 +1234,7 @@ fn decode_bytes(source: *u8, length: i64) -> String {
 // `=` becomes indistinguishable from a real one; use `query_value` to read
 // individual parameters.
 pub fn decode_query(query: &str) -> String {
-    decode_bytes(query.as_ptr() as *u8, query.byte_len())
+    decode_bytes(query.as_ptr() as *u8, 0, query.byte_len())
 }
 
 // Return the decoded value stored under `name` in a raw query string.
@@ -996,19 +1274,14 @@ pub fn query_value(query: &str, name: &str) -> String {
         }
 
         if matches {
-            var value_staging: u8[2048];
-            var value_length: i64 = 0;
-            var value_index: i64 = equals;
+            var value_start: i64 = equals;
             if equals < pair_end {
-                value_index = equals + 1;
+                value_start = equals + 1;
             }
-            while value_index < pair_end {
-                value_staging[value_length] = query_ptr[value_index] as u8;
-                value_length += 1;
-                value_index += 1;
-            }
-
-            ret decode_bytes(&raw value_staging[0], value_length);
+            // Decode straight out of the query. The old code copied the value
+            // into a fixed 2048-byte stack buffer with no bound check, so any
+            // value longer than that wrote past it.
+            ret decode_bytes(query_ptr as *u8, value_start, pair_end - value_start);
         }
 
         pair_start = pair_end + 1;
@@ -1163,18 +1436,25 @@ pub fn path_param(pattern: &str, path: &str, name: &str) -> String {
         ret string::new(0);
     }
 
+    // Copy in chunks so a capture longer than one staging buffer is returned
+    // whole instead of being silently truncated.
     let path_ptr: *i8 = path.as_ptr();
-    var staging: u8[2048];
+    var result: String = string::new(end - start);
+    var staging: u8[512];
     var count: i64 = 0;
     var index: i64 = start;
-    while index < end && count < 2048 {
+    while index < end {
         staging[count] = path_ptr[index] as u8;
         count += 1;
         index += 1;
+        if count == 512 {
+            array::append_bytes(result, &raw staging[0], count);
+            count = 0;
+        }
     }
-
-    var result: String = string::new(count);
-    array::append_bytes(result, &raw staging[0], count);
+    if count > 0 {
+        array::append_bytes(result, &raw staging[0], count);
+    }
     ret result;
 }
 
@@ -1213,6 +1493,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
 
     var fds: i64[63];
     var counts: i64[63];
+    var idle_ticks: i64[63];
     @uninit var buffers: u8[63][2048];
     var ready: u8[63];
     var body_active: i64[63];
@@ -1232,10 +1513,32 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
     while true {
         var ready_count: i64;
         var poll_error: error?;
-        ready_count, poll_error = net::poll_fds(&raw fds[0], 63, -1, &raw ready[0]);
+        ready_count, poll_error = net::poll_fds(&raw fds[0], 63, POLL_TICK_MS, &raw ready[0]);
         if poll_error != null {
             net::close(listener);
             ret -1, poll_error;
+        }
+
+        if ready_count == 0 {
+            // No client made progress during this tick. A connection that is
+            // still holding partial request bytes is a slowloris candidate.
+            var idle_slot: i64 = 1;
+            while idle_slot < 63 {
+                if fds[idle_slot] >= 0
+                    && (counts[idle_slot] > 0 || chunk_states[idle_slot] != 0)
+                {
+                    idle_ticks[idle_slot] += 1;
+                    if idle_ticks[idle_slot] > IDLE_LIMIT_TICKS {
+                        net::close(fds[idle_slot]);
+                        fds[idle_slot] = -1;
+                        counts[idle_slot] = 0;
+                        chunk_states[idle_slot] = 0;
+                    }
+                } else {
+                    idle_ticks[idle_slot] = 0;
+                }
+                idle_slot += 1;
+            }
         }
 
         var ready_index: i64 = 0;
@@ -1268,6 +1571,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
                         body_counts[free_slot] = 0;
                         chunk_states[free_slot] = 0;
                         chunk_values[free_slot] = 0;
+                        idle_ticks[free_slot] = 0;
                     } else {
                         net::close(accepted_connection);
                     }
@@ -1275,6 +1579,7 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
             } else {
                 let client: i64 = fds[slot];
                 let used: i64 = counts[slot];
+                idle_ticks[slot] = 0;
                 var request_ready: bool = false;
                 var connection_closed: bool = false;
                 var too_large: bool = false;
@@ -1359,16 +1664,24 @@ fn serve_loop(port: i64, handler: fn(String, String, String, String) -> String) 
                                 &raw buffers[slot][0],
                                 header_end
                             );
-                            var chunked: bool = false;
-                            if content_length <= 0 {
-                                chunked = has_chunked_encoding(
-                                    &raw buffers[slot][0],
-                                    header_end
-                                );
-                            }
+                            let transfer_state: i64 = transfer_encoding_state(
+                                &raw buffers[slot][0],
+                                header_end
+                            );
+                            let chunked: bool = transfer_state == 1;
 
-                            if content_length > MAX_BODY_BYTES {
+                            if has_malformed_framing_header(&raw buffers[slot][0], header_end)
+                                || transfer_state < 0
+                            {
+                                connection_closed = true;
+                            } else if content_length > MAX_BODY_BYTES {
                                 too_large = true;
+                            } else if content_length >= 0 && chunked {
+                                // Content-Length and Transfer-Encoding disagree
+                                // about where the body ends. Reject the request
+                                // instead of letting an upstream proxy and this
+                                // server split the stream differently.
+                                connection_closed = true;
                             } else if content_length > 0 {
                                 body_active[slot] = 1;
                                 body_expected[slot] = content_length;

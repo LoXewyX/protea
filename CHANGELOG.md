@@ -1,5 +1,63 @@
 ## [Unreleased]
 
+- `std::channel`: a batched TAIL reservation for `send_batch` was also implemented and rejected on measurement. Reserving a whole batch with one compare-exchange and publishing each slot's sequence made `channel-batch-throughput` slower, not faster: 3.213 ms -> 11.813 ms (min of 7 runs, 0.287x -> 1.122x of Rust), because the reservation publishes the batch tail before the consumer can drain it and the producer then oscillates around the full path. The per-value reservation keeps a single compare-exchange and an early publication, which is what the measurement rewards.
+- `std::channel`: fold the producer's sequence-handshake test into one header word instead of comparing mode and capacity per message. The two-core single-value benchmark moved from 1.286x to 1.320x within a 10.6% MAD, so it was reverted: it also required an extra store on the shared-ring MPSC path, which the non-power-of-two shared-ring test caught.
+- `std::channel`: add `channel::is_closed`, a lock-free liveness check that reads the close state of either channel kind without touching the data path, so a supervisor can stop admitting work before the last drain.
+- `std::channel`: sweep the park timeout on the single-core runs (1 ms against 10 ms, 7 runs each). Both keep the same time within noise (mpmc 39.51 vs 39.67 ms, batches 9.12 vs 9.03 ms), so the timeout stays at 1 ms. The syscall report also corrects the diagnosis recorded for the single-core gap: neither side issues a futex per message (10 syscalls, 3 futex for Protea against 101 and 10 for Rust on 200,000 values), so that gap is user-space work per value, not parking overhead.
+- benchmarks: add `benchmarks/rust_protea/syscall_report.py`, which runs the already-built pair under `strace -f -c` and prints both tables plus the total and futex counts, so the kernel-work claim no longer depends on a hand-run strace. Measured with it: 13-26 syscalls (6-19 futex) against 115-197 (24-110 futex) for 200,000 single values, and 14 syscalls against 5024 (4933 futex) for 64-value batches.
+- `std::channel`: sweep the derived TAIL publication stride on the 64-slot mpmc workload (9 runs each): capacity/4 keeps stride 16 at 3.011 ms, capacity/8 gives 3.133 ms and capacity/2 gives 3.054 ms, so the shipped divisor stays at 4. The header already places HEAD, TAIL and the two private cursor caches on separate cache lines, so no layout change was needed there either.
+- `std::channel`: add `channel::send_try` and `channel::recv_try`, the non-blocking escape hatch the docs already promised: they enqueue or dequeue without waiting for space or data, dispatch to the SPSC implementation for single-producer channels, and still wake a parked receiver on success.
+- `std::channel`: make the adaptive spin budget per channel and add `channel::set_park`. `new` probes `sched_getaffinity` once and clears the budgets when the calling thread is confined to a single CPU, where spinning can only steal the peer's slice; `set_park(channel, true)` selects the parking policy explicitly and `set_park(channel, false)` restores the spin path. `send_batch` still publishes every value but now wakes the receiver once per batch instead of once per value, which removes a lock handoff and a futex call per value. Both endpoints on one core improve from 11.6x to 2.8x of Rust's `sync_channel` time for single values and from 24.7x to 1.7x for 64-value batches (min of 7 runs), while the two-core runs stay at 1.286x and 0.29x.
+- docs: document the channel synchronization profile in `docs/concurrency.md`: the syscall-free fast path, the measured syscall/RSS gap against Rust's `sync_channel`, the equal round-trip latency, the CPU-per-value advantage on batches, and the automatic parking policy when only one CPU is available (11.6x and 24.7x slower forced to spin, 3.1x and 7.6x with parking), with the `try_*` variants as the escape hatch for containers that cannot reserve a core.
+- `std::channel`: the adaptive spin budgets are not what drives the generic path's CPU usage. Cutting `MPMC_RECV_ADAPTIVE_SPINS` from 512 to 128 and `MPSC_SEND_ADAPTIVE_SPINS` from 256 to 64 moved `channel-mpmc-throughput` from 3.047 ms / 165.6% CPU to 3.177 ms / 160.2%, and `channel-batch-throughput` from 3.196 ms / 170.1% to 3.275 ms / 167.2%: about five points of CPU for a slightly slower run. Both threads are busy moving values rather than idling in the empty/full spin path, so the higher CPU figure against Rust's blocking `sync_channel` is the cost that buys batch throughput (3.2 ms versus 11.1 ms). The defaults are unchanged.
+- tests: guard the channel hot path against accidental regressions with two assembly checks: the sequence stride stays at four counters per cache line (and `mpsc_new` keeps the shared block), and the receiver's post-claim wake check stays a single 8-byte load over `MPMC_RECV_LOCK` and `MPMC_SEND_WAITERS`.
+- `std::channel`: fold the generic receiver's post-claim wake check into one 8-byte load, because `MPMC_RECV_LOCK` (320) and `MPMC_SEND_WAITERS` (324) share a word. A batched single-compare-exchange claim for `recv_batch` was implemented and then rejected on measurement: it copies the ready prefix before publishing HEAD, which delays the producer's refill and moved `channel-batch-throughput` from 3.302 ms to 4.751 ms (min of 7 runs, 0.296x -> 0.457x of Rust). The per-value claim keeps HEAD moving per message and stays at 0.296x. CI now also runs `python tests/fuzz_codegen.py --cases 30` after the suite.
+- repo: stop ignoring `lib/std/**/*.asm`. The generated assembly that the compiler writes next to a built binary stays ignored, but the hand-written standard-library runtime (channel, net, thread, io, string, sync, ...) is now versioned instead of living only in the working copy.
+- `std::channel`: pack four per-slot sequence counters into each cache line instead of isolating every counter on its own 64-byte line. A value crosses its slot and the slot's sequence, so the old layout moved a fresh sequence line per message even though a single endpoint writes each counter; packing them keeps that invariant and cuts the line traffic between producer and consumer. Measured on this host over 9 runs (min): `channel-mpmc-throughput` (generic `channel::new`, one producer/one consumer, 200,000 values) improves from 1.635x to 1.302x of Rust's `sync_channel` time (4.013 ms -> 2.971 ms), `channel-mpsc-generic-control` from 1.088x to 0.839x, and `channel-mpsc-throughput` from 0.987x to 0.745x. `channel::mpsc_new` now keeps the shared constructor's sequence block instead of allocating an identical replacement.
+- tests: add `tests/fuzz_codegen.py`, a differential codegen fuzzer that compiles every generated program at `-O0`, `-O2`, and `-O3` and requires identical output, exit status, and no timeout. It replaces the throwaway generator used while fixing the optimizer: negation is emitted as `0 - x` (the old shape produced the invalid token `--3` and counted invalid source as a miscompile), the two-step loop shapes only see even bounds (`while i != 0 { i -= 2 }` never terminates from an odd start, which made the old sweep hang), the tail-recursive helper is actually recursive so the tail-call lowering is exercised, and a case also covers a six-argument call and a loop bound computed from two variables. Failing sources are written to a work directory for repro. `tests/test_codegen_fuzz.py` runs a three-seed sweep and a `--strict` self-check that the generator only emits valid programs, and `python tests/fuzz_codegen.py --cases 120` runs the full sweep. The generated programs also cover `u8`/`i32` casts in both directions, a fixed `i64[16]` array written with a bounds-checked loop and read through a masked index, and `f64` arithmetic reduced back to an integer so the printed value stays exact.
+- Fix `assert`: its lowering fell through to call resolution after emitting the
+  failure branch, so every program using it failed with "unknown function
+  'assert'". The success edge now returns, and the failure label records its
+  use so the controlled exit status 104 is emitted.
+- `ProteaError.to_dict()` omits `code` when no stable diagnostic code was
+  assigned, matching the documented JSON diagnostic shape.
+- `std::http`: bound `Content-Length` and chunk-size parsing to the body cap so
+  an oversized or malformed header cannot wrap `i64` into a negative length.
+  Conflicting or ambiguous `Content-Length` fields (duplicates, `5, 5`, trailing
+  junk) and requests carrying both `Content-Length` and `Transfer-Encoding` now
+  make the request unacceptable, and oversized chunks are rejected before any
+  body bytes are buffered. `Transfer-Encoding` must be a single field whose only
+  coding is a final `chunked`, whitespace before a framing field's colon and
+  obs-fold continuation lines are rejected, and chunk data must be followed by
+  exactly CRLF, so a proxy in front of this server cannot disagree about where a
+  body ends. The routes server validates a buffered chunked body before it
+  writes any response and answers malformed framing or an oversized
+  `Content-Length` with 413.
+- `std::http`: both event loops poll on a one-second tick and close a connection
+  that holds partial request bytes for more than thirty ticks, so a slowloris
+  client can no longer pin all 62 slots per worker, while an idle keep-alive
+  connection stays usable. `serve_connection` stops answering (and closes) a
+  request that declares a body, instead of parsing those bytes as the next
+  request.
+- `std::http`: fix a stack overflow in `query_value`, which decoded each value
+  into a fixed 2048-byte stack buffer with no bound check. `query_value`,
+  `decode_query`, and `path_param` now decode and copy in chunks and return
+  values of any length instead of truncating them.
+- optimizer: stop hoisting one-operation loop-invariant expressions out of
+  loops that contain calls. Recomputing them is cheaper than pinning a
+  callee-saved register across the call; the new `recursive-loop` benchmark
+  improves from about 2.2x to 1.49x Rust's time (min of 9 runs).
+- codegen: use caller-saved R10 as one expression temporary when the opposite
+  side is a safe integer subtree. The allocator can then keep another
+  loop-carried value in a callee-saved register; `recursive-loop` improves
+  from 1.49x to 1.31x Rust's time (min of 9 runs), with no regression in
+  `function-calls`, `binary-tree`, or `loop-invariant`.
+- benchmarks: add `recursive-loop`, a recursive function whose eight-iteration
+  loop body calls itself and keeps four carried values live across the call.
+- docs/tests: document the LICM register-pressure policy and add regressions
+  for cheap invariants, expensive invariants, and `len()` calls inside loops
+  that contain other calls.
+
 - `protea`: add `protea build --profile` symbol dump via `nm`.
 - `protea`: add `protea clean` command to remove the build output directory.
 - docs: add `docs/compatibility.md` with the SemVer and deprecation policy.
@@ -97,6 +155,10 @@
 
 - Add `TODO.md`, the maturity backlog grouped by contract, data model, tooling, packaging, standard library, safety, runtime, and process.
 
+- Generalize the `-O3` closed-form loop reduction from `while i < n { total += i; i += 1 }` to every counted progression the pass can prove: `<=` and `!=` bounds, ascending and descending countdowns (`while i != 0 { ... i -= 1 }`, with the live counter read before it is overwritten so a reassigned counter cannot go stale), a constant stride (`i += 2`, `i -= 2`, with `n % step == 0` required when descending), and per-iteration addends that are `i * i` or `i * i * i`. The triangular, square and cube formulas divide the even and the multiple-of-three factor before multiplying, so results stay exact under wrapping i64 arithmetic, and every intermediate avoids the `n + 1` / `2n + 1` overflows that `i64::MAX` would otherwise wrap. Turns O(n) loops into O(1).
+- Fix the typed, i64 and generic integer division lowering pinning the divisor to R11. When the numerator already lived in R11 (a staged temporary, common in unrolled loops), `mov r11, rax` overwrote the numerator before `idiv`, so `while i < n { s = s + ((i % 5) / -1); i += 1 }` summed the wrong values at `-O3`. All three sites now pick a scratch register that is neither RAX nor the numerator and is not live, and the INT64_MIN guard uses a
+  different register when that scratch is R10. A native test compares `-O0` against `-O3`.
+- Fix `release_temp` popping a spilled temporary into RCX when RCX already held an earlier temporary. `(a * b + c) * (2 * (b / 3) + 1)` staged the left product in RCX and the inner constant on the stack, then popped both into RCX, so the final `imul` multiplied by the constant instead of the staged operand. The spill now picks a scratch register that is not live, and a native test compares `-O0` against `-O3` across the closed-form loop shapes.
 - Reduce counted imperative arithmetic-progression loops to a closed form at -O3: `while i < n { total += i; i += 1; }` (and the affine form `total += a + i * d`) becomes the triangular-number formula with the even factor divided before multiplication to preserve wrapping i64 semantics, including at i64::MAX and for negative bounds (guarded so the loop body is skipped). The induction variable is set to the bound so later uses keep their meaning. Turns an O(n) loop into O(1), giving large speedups on such workloads.
 - Add implicit algebraic strength reductions in `fold_expr`: double negation/complement and unary plus cancel out, `0 - x` becomes `-x`, bitwise absorption (`x & (x | y)`, `x | (x & y)`) folds to the absorbed operand, wrapping-addition/subtraction cancellation (`a + (b - a)`, `(x + a) - a`, `(x - a) + a`, `a - (a - b)`) folds to the surviving term, `x % -1` folds to `0`, and `x ^ -1` folds to `~x`. All are guarded by purity so side effects and traps are preserved.
 - Fix a missing import (`is_signed_integer`) that kept the signed power-of-two division strength reduction in `fold_expr` from running; signed `x / (1 << k)` now lowers to the bias-plus-shift form at the IR level instead of retaining `IDIV`.

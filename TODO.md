@@ -110,6 +110,8 @@ Convenciones:
 - [ ] SSA y asignación de registros por coloreo de grafos.
 - [ ] Reducir transformaciones ad-hoc del optimizador y cubrirlas con tests
       diferenciales `-O0` vs `-O3` generados.
+- [x] Fuzzer diferencial de codegen en el repo (`tests/fuzz_codegen.py`, 3 semillas
+      en la suite y barrido manual de 120) (2026-11-26).
 - [ ] Frontend más rápido o self-hosting; medir tiempo de compilación por KLOC.
 - [ ] Soporte ARM64 con backend propio o vía LLVM.
 - [ ] Instrumentación y perfilado integrados en el runtime.
@@ -128,13 +130,13 @@ Convenciones:
 
 - [x] Promover el base pointer de pools/arenas no-escaping a registro callee-saved que sobreviva a llamadas recursivas (bintrees check). Cambio: no marcar como address-taken las bases de punteros raw al tomar `&raw ptr[index]`, permitiendo que el allocator las promueva a callee-saved (verificado en asm: base ahora en rbx/r14). (2026-11-23)
 - [x] (Micro) En expresiones `acc + f(...)` commutativas, evaluar la llamada primero y combinarla con el registro callee-saved del LHS sin spill cuando éste vive en un registro preservado (bintrees: eliminado el copy a r15 en el hot path). (2026-11-23)
-- [ ] Inlinear append de `String` cuando la capacidad ya está reservada, reutilizando el patrón de inline store de `i64[]` (string-concat-reserved 1.15×).
-- [ ] Reducir overhead de latch en `while`/`for range` (incremento + comparación fusionados, eliminar bounds checks redundantes) (loops-* 1.15×).
+- [x] Medir append de `String` con capacidad reservada: ya está en paridad (string-concat-reserved 1.024× min, 1.022× mediana); no hay hueco accionable.
+- [x] Medir overhead de latch en `while`/`for range`/`for in`: ya está en paridad (loops-* 0.941–1.004× min, 0.951–1.011× mediana); no hay hueco accionable.
 - [x] Extender inlining de send/recv MPMC al layout compacto MPSC (mode 2): el inline ahora acepta modes 2 y 3, usa el shift del header para el stride de slots y omite el probe de secuencia reciclada en mode 2. (2026-11-23)
 - [ ] Medir y, si procede, eliminar código/pases muertos del optimizador (matchers sin callers) antes de añadir más pases ad-hoc.
 - [ ] (Estructural) Migrar IR a SSA + coloreo de grafos solo tras medir 1-4; hoy los pases no se componen.
 
-- [ ] Mejorar codegen para bucles en funciones recursivas: reducir spills de registros callee-saved y overhead de llamada; medir con `benchmarks/rust_protea` (actualmente ~4× más lento que Rust en `recursive-loop`).
+- [x] Reducir spills en bucles de funciones recursivas: LICM ya no hoistea expresiones invariantes de coste 1 en bucles con llamadas, dejando `rbx`/`r12` para valores que cruzan la llamada. `recursive-loop` pasa de ~2.2× a 1.494× Rust (min de 9 runs, checksum correcto). Un segundo cambio usa R10 como temporal seguro y deja `c` en `r15`: 1.307× (min de 9 runs), sin regresiones en `function-calls`, `binary-tree` ni `loop-invariant`.
 
 ## P3 — Calidad y mantenibilidad del codegen
 

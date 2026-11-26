@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import random
 import shutil
 import subprocess
-import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -321,7 +321,7 @@ class NativeHashSetTests(unittest.TestCase):
         operations = []
         members: set[str] = set()
         expected: list[str] = []
-        for index in range(700):
+        for _ in range(700):
             key = rng.choice(universe)
             roll = rng.random()
             if roll < 0.42:
@@ -348,7 +348,7 @@ class NativeHashSetTests(unittest.TestCase):
             else:
                 lines.append(f'    io::println(hashset::has(&members, "{key}"));')
         expected_len = str(len(members))
-        lines.append(f'    io::println(hashset::len(&members));')
+        lines.append('    io::println(hashset::len(&members));')
         expected.append(expected_len)
         for key in universe[:8] + universe[-8:]:
             lines.append(f'    io::println(hashset::has(&members, "{key}"));')

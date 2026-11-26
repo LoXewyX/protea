@@ -276,7 +276,12 @@ class NativeProteaTests(unittest.TestCase):
             )
             if result.returncode:
                 raise AssertionError(result.stderr)
-            self.assertTrue(result.stdout.endswith("first\nsecond\n"), result.stdout)
+            # `--test` synthesizes a TAP-style plan, keeps the tests' own
+            # output, and reports each result after its function runs.
+            self.assertIn(
+                "1..2\nfirst\nok 1 - first\nsecond\nok 2 - second\n",
+                result.stdout,
+            )
 
     def test_runs_arrays_strings_and_arena_from_static_storage(self):
         source_text = """
@@ -1530,6 +1535,167 @@ class NativeProteaTests(unittest.TestCase):
                 "11\n12\n6\n13\n6\n1250000025000000\n"
                 "-4611686018427387904\n-4611686018427387862\n"
             ))
+
+    def test_o3_descending_triangular_sum_matches_loop_semantics(self):
+        source_text = """
+            use std::io;
+            fn sum_desc(n: i64) -> i64 {
+                var sum: i64 = 0;
+                var i: i64 = n;
+                while i != 0 {
+                    sum = sum + i;
+                    i = i - 1;
+                }
+                sum
+            }
+            fn sum_desc_affine(n: i64) -> i64 {
+                var sum: i64 = 0;
+                var i: i64 = n;
+                while i != 0 {
+                    sum = sum + i * 3 + 2;
+                    i = i - 1;
+                }
+                sum
+            }
+            fn sum_desc_then_counter(n: i64) -> i64 {
+                var sum: i64 = 0;
+                var i: i64 = n;
+                while i != 0 {
+                    sum = sum + i;
+                    i = i - 1;
+                }
+                sum + i
+            }
+            fn main() {
+                io::println(sum_desc(0));
+                io::println(sum_desc(1));
+                io::println(sum_desc(10));
+                io::println(sum_desc_affine(10));
+                io::println(sum_desc(50000000));
+                io::println(sum_desc(9223372036854775807));
+                io::println(sum_desc_then_counter(7));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-descending-sum-formula-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "descending_sum.p"
+            executable = tempdir / "descending_sum"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, (
+                "0\n1\n55\n185\n1250000025000000\n"
+                "-4611686018427387904\n28\n"
+            ))
+
+    def test_o3_closed_form_loop_shapes_match_loop_semantics(self):
+        source_text = """
+            use std::io;
+            noinline fn sum_lt(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i < n { s = s + i; i = i + 1; } s }
+            noinline fn sum_le(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i <= n { s = s + i; i = i + 1; } s }
+            noinline fn sum_ne(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i != n { s = s + i; i = i + 1; } s }
+            noinline fn sum_affine_step(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i < n { s = s + i * 3 + 5; i = i + 2; } s }
+            noinline fn sum_step_le(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i <= n { s = s + i; i = i + 2; } s }
+            noinline fn sum_down_step(n: i64) -> i64 { var s: i64 = 0; var i: i64 = n; while i != 0 { s = s + i; i = i - 2; } s }
+            noinline fn squares(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i < n { s = s + i * i; i = i + 1; } s }
+            noinline fn squares_le(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i <= n { s = s + i * i; i = i + 1; } s }
+            noinline fn squares_down(n: i64) -> i64 { var s: i64 = 0; var i: i64 = n; while i != 0 { s = s + i * i; i = i - 1; } s }
+            noinline fn cubes(n: i64) -> i64 { var s: i64 = 0; var i: i64 = 0; while i < n { s = s + i * i * i; i = i + 1; } s }
+            noinline fn cubes_down(n: i64) -> i64 { var s: i64 = 0; var i: i64 = n; while i != 0 { s = s + i * i * i; i = i - 1; } s }
+            noinline fn staged_product(a: i64, b: i64, c: i64) -> i64 { (a * b + c) * (2 * (b / 3) + 1) }
+            noinline fn counter_after(n: i64) -> i64 { var s: i64 = 0; var i: i64 = n; while i != 0 { s = s + i; i = i - 1; } s + i }
+            fn main() {
+                var k: i64 = 0;
+                while k <= 12 {
+                    io::println(sum_lt(k));
+                    io::println(sum_le(k));
+                    io::println(sum_ne(k));
+                    io::println(sum_affine_step(k));
+                    io::println(sum_step_le(k));
+                    io::println(sum_down_step(k + k));
+                    io::println(squares(k));
+                    io::println(squares_le(k));
+                    io::println(squares_down(k));
+                    io::println(cubes(k));
+                    io::println(cubes_down(k));
+                    io::println(staged_product(k, k + 3, k * 2 + 1));
+                    io::println(counter_after(k));
+                    k = k + 1;
+                }
+                io::println(sum_lt(100000));
+                io::println(sum_le(100000));
+                io::println(sum_affine_step(100001));
+                io::println(sum_down_step(100000));
+                io::println(squares(100000));
+                io::println(squares_down(100000));
+                io::println(cubes(100000));
+                io::println(cubes_down(100000));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-closed-form-shapes-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "shapes.p"
+            source.write_text(source_text, encoding="utf-8")
+            outputs = {}
+            for level in ("-O0", "-O3"):
+                executable = tempdir / f"shapes{level}"
+                subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), level, "-o", str(executable)],
+                    cwd=ROOT, check=True, text=True, capture_output=True,
+                )
+                outputs[level] = subprocess.run(
+                    [str(executable)], check=True, capture_output=True, text=True, timeout=120,
+                ).stdout
+        self.assertEqual(outputs["-O3"], outputs["-O0"])
+        self.assertEqual(outputs["-O3"].splitlines()[0], "0")
+
+    def test_o3_staged_division_keeps_numerator_and_divisor_apart(self):
+        source_text = """
+            use std::io;
+            noinline fn modneg(n: i64) -> i64 {
+                var s: i64 = 0;
+                var i: i64 = 0;
+                while i < n {
+                    s = s + ((i % 5) / -1);
+                    i = i + 1;
+                }
+                s
+            }
+            noinline fn staged_div(a: i64, b: i64) -> i64 { (a * b + (b % 7)) / (a | 1) }
+            noinline fn staged_mod(a: i64, b: i64) -> i64 { ((a * b) + (a % 3)) % (b | 1) }
+            fn main() {
+                var k: i64 = 1;
+                while k <= 12 {
+                    io::println(modneg(k));
+                    io::println(staged_div(k, 11));
+                    io::println(staged_mod(k, 5));
+                    io::println(staged_div(-k, 7));
+                    k = k + 1;
+                }
+                io::println(modneg(100000));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-staged-division-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "division.p"
+            source.write_text(source_text, encoding="utf-8")
+            outputs = {}
+            for level in ("-O0", "-O3"):
+                executable = tempdir / f"division{level}"
+                subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), level, "-o", str(executable)],
+                    cwd=ROOT, check=True, text=True, capture_output=True,
+                )
+                outputs[level] = subprocess.run(
+                    [str(executable)], check=True, capture_output=True, text=True, timeout=60,
+                ).stdout
+        self.assertEqual(outputs["-O3"], outputs["-O0"])
+        self.assertEqual(outputs["-O3"].splitlines()[0], "0")
 
     def test_signed_constant_division_and_remainder_match_i64_semantics(self):
         divisors = [3, -3, 5, -5, 7, -7, 10, -10, 13, -13]

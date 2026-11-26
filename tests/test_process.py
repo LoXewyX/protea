@@ -8,8 +8,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from protea.driver import compile_source
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
