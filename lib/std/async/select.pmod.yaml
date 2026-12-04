@@ -1,0 +1,5 @@
+module:
+  name: "std::async::select"
+  description: "Wait for the first ready channel in a pair."
+
+source: select.p

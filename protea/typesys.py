@@ -93,14 +93,19 @@ class StructType:
 
 @dataclass(frozen=True)
 class MultiReturnType:
-    """Two scalar ret values, placed in RAX and RDX by the Protea ABI."""
+    """Scalar ret values.
+
+    Two values keep the register ABI (RAX and RDX). Three or more use a
+    caller-owned buffer whose address travels in the hidden ABI slot after the
+    declared arguments, so adding results does not disturb those registers.
+    """
 
     items: tuple[Any, ...]
 
     def __post_init__(self) -> None:
-        if len(self.items) != 2:
+        if len(self.items) < 2:
             raise ProteaError(
-                "Protea currently supports exactly two ret values per function"
+                "a multi-value ret needs at least two values"
             )
 
 
@@ -309,6 +314,8 @@ def scalar_size(typ: Any) -> int:
 
 
 def type_size(typ: Any) -> int:
+    if isinstance(typ, MultiReturnType):
+        return len(typ.items) * 8
     if isinstance(typ, ArrayType):
         return type_size(typ.element) * typ.count
     if isinstance(typ, UnionType):
@@ -323,6 +330,8 @@ def type_size(typ: Any) -> int:
 
 
 def type_align(typ: Any) -> int:
+    if isinstance(typ, MultiReturnType):
+        return 8
     if isinstance(typ, ArrayType):
         return type_align(typ.element)
     if isinstance(typ, RangeType):

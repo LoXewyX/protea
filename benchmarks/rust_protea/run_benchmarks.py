@@ -145,6 +145,30 @@ WORKLOADS = {
         "checksum": 3_338_033_484_201_498_988,
         "description": "recursive walk whose 8-iteration loop body calls the function again, keeping four carried values live across the call",
     },
+    "nqueens": {
+        "rust": HERE / "benchmark_nqueens.rs",
+        "protea": HERE / "benchmark_nqueens.p",
+        "checksum": 365_596,
+        "description": "one exhaustive 14x14 N-Queens search with recursive bitmask backtracking (27,358,553 nodes)",
+    },
+    "tak": {
+        "rust": HERE / "benchmark_tak.rs",
+        "protea": HERE / "benchmark_tak.p",
+        "checksum": 12,
+        "description": "Tak(30,22,11): three recursive calls per node plus a tail call, with no memory traffic",
+    },
+    "ackermann": {
+        "rust": HERE / "benchmark_ackermann.rs",
+        "protea": HERE / "benchmark_ackermann.p",
+        "checksum": 8_189,
+        "description": "Ackermann(3,10): nested non-tail recursion with two base cases and no memory traffic",
+    },
+    "fib": {
+        "rust": HERE / "benchmark_fib.rs",
+        "protea": HERE / "benchmark_fib.p",
+        "checksum": 39_088_169,
+        "description": "Fib(38): two non-tail recursive calls per non-base node, keeping the first result live across the second, with no memory traffic",
+    },
     "nested-loops": {
         "rust": HERE / "benchmark_nested.rs",
         "protea": HERE / "benchmark_nested.p",
@@ -244,6 +268,14 @@ WORKLOADS = {
         "pin": "0,2,3",
         "clock": "monotonic wall clock",
         "description": "Same two-producer/one-consumer workload using Protea's general MPMC send/receive API as a same-run control",
+    },
+    "channel-mpmc-2p2c-throughput": {
+        "rust": HERE / "benchmark_channel_mpmc_2p2c.rs",
+        "protea": HERE / "benchmark_channel_mpmc_2p2c.p",
+        "checksum": 169_998_300_000,
+        "pin": "0,1,2,3",
+        "clock": "monotonic wall clock",
+        "description": "200,000 values through a 64-slot generic MPMC channel with two producers and two consumers; Rust uses a hand-written bounded MPMC ring",
     },
     "channel-mpsc-affinity-p-balanced-mpsc": {
         "rust": HERE / "benchmark_channel_mpsc_affinity_p_balanced.rs",

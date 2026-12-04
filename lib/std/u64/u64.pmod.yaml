@@ -1,0 +1,5 @@
+module:
+  name: std::u64
+  description: Range of the u64 type.
+
+source: u64.p

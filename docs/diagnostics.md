@@ -45,6 +45,7 @@ published; a new condition gets a new code. Families:
 | `E0001`-`E0003` | Internal compiler, IR, and codegen errors |
 | `E0101`-`E0104` | Lexer: characters, terminated literals, escapes, literals |
 | `E0201`-`E0202` | Parser: unexpected tokens and expected-token failures |
+| `E0203`-`E0204` | Parser: unsupported declaration forms such as `thread fn` and `async fn` |
 | `E0301`-`E0306` | Names: unknown variable/function/type/method, duplicates, reserved words |
 | `E0401`-`E0403` | Types: mismatched argument or return types, conversions |
 | `E0501`-`E0503` | Ownership: borrows, reads of uninitialized values, moves |

@@ -1,0 +1,5 @@
+module:
+  name: std::i16
+  description: Range of the i16 type.
+
+source: i16.p

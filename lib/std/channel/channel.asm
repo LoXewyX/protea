@@ -34,6 +34,7 @@ default rel
 %define CHANNEL_MPSC_SEQ       104 ; per-slot payload+sequence array (separate block)
 %define CHANNEL_MPSC_SEQ_SIZE  112 ; byte length of the sequence block (MPSC-only metadata)
 %define CHANNEL_MPSC_SEQ_SHIFT 120 ; per-channel sequence stride shift (4 = four per line)
+%define CHANNEL_RECYCLE_SEQ 124 ; non-zero when the receiver recycles the sequence word
 %define MPSC_SEQ_STRIDE         16 ; pack four sequence counters per cache line
 %define MPSC_SEQ_SHIFT           4
 %define MPSC_SEQ_STRIDE_MPSC    16 ; MPSC receiver does not recycle the sequence
@@ -77,6 +78,7 @@ default rel
 %define MPMC_PUB_TAIL 576 ; written by producers, polled by consumers
 %define MPMC_PUB_MASK 584 ; read-only publication mask (stride - 1)
 %define MPMC_PUB_WAIT 592 ; read-only consumer wait budget, 0 disables the wait
+%define MPMC_PARK_BATCH 612 ; minimum ready values for a batched wake (1 = per value)
 ; Per-channel adaptive spin budgets. Zero parks immediately; `new` clears them
 ; when the calling thread is confined to a single CPU (see set_park).
 %define CHANNEL_SPIN_SEND 600
@@ -113,6 +115,9 @@ default rel
 %if (MPMC_PUB_WAIT + 4) > CHANNEL_HEADER
     %error "MPMC_PUB_WAIT must fit inside CHANNEL_HEADER"
 %endif
+%if (MPMC_PARK_BATCH + 4) > CHANNEL_HEADER
+    %error "MPMC_PARK_BATCH must fit inside CHANNEL_HEADER"
+%endif
 ; MPSC producer-lock contention, full-queue waiting, and empty-receive
 ; waiting are independent tuning points. MPMC keeps its fixed 8-PAUSE path.
 %ifndef MPSC_SEND_LOCK_PAUSES
@@ -146,12 +151,12 @@ default rel
 ; immediately re-issues a locked RMW that only renews the invalidation. The
 ; losing producer instead gives the winner time to publish and the consumer
 ; time to advance HEAD. The delay is emitted only on the collision path, so
-; single-producer throughput is unaffected. A 256-PAUSE budget was selected
-; from the affinity sweep: it moved the generic E-core pair from 1.83x behind
-; Rust to 0.97x and the specialized E-core pair from 0.85x to 0.61x, while
-; 512/1024 gave no further generic gain. Zero disables the backoff.
+; single-producer throughput is unaffected. A 2026-11-26 sweep on the
+; reference host over 0/32/64/128/256 found 64 best for the combined affinity
+; workloads: P-core producers-together moved from 1.24x at 256 to 1.18x, and
+; E-core distributed generic from 1.60x to 1.18x. Zero disables the backoff.
 %ifndef MPSC_SEND_RETRY_PAUSES
-%define MPSC_SEND_RETRY_PAUSES 256
+%define MPSC_SEND_RETRY_PAUSES 64
 %endif
 ; Generic MPMC endpoint budgets. A producer that finds the ring full, or a
 ; consumer that finds it empty, spins this many PAUSE iterations while the
@@ -278,6 +283,7 @@ global protea_channel_recv
 global protea_channel_spsc_recv
 global protea_channel_spsc_try_recv
 global protea_channel_set_park
+global protea_channel_set_park_batch
 global protea_channel_mpsc_signal
 global protea_channel_is_closed
 global protea_channel_mc_try_send
@@ -345,8 +351,16 @@ protea_channel_new:
     mov qword [r13 + CHANNEL_RING_CAPACITY], r14
     lea rax, [r14 - 1]
     mov qword [r13 + CHANNEL_RING_MASK], rax
+    ; Only mode-3 rings above 128 slots recycle the sequence word; the inline
+    ; receive path tests this flag instead of the capacity, so small rings and
+    ; mode-2 handles keep the producer-owned sequence without an extra branch.
+    xor eax, eax
+    cmp r12, 128
+    seta al
+    mov dword [r13 + CHANNEL_RECYCLE_SEQ], eax
     mov qword [r13 + MPMC_HEAD], 0
     mov qword [r13 + MPMC_TAIL], 0
+    mov dword [r13 + MPMC_PARK_BATCH], 1
     mov dword [r13 + MPMC_SEND_LOCK], 0
     mov dword [r13 + MPMC_SEND_WAITERS], 0
     mov dword [r13 + MPMC_SEND_EPOCH], 0
@@ -505,6 +519,31 @@ protea_channel_set_park:
 .set_park_done:
     ret
 
+; Tune how many ready values wake a parked receiver. RDI=channel, RSI=batch:
+; values <= 1 restore a wake per published value. The threshold is clamped to
+; the logical capacity; the bounded park timeout still delivers a residue that
+; never reaches the threshold, so this trades latency for fewer wakeups rather
+; than changing what is delivered.
+protea_channel_set_park_batch:
+    test rdi, rdi
+    jz .set_park_batch_done
+    cmp rsi, 1
+    jg .set_park_batch_positive
+    mov esi, 1
+    jmp .set_park_batch_store
+.set_park_batch_positive:
+    cmp rsi, 0x7fffffff
+    jbe .set_park_batch_bounded
+    mov esi, 0x7fffffff
+.set_park_batch_bounded:
+    cmp rsi, qword [rdi]
+    jbe .set_park_batch_store
+    mov rsi, qword [rdi]
+.set_park_batch_store:
+    mov dword [rdi + MPMC_PARK_BATCH], esi
+.set_park_batch_done:
+    ret
+
 ; Reports whether close has been requested on the channel. Values already
 ; accepted are still delivered; this only reads the close state, so it is safe
 ; to call from any thread at any time.
@@ -597,8 +636,8 @@ protea_channel_mc_try_send:
     add rsi, rax
     cmp qword [r9 + CHANNEL_MODE], 2
     je .mc_try_send_slot
-    cmp qword [r9], 64
-    je .mc_try_send_slot
+    cmp qword [r9], 128
+    jbe .mc_try_send_slot
     cmp qword [rsi], r10
     jne .mc_try_send_fail
 .mc_try_send_slot:
@@ -688,6 +727,7 @@ protea_channel_mpsc_new:
     call protea_channel_release
 .mpsc_new_keep_mcmc:
     mov qword [rbx + CHANNEL_MODE], 2
+    mov dword [rbx + CHANNEL_RECYCLE_SEQ], 0
     mov rax, rbx
 .mpsc_new_done:
     pop r13
@@ -875,7 +915,28 @@ protea_channel_send:
 .send_full_budget:
     test ecx, ecx
     jz .send_wait_recv_retry
+    ; Small rings hand off one slot at a time, so they keep the per-PAUSE
+    ; poll; larger rings amortise the HEAD load over a group of pauses.
+    cmp qword [r9], 64
+    jb .send_full_spin_tight
 .send_full_spin:
+    ; Group the pauses and poll HEAD once per group: the consumer publishes
+    ; HEAD on every receive, so reading it after each PAUSE invalidated that
+    ; line and made a full-ring spin slow the consumer down.
+%rep 8
+    pause
+%endrep
+    mov r10, qword [r9 + MPMC_TAIL]
+    mov r11, qword [r9 + MPMC_HEAD]
+    mov qword [r9 + MPMC_CACHED_HEAD], r11
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r9]
+    jb .send_has_space
+    sub ecx, 8
+    jg .send_full_spin
+    jmp .send_wait_recv_retry
+.send_full_spin_tight:
     pause
     mov r10, qword [r9 + MPMC_TAIL]
     mov r11, qword [r9 + MPMC_HEAD]
@@ -885,7 +946,7 @@ protea_channel_send:
     cmp rax, qword [r9]
     jb .send_has_space
     dec ecx
-    jnz .send_full_spin
+    jnz .send_full_spin_tight
 %endif
     ; Keep the producer lock held until the existing dual-lock recheck, so
     ; another producer cannot invalidate the capacity snapshot.
@@ -983,15 +1044,15 @@ protea_channel_mpsc_send:
     mov ecx, dword [r9 + CHANNEL_MPSC_SEQ_SHIFT]
     shl rax, cl
     add rsi, rax                    ; per-slot payload+sequence address
-    ; The MPSC receiver and the default 64-slot ring use the producer-owned
-    ; sequence variant: every consumer publishes HEAD only after loading the
-    ; payload, so the capacity check is enough and the slot sequence is not
-    ; recycled. Larger mode-3 rings keep the recycled-sequence handshake,
+    ; The MPSC receiver and small mode-3 rings (up to 128 slots) use the
+    ; producer-owned sequence variant: every consumer publishes HEAD only after
+    ; loading the payload, so the capacity check is enough and the slot sequence
+    ; is not recycled. Larger mode-3 rings keep the recycled-sequence handshake,
     ; which measured faster once the producer runs far ahead.
     cmp qword [r9 + CHANNEL_MODE], 2
     je .mpsc_send_slot_ready        ; MPSC receiver never recycles sequences
-    cmp qword [r9], 64
-    je .mpsc_send_slot_ready
+    cmp qword [r9], 128
+    jbe .mpsc_send_slot_ready
     cmp qword [rsi], r10            ; slot must belong to this position
     jne .mpsc_send_retry
 .mpsc_send_slot_ready:
@@ -1031,6 +1092,17 @@ protea_channel_mpsc_send:
 .mpsc_send_signal_recv:
     cmp dword [r9 + CHANNEL_SIGNAL_DEFER], 0
     jne .mpsc_send_success
+    ; Batched parking: a receiver that requested a batch is woken only once
+    ; enough values are ready. Reading HEAD is cheap because the parked
+    ; receiver is not advancing it; the park timeout covers the residue.
+    mov eax, dword [r9 + MPMC_PARK_BATCH]
+    cmp eax, 1
+    jbe .mpsc_send_signal_lock_retry
+    mov r11, qword [r9 + MPMC_HEAD]
+    lea rcx, [r10 + 1]
+    sub rcx, r11
+    cmp ecx, eax
+    jb .mpsc_send_success
 .mpsc_send_signal_lock_retry:
     cmp dword [r9 + MPMC_RECV_LOCK], 0
     jne .mpsc_send_signal_lock_spin
@@ -1067,7 +1139,28 @@ protea_channel_mpsc_send:
     mov ecx, dword [r9 + CHANNEL_SPIN_SEND]
     test ecx, ecx
     jz .mpsc_send_full_spin_done
+    cmp qword [r9], 64
+    jb .mpsc_send_full_spin_tight
 .mpsc_send_full_spin:
+    ; Poll HEAD once per group of pauses. HEAD is consumer-owned and written
+    ; on every receive; a per-PAUSE load ping-pongs that cache line and turns
+    ; the full-ring spin into the throughput tail. TAIL stays producer-owned,
+    ; so its close-bit check remains per group.
+%rep 8
+    pause
+%endrep
+    mov r10, qword [r9 + MPMC_TAIL]
+    bt r10, 63
+    jc .mpsc_send_fail
+    mov r11, qword [r9 + MPMC_HEAD]
+    mov rax, r10
+    sub rax, r11
+    cmp rax, qword [r9]
+    jb .mpsc_send_retry
+    sub ecx, 8
+    jg .mpsc_send_full_spin
+    jmp .mpsc_send_full_spin_done
+.mpsc_send_full_spin_tight:
     pause
     mov r10, qword [r9 + MPMC_TAIL]
     bt r10, 63
@@ -1078,7 +1171,7 @@ protea_channel_mpsc_send:
     cmp rax, qword [r9]
     jb .mpsc_send_retry
     dec ecx
-    jnz .mpsc_send_full_spin
+    jnz .mpsc_send_full_spin_tight
 %endif
 .mpsc_send_full_spin_done:
 .mpsc_send_wait_lock_retry:
@@ -1177,7 +1270,25 @@ protea_channel_spsc_send:
     ret
 .spsc_send_full:
     mov r11d, 256
+    ; Small rings hand off one slot at a time, so they keep the per-PAUSE
+    ; poll; larger rings amortise the HEAD load over a group of pauses, the
+    ; same way the MPMC/MPSC full-ring spin does.
+    cmp qword [r9 + SPSC_CAPACITY], 64
+    jb .spsc_send_spin_tight
 .spsc_send_spin:
+%rep 8
+    pause
+%endrep
+    mov rax, qword [r9 + SPSC_TAIL]
+    mov rcx, qword [r9 + SPSC_HEAD]
+    mov qword [r9 + SPSC_CACHED_HEAD], rcx
+    sub rax, rcx
+    cmp rax, qword [r9 + SPSC_CAPACITY]
+    jb .spsc_send_retry
+    sub r11d, 8
+    jg .spsc_send_spin
+    jmp .spsc_send_wait
+.spsc_send_spin_tight:
     pause
     mov rax, qword [r9 + SPSC_TAIL]
     mov rcx, qword [r9 + SPSC_HEAD]
@@ -1186,7 +1297,8 @@ protea_channel_spsc_send:
     cmp rax, qword [r9 + SPSC_CAPACITY]
     jb .spsc_send_retry
     dec r11d
-    jnz .spsc_send_spin
+    jnz .spsc_send_spin_tight
+.spsc_send_wait:
     mov r10d, dword [r9 + SPSC_SEND_EPOCH]
     mov eax, 1
     xchg dword [r9 + SPSC_SEND_WAITERS], eax
@@ -1556,9 +1668,9 @@ protea_channel_mc_recv:
     lea rax, [r10 + 1]
     cmp r11, rax
     jne .mc_recv_empty
-    cmp qword [r9], 64
-    jne .mc_recv_recycle_claim
-    ; 64-slot fast path: load before claiming HEAD so HEAD is never published
+    cmp qword [r9], 128
+    ja .mc_recv_recycle_claim
+    ; Small-ring fast path: load before claiming HEAD so HEAD is never published
     ; ahead of the payload read, and leave the sequence producer-owned. A
     ; losing CAS discards this load and retries.
     mov r8, qword [rsi + 8]
@@ -1704,10 +1816,10 @@ protea_channel_mc_try_recv:
     lea rax, [r10 + 1]
     cmp qword [rsi], rax
     jne .mc_try_recv_empty
-    cmp qword [r9], 64
-    jne .mc_try_recv_recycle_claim
-    ; Match the 64-slot mc_recv fast path: load before publishing HEAD and do
-    ; not recycle the slot sequence. The losing contender reports unavailable.
+    cmp qword [r9], 128
+    ja .mc_try_recv_recycle_claim
+    ; Match the small-ring mc_recv fast path: load before publishing HEAD and
+    ; do not recycle the slot sequence. The losing contender reports unavailable.
     mov r8, qword [rsi + 8]
     mov rax, r10
     lea rdx, [r10 + 1]

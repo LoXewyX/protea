@@ -5,6 +5,7 @@ use std::time;
 
 @thread_entry
 fn producer(queue: *u8) {
+    thread::pin_cpu(2);
     var i: i64 = 0;
     while i < 200000 {
         channel::send(queue, (i * 17) ^ 91);
@@ -24,6 +25,7 @@ fn main() -> error? {
 
     var queue: *u8 = channel::new(512);
     var producer_thread: *u8 = thread::spawn_ptr(producer, queue);
+    thread::pin_cpu(0);
     started, err = time::now_ns();
     if err != null { ret err; }
     while i < 200000 {

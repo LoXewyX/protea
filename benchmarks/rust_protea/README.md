@@ -23,6 +23,10 @@ intended to test specific compiler paths, not to rank the languages overall.
 | `string-concat-reserved` | Same append workload with 1.6 MB capacity reserved up front in both languages | `27200113` |
 | `register-pressure` | 8M iterations with four independent carried states and mixed shifts/XORs | `-4329707022258827072` |
 | `recursive-loop` | Recursive walk whose 8-iteration loop body calls itself; four carried values stay live across the call | `3338033484201498988` |
+| `nqueens` | One exhaustive 14x14 N-Queens search with recursive bitmask backtracking; 27,358,553 nodes | `365596` |
+| `tak` | `Tak(30,22,11)`: three recursive calls per node plus a tail call, with no memory traffic | `12` |
+| `ackermann` | `Ackermann(3,10)`: nested non-tail recursion with two base cases and no memory traffic | `8189` |
+| `fib` | `Fib(38)`: two non-tail recursive calls per non-base node, keeping the first result live across the second, with no memory traffic | `39088169` |
 | `nested-loops` | 6M nested-loop iterations with two induction variables and mixed arithmetic | `380872878528` |
 | `nested-loops-low` | 10,000 nested-loop iterations for low-trip-count overhead | `23773568` |
 | `threads` | 1,024 native thread creations, joins, and no-op task bodies | `1024` |
@@ -37,6 +41,7 @@ intended to test specific compiler paths, not to rank the languages overall.
 | `channel-capacity-1` | 200,000 values through a capacity-one channel, stressing full/empty handoff | `339998300000` |
 | `channel-mpsc-throughput` | 200,000 values from two producers to one consumer | `169998300000` |
 | `channel-mpsc-generic-control` | Same workload using Protea general MPMC API, for direct comparison with specialized MPSC | `169998300000` |
+| `channel-mpmc-2p2c-throughput` | 200,000 values through a 64-slot generic MPMC channel with two producers and two consumers; Rust uses a hand-written bounded MPMC ring | `169998300000` |
 | `channel-spsc-throughput` | Same transfer through a bounded channel specialized for one producer and one consumer | `339998300000` |
 | `channel-spsc-try-throughput` | Nonblocking SPSC try-send/try-recv spin loops compared with Rust `sync_channel::try_send/try_recv` | `339998300000` |
 | `channel-spsc-custom-ring-throughput` | Protea nonblocking SPSC ring compared with a Rust custom SPSC ring using padded Acquire/Release indices and caller-managed spinning | `339998300000` |
@@ -102,6 +107,28 @@ runner verifies that all runs produce the expected matching checksum.
   callee-saved register for the carried values, and a safe `r10` scratch keeps
   the carried `c` in a register instead of storing and reloading it around the
   call. Rust additionally unrolls the fixed trip count.
+- `nqueens` runs one exhaustive 14x14 board per process. It deliberately does
+  not repeat the same pure recursive call in a loop: LLVM can hoist an
+  invariant call out of the loop, which would time one board on the Rust side
+  while Protea timed every repetition. The matching checksum covers 365,596
+  solutions and the search visits 27,358,553 nodes in both implementations.
+- `tak` and `ackermann` each run one recursive call with opaque inputs, so a
+  pure result cannot be hoisted or computed at compile time. Both avoid arrays
+  and allocation; they isolate call-site staging, callee-saved state, branch
+  handling, and tail-call lowering. On the development host Tak takes about
+  1.27x Rust's time and Ackermann about 1.19x (min of 15 runs). Reusing the
+  frame across small direct self-tail calls accounts for most of Ackermann's
+  gain; larger bodies such as Tak keep the ordinary call/return path. LLVM
+  turns Rust's Tak recursion into a loop and folds Ackermann's inner call into
+  one, so this comparison measures that gap rather than only instruction
+  selection.
+- `fib` runs one `Fib(38)` tree, about 126 million calls, with both inputs
+  opaque. LLVM rewrites the second branch into an accumulated loop, roughly
+  halving Rust's call count. Protea now applies the same
+  tail-recursion-modulo-addition rewrite to a pure `f(x) = f(a) + f(b)` body;
+  before that pass it took 2.22x Rust's time, and now it takes about 1.00x
+  (min of 15 runs). This workload guards the new transform and keeps the
+  remaining per-call overhead visible.
 
 - `tail-recursive-sum` is an algorithmic-optimization test: Protea recognizes a
   narrow tail-recursive triangular-sum pattern and replaces it with a closed
@@ -127,6 +154,13 @@ runner verifies that all runs produce the expected matching checksum.
   MPMC channel with Rust's standard MPSC channel. They use one and two
   producers respectively, with one consumer; they are API-level comparisons,
   not a comparison of identical internal algorithms.
+- `channel-mpmc-2p2c-throughput` is the matched multi-consumer comparison:
+  two producers and two consumers on a 64-slot ring, against a hand-written
+  bounded MPMC ring in Rust with per-slot sequences and CAS reservation. On
+  the reference host (5 runs, min) Protea measured 12.371 ms against Rust's
+  30.385 ms (0.407x), with matching checksums. The existing
+  `channel-throughput` remains the single-consumer MPMC-vs-MPSC API
+  comparison, so it is not the fair MPMC result.
 - `channel-large-throughput` repeats that transfer with a 4096-slot ring on
   both sides (Rust `sync_channel(4096)`), so the generic MPMC path keeps a
   shipped workload whose cost depends on the capacity-scaled tail publication
@@ -137,12 +171,13 @@ runner verifies that all runs produce the expected matching checksum.
   every larger ring is clamped to the same stride, so this workload pins the
   clamp rather than only its result.
 - `channel-small-throughput` covers the 128-slot point between the 64-slot
-  default and `channel-medium-throughput`, where the derived stride is 16. It
-  measures the band in which the generic MPMC path still loses to Rust: paired
-  interleaved runs on the reference host (`taskset -c 0,2`, 15 rounds) put
-  Protea at 1.685x of Rust at 64 slots and 1.383x at 128, against 0.909x at
-  256, so the sign change happens between 128 and 256 and the larger workloads
-  bracketed it without measuring inside it.
+  default and `channel-medium-throughput`, where the derived stride is 32.
+  Both 64- and 128-slot rings use the producer-owned sequence fast path, so
+  the recycled-sequence handshake no longer penalizes this band. On the
+  reference host (`taskset -c 0,2`, 31 runs, min) the three small-ring
+  workloads measured 1.255x at 64 slots, 1.160x at 128, and 1.092x at 256;
+  the remaining gap is the generic MPMC receiver's per-item HEAD claim against
+  Rust's MPSC `sync_channel`, not a ring-layout artifact.
 - `channel-medium-throughput` places a 256-slot ring between the smaller rings
   and the capped stride. Its derived stride of 32 is double the 16 of
   `channel-small-throughput` and half the 128 that `channel-capped-throughput`
@@ -265,6 +300,16 @@ python benchmarks/rust_protea/run_benchmarks.py --workload register-pressure --w
 python benchmarks/rust_protea/run_benchmarks.py --workload nested-loops --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload nested-loops-low --warmups 3 --runs 15
 
+# Compare recursive backtracking on a demanding N-Queens search
+python benchmarks/rust_protea/run_benchmarks.py --workload nqueens --warmups 3 --runs 15
+
+# Compare non-tail recursion, nested calls, and tail-call lowering
+python benchmarks/rust_protea/run_benchmarks.py --workload tak --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload ackermann --warmups 3 --runs 15
+
+# Compare two-call tree recursion, where LLVM turns one branch into a loop
+python benchmarks/rust_protea/run_benchmarks.py --workload fib --warmups 3 --runs 15
+
 # Compare conditional lowering and loop constructs
 python benchmarks/rust_protea/run_benchmarks.py --workload conditionals-if --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload conditionals-match-dense --warmups 3 --runs 15
@@ -281,6 +326,7 @@ python benchmarks/rust_protea/run_benchmarks.py --workload channel-mpmc-roundtri
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-capacity-1 --warmups 2 --runs 7
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-mpsc-throughput --warmups 2 --runs 7
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-mpsc-generic-control --warmups 2 --runs 7
+python benchmarks/rust_protea/run_benchmarks.py --workload channel-mpmc-2p2c-throughput --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-throughput --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-try-throughput --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-custom-ring-throughput --warmups 3 --runs 15
@@ -293,7 +339,7 @@ python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-batch-la
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-batch-throughput --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload waitgroup-fan-in --warmups 3 --runs 15
 
-# Run all forty workloads
+# Run all configured workloads
 python benchmarks/rust_protea/run_benchmarks.py --workload all --warmups 3 --runs 15 --memory-runs 1
 ```
 
@@ -350,13 +396,15 @@ metric.
   registers for the channel handle. The general MPMC and specialized MPSC
   senders share the `TAIL`-reservation collision backoff. A producer that
   loses the `TAIL` reservation CMPXCHG backs off `MPSC_SEND_RETRY_PAUSES`
-  `PAUSE` instructions (default `256`, `0` disables) before retrying; the delay
+  `PAUSE` instructions (default `64`, `0` disables) before retrying; the delay
   applies only on the collision path. The backoff is independent of
   `MPSC_SEND_ADAPTIVE_SPINS` for full-queue waiting and
-  `MPSC_RECV_ADAPTIVE_SPINS` for empty-receive waiting. A 2026-11-18 sweep on
-  this host moved the generic E-core pair from 1.83x behind Rust to 0.97x and
-  the specialized E-core pair from 0.85x to 0.61x; 512/1024 did not improve the
-  generic case further. The lock matrix tests
+  `MPSC_RECV_ADAPTIVE_SPINS` for empty-receive waiting. A 2026-11-26 sweep over
+  0/32/64/128/256 found 64 best for the combined affinity workloads: the
+  E-core distributed generic pair moved from 1.605x to 1.218x of Rust and the
+  P-core producers-together MPSC pair measured 1.295x, within run-to-run noise
+  of its 256-PAUSE result. The earlier 256 default was tuned for the
+  producer-lock path, not this CAS-collision path. The lock matrix tests
   `1, 2, 4, 8, 16, 32, 48, 64, 96, 128` pauses on P-core and E-core affinity
   placements. It runs two rounds by default and shuffles all pause/placement jobs
   within each round to reduce order-dependent thermal and load bias. Each case

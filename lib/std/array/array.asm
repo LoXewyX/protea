@@ -57,9 +57,18 @@ alignb 4
 array_static_lock:   resd 1
 
 section .bss
-alignb 8
+; Diagnostics counters. Keeping one global cache line would serialize every
+; thread on the same atomic even when allocations never touch the shared pool,
+; so sharded threads account into their own padded slot instead.
+alignb 64
 array_allocations: resq 1
 array_grows: resq 1
+alignb 64
+array_main_allocations: resq 1
+array_main_grows: resq 1
+alignb 64
+array_thread_allocations: resq ARRAY_THREAD_SHARDS * 8
+array_thread_grows: resq ARRAY_THREAD_SHARDS * 8
 
 section .rodata
 array_null_error:   db "array: null handle", 0
@@ -271,13 +280,8 @@ array_static_alloc_begin:
 
 ; RDI=capacity, RSI=element_size. Return stable header or null.
 array_new_sized:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
     test rdi, rdi
-    js .new_fail
+    js .new_fail_fast
     cmp rsi, 1
     je .new_size_ok
     cmp rsi, 2
@@ -285,8 +289,104 @@ array_new_sized:
     cmp rsi, 4
     je .new_size_ok
     cmp rsi, 8
-    jne .new_fail
+    jne .new_fail_fast
 .new_size_ok:
+    ; Typed constructors jump here with an already validated 1/2/4/8 width.
+    mov rax, rdi
+    mul rsi
+    test rdx, rdx
+    jnz .new_fail_fast
+    test rax, rax
+    js .new_fail_fast
+
+    ; Common case: reserve the header and data together from the caller's
+    ; lock-free shard (or the main thread's shard). This is a leaf with no
+    ; prologue, one stack-slot lookup, and one counter update. Layout is the
+    ; same as two consecutive array_static_alloc calls: header, then data at
+    ; header+32, with the cursor after the aligned data block.
+    mov r8, rax
+    add r8, 15
+    jc .new_slow
+    and r8, -16                     ; aligned data bytes
+    mov rax, protea_pool_force_shared
+    test rax, rax
+    jnz .new_slow
+    mov rax, protea_thread_stacks
+    test rax, rax
+    jz .new_fast_main
+    mov rcx, rsp
+    sub rcx, rax
+    cmp rcx, ARRAY_THREAD_STACK_SPAN
+    jae .new_fast_main
+    shr rcx, 20                     ; 1 MiB stacks -> slot index
+    cmp rcx, ARRAY_THREAD_SHARDS
+    jae .new_slow
+
+    lea rdx, [rel array_thread_used]
+    mov r10, qword [rdx + rcx*8]
+    lea r9, [r10 + 32]
+    add r9, r8
+    jc .new_slow
+    cmp r9, ARRAY_THREAD_SHARD_SIZE
+    ja .new_slow
+    mov qword [rdx + rcx*8], r9
+
+    mov r9d, 1
+    test r8, r8
+    jz .new_fast_shard_count
+    inc r9d                         ; header + data were both reserved
+.new_fast_shard_count:
+    mov r11, rcx
+    shl r11, 6                      ; one cache line per counter
+    lea rdx, [rel array_thread_allocations]
+    add qword [rdx + r11], r9
+    shl rcx, 24                     ; shard * 16 MiB
+    lea rdx, [rel array_thread_heap]
+    add rcx, rdx
+    add rcx, r10
+    jmp .new_fast_header
+
+.new_fast_main:
+    mov r10, qword [rel array_main_used]
+    lea r9, [r10 + 32]
+    add r9, r8
+    jc .new_slow
+    cmp r9, ARRAY_THREAD_SHARD_SIZE
+    ja .new_slow
+    mov qword [rel array_main_used], r9
+    mov r9d, 1
+    test r8, r8
+    jz .new_fast_main_count
+    inc r9d
+.new_fast_main_count:
+    add qword [rel array_main_allocations], r9
+    lea rcx, [rel array_main_heap]
+    add rcx, r10
+
+.new_fast_header:
+    mov qword [rcx], 0
+    mov qword [rcx + 8], rdi
+    mov qword [rcx + 24], rsi
+    test r8, r8
+    jz .new_fast_no_data
+    lea rax, [rcx + 32]
+    mov qword [rcx + 16], rax
+    mov rax, rcx
+    ret
+.new_fast_no_data:
+    mov qword [rcx + 16], 0
+    mov rax, rcx
+    ret
+.new_fail_fast:
+    xor eax, eax
+    ret
+
+.new_slow:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
     mov r12, rdi
     mov r13, rsi
     mov rax, r12
@@ -301,7 +401,7 @@ array_new_sized:
     call array_static_alloc
     test rax, rax
     jz .new_fail
-    lock inc qword [rel array_allocations]
+    call array_account_allocation
     mov r14, rax                    ; header
     mov qword [r14], 0
     mov qword [r14 + 8], r12
@@ -314,7 +414,7 @@ array_new_sized:
     call array_static_alloc
     test rax, rax
     jz .new_fail
-    lock inc qword [rel array_allocations]
+    call array_account_allocation
     mov qword [r14 + 16], rax
 .new_ok:
     mov rax, r14
@@ -365,7 +465,7 @@ array_new_pool:
     mov qword [r14 + 16], r15
     mov qword [r14 + 24], r12
     mov qword [r14 + 32], r15       ; bump cursor: next free byte
-    lock inc qword [rel array_allocations]
+    call array_account_allocation
     mov rax, r14
     jmp .pool_new_done
 .pool_new_fail:
@@ -378,15 +478,69 @@ array_new_pool:
     pop rbx
     ret
 
+; Account one constructor allocation. RDI/RSI/RDX hold the shard, main, and
+; global counter addresses for the event being counted. A thread running on a
+; static stack increments its own padded slot; the main thread uses its own
+; counter; only threads without a shard fall back to the shared atomic.
+array_account_allocation:
+    lea rdi, [rel array_thread_allocations]
+    lea rsi, [rel array_main_allocations]
+    lea rdx, [rel array_allocations]
+    jmp array_account
+array_account_growth:
+    lea rdi, [rel array_thread_grows]
+    lea rsi, [rel array_main_grows]
+    lea rdx, [rel array_grows]
+array_account:
+    push rax                        ; callers keep the allocated pointer
+    mov rax, protea_thread_stacks
+    test rax, rax
+    jz .account_main
+    mov rcx, rsp
+    sub rcx, rax
+    cmp rcx, ARRAY_THREAD_STACK_SPAN
+    jae .account_main
+    shr rcx, 20                     ; 1 MiB stacks -> slot index
+    cmp rcx, ARRAY_THREAD_SHARDS
+    jae .account_global
+    shl rcx, 6                      ; one cache line per counter
+    inc qword [rdi + rcx]
+    pop rax
+    ret
+.account_main:
+    inc qword [rsi]
+    pop rax
+    ret
+.account_global:
+    lock inc qword [rdx]
+    pop rax
+    ret
+
 ; Storage blocks reserved so far: array headers, data buffers, and growth
 ; blocks that could not be extended in place.
 array_allocation_count:
     mov rax, qword [rel array_allocations]
+    add rax, qword [rel array_main_allocations]
+    lea rdx, [rel array_thread_allocations]
+    mov ecx, ARRAY_THREAD_SHARDS
+.account_allocs_loop:
+    add rax, qword [rdx]
+    add rdx, 64
+    dec ecx
+    jnz .account_allocs_loop
     ret
 
 ; Growth operations so far, whether in place or allocate-and-copy.
 array_growth_count:
     mov rax, qword [rel array_grows]
+    add rax, qword [rel array_main_grows]
+    lea rdx, [rel array_thread_grows]
+    mov ecx, ARRAY_THREAD_SHARDS
+.account_grows_loop:
+    add rax, qword [rdx]
+    add rdx, 64
+    dec ecx
+    jnz .account_grows_loop
     ret
 
 array_len:
@@ -452,7 +606,7 @@ array_push:
     call array_static_realloc
     test rax, rax
     jz .push_fail
-    lock inc qword [rel array_grows]
+    call array_account_growth
     mov rbx, rax
     cmp rax, qword [r12 + 16]
     je .push_install
@@ -585,7 +739,7 @@ array_append_bytes:
     call array_static_realloc
     test rax, rax
     jz .append_bytes_fail
-    lock inc qword [rel array_grows]
+    call array_account_growth
     mov rbx, rax
     cmp rax, qword [r12 + 16]
     je .append_bytes_install
@@ -1090,7 +1244,7 @@ array_free:
 global array_new_%1
 array_new_%1:
     mov esi, %2
-    jmp array_new_sized
+    jmp array_new_sized.new_size_ok
 %endmacro
 
 ARRAY_NEW i8, 1
@@ -1313,11 +1467,63 @@ array_sort_radix:
     push r13
     push r14
     push r15
-    sub rsp, 2080
+    sub rsp, 2112
     mov r12, rdi                    ; original data
     mov r13, rsi                    ; count
     mov r14, rdx                    ; element size
     mov r15, rcx                    ; mode
+
+    ; OR together every transformed key word to find digit positions that are
+    ; zero in all elements. Those LSD passes cannot change the order, so they
+    ; are skipped; sorting small keys with mostly zero high bytes avoids most
+    ; of the full-array passes. The sign flip of the top byte is a single XOR
+    ; on the whole element, so the scan is one load and one OR per element.
+    mov qword [rsp + 2080], 0
+    xor r9d, r9d                    ; sign flip, zero for unsigned modes
+    cmp r15, 1
+    jne .radix_mask_start
+    mov r9, 1
+    mov rcx, r14
+    shl rcx, 3
+    dec rcx
+    shl r9, cl
+.radix_mask_start:
+    xor edi, edi
+.radix_mask_element:
+    cmp rdi, r13
+    jae .radix_mask_done
+    mov rax, rdi
+    imul rax, r14
+    add rax, r12
+    cmp r14, 8
+    je .radix_mask_qword
+    cmp r14, 4
+    je .radix_mask_dword
+    cmp r14, 2
+    je .radix_mask_word
+    movzx r10d, byte [rax]
+    xor r10, r9
+    or qword [rsp + 2080], r10
+    jmp .radix_mask_next
+.radix_mask_qword:
+    mov r10, qword [rax]
+    xor r10, r9
+    or qword [rsp + 2080], r10
+    jmp .radix_mask_next
+.radix_mask_dword:
+    mov r10d, dword [rax]
+    xor r10, r9
+    or qword [rsp + 2080], r10
+    jmp .radix_mask_next
+.radix_mask_word:
+    movzx r10d, word [rax]
+    xor r10, r9
+    or qword [rsp + 2080], r10
+.radix_mask_next:
+    inc rdi
+    jmp .radix_mask_element
+.radix_mask_done:
+
     mov rdi, r13
     mov rsi, r14
     call array_new_sized
@@ -1330,6 +1536,12 @@ array_sort_radix:
     mov qword [rsp + 2072], 0       ; byte position
 
 .radix_pass:
+    mov rcx, qword [rsp + 2072]
+    shl rcx, 3
+    mov rax, qword [rsp + 2080]
+    shr rax, cl
+    test al, 1
+    jz .radix_skip
     lea rdi, [rsp]
     xor eax, eax
     mov ecx, 256
@@ -1425,6 +1637,10 @@ array_sort_radix:
     mov qword [rsp + 2056], rdx
     mov qword [rsp + 2064], rax
     inc qword [rsp + 2072]
+    jmp .radix_advance
+.radix_skip:
+    inc qword [rsp + 2072]
+.radix_advance:
     mov rax, qword [rsp + 2072]
     cmp rax, r14
     jb .radix_pass
@@ -1445,7 +1661,7 @@ array_sort_radix:
 .radix_fail:
     xor eax, eax
 .radix_done:
-    add rsp, 2080
+    add rsp, 2112
     pop r15
     pop r14
     pop r13

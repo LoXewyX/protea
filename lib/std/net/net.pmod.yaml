@@ -18,6 +18,12 @@ functions:
     - - listener
       - i64
     return: (i64, error?)
+  unix_connect:
+    symbol: net_unix_connect
+    params:
+    - - path
+      - '&str'
+    return: (i64, error?)
   recv:
     symbol: net_recv
     unsafe: true

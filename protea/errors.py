@@ -46,7 +46,7 @@ _HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("reserved",), "choose a different name"),
     (
         ("cannot find protea module",),
-        "check the path in the `use`/`import` statement",
+        "check the path in the `use` statement",
     ),
     (
         ("cannot find standard module",),
@@ -101,6 +101,8 @@ _CODE_RULES: tuple[tuple[str, str], ...] = (
     ("E0104", r"invalid literal"),
     ("E0201", r"unexpected token"),
     ("E0202", r"(?<!un)expected\b"),
+    ("E0203", r"thread fn.*not supported"),
+    ("E0204", r"async fn.*not supported"),
     ("E0301", r"unknown variable"),
     ("E0302", r"unknown function"),
     ("E0303", r"unknown type"),

@@ -34,7 +34,9 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
         self.assertNotIn("extern ", assembly)
         self.assertNotIn("global main", assembly)
         self.assertNotIn("call main", assembly)
-        self.assertNotIn("align 16", assembly)
+        # The only alignment in a single-function program is the entry itself:
+        # the literal write loop is inlined, not reached through a padded jump.
+        self.assertEqual(assembly.count("align 16"), 1)
         self.assertNotIn("__protea_io_print_i64", assembly)
         self.assertIn("global _start", assembly)
 
@@ -141,7 +143,10 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
                 # load the runtime value instead of printing the initializer.
                 self.assertNotIn("__protea_output_0: db 48, 10", assembly)
                 self.assertIn("call __protea_io_print_i64", assembly)
-                self.assertGreaterEqual(assembly.count("mov rax, rbx"), 3)
+                # Each selected value is loaded into the formatter argument
+                # directly. The copy through RAX is folded away.
+                self.assertGreaterEqual(assembly.count("mov rdi, rbx"), 3)
+                self.assertNotIn("mov rax, rbx", assembly)
 
 
     def test_runtime_range_to_array_cast_can_be_printed_as_an_rvalue_at_o0_and_o1(self):

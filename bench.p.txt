@@ -1,0 +1,9 @@
+protea render_us 34815
+protea downsample_us 60
+protea png_us 1167
+protea png_bytes 432398
+protea ppm_us 304
+protea ppm_bytes 432015
+protea present_us 9227
+protea ansi_bytes 1742371
+protea checksum 790038497614

@@ -1,0 +1,5 @@
+module:
+  name: std::i64
+  description: Range of the i64 type.
+
+source: i64.p

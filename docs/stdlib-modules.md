@@ -63,9 +63,9 @@ functions:
 ```
 
 - `internal` (optional, default `false`) marks a module as callable only from the standard-library source tree or from another standard-module dependency. User imports and fully-qualified `std::...` calls receive a compile-time error. Use it for raw-pointer or syscall helpers that trust a caller-supplied buffer extent, such as `std::os_native`; expose a checked public wrapper instead.
-- `unsafe` (optional, default `false`) on a function declaration requires the caller to be marked `@unsafe`. Standard-library sources are trusted and may call these functions directly. Use it for pointer + length entry points such as `net::recv` and `channel::send_batch`; prefer the slice-taking wrapper when one exists. Note that source-level externs declared directly in Protea (`extern "C" fn ...;` and functions inside `import "x.asm" { ... }`) are marked `unsafe` automatically, so a manifest function is the way to expose a vetted safe wrapper.
+- `unsafe` (optional, default `false`) on a function declaration requires the caller to be marked `@unsafe`. Standard-library sources are trusted and may call these functions directly. Use it for pointer + length entry points such as `net::recv` and `channel::send_batch`; prefer the slice-taking wrapper when one exists. Note that source-level externs declared directly in Protea (`extern "C" fn ...;` and functions inside `use "x.asm" { ... }`) are marked `unsafe` automatically, so a manifest function is the way to expose a vetted safe wrapper.
 - `assembly` lists NASM files relative to the manifest. They are linked only when the module is imported.
-- `dependencies` lists other standard modules whose assembly sources and process-exit hooks are needed by this module. Dependencies are not implicitly re-exported.
+- `dependencies` lists other standard modules whose assembly sources, process-exit hooks, or shared manifest declarations are needed by this module. Dependencies are loaded before their dependants, so a manifest that implements a trait declared in another manifest (for example `std::convert`'s `AsPtr`, `AsRef`, and `Deref`) must list it, or trait validation fails. Dependencies are not implicitly re-exported and are not source imports: a `.p` module still needs its own `use` declarations. An entry that only repeats a source-level `use` and contributes no assembly, hooks, or shared declarations is documentation, not a mechanism.
 - `process_exit` lists generic finalizer calls made after `main` returns. Each entry names an assembly `symbol`; optional `error_register` (`rax` or `rdx`) makes a nonzero result set the process exit status to `error_exit_status` (default `1`). Dependencies are loaded before their dependants, and hooks are de-duplicated by symbol.
 - `functions` declares the module's public API. Each ordinary function names an assembly `symbol`, `params`, and `return`. Parameter types and return types use Protea's normal type syntax, including `i64[]`, `&str`, `error`, and `(i64, error?)`.
 - Optional `mutates_first_arg: true` declares that a native function mutates its first array argument. Sema then enforces the normal `var` mutability rule without knowing the function's name.
@@ -250,7 +250,7 @@ impls:
 
 Interface method signatures use `return` as the return-type key and may use `Self` in parameters or return types. Interfaces may declare `associated_types`; each native implementation binds them through an `associated_types` mapping. Native implementation methods use the same ordinary native-function signature fields (`symbol`, `params`, and `return`), plus optional `mutates_first_arg`. Mutating native methods therefore retain Protea's regular dynamic-array `var` check. A method call such as `values.push(10)` is type-checked against the selected `(target type, method name)` implementation and lowered to the assembly symbol. Manifest targets currently support named-field types and supported scalar dynamic-array types. Protea-source trait implementations additionally support built-in integer and floating-point scalar types, `bool`, `char`, `error`, dynamic arrays, and `&str`.
 
-The standard `std::array` module declares an `Array` interface with associated type `Item` and implements it for supported scalar dynamic arrays (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `bool`, `char`, and `error`). It supplies unsuffixed receiver methods `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, `sort`, and `free`. Constructors use the generic spelling `array::new<T>` (the suffixed `array::new_i64` forms are no longer public). Internal native symbols may retain type suffixes where the result ABI needs type-specific sign extension; those symbols are not public namespace utilities.
+The standard `std::array` module declares an `Array` interface with associated type `Item` and implements it for supported scalar dynamic arrays (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f32`/`f64`, `bool`, `char`, and `error`). It supplies unsuffixed receiver methods `len`, `capacity`, `push`, `get`, `set`, `pop`, `insert`, `remove`, `clear`, `contains`, `clone`, `sort`, and `free`. `sort` uses insertion sort for small arrays, counting sort for `bool`, LSD radix sort for large integer arrays, and in-place heapsort otherwise; the radix pass skips digit positions that are zero in every key, so small-magnitude keys sort in fewer full-array passes. Constructors use the generic spelling `array::new<T>` (the suffixed `array::new_i64` forms are no longer public). Internal native symbols may retain type suffixes where the result ABI needs type-specific sign extension; those symbols are not public namespace utilities.
 
 The standard `std::string` module builds on `i8[]` dynamic arrays. It provides exact-size two-slice concatenation, UTF-8 append methods, and compile-time-checked `string::fmt` templates. Templates accept borrowed `&str` slices and shared `&i8[]` references to owned strings. The receiver spelling `"...".fmt(...)` uses the same lowering and requires `use std::string;`. The `format` lowering is a compiler-assisted operation declared by the manifest; when nested directly in the generic `std::io::print` or `println` lowering, it writes each piece to the shared output buffer without constructing a temporary array.
 
@@ -268,7 +268,7 @@ The bundled concurrency modules use Linux x86-64 syscalls and require no libc. T
 - `std::channel`: bounded `i64` channels. `new` plus `send`/`recv` supports multiple senders and receivers; producers reserve TAIL with CAS and publish a per-slot sequence (four counters share a cache line), so the producer's common path takes no endpoint lock, while the generic receiver serializes its claims on the consumer lock and treats a slot whose sequence is not yet published as not available. `mpsc_new` plus `mpsc_send`/`mpsc_recv` is specialized for multiple senders and exactly one receiver; its receiver skips the consumer lock on the common dequeue path. `spsc_new`, `spsc_send`, `spsc_recv`, `spsc_try_send`, `spsc_try_recv`, `spsc_send_batch`, and `spsc_recv_batch` use a lock-free single-producer/single-consumer ring and must not be called by additional producers or consumers. `spsc_new` preserves the requested capacity while rounding its physical storage up to a power of two. Its cache-line-separated 576-byte header and slot array share one contiguous mapping; SPSC access paths derive the slot base directly from the handle, while MPMC channels retain separate mappings. Blocking single-value calls wait when full/empty, with a short spin before futex sleep. The `try` variants are nonblocking and do not notify or park either participant; they return `false`/`(0, false)` immediately on full/empty so callers can choose their retry policy. They intentionally do not notify or wake a blocking peer; use try operations on both endpoints or ensure the peer is actively polling. On x86-64, their aligned ordinary loads/stores provide the required TSO release/acquire order for slot publication and consumption. Batch send functions copy from a raw `*i64` slice and continue until all values are accepted or the channel closes; batch receive functions copy into a raw destination slice and return after receiving currently available values. Closing wakes blocking waiters; queued values can still be received after close.
 - `std::sync`: futex-backed synchronization primitives. Includes a wait group (`waitgroup_*`), a futex-backed mutex (`mutex_*`), a test-and-set spinlock (`spinlock_*`), a read-write lock (`rwlock_*`), a condition variable (`cond_new`, `cond_wait`, `cond_signal`, `cond_broadcast`, `cond_free`), a barrier (`barrier_new`, `barrier_wait`, `barrier_free`), a run-once gate (`once_new`, `once_run`, `once_free`), and a reference-counted handle over an opaque `*u8` data pointer (`arc_*`). Typed convenience wrappers protect/share a single `i64` (`mutex_i64_*`, `arc_i64_*`) or a single `*u8` (`mutex_ptr_*`, `arc_ptr_*`). A run-once cell (`oncecell_new`, `oncecell_get`, `oncecell_set`, `oncecell_free`) stores a `*u8` value at most once. Condition variables: `cond_new`, `cond_wait`, `cond_signal`, `cond_broadcast`, `cond_free`. Add the full task count before starting workers, and free only after wait completes; mutexes/spinlocks/rwlocks must be unlocked before freeing; `arc_drop`/`arc_i64_drop` free the handle (not the wrapped data) when the last reference is dropped.
 
-Direct `std::thread`/`std::async` spawning uses a 1:1 OS-thread model, not an M:N task scheduler. Each direct spawn uses a 1 MiB stack and has no automatic queue; in the default heap-free profile the stack comes from a static pool of 32 that `join` returns for reuse. Heap-free synchronization handles come from a 64-slot static pool. `std::thread::task` adds an explicit bounded queue and reuses a fixed set of 1:1 worker threads; it does not implement work stealing or task-level suspension. `maxprocs` is a cap on simultaneously active Protea child threads, including pool workers, not a count of runtime scheduler workers. CPU affinity is explicit and applies to the calling OS thread; CPU IDs are logical Linux CPU IDs, not ordinal positions within the allowed mask. Join every successful handle exactly once. Channel and wait-group storage must outlive all concurrent users.
+Direct `std::thread`/`std::async` spawning uses a 1:1 OS-thread model, not an M:N task scheduler. Each direct spawn uses a 1 MiB stack and has no automatic queue; in the default heap-free profile the stack comes from a static pool of 32 that `join` returns for reuse. Heap-free synchronization handles come from a 64-slot static pool. `std::thread::task` adds an explicit bounded queue and reuses a fixed set of 1:1 worker threads; it does not implement work stealing or task-level suspension. `maxprocs` is a cap on simultaneously active Protea child threads, including pool workers, not a count of runtime scheduler workers. CPU affinity is explicit and applies to the calling OS thread; CPU IDs are logical Linux CPU IDs, not ordinal positions within the allowed mask. Join every successful handle exactly once; a repeated or stale join returns false. Channel and wait-group storage must outlive all concurrent users.
 
 
 ## Networking modules
@@ -357,6 +357,89 @@ through `Deref`. Floats use fixed notation for magnitudes in `[1e-15, 1e16)`
 and scientific notation outside it, with trailing fractional zeros trimmed.
 Source-level trait implementations can now target built-in scalar types as
 well as declared types, dynamic arrays, and `&str`. See `examples/display.p`.
+
+### Graphics
+
+`std::gfx` is a small software raster library with no libc or display-server
+dependency.
+`gfx::new(width, height)` allocates an RGB canvas from a private `std::arena`
+bump allocator and returns a `Canvas` whose `pixels` field is a `*u32` of
+`0xRRGGBB` values; `gfx::ready` reports whether the allocation succeeded and
+`gfx::free` releases it. The caller owns the canvas, so call `free` when done.
+`gfx::rgb` packs clamped channels, `gfx::red`/`green`/`blue` unpack them, and
+`gfx::mix` interpolates two colors. Drawing primitives are `plot`, `blend`
+(integer 0..255 coverage), `clear`, `line` (Bresenham), `rect`, `fill_rect`,
+`circle`, `fill_circle`, and `gradient`; every primitive clips to the canvas.
+
+`gfx::downsample(source, factor)` box-filters `factor` x `factor` blocks into
+a new canvas, which is the cheap way to antialias: draw at twice the target
+size and reduce by 2. Partial blocks along the right and bottom edges average
+over the pixels they actually cover. The source stays untouched and both
+canvases are freed separately.
+
+`gfx::save_ppm` writes a binary P6 image and `gfx::save_png` writes an 8-bit
+RGB PNG with correct CRCs, returning the byte count from both. The PNG stores
+its pixel data in stored (uncompressed) deflate blocks: the file is valid and
+lossless everywhere, but it is about the same size as the PPM because the
+module carries no compressor. Both writers allocate their output at the exact
+final size and fill it through raw pointers, packing each row with the native
+`gfx_pack_rgb` routine, and the PNG checksums use a 256-entry CRC table with a
+chunked Adler-32 pass. `gfx::present` paints the canvas on a truecolor terminal
+with one upper-half block per two vertical pixels, using
+`ESC[38;2;R;G;Bm` / `ESC[48;2;R;G;Bm` sequences and a reset per row. It only
+emits an escape when the color changes and uses a full block when the two
+pixel rows match, so flat regions cost one sequence and one glyph per cell.
+Sizes are limited to 65535 per side so the arena request stays inside `i64`.
+See `examples/fractal.p`, which renders the Mandelbrot set with smoothed
+escape-time coloring at 2x resolution, downsamples to 160x100, saves
+`fractal.png` and `fractal.ppm`, and prints the image to the terminal:
+
+```protea
+var large: Canvas = gfx::new(320, 200);
+if !gfx::ready(&large) { ret error("canvas allocation failed"); }
+gfx::gradient(&mut large, gfx::rgb(8, 12, 40), gfx::rgb(250, 180, 90));
+var canvas: Canvas = gfx::downsample(&large, 2);
+gfx::free(&mut large);
+var written: i64 = 0;
+var failure: error? = null;
+written, failure = gfx::save_png(&canvas, "out.png");
+gfx::free(&mut canvas);
+```
+
+### X11 windows
+
+`std::x11` is a dependency-free X11 client: it connects to the server's Unix
+socket, authenticates with the MIT-MAGIC-COOKIE-1 entry from `$XAUTHORITY` (or
+`~/.Xauthority`), and speaks the wire protocol directly, so no libc, Xlib, or
+XCB is involved. It implements the setup handshake, `CreateWindow`, `CreateGC`,
+`MapWindow`, `InternAtom`, `ChangeProperty` (WM_NAME and WM_DELETE_WINDOW), and
+`PutImage` with the canvas' BGRX pixels.
+
+A window is a plain value, so start from `x11::empty_window()` and open it
+mutably:
+
+```protea
+use std::gfx;
+use std::x11;
+
+var window: Window = x11::empty_window();
+let failure: error? = x11::open(&mut window, 640, 400, "fractal");
+if failure != null { ret failure; }
+var written: i64 = 0;
+written, failure = x11::put_image(&window, canvas.width, canvas.height, canvas.pixels);
+var event: i64 = 0;
+event, failure = x11::wait_event(&window, 16);
+if event == x11::EVENT_CLOSE { ret null; }
+if event == x11::EVENT_REPAINT { /* upload again */ }
+x11::close(&mut window);
+```
+
+`x11::wait_event` polls the display socket with a timeout and returns
+`EVENT_NONE`, `EVENT_REPAINT` (an Expose), or `EVENT_CLOSE` (Escape, the
+window manager's close request, or DestroyNotify). Only local displays are
+supported, the client uses the root visual, and the window keeps the size given
+to `open`. See `examples/fractal_window.p`, which renders the fractal once,
+animates the palette, and repaints on Expose.
 
 ## Rust-style imports
 

@@ -1,0 +1,5 @@
+module:
+  name: std::u32
+  description: Range of the u32 type.
+
+source: u32.p

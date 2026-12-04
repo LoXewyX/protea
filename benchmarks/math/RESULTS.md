@@ -1,0 +1,216 @@
+# `std::math` benchmark: Protea vs libm
+
+`benchmark.p` and `benchmark.c` run the same sample through each function
+(`(i % 1000)/100 - 4`, scaled per domain), sum the results so nothing is dead
+code, and report the checksum plus the nanoseconds spent in the loop. Both
+programs warm the code paths first (the first function measured would otherwise
+pay for the cold instruction and data caches of every helper it pulls in), and
+the runner keeps the best time per function over five runs and refuses to print
+a table if the two programs computed different checksums.
+
+- Date: 2026-12-03
+- CPU: Intel Core Ultra 5 125U, Linux x86-64
+- Build: `proteac.py benchmarks/math/benchmark.p -O3`, `cc -O2 benchmark.c -lm`
+- Runs pinned with `taskset -c 0`, 200 000 calls per function.
+
+Run it with:
+
+```sh
+python3 benchmarks/math/run_benchmarks.py
+```
+
+## Results
+
+The `base` row measures the loop and the sample with no math call, so it is the
+floor every entry pays; the table subtracts it (`0.95 ns` for Protea, `0.94 ns`
+for C — the sample divides by a constant, and both compilers keep the `divsd`).
+`sample` is inlined at `-O3`, so the floor is the loop itself in both
+languages.
+
+| Function | Protea | C libm | Protea / C |
+| --- | ---: | ---: | ---: |
+| `ln` | 10.06 ns | 3.87 ns | 2.60x |
+| `exp` | 8.83 ns | 2.94 ns | 3.00x |
+| `sqrt` | 1.46 ns | 1.44 ns | 1.01x |
+| `sin` | 7.07 ns | 6.08 ns | 1.16x |
+| `cos` | 7.09 ns | 6.05 ns | 1.17x |
+| `tan` | 7.02 ns | 6.04 ns | 1.16x |
+| `atan` | 6.67 ns | 4.51 ns | 1.48x |
+| `asin` | 8.09 ns | 4.26 ns | 1.90x |
+| `acos` | 9.07 ns | 4.56 ns | 1.99x |
+| `cbrt` | 12.88 ns | 9.67 ns | 1.33x |
+| `floor` | 0.79 ns | 0.99 ns | 0.80x |
+| `pow(x, 2.5)` | 23.48 ns | 10.76 ns | 2.18x |
+| `sinh` | 11.35 ns | 9.58 ns | 1.18x |
+| `cosh` | 11.09 ns | 9.43 ns | 1.18x |
+| `tanh` | 11.15 ns | 12.41 ns | 0.90x |
+
+`sqrt` is level with libm: it lowers to a single `sqrtsd`, while the C compiler
+still has to call `sqrt`. `tanh` is faster because the libm version is
+expensive (two `exp` calls) and Protea's is a small rational plus one
+reciprocal.
+
+`floor` moved most and now beats libm: 3.10 -> 0.79 ns (3.14x -> 0.80x). Its body
+used to be a hand-written exponent test plus an integer conversion, worth a
+call with a frame for what is one instruction, and the fixed cost of the call
+dominated the cheapest function in the table. `std::math::floor` is now
+`floor_f64(value)`, an intrinsic that emits SSE4.1 `roundsd xmm0, xmm0, 1` --
+which also leaves infinities and NaN alone -- with a truncation-plus-correction
+sequence for `--cpu baseline`. The body is a single expression with no locals,
+so the inliner collapses it into the caller and the loop pays neither a call
+nor a frame. `ceil`, `trunc` and `round` follow the same shape (`round` is
+`floor_f64(value + 0.5)`, unchanged semantics).
+
+The whole table moved in one step when the augmented assignment learned to fold
+into the XMM home of its target. Every loop in the benchmark is
+`acc = acc + f(x)`, and the target has an XMM home, but the compound path read
+the target back out (`movq rax, xmm8`), saved it in a temporary GPR for the
+length of the right-hand side, and added there (`movq xmm1, r14 / addsd`).
+Since a call parks each live home in a preserved mirror and reloads it
+afterwards, the home still holds the accumulator when the right-hand side
+finishes, so the update can be `addsd xmm8, xmm0` in place -- no copy, no trip
+through the integer domain, and the loop-carried value stays in the register
+the next iteration reads. All 16 rows gained: `sqrt` 1.72 -> 1.46 ns
+(1.17x -> 1.01x), `ln` 10.80 -> 10.06, `exp` 9.49 -> 8.83, `sin` 7.60 -> 7.07,
+`cos` 7.57 -> 7.09, `tan` 7.57 -> 7.02, `atan` 7.17 -> 6.67, `asin` 8.71 ->
+8.09, `acos` 9.74 -> 9.07, `cbrt` 13.91 -> 12.88, `floor` 3.44 -> 3.10, `pow`
+23.92 -> 23.48, `sinh` 11.84 -> 11.35, `cosh` 11.61 -> 11.09, `tanh` 11.70 ->
+11.15. The whole binary, against the same compiler with the change disabled:
+414.8M -> 399.1M instructions (-3.8%) and 144.4M -> 137.0M cycles (-5.1%),
+with identical checksums. The pass that stops parking a home around a call
+that cannot touch it contributed 0.1% of that on its own; the rest is the
+folded update, which is why it also moves the rows whose callee still uses the
+high half of the register file.
+
+One experiment in the other direction is worth recording because it looks like a
+free win and is not. `_scale_by_power_of_two` is a tail call from `exp`, `ln`,
+`pow` and the hyperbolics, and each caller kept a frame only to restore it
+before the jump, so inlining it should have paid for itself. It did remove the
+frame -- `exp` no longer touches `rsp` -- but the split it uses to keep `2^k` in
+range at the extremes became two multiplies on every call, and the row went
+8.87 -> 10.22 ns (3.02x -> 3.49x). `pow` 23.36 -> 24.46, `sinh` 11.37 -> 12.04,
+`cosh` 11.12 -> 11.67, `tanh` 11.21 -> 11.81; `ln`, which does not use the
+scaler, was unchanged. Reverted.
+
+The remaining gap in `exp` is the polynomial itself, thirteen multiply-add
+pairs, so the compiler grew a `fma_f64(a, b, c)` intrinsic (`vfmadd213sd` with
+a single rounding, `mulsd`+`addsd` when the CPU lacks FMA3). Converting the
+Horner chains to it was first measured and reverted at `exp` 8.86 -> 11.50 ns
+and `ln` 9.98 -> 12.80: each step paid the FMA3 branch and, worse, the
+assignment stopped folding into the XMM home, so the accumulator went through
+RAX on every term.
+
+Both causes are now gone. A function that calls `fma_f64` is emitted twice --
+a body with `vfmadd213sd` and a portable one -- behind a stub that tests the
+probed flag and jumps once, so the dispatch is outside any chain; and
+`acc = fma_f64(acc, x, c)` folds into the home of `acc` like `acc = acc * x + c`
+always did, which makes a step one instruction. The table gained across the
+board: `exp` 8.86 -> 8.36 ns (3.01x -> 2.84x against libm), `ln` 9.98 -> 9.75
+(2.58x -> 2.52x), `pow` 23.33 -> 22.04 (2.17x -> 2.05x), `sinh` 11.32 -> 10.61,
+`cosh` 11.07 -> 10.45, `tanh` 11.21 -> 10.46 (0.91x -> 0.84x), with identical
+checksums. The dispatch also exposed a real bug in the parking pass, which read
+`call` edges only and therefore dropped the parking around a stub whose body is
+a single `jmp`; tail jumps are edges now.
+
+The same rewrite went into the kernels of `tan` and `atan`, where it also wins:
+`tan` 7.05 -> 6.59 ns (1.17x -> 1.09x) and `atan` 6.66 -> 5.62 (1.48x -> 1.24x).
+It was tried and reverted for `sin`/`cos` -- `_sin_series` and `_cos_series` are
+short calls, so a dispatch stub sat in front of every one and the rows went
+7.05 -> 8.30 ns -- and for `sinh`/`cosh`/`tanh`, whose polynomials only run
+below 0.5 and whose remaining cost is `exp`, so those rows stayed inside the
+noise band either way.
+
+`cbrt` was the next one. Its seed polynomial is now cubic (Chebyshev nodes on
+the mantissa, 1.3e-2 relative instead of the old quadratic's 4.2e-2), which
+buys two Halley steps where four Newton steps used to run for the same 4 ulp
+worst case, and the `%`/`/` pair that split the exponent became one division by
+three with the remainder recovered by a multiply. `cbrt` 12.85 -> 10.97 ns
+(1.33x -> 1.13x). A degree-8 seed with two Newton steps was measured at
+17.88 ns and abandoned: eight dependent Horner steps cost more than the
+division they remove.
+
+`ln` keeps its kernel. An fdlibm-style rewrite -- two short chains over
+`w = s^4` plus the compensated `LN2_HI`/`LN2_LO` tail -- was implemented from
+the reference structure and measured at 262 ms against 223 ms over 20M calls
+(17% slower), and it also moves the last bit of every result, so the fractal
+and the graphics benchmark would stop being byte-identical. The compensation
+adds about eight operations and a serial tail to a kernel whose two chains
+already run in parallel, and the reduction and coefficient split are the same
+idea in both.
+
+`acos` lost a whole call: its middle band answered `PI/2 - asin(value)`, and
+`asin` re-ran the NaN check, the absolute value, two range tests and another
+call into the core. The core's range already contains `value` there and the
+core is odd, so `1.5707963267948966 - _asin_core(value)` is the same value bit
+for bit: `acos` 9.07 -> 7.65 ns (2.00x -> 1.66x). `asin` stays at 8.04 ns
+(1.88x): its kernel was rewritten three other ways without success -- fused
+steps inside `_asin_core` (8.32 ns), a degree-11 Chebyshev interpolant of
+`(asin(v) - v)/v^3` that is 1 ulp and drops the `divsd` (9.12 ns, because
+eleven dependent steps cost more than five and six in parallel plus one
+division), that interpolant fused (8.69), and an `inline fn` core with the
+inliner's marked limit raised to 40 nodes (11.39, and still not collapsed).
+Inlining the kernel by hand measured 7.68 ns and was rejected as source
+duplication across `asin` and `acos`.
+
+`sqrt` moved before that, from 1.36x to 1.17x (1.96 -> 1.72 ns; the same loop
+measured 578.9 -> 534.0 us in a paired run, -7.8%, and a second session with a
+5% slower baseline reproduced 1.19x). Its body used to read the
+parameter twice (`if value <= 0.0 { ret 0.0; } ret sqrt_f64(value);`), which no
+inliner can collapse without duplicating the argument, so every call paid the
+call itself plus the frame and the two-branch clamp. It is now
+`sqrt_f64(max_f64(0.0, value))` -- one read of the parameter, no branch -- and
+the backend lowers it to `maxsd` plus `sqrtsd` in five instructions with no
+frame: `movsd xmm0,[0] / movq xmm1,rdi / maxsd / sqrtsd / movq rax,xmm0`. The
+remaining call glue (argument moves) is now costless enough for it to match
+libm; writing the intrinsic inline instead of calling it is worth another 3%.
+
+The refresh before that is `abs_f64`: it was `if value < 0.0 { -value } else { value }`,
+which is a real call for every user of it (`atan`, `cbrt`, `asin`, `hypot`,
+`sinh`/`cosh`/`tanh`) and was wrong for `-0.0` and for the sign of a NaN. It is
+now `from_bits_f64(to_bits_f64(value) & 0x7FFFFFFF...)`, which clears the sign
+bit like `fabs`, the inliner collapses it into its callers, and the backend
+lowers the pattern to a single `andpd` when the result feeds another `f64`
+expression. `atan` 8.34 -> 7.19 ns (-13.8%), `tanh` 12.16 -> 11.73 (-3.5%),
+`sinh` 12.14 -> 11.81 (-2.7%), `cbrt` 14.16 -> 13.80 (-2.5%), `cosh` 11.85 ->
+11.63 (-1.9%), and `asin`/`acos` about 1%. The rows that do not call it moved
+inside the 0.5% band the machine repeats at (`ln`, `exp`, `pow`, `floor`,
+`sqrt`, the trigonometric ones). The whole binary, measured against the same
+compiler with the change disabled: 443.7M -> 416.8M instructions (-6.1%) and
+144.5M -> 141.8M cycles (-1.9% on the minimum of five runs, -3.4% on the
+median), with identical checksums.
+
+The numbers were refreshed three times before that: once after the codegen pass that gave
+`f64` locals XMM homes, folded leaf operands into the SSE instructions, dropped
+frames that nothing addresses and aligned function entries; again after the
+inliner learned to collapse a helper built from immutable locals; and once more
+after literal operands started folding into every integer width, which is where
+`ln`, `exp`, `cbrt`, `floor`, `pow`, `sinh` and `tanh` each gained two to four
+percent (`cbrt` 14.69 -> 14.16 ns) — they are the functions that read the
+exponent out of `to_bits_f64` and rebuild the mantissa with `u64` shifts.
+
+The second refresh also explains why the ratios moved *up* while every call got
+cheaper. In absolute terms the whole program went from 162.2M to 146.2M cycles
+(511.1M to 460.5M instructions, -9.9% both): `sample` used to be a real call,
+and it is now inlined into all sixteen loops. Before, the `base` row was the one
+place where that call was fully exposed (11 cycles of call, argument setup and
+the spill around it, nothing to overlap it with), while each function row hid
+part of the same call behind the math work it overlapped. Subtracting the larger
+`base` from those rows therefore under-reported them by about 0.5 ns. With the
+call gone from both sides the subtraction is even, and the ratio now measures
+the math work: `sin` 9.72 -> 8.57 ns absolute but 7.03 -> 7.59 ns after the (now
+much smaller) loop overhead is removed.
+
+## Where the remaining gap is
+
+- `exp` and `ln` (3.1-3.3x) are dominated by per-call prologue and helper
+  traffic rather than by the series: both pay a frame, and their auxiliary
+  helpers are real calls. Inlining them by size is the next step for these two.
+- `floor` no longer has a gap: it is one `roundsd` inlined into the caller,
+  and the remaining 0.79 ns is the loop's own sample, which is why it now reads
+  as 0.80x (below libm, whose call is not eliminated).
+- `pow` (2.4x) splits into a general path (log + exp) and an integer-exponent
+  path that is already faster than libm (0.75x); the sampled `pow(x, 2.5)`
+  takes the general path.
+- `cbrt`, `atan`, `asin`, `acos` (1.4-2.1x) are algorithmic matches; the gap is
+  the same per-call overhead plus a longer dependency chain than libm's
+  table-driven seeds.

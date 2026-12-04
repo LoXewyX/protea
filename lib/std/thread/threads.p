@@ -1,6 +1,30 @@
 use std::array;
 use std::thread;
 
+// Owning wrapper around a raw thread handle. Bind one of these to a local to
+// join automatically at scope exit; calling `join` early is also allowed and
+// the runtime rejects the second join.
+pub type Thread {
+    pub handle: *u8,
+}
+
+pub class Thread {
+    pub fn join(self: &mut Thread) -> bool {
+        if self.handle == null {
+            ret false;
+        }
+        ret thread::join(self.handle);
+    }
+}
+
+pub class Thread: Drop {
+    pub fn drop(self: &mut Thread) {
+        if self.handle != null {
+            thread::join(self.handle);
+        }
+    }
+}
+
 @unsafe
 @thread_entry
 fn __spawn_trampoline<T>(payload: *u8) -> void {

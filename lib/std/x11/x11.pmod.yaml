@@ -1,0 +1,6 @@
+module:
+  name: std::x11
+  description: Dependency-free X11 client over the Unix socket with window creation, PutImage uploads, and an event loop subset.
+
+
+source: x11.p

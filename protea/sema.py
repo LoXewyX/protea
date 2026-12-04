@@ -5,7 +5,15 @@ from copy import deepcopy
 from typing import Any
 
 from .errors import ProteaError, emit_warning, suggest_name
-from .intrinsics import AVX2_COMPARE_INTRINSICS, BUILTIN_NAMES, FLOAT_INTRINSICS, INTRINSICS, SIMD_INTRINSICS
+from .intrinsics import (
+    AVX2_COMPARE_INTRINSICS,
+    BUILTIN_NAMES,
+    FLOAT_INTRINSICS,
+    FMA_INTRINSICS,
+    INTRINSICS,
+    ROUNDING_INTRINSICS,
+    SIMD_INTRINSICS,
+)
 from .typesys import (
     FLOAT_TYPES,
     INTEGER_TYPES,
@@ -1419,7 +1427,7 @@ class FunctionSemantics:
                     names = st["names"]
                     if not isinstance(value_type, MultiReturnType):
                         raise ProteaError(
-                            f"function {self.name}: destructuring declaration requires a function returning two values"
+                            f"function {self.name}: destructuring declaration requires a function returning multiple values"
                         )
                     if len(value_type.items) != len(names):
                         raise ProteaError(
@@ -1481,7 +1489,53 @@ class FunctionSemantics:
             self._unsafe_depth = previous_unsafe_depth
         statements[:] = lowered
 
+    def _validate_defers(self) -> None:
+        """Check the restricted, zero-overhead defer form.
+
+        Defers are function-scoped and lowered inline at the single return
+        label. A defer nested in a loop or branch could therefore run on a
+        path that never executed it, so only the function's top-level statement
+        list may contain one. Control flow inside a deferred body would run
+        after the return value was decided and is rejected.
+        """
+
+        def reject_control(value: Any) -> None:
+            if isinstance(value, dict):
+                if value.get("defer"):
+                    raise ProteaError(
+                        f"function {self.name}: nested defer is not supported"
+                    )
+                if value.get("kind") in ("ret", "break", "skip", "tail"):
+                    raise ProteaError(
+                        f"function {self.name}: a deferred block cannot contain ret, break, skip, or a tail value"
+                    )
+                for child in value.values():
+                    reject_control(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    reject_control(child)
+
+        def reject_nested_defer(value: Any) -> None:
+            if isinstance(value, dict):
+                if value.get("defer"):
+                    raise ProteaError(
+                        f"function {self.name}: defer must appear directly in the function body"
+                    )
+                for child in value.values():
+                    reject_nested_defer(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    reject_nested_defer(child)
+
+        for statement in self.fn["body"]:
+            if statement.get("defer"):
+                for inner in statement.get("body", []):
+                    reject_control(inner)
+            else:
+                reject_nested_defer(statement)
+
     def run(self) -> None:
+        self._validate_defers()
         self._lower_destructuring(self.fn["body"])
         # Resolve and annotate every expression before data-flow checks.
         for st in self.fn["body"]:
@@ -1510,7 +1564,7 @@ class FunctionSemantics:
         """
         ret = self.fn["ret"]
         if isinstance(ret, MultiReturnType):
-            declares_error = len(ret.items) == 2 and ret.items[1] == "error"
+            declares_error = bool(ret.items) and ret.items[-1] == "error"
         else:
             declares_error = ret == "error"
         if not declares_error or _statements_terminate(self.fn["body"]):
@@ -2344,14 +2398,20 @@ class FunctionSemantics:
         elif kind == "try":
             inner = self.expr_type(node["value"])
             if isinstance(inner, MultiReturnType):
-                if len(inner.items) != 2 or not (
-                    inner.items[1] == "error"
-                    or (is_nullable_type(inner.items[1]) and nullable_element(inner.items[1]) == "error")
-                ):
+                if len(inner.items) != 2:
                     raise ProteaError(
-                        f"function {self.name}: `?` requires a (T, error) or (T, error?) result, got {type_name(inner)}"
+                        f"function {self.name}: `?` requires exactly two values, got {type_name(inner)}"
                     )
                 result_type = inner.items[0]
+                second = inner.items[1]
+                second_is_error = second == "error" or (
+                    is_nullable_type(second) and nullable_element(second) == "error"
+                )
+                second_is_absence = second == "bool"
+                if not second_is_error and not second_is_absence:
+                    raise ProteaError(
+                        f"function {self.name}: `?` requires a (T, error), (T, error?), or (T, bool) result, got {type_name(inner)}"
+                    )
                 if not (
                     is_numeric(result_type)
                     or result_type in ("bool", "char", "error")
@@ -2363,22 +2423,37 @@ class FunctionSemantics:
                         "use an explicit two-value assignment"
                     )
                 declared = self.fn["ret"]
-                declared_ok = declared == "error" or (
-                    isinstance(declared, NullableType) and declared.element == "error"
-                ) or (
-                    isinstance(declared, MultiReturnType)
-                    and len(declared.items) == 2
-                    and (
-                        declared.items[1] == "error"
-                        or (is_nullable_type(declared.items[1]) and nullable_element(declared.items[1]) == "error")
+                if second_is_error:
+                    declared_ok = declared == "error" or (
+                        isinstance(declared, NullableType) and declared.element == "error"
+                    ) or (
+                        isinstance(declared, MultiReturnType)
+                        and len(declared.items) == 2
+                        and (
+                            declared.items[1] == "error"
+                            or (is_nullable_type(declared.items[1]) and nullable_element(declared.items[1]) == "error")
+                        )
+                        and can_coerce(result_type, declared.items[0], None)
                     )
-                    and can_coerce(result_type, declared.items[0], None)
-                )
-                if not declared_ok:
-                    raise ProteaError(
-                        f"function {self.name}: `?` on a (T, error) result requires the enclosing function to return `error`, `error?`, or `({type_name(result_type)}, error?)`"
+                    if not declared_ok:
+                        raise ProteaError(
+                            f"function {self.name}: `?` on a (T, error) result requires the enclosing function to return `error`, `error?`, or `({type_name(result_type)}, error?)`"
+                        )
+                    node["_propagates_pair"] = True
+                else:
+                    # `(T, bool)` is the channel/lookup shape: false means the
+                    # value is absent. Propagate that absence, not an error.
+                    declared_ok = declared == "bool" or (
+                        isinstance(declared, MultiReturnType)
+                        and len(declared.items) == 2
+                        and declared.items[1] == "bool"
+                        and can_coerce(result_type, declared.items[0], None)
                     )
-                node["_propagates_pair"] = True
+                    if not declared_ok:
+                        raise ProteaError(
+                            f"function {self.name}: `?` on a (T, bool) result requires the enclosing function to return `bool` or `({type_name(result_type)}, bool)`"
+                        )
+                    node["_propagates_absence"] = True
                 typ = result_type
             elif inner == "error" or (is_nullable_type(inner) and nullable_element(inner) == "error"):
                 if not (
@@ -3004,6 +3079,33 @@ class FunctionSemantics:
                     node["args"][0] = arg
                 node["_panic_intrinsic"] = True
                 typ = "void"
+            elif node["name"] in ROUNDING_INTRINSICS:
+                if len(node["args"]) != 1:
+                    raise ProteaError(
+                        f"function {self.name}: intrinsic {node['name']} expects exactly one argument"
+                    )
+                self.check_expected(
+                    self.expr_type(node["args"][0]),
+                    "f64",
+                    f"argument to {node['name']}",
+                    node["args"][0],
+                )
+                typ = "f64"
+            elif node["name"] in FMA_INTRINSICS:
+                param_types, ret_type = FMA_INTRINSICS[node["name"]]
+                if len(node["args"]) != len(param_types):
+                    raise ProteaError(
+                        f"function {self.name}: intrinsic {node['name']} expects exactly "
+                        f"{len(param_types)} arguments"
+                    )
+                for index, (arg, param_type) in enumerate(zip(node["args"], param_types, strict=True)):
+                    self.check_expected(
+                        self.expr_type(arg),
+                        param_type,
+                        f"argument {index + 1} to {node['name']}",
+                        arg,
+                    )
+                typ = ret_type
             elif node["name"] in FLOAT_INTRINSICS:
                 param_type, ret_type = FLOAT_INTRINSICS[node["name"]]
                 if len(node["args"]) != 1:
@@ -4184,11 +4286,12 @@ class FunctionSemantics:
             value_type = self.expr_type(st["value"])
             if not isinstance(value_type, MultiReturnType):
                 raise ProteaError(
-                    f"function {self.name}: multiple assignment requires a function returning two values"
+                    f"function {self.name}: multiple assignment requires a function returning multiple values"
                 )
-            if len(st["targets"]) != 2:
+            if len(st["targets"]) != len(value_type.items):
                 raise ProteaError(
-                    f"function {self.name}: multiple assignment requires exactly two destinations"
+                    f"function {self.name}: multiple assignment has {len(st['targets'])} destinations "
+                    f"but the call returns {len(value_type.items)} values"
                 )
             seen: set[str] = set()
             for target, result_type in zip(st["targets"], value_type.items, strict=False):
@@ -4233,7 +4336,11 @@ class FunctionSemantics:
                 declared = self.fn["ret"]
                 if not isinstance(declared, MultiReturnType):
                     raise ProteaError(
-                        f"function {self.name}: multiple implicit ret values require a `(T, U)` ret signature"
+                        f"function {self.name}: multiple implicit ret values require an explicit multi-value ret signature"
+                    )
+                if len(values) != len(declared.items):
+                    raise ProteaError(
+                        f"function {self.name}: expected {len(declared.items)} return values, got {len(values)}"
                     )
                 for index, (value, expected) in enumerate(
                     zip(values, declared.items, strict=False), 1
@@ -4302,11 +4409,11 @@ class FunctionSemantics:
             else:
                 if not isinstance(declared, MultiReturnType):
                     raise ProteaError(
-                        f"function {self.name}: multiple ret values require a `(T, U)` ret signature"
+                        f"function {self.name}: multiple ret values require an explicit multi-value ret signature"
                     )
-                if len(values) != 2:
+                if len(values) != len(declared.items):
                     raise ProteaError(
-                        f"function {self.name}: expected two return values"
+                        f"function {self.name}: expected {len(declared.items)} return values, got {len(values)}"
                     )
                 for index, (value, expected) in enumerate(
                     zip(values, declared.items, strict=False), 1
@@ -5199,13 +5306,28 @@ class FunctionSemantics:
         annotate_and_collect(self.fn.get("body", []))
 
         def check(items: list[dict[str, Any]]) -> None:
+            # Computing the union of every later sibling for each statement is
+            # quadratic in both statements and AST nodes. Large generated
+            # functions (hundreds of statements in one block) spent most of
+            # compilation there. Count all names once, then subtract each
+            # statement as the forward walk reaches it.
+            statement_names = [_names_used(statement) for statement in items]
+            remaining: dict[str, int] = {}
+            for names in statement_names:
+                for name in names:
+                    remaining[name] = remaining.get(name, 0) + 1
+
+            def escaping(names: set[str]) -> set[str]:
+                return {name for name in names if remaining.get(name, 0) > 0}
+
             for index, statement in enumerate(items):
+                for name in statement_names[index]:
+                    count = remaining.get(name, 0) - 1
+                    if count > 0:
+                        remaining[name] = count
+                    else:
+                        remaining.pop(name, None)
                 kind = statement.get("kind")
-                later_uses = (
-                    set().union(*(_names_used(item) for item in items[index + 1 :]))
-                    if index + 1 < len(items)
-                    else set()
-                )
                 regions: list[tuple[str, list[dict[str, Any]]]] = []
                 if kind == "if":
                     regions.extend(
@@ -5224,13 +5346,13 @@ class FunctionSemantics:
                             *(_names_used(item) for item in statement.get("body", [])),
                             *(_names_used(item) for item in statement.get("post", [])),
                         )
-                        escaping = init_resources & later_uses
-                        if escaping:
-                            name = sorted(escaping)[0]
+                        escaping_init = escaping(init_resources)
+                        if escaping_init:
+                            name = sorted(escaping_init)[0]
                             raise ProteaError(
                                 f"function {self.name}: owning resource {name!r} declared in a for initializer cannot be used after the loop"
                             )
-                        escaping_refs = init_refs & later_uses
+                        escaping_refs = escaping(init_refs)
                         if escaping_refs:
                             name = sorted(escaping_refs)[0]
                             raise ProteaError(
@@ -5245,13 +5367,13 @@ class FunctionSemantics:
 
                 for region_name, region in regions:
                     scoped_resources, scoped_refs = annotate_and_collect(region)
-                    escaping_resources = scoped_resources & later_uses
+                    escaping_resources = escaping(scoped_resources)
                     if escaping_resources:
                         name = sorted(escaping_resources)[0]
                         raise ProteaError(
                             f"function {self.name}: owning resource {name!r} declared in a {region_name} cannot be used after that scope"
                         )
-                    escaping_refs = scoped_refs & later_uses
+                    escaping_refs = escaping(scoped_refs)
                     if escaping_refs:
                         name = sorted(escaping_refs)[0]
                         raise ProteaError(
@@ -6412,9 +6534,14 @@ def _rough_expr_type(
             return "i64"
         if node["name"] == "unreachable":
             return "void"
+        if node["name"] in ROUNDING_INTRINSICS:
+            return "f64"
         float_intrinsic = FLOAT_INTRINSICS.get(node["name"])
         if float_intrinsic is not None:
             return float_intrinsic[1]
+        fma_intrinsic = FMA_INTRINSICS.get(node["name"])
+        if fma_intrinsic is not None:
+            return fma_intrinsic[1]
         intrinsic = INTRINSICS.get(node["name"])
         if intrinsic is not None:
             return intrinsic[1]

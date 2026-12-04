@@ -53,6 +53,14 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertEqual(imports, [])
         self.assertIn("fn __protea_mod_alpha__private_helper", ir)
 
+    def test_import_keyword_is_rejected_in_favor_of_use(self):
+        with self.assertRaisesRegex(
+            ProteaError, r"`import` keyword was removed; use `use` instead"
+        ):
+            self.compile(
+                'import "math.p";\nfn main() { }'
+            )
+
     def test_module_functions_can_overload_by_arity(self):
         self.write("shape.p", """
             pub fn pick(label: &str) -> i64 { ret 1; }
@@ -710,6 +718,43 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertIn("extern custom_twice", assembly)
         self.assertNotIn("extern helper_value", assembly)
         self.assertNotIn("unused_runtime_entry", assembly)
+
+    def test_source_module_dependencies_do_not_replace_use_declarations(self):
+        std_root = self.root / "source-deps-std"
+        std_modules = std_root / "std"
+        std_modules.mkdir(parents=True)
+        (std_modules / "beta.pmod.yaml").write_text(
+            '{"source": "beta.p", "functions": {}}', encoding="utf-8"
+        )
+        (std_modules / "beta.p").write_text(
+            "pub fn value() -> i64 { ret 41; }", encoding="utf-8"
+        )
+        (std_modules / "alpha.pmod.yaml").write_text(
+            '{"source": "alpha.p", "functions": {}}', encoding="utf-8"
+        )
+        (std_modules / "alpha.p").write_text(
+            'use std::beta;\npub fn value() -> i64 { ret beta::value() + 1; }',
+            encoding="utf-8",
+        )
+        source = self.write(
+            "main.p",
+            'use std::alpha;\nfn main() { @unused let answer: i64 = alpha::value(); }',
+        )
+        # A source module resolves its own imports with `use`; the manifest does
+        # not need a dependency entry to make expressions type-check.
+        compile_source(source, std_path=std_root)
+
+        # Conversely, a dependency entry alone is not an import: it only links
+        # runtime assembly and exit hooks, so `beta` is still not in scope.
+        (std_modules / "alpha.pmod.yaml").write_text(
+            '{"source": "alpha.p", "dependencies": ["std::beta"], "functions": {}}',
+            encoding="utf-8",
+        )
+        (std_modules / "alpha.p").write_text(
+            "pub fn value() -> i64 { ret beta::value(); }", encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ProteaError, "beta"):
+            compile_source(source, std_path=std_root)
 
     def test_all_runtime_externs_are_pruned_even_when_non_io_runtime_is_used(self):
         source = self.write("main.p", """

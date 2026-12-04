@@ -246,13 +246,17 @@ These names are compiler intrinsics; they do not need a `use` declaration.
 | `offset_of(value, "field")` | `i64` | Compile-time byte offset of a field |
 | `sqrt_f64(value)` | `f64` | IEEE-754 square root; SSE2 `sqrtsd` |
 | `sqrt_f32(value)` | `f32` | IEEE-754 square root; SSE2 `sqrtss` |
+| `floor_f64(value)` | `f64` | IEEE-754 round down; SSE4.1 `roundsd` with an SSE2 fallback |
+| `ceil_f64(value)` | `f64` | IEEE-754 round up; SSE4.1 `roundsd` with an SSE2 fallback |
+| `trunc_f64(value)` | `f64` | IEEE-754 round toward zero; SSE4.1 `roundsd` with an SSE2 fallback |
+| `fma_f64(a, b, c)` | `f64` | `a * b + c` rounded once; FMA3 `vfmadd213sd` with a `mulsd`+`addsd` fallback |
 | `to_bits_f64(value)` | `u64` | Reinterpret an `f64` as its bit pattern |
 | `from_bits_f64(value)` | `f64` | Reinterpret a `u64` bit pattern as `f64` |
 | `to_bits_f32(value)` | `u32` | Reinterpret an `f32` as its bit pattern |
 | `from_bits_f32(value)` | `f32` | Reinterpret a `u32` bit pattern as `f32` |
 | `unreachable()` | `void` | Terminates with status 105; marks an impossible path |
 
-`len` accepts only fixed-size and dynamic arrays. For a fixed-size array, the compiler folds the result to its known element count. It does not report the array's byte size; use `size_of` for that. Layout builtins are folded during semantic analysis and emit a single constant load, so they are safe in hot code. `offset_of` takes a field name as a string literal and currently supports named-field types and `Range<T>`. `sqrt_f64`/`sqrt_f32` use the x86-64 baseline SSE2 instructions and return the hardware IEEE-754 result; `std::math::sqrt` keeps its previous behavior of returning `0.0` for non-positive inputs. `to_bits` and `from_bits` are zero-cost reinterpretations, not general `transmute`. `unreachable()` does not return; the optimizer may still emit dead code after it until it proves the call is a terminator.
+`len` accepts only fixed-size and dynamic arrays. For a fixed-size array, the compiler folds the result to its known element count. It does not report the array's byte size; use `size_of` for that. Layout builtins are folded during semantic analysis and emit a single constant load, so they are safe in hot code. `offset_of` takes a field name as a string literal and currently supports named-field types and `Range<T>`. `sqrt_f64`/`sqrt_f32` use the x86-64 baseline SSE2 instructions and return the hardware IEEE-754 result; `floor_f64`/`ceil_f64`/`trunc_f64` are one `roundsd` when the CPU has SSE4.1 (`--cpu auto` probes it once at startup) and a truncation plus a branchless correction otherwise, and both paths leave infinities and NaN untouched and keep the sign of a zero result, so `trunc_f64(-0.5)` is `-0.0` on either one, as IEEE 754 and libm say; `std::math::sqrt` keeps its previous behavior of returning `0.0` for non-positive inputs. `fma_f64` fuses the multiply and the add with no rounding in between, so it is one instruction and one rounding where `mulsd` plus `addsd` rounds twice. A body that calls it is emitted twice by `--cpu auto`: one body with `vfmadd213sd`, one portable body, and a stub that tests the probed FMA3 flag and jumps once, so the choice costs nothing inside a chain. `--cpu baseline` emits only the portable body. An assignment of the shape `acc = fma_f64(acc, x, c)` is folded into the XMM home of `acc`, exactly like `acc = acc * x + c`, so a Horner step is a single instruction with no trip through RAX. `to_bits` and `from_bits` are zero-cost reinterpretations, not general `transmute`. `unreachable()` does not return; the optimizer may still emit dead code after it until it proves the call is a terminator.
 
 `error` accepts exactly one string literal. Error messages are static and heap-free; dynamically formatted error messages are not supported. Errors are nullable only through the explicit optional type: `error?` holds either `null` (no error) or a message, and can be compared with `null` using `==` or `!=`. `T | null` is an alternative spelling for `T?` (for example `error | null`); only `null` may appear on one side of the `|`. Assigning `null` to a plain `error`, returning it from a function declared `-> error`, or comparing an `error` with `null` is a compile error, and a `-> error` function must produce an error value on every path.
 
@@ -538,7 +542,7 @@ Built-in flags are `linux`, `unix`, `protea`, and `x86_64`; built-in keys are `t
 ### Attributes, imports, and `@route(...)`
 
 Attributes are compiler built-ins. Protea has no user-defined attribute or
-macro system, and attributes are not importable items: `use`/`import` loads
+macro system, and attributes are not importable items: `use` loads
 `.p` modules and `.asm`/`.s`/`.S` assembly, not attributes. A `@route(...)`
 written on a function inside an imported `.p` module is retained by module
 expansion, so that route is still registered in the root dispatcher.
@@ -650,7 +654,7 @@ fn peek_safe(pointer: *i64) -> bool { pointer != null }  // fine: no dereference
 fn load(pointer: *i64) -> i64 { *pointer }               // explicit boundary
 ```
 
-Every `extern "C" fn` declaration and every function declared inside an `import "x.asm" { ... }` block is treated as `unsafe` automatically: the compiler cannot inspect a foreign body, so calling one requires the caller to be marked `@unsafe`. Standard-library manifest functions that combine a raw pointer with a caller-supplied length are marked `unsafe` explicitly; calling them also requires a `@unsafe` caller. Standard-library source modules are trusted and do not need the attribute. The raw operations are still unchecked after the null guard described in section 13: the attribute makes the boundary visible, it does not make the access safe. Treat every raw dereference, raw index, and imported assembly call as an unsafe boundary. See [`unsafe.md`](unsafe.md) for the complete boundary rules.
+Every `extern "C" fn` declaration and every function declared inside an `use "x.asm" { ... }` block is treated as `unsafe` automatically: the compiler cannot inspect a foreign body, so calling one requires the caller to be marked `@unsafe`. Standard-library manifest functions that combine a raw pointer with a caller-supplied length are marked `unsafe` explicitly; calling them also requires a `@unsafe` caller. Standard-library source modules are trusted and do not need the attribute. The raw operations are still unchecked after the null guard described in section 13: the attribute makes the boundary visible, it does not make the access safe. Treat every raw dereference, raw index, and imported assembly call as an unsafe boundary. See [`unsafe.md`](unsafe.md) for the complete boundary rules.
 
 ### Loop call minimization
 
@@ -1091,16 +1095,36 @@ Import with `use std::thread;`.
 | `thread::spawn(task, argument)` | `(fn(i64) -> void, i64) -> *u8` | Start a thread with an integer argument |
 | `thread::spawn_ptr(task, pointer)` | `(fn(*u8) -> void, *u8) -> *u8` | Start a thread with a raw-pointer argument |
 | `thread::spawn_bytes(task, data, size)` | `(fn(*u8) -> void, *u8, i64) -> *u8` | Start a thread after copying `size` bytes of `data` (up to one page, 4096 bytes); the task receives a pointer to the copy, so the caller may drop or reuse the original immediately. Returns `null` for sizes above one page |
-| `thread::join(handle)` | `(*u8) -> bool` | Wait for the thread and release its context |
+| `thread::join(handle)` | `(*u8) -> bool` | Wait for the thread and release its context; a second or stale join returns `false` |
 | `thread::yield()` | `() -> void` | Yield the calling OS thread |
 | `thread::spin_loop()` | `() -> void` | Emit the CPU `PAUSE` spin-loop hint without yielding the OS thread |
 | `thread::sleep_ms(milliseconds)` | `(i64) -> bool` | Sleep for a nonnegative number of milliseconds |
 | `thread::current_id()` | `() -> i64` | Return the Linux thread ID |
 | `thread::pin_cpu(cpu_id)` | `(i64) -> bool` | Pin the calling thread to an allowed logical CPU ID |
 
-A spawn can return `null` when the concurrency limit is reached or the operating system cannot create the thread. Check the handle and join every successful handle exactly once. Each spawned thread receives a fixed 1 MiB stack. CPU IDs are logical Linux CPU IDs, not indexes from zero through `num_cpus() - 1`. Call `pin_cpu` inside a worker to pin that worker.
+A spawn can return `null` when the concurrency limit is reached or the operating system cannot create the thread. Check the handle and join every successful handle exactly once; a repeated or stale join returns `false`. Each spawned thread receives a fixed 1 MiB stack. CPU IDs are logical Linux CPU IDs, not indexes from zero through `num_cpus() - 1`. Call `pin_cpu` inside a worker to pin that worker.
 
 `@thread_entry` declares a spawn-compatible entry point. It must be a free function with exactly one `i64` or `*u8` parameter and no return value; any other shape is a compile error. The annotation is checked entirely at compile time and emits exactly the same code as an ordinary `fn`, so it adds no runtime or assembly cost. `thread::spawn`, `thread::spawn_ptr`, and `thread::spawn_bytes` (and their `async::` aliases) require a directly named `@thread_entry` function; indirect function pointers keep the existing compatibility path. The parameter type still comes from the spawn API: `spawn` requires `i64`, while `spawn_ptr` and `spawn_bytes` require `*u8`.
+
+### `std::thread::threads`
+
+Import with `use std::thread::threads;`. The module exposes a move-only owning guard for a raw thread handle:
+
+```protea
+use std::thread;
+use std::thread::threads;
+
+@thread_entry
+fn run(value: i64) { }
+
+fn main() {
+    var worker: Thread = Thread { handle: thread::spawn(run, 1) };
+    if worker.handle == null { ret; }
+    // `worker` joins at scope exit; `worker.join()` may be called earlier.
+}
+```
+
+`Thread` has a public `handle: *u8` field and an inherent `join() -> bool`. It implements `Drop`, so it cannot be copied. The destructor calls `thread::join`; if the handle was already joined or is stale, the runtime returns `false` and the guard does not release it again. This is an owning wrapper, not a new scheduler.
 
 ### `std::thread::task`
 
@@ -1120,7 +1144,19 @@ The queue is bounded. Submission returns `false` when it is full or the pool is 
 
 ### `std::async`
 
-Import with `use std::async;`. This module exposes `spawn(task, argument)`, `spawn_ptr(task, pointer)`, `await(handle)`, and `yield()`. `async::await(handle)` is the join operation for a handle created by `async::spawn`. Despite the module name, this release implements the same 1:1 OS-thread model as `std::thread`; it is not a separate async executor or M:N runtime.
+Import with `use std::async;`. This module exposes `spawn(task, argument)`, `spawn_ptr(task, pointer)`, `await(handle)`, `yield()`, and `join_all(tasks)`. `async::await(handle)` is the join operation for a handle created by `async::spawn`. Despite the module name, this release implements the same 1:1 OS-thread model as `std::thread`; it is not a separate async executor or M:N runtime. `async fn` is rejected with `E0204`: this release has no futures or scheduler, so declare a plain `fn` and use `@thread_entry` plus a spawn API when you need another OS thread. `await` is only the join operation. `await handle` returns `bool`, does not require `use std::async;`, and returns `false` on a repeated or stale await. `thread fn` is not valid declaration syntax; use `@thread_entry fn`.
+
+| Function | Signature | Description |
+|---|---|---|
+| `async::join_all(tasks)` | `(&i64[]) -> i64` | Join every handle in the slice and return how many joined successfully. Store each `*u8` handle as an `i64` (for example, `tasks.push(async::spawn(task, 1) as i64)`). Null handles are skipped. |
+
+Import the channel-aware helper with `use std::async::select;`.
+
+| Function | Signature | Description |
+|---|---|---|
+| `select::wait(first, second)` | `(*u8, *u8) -> (i64, i64)` | Poll two channels and return `(0, value)` or `(1, value)` for the first ready value, or `(-1, 0)` once both channels are closed and drained. It yields the calling thread while neither is ready. |
+
+`join_all` and `select::wait` are convenience helpers over the 1:1 thread runtime; they do not add futures, cancellation, or a scheduler. `select::wait` polls with `channel::recv_try` and `thread::yield`, so it is suitable for small fan-in sets rather than large event loops.
 
 ### `std::thread::runtime`
 
@@ -1161,6 +1197,7 @@ Import with `use std::channel;`. Channels are bounded, blocking queues of `i64` 
 | `channel::send_try(channel, value)` | `(*u8, i64) -> bool` | Enqueue without waiting for space; `false` when the queue is full or closed |
 | `channel::recv_try(channel)` | `(*u8) -> (i64, bool)` | Dequeue without waiting for data; `false` when the queue is empty or closed |
 | `channel::set_park(channel, park)` | `(*u8, bool) -> void` | Park instead of spinning when the queue is empty or full (`true`), or restore the default spin budgets (`false`) |
+| `channel::set_park_batch(channel, batch)` | `(*u8, i64) -> void` | Wake a parked receiver only after `batch` values are ready; `1` restores per-value wakes. Trades up to one park timeout (1 ms) of latency for one wake per batch instead of one per value on bulk streams |
 | `channel::is_closed(channel)` | `(*u8) -> bool` | Whether `close` has been requested; accepted values are still delivered |
 | `channel::close(channel)` | `(*u8) -> void` | Close and wake blocked senders/receivers |
 | `channel::free(channel)` | `(*u8) -> void` | Release channel storage after all users have stopped |
@@ -1218,9 +1255,41 @@ Import with `use std::sync;`. This module provides a futex-backed wait group for
 
 Add the full task count before starting workers. Free the wait group only after `wait` has completed and no worker can access it.
 
+### Type limits and special values
+
+Limits describe a format, not arithmetic, so they hang off the type they
+describe: `use std::f64;` then `f64::MAX`. Each format gets its own module —
+`std::f64`, `std::f32`, `std::f16`, `std::i64`, `std::u64`, `std::i32`,
+`std::u32`, `std::i16`, `std::u16`, `std::i8`, `std::u8` — and importing it
+never shadows the type: `let x: f64 = f64::MAX;` needs no disambiguation.
+
+A module constant must be a literal, and no literal spells a NaN or an
+infinity, so the three specials are methods on the type whose body is the
+`from_bits` intrinsic (the inliner collapses them into a constant load).
+
+| Module | Constants | Methods |
+|---|---|---|
+| `std::f64` | `MAX`, `MIN`, `MIN_POS`, `MIN_NEG`, `EPSILON` | `nan()`, `inf()`, `neg_inf()` |
+| `std::f32` | `MAX`, `MIN`, `MIN_POS`, `MIN_NEG`, `EPSILON` | `nan()`, `inf()`, `neg_inf()` |
+| `std::f16` | `MAX`, `MIN`, `MIN_POS`, `MIN_NEG` | `nan()`, `inf()`, `neg_inf()` |
+| `std::i64`, `i32`, `i16`, `i8` | `MAX`, `MIN` | — |
+| `std::u64`, `u32`, `u16`, `u8` | `MAX` | — |
+
+```protea
+use std::f64;
+use std::u32;
+
+let largest: f64 = f64::MAX;
+let missing: f64 = f64::nan();
+let highest: u32 = u32::MAX;
+```
+
+`f16` is experimental: callers need `@experimental_f16`, as with any other use
+of the type.
+
 ## 9. Scalar CPU intrinsics
 
-The compiler provides `popcount`, `leading_zeros`, and `trailing_zeros` as `i64 -> i64` intrinsics. When the CPU supports the relevant instruction, the generated program can use POPCNT, LZCNT, or TZCNT; otherwise it uses a portable fallback. The compiler's default `--cpu auto` mode performs runtime feature detection. `--cpu baseline` omits CPU probing and selects baseline x86-64 code paths.
+The compiler provides `popcount`, `leading_zeros`, and `trailing_zeros` as `i64 -> i64` intrinsics, and `floor_f64`/`ceil_f64`/`trunc_f64` as `f64 -> f64` intrinsics. When the CPU supports the relevant instruction, the generated program can use POPCNT, LZCNT, TZCNT, or SSE4.1 ROUNDSD; otherwise it uses a portable fallback. The compiler's default `--cpu auto` mode performs runtime feature detection. `--cpu baseline` omits CPU probing and selects baseline x86-64 code paths.
 
 ## 10. SIMD intrinsics
 

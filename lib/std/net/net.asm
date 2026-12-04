@@ -12,6 +12,9 @@
 ;   Writes the whole slice, retrying partial writes and EINTR.
 ; net_send_bytes(connection: i64, buffer: *u8, length: i64) -> (bytes_written, error)
 ;   Same write loop for response bytes stored in a plain u8 buffer.
+; net_unix_connect(path: &str) -> (socket, error)
+;   Connects a SOCK_STREAM AF_UNIX socket to a filesystem path, which is how
+;   X11 clients reach the display server at /tmp/.X11-unix/X<display>.
 ; net_poll_fds(fds: *i64, count: i64, timeout_ms: i64, ready: *u8) -> (i64, error)
 ;   Waits for readiness on `count` file descriptors. Indices with pending
 ;   input or hangup are written to `ready` as u8 values, and their count is
@@ -31,6 +34,7 @@ default rel
 %define SYS_WRITE      1
 %define SYS_CLOSE      3
 %define SYS_SOCKET     41
+%define SYS_CONNECT    42
 %define SYS_ACCEPT     43
 %define SYS_BIND       49
 %define SYS_LISTEN     50
@@ -40,6 +44,7 @@ default rel
 %define POLLIN         1
 
 %define AF_INET        2
+%define AF_UNIX        1
 %define SOCK_STREAM    1
 %define SOL_SOCKET     1
 %define SO_REUSEADDR   2
@@ -56,6 +61,7 @@ __protea_net_error: db "net: system call failed", 0
 section .text
 global net_listen
 global net_accept
+global net_unix_connect
 global net_recv
 global net_send
 global net_send_bytes
@@ -182,6 +188,77 @@ net_accept:
     lea rdx, [rel __protea_net_error]
 
 .accept_done:
+    pop r12
+    pop rbp
+    ret
+
+; ---------------------------------------------------------------------------
+; net_unix_connect(path) -> (socket, error)
+;   RDI = path pointer, RSI = path length (&str ABI). Paths are limited to
+;   107 bytes so the NUL-terminated sockaddr_un fits.
+; ---------------------------------------------------------------------------
+net_unix_connect:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    sub rsp, 128                 ; sockaddr_un: 2-byte family + 108-byte path
+
+    mov r12, rdi                 ; path
+    mov r13, rsi                 ; path length
+    test r12, r12
+    jz .unix_error
+    test r13, r13
+    jle .unix_error
+    cmp r13, 107
+    ja .unix_error
+
+    mov eax, SYS_SOCKET
+    mov edi, AF_UNIX
+    mov esi, SOCK_STREAM
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .unix_error
+    mov r14, rax                 ; socket
+
+    mov word [rsp], AF_UNIX
+    xor ecx, ecx
+.unix_copy:
+    cmp rcx, r13
+    jae .unix_copied
+    mov al, byte [r12 + rcx]
+    mov byte [rsp + rcx + 2], al
+    inc rcx
+    jmp .unix_copy
+.unix_copied:
+    mov byte [rsp + r13 + 2], 0
+
+    mov eax, SYS_CONNECT
+    mov rdi, r14
+    lea rsi, [rsp]
+    lea edx, [r13 + 3]           ; family + path + NUL
+    syscall
+    test rax, rax
+    js .unix_connect_error
+
+    mov rax, r14
+    xor edx, edx
+    jmp .unix_done
+
+.unix_connect_error:
+    mov eax, SYS_CLOSE
+    mov rdi, r14
+    syscall
+.unix_error:
+    mov rax, -1
+    lea rdx, [rel __protea_net_error]
+
+.unix_done:
+    add rsp, 128
+    pop r14
+    pop r13
     pop r12
     pop rbp
     ret

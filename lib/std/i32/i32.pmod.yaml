@@ -1,0 +1,5 @@
+module:
+  name: std::i32
+  description: Range of the i32 type.
+
+source: i32.p

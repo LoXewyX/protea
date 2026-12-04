@@ -25,7 +25,7 @@ class ProteaCompilerTests(unittest.TestCase):
         legacy_calls = re.compile(r"(?<![A-Za-z0-9_:])\b(print|println|eprintln)\s*\(")
         if legacy_calls.search(source):
             source = legacy_calls.sub(lambda match: "io::" + match.group(1) + "(", source)
-            if "use std::io;" not in source and "import std.io;" not in source:
+            if "use std::io;" not in source:
                 source = "use std::io;\n" + source
         if (re.search(r"(?<![A-Za-z0-9_:])array::[A-Za-z_]", source)
                 and "use std::array;" not in source and '"lib/std/array/array.asm"' not in source):
@@ -107,7 +107,7 @@ class ProteaCompilerTests(unittest.TestCase):
             assembly = tempdir / "maps.asm"
             assembly.write_text(assembly_text, encoding="utf-8")
             source_text = f"""
-                import "{assembly}" {{ fn map_it(size: i64) -> *u8; }}
+                use "{assembly}" {{ fn map_it(size: i64) -> *u8; }}
                 @unsafe
                 fn main() {{
                     @unused var mapping: *u8 = maps::map_it(4096);
@@ -375,6 +375,94 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("mov rax, rax", optimized)
 
 
+    def test_peephole_fuses_tail_backedge_with_the_body_base_case_test(self):
+        # A self-tail loop re-enters the body's first test after decrementing
+        # its parameter. The decrement can set the flags itself, so the compare
+        # is skipped on the back edge and the body keeps it for its entry path.
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+.L_body:
+    cmp rbx, 0
+    je .L_base
+    cmp r12, 0
+    je .L_other
+    call sample
+    mov r12, rax
+    lea rbx, [rbx - 1]
+    jmp .L_body
+.L_base:
+    lea rax, [r12 + 1]
+    ret
+""")
+        self.assertIn("sub rbx, 1", optimized)
+        self.assertIn("je .L_base\n    jmp .L_body_after_test", optimized)
+        self.assertIn(".L_body_after_test:\n    cmp r12, 0", optimized)
+        self.assertEqual(optimized, peephole_assembly(optimized))
+
+    def test_peephole_folds_a_dead_load_into_the_consuming_alu(self):
+        # A register copy between the load and its only consumer is removed by
+        # addressing the slot directly, including across register-only work.
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov r12, qword [rbp + rbx*8 - 56]
+    lea r10, [r13 + r13*2]
+    xor rax, r12
+    add rax, r10
+    ret
+""")
+        self.assertNotIn("mov r12,", optimized)
+        self.assertIn("xor rax, qword [rbp + rbx*8 - 56]", optimized)
+        self.assertIn("add rax, r10", optimized)
+
+    def test_peephole_does_not_fold_a_load_past_an_address_rewrite(self):
+        # Moving the load after `mov rbx, 5` would read a different slot, so the
+        # base register may not be rewritten between the load and its consumer.
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov r12, qword [rbp + rbx*8 - 56]
+    mov rbx, 5
+    xor rax, r12
+    ret
+""")
+        self.assertIn("mov r12, qword [rbp + rbx*8 - 56]", optimized)
+        self.assertIn("xor rax, r12", optimized)
+
+    def test_peephole_keeps_the_body_test_when_flags_are_observed(self):
+        # `setc` reads the flags the compare produced, so bypassing it with the
+        # decrement's flags would change CF and the materialized byte.
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+.L_body:
+    cmp rbx, 0
+    je .L_base
+    setc al
+    call sample
+    lea rbx, [rbx - 1]
+    jmp .L_body
+.L_base:
+    ret
+""")
+        self.assertIn("lea rbx, [rbx - 1]", optimized)
+        self.assertNotIn("_after_test", optimized)
+
+    def test_peephole_does_not_fuse_a_different_register(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+.L_body:
+    cmp rbx, 0
+    je .L_base
+    cmp r12, 0
+    je .L_other
+    mov r12, rax
+    lea r12, [r12 - 1]
+    jmp .L_body
+.L_base:
+    ret
+""")
+        self.assertIn("lea r12, [r12 - 1]", optimized)
+        self.assertNotIn("_after_test", optimized)
+
+
     def test_peephole_removes_64_bit_self_lea_but_keeps_dword_lea(self):
         from protea.codegen import peephole_assembly
         optimized = peephole_assembly("""sample:
@@ -387,6 +475,73 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("lea r9, [r9 + 0]", optimized)
         self.assertIn("lea eax, [eax]", optimized)
 
+    def test_peephole_drops_a_vector_copy_back_that_is_already_in_place(self):
+        from protea.codegen import peephole_assembly
+        # The XMM home plan stores the accumulator and the next statement
+        # reloads it: after the store both registers hold the same value, so
+        # the reload is a no-op.
+        optimized = peephole_assembly(
+            """sample:
+    addsd xmm0, xmm1
+    movapd xmm11, xmm0
+    movapd xmm0, xmm11
+    ret
+"""
+        )
+        self.assertIn("movapd xmm11, xmm0", optimized)
+        self.assertNotIn("movapd xmm0, xmm11", optimized)
+        # A label between the two copies is a branch target, so the second one
+        # may run without the first.
+        branched = peephole_assembly(
+            """sample:
+    movapd xmm11, xmm0
+.L_here:
+    movapd xmm0, xmm11
+    ret
+"""
+        )
+        self.assertIn("movapd xmm0, xmm11", branched)
+        # Mixing widths is not a no-op: MOVSD keeps the destination's upper
+        # half, so the following MOVAPD is observable.
+        mixed = peephole_assembly(
+            """sample:
+    movsd xmm11, xmm0
+    movapd xmm0, xmm11
+    ret
+"""
+        )
+        self.assertIn("movapd xmm0, xmm11", mixed)
+
+    def test_peephole_folds_a_bool_store_into_a_register_test(self):
+        from protea.codegen import peephole_assembly
+        # `if flag` right after `let flag: bool = ...` stored the byte and then
+        # reloaded it to compare against zero. The slot is a pure temporary, so
+        # the flags come straight from the register.
+        optimized = peephole_assembly(
+            """sample:
+    sete al
+    movzx rax, al
+    mov byte [rbp - 73], al
+    cmp byte [rbp - 73], 0
+    jnz .L_taken
+    ret
+"""
+        )
+        self.assertIn("test al, al", optimized)
+        self.assertNotIn("mov byte [rbp - 73], al", optimized)
+        # A slot read again later is a real local: the store has to stay.
+        reused = peephole_assembly(
+            """sample:
+    mov byte [rbp - 40], al
+    cmp byte [rbp - 40], 0
+    jnz .L_taken
+    movzx eax, byte [rbp - 40]
+    ret
+"""
+        )
+        self.assertIn("mov byte [rbp - 40], al", reused)
+        self.assertIn("cmp byte [rbp - 40], 0", reused)
+
     def test_peephole_preserves_dword_self_move_zero_extension(self):
         from protea.codegen import peephole_assembly
         optimized = peephole_assembly("""sample:
@@ -396,6 +551,228 @@ class ProteaCompilerTests(unittest.TestCase):
 """)
         self.assertIn("mov eax, eax", optimized)
         self.assertNotIn("mov rax, rax", optimized)
+
+    def test_instruction_registers_models_implicit_register_uses(self):
+        from protea.codegen import _instruction_registers
+        cases = [
+            ("mov", ["bl", "5"], {"rbx"}, set()),
+            ("mov", ["eax", "ebx"], {"rbx"}, {"rax"}),
+            ("xor", ["ax", "ax"], {"rax"}, set()),
+            ("xchg", ["al", "bl"], {"rax", "rbx"}, set()),
+            ("lodsb", [], {"rsi", "rax"}, {"rsi"}),
+            ("push", ["rbx"], {"rbx"}, {"rsp"}),
+            ("pop", ["rax"], {"rsp"}, {"rax", "rsp"}),
+            ("leave", [], {"rbp"}, {"rbp", "rsp"}),
+            ("enter", [], {"rsp"}, {"rbp", "rsp"}),
+            ("xchg", ["rax", "rbx"], {"rax", "rbx"}, {"rax", "rbx"}),
+            ("xchg", ["[rbx]", "rcx"], {"rbx", "rcx"}, {"rcx"}),
+            ("cmpxchg", ["[rdi]", "rdx"], {"rdi", "rdx", "rax"}, {"rax"}),
+            ("cmpxchg", ["[rdi]", "al"], {"rdi", "rax"}, set()),
+            ("xadd", ["[rdi]", "rdx"], {"rdi", "rdx"}, set()),
+            ("rdtsc", [], set(), {"rax", "rdx"}),
+            ("rdtscp", [], set(), {"rax", "rdx", "rcx"}),
+            ("cpuid", [], {"rax", "rcx"}, {"rax", "rbx", "rcx", "rdx"}),
+            ("loop", [".l0"], {"rcx"}, {"rcx"}),
+            ("movsq", [], {"rsi", "rdi"}, {"rsi", "rdi"}),
+            ("stosq", [], {"rax", "rdi"}, {"rdi"}),
+            ("lodsq", [], {"rsi"}, {"rsi", "rax"}),
+            ("rep", ["movsb"], {"rsi", "rdi", "rcx"}, {"rsi", "rdi", "rcx"}),
+            ("lock", ["add qword [rdi], 1"], {"rdi"}, set()),
+            ("lock", ["cmpxchg qword [rdi], rdx"], {"rdi", "rdx", "rax"}, {"rax"}),
+        ]
+        for mnemonic, operands, expected_uses, expected_defs in cases:
+            with self.subTest(mnemonic=mnemonic, operands=operands):
+                uses, defs = _instruction_registers(mnemonic, operands)
+                self.assertEqual(uses, expected_uses)
+                self.assertEqual(defs, expected_defs)
+
+    def test_peephole_keeps_a_register_consumed_by_push(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, rbx
+    xor rax, rcx
+    add rdx, rax
+    push rbx
+    ret
+""")
+        # PUSH reads RBX; folding the copy into the XOR would change the value
+        # pushed onto the stack because the copy is no longer dead.
+        self.assertIn("mov rax, rbx", optimized)
+        self.assertNotIn("xor rbx, rcx", optimized)
+
+    def test_peephole_keeps_rax_alive_after_folding_a_dead_copy(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, rbx
+    xor rax, rcx
+    add rdx, rax
+    add rsi, rax
+    mov rbx, 5
+    ret
+""")
+        # RBX is dead after the add, but RAX is not: the second add still reads
+        # the XOR result, so folding the copy would leave stale bits in RAX.
+        self.assertIn("mov rax, rbx", optimized)
+        self.assertNotIn("xor rbx, rcx", optimized)
+
+    def test_peephole_does_not_treat_a_byte_write_as_a_full_register_kill(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, rbx
+    xor rax, rcx
+    add rdx, rax
+    mov bl, 5
+    mov rax, rbx
+    ret
+""")
+        # `mov bl, 5` keeps the upper bits of RBX, which the later full read
+        # observes; folding the XOR into RBX would change them.
+        self.assertIn("mov rax, rbx", optimized)
+        self.assertNotIn("xor rbx, rcx", optimized)
+
+    def test_peephole_still_folds_past_unrelated_multiplications(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, rbx
+    xor rax, rcx
+    add rdx, rax
+    imul rbx, rsi, 5
+    mov rax, 0
+    ret
+""")
+        # A three-operand IMUL does not read RAX, so it must not block the fold
+        # that removes the copy on the hot common-subexpression path.
+        self.assertIn("xor rbx, rcx", optimized)
+        self.assertIn("add rdx, rbx", optimized)
+
+    def test_peephole_removes_zeroing_xor_before_rax_overwrite(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    xor eax, eax
+    mov rax, rbx
+    ret
+""")
+        self.assertNotIn("xor eax, eax", optimized)
+        self.assertIn("mov rax, rbx", optimized)
+
+    def test_peephole_keeps_zeroing_xor_when_next_instruction_reads_rax(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    xor eax, eax
+    add rax, rbx
+    ret
+""")
+        self.assertIn("xor eax, eax", optimized)
+        self.assertIn("add rax, rbx", optimized)
+
+    def test_peephole_folds_rax_alu_roundtrip_into_destination(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, rbx
+    sub rax, rcx
+    mov rdi, rax
+    call consume
+    ret
+""")
+        self.assertIn("mov rdi, rbx", optimized)
+        self.assertIn("sub rdi, rcx", optimized)
+        self.assertNotIn("mov rax, rbx", optimized)
+        self.assertNotIn("mov rdi, rax", optimized)
+
+    def test_peephole_does_not_fold_alu_operand_naming_the_destination_alias(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, rbx
+    shl rax, cl
+    mov rcx, rax
+    ret
+""")
+        self.assertIn("mov rax, rbx", optimized)
+        self.assertIn("shl rax, cl", optimized)
+
+    def test_peephole_does_not_fold_copy_when_call_reads_rax(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, rbx
+    mov rdi, rax
+    call rax
+    ret
+""")
+        self.assertIn("mov rax, rbx", optimized)
+        self.assertIn("mov rdi, rax", optimized)
+
+    def test_peephole_does_not_fold_alu_operand_that_reads_rax(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, rbx
+    add rax, qword [rax]
+    mov rdi, rax
+    call consume
+    ret
+""")
+        # After the copy is removed, RAX no longer points at the source address.
+        self.assertIn("mov rax, rbx", optimized)
+        self.assertIn("add rax, qword [rax]", optimized)
+
+    def test_peephole_materializes_boolean_directly_in_destination(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, qword [rbp - 8]
+    cmp rax, 0
+    sete al
+    movzx rax, al
+    mov rdi, rax
+    call consume
+    ret
+""")
+        self.assertIn("cmp qword [rbp - 8], 0", optimized)
+        self.assertIn("sete dil", optimized)
+        self.assertIn("movzx edi, dil", optimized)
+        self.assertNotIn("movzx rax, al", optimized)
+        self.assertNotIn("mov rdi, rax", optimized)
+
+    def test_peephole_keeps_boolean_in_rax_when_rax_is_live(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, qword [rbp - 8]
+    cmp rax, 0
+    sete al
+    movzx rax, al
+    mov rdi, rax
+    push rdi
+    add rsi, rax
+    ret
+""")
+        self.assertIn("movzx rax, al", optimized)
+        self.assertIn("mov rdi, rax", optimized)
+
+    def test_peephole_feeds_a_load_directly_into_a_dead_compare(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, qword [rbp - 8]
+    test rax, rax
+    jne .L_nonzero
+    mov rax, 1
+    ret
+.L_nonzero:
+    mov rax, 2
+    ret
+""")
+        self.assertIn("cmp qword [rbp - 8], 0", optimized)
+        self.assertNotIn("mov rax, qword [rbp - 8]", optimized)
+
+    def test_peephole_keeps_load_when_a_branch_target_returns_it(self):
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, qword [rbp - 8]
+    test rax, rax
+    je .L_zero
+    ret
+.L_zero:
+    ret
+""")
+        self.assertIn("mov rax, qword [rbp - 8]", optimized)
+        self.assertIn("test rax, rax", optimized)
 
     def test_array_namespace_methods_lower_to_typed_runtime_and_auto_import(self):
         asm, imports, _ir = self.compile_text("""
@@ -782,7 +1159,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_constant_folding_and_immediate_store(self):
         asm, _imports, ir = self.compile_text("""
-            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
+            use "lib/std/io/io.asm" { fn print_i64(value: i64); }
             @unsafe
             fn main() -> i64 {
                 @unused
@@ -868,7 +1245,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_mutable_borrow_and_nll_are_accepted(self):
         _asm, _imports, ir = self.compile_text("""
-            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
+            use "lib/std/io/io.asm" { fn print_i64(value: i64); }
             @unsafe
             fn main() -> i64 {
                 var x: i64 = 1;
@@ -1014,7 +1391,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_mutable_borrow_blocks_original_owner_read(self):
         with self.assertRaisesRegex(ProteaError, "cannot read 'x' while it is mutably borrowed"):
             self.compile_text("""
-                import "lib/std/io/io.asm" { fn print_i64(value: i64); }
+                use "lib/std/io/io.asm" { fn print_i64(value: i64); }
                 @unsafe
                 fn main() -> i64 {
                     var x: i64 = 1;
@@ -1261,6 +1638,18 @@ class ProteaCompilerTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "cannot create a safe reference from a raw-pointer dereference"):
             self.compile_text("@unsafe fn main() -> i64 { var x: i64[2] = [1, 2]; let p: *i64 = &raw x[0]; let r: &i64 = &p[1]; *r }")
 
+    def test_unsafe_block_allows_raw_dereference_in_a_safe_function(self):
+        asm, _imports, _ir = self.compile_text("""
+            fn main() -> i64 {
+                var x: i64 = 7;
+                let p: *i64 = &raw x;
+                var value: i64 = 0;
+                unsafe { value = *p; }
+                value
+            }
+        """)
+        self.assertIn("main:", asm)
+
     def test_raw_pointer_dereference_requires_unsafe_function(self):
         with self.assertRaisesRegex(ProteaError, "raw-pointer dereference is unsafe; mark the function @unsafe"):
             self.compile_text("fn main() -> i64 { var x: i64 = 1; let p: *i64 = &raw x; *p }")
@@ -1293,7 +1682,9 @@ class ProteaCompilerTests(unittest.TestCase):
             }
         """)
         self.assertIn("xor eax, eax", asm)
-        self.assertRegex(asm, r"cmp qword \[rbp - \d+\], 0")
+        # A store into a slot that is then compared against zero folds into a
+        # register test, so accept either the reload or the direct test.
+        self.assertRegex(asm, r"(?:cmp qword \[rbp - \d+\], 0|test r[0-9a-z]+, r[0-9a-z]+)")
         self.assertIn("null", ir)
 
     def test_raw_pointer_can_be_compared_with_null(self):
@@ -1304,7 +1695,9 @@ class ProteaCompilerTests(unittest.TestCase):
                 if pointer != null { 1 } else { 0 }
             }
         """)
-        self.assertRegex(asm, r"cmp qword \[rbp - \d+\], 0")
+        # A store into a slot that is then compared against zero folds into a
+        # register test, so accept either the reload or the direct test.
+        self.assertRegex(asm, r"(?:cmp qword \[rbp - \d+\], 0|test r[0-9a-z]+, r[0-9a-z]+)")
 
     def test_tail_recursive_accumulator_tree_walk_becomes_a_loop(self):
         asm, _, _ = self.compile_text(
@@ -1320,7 +1713,22 @@ class ProteaCompilerTests(unittest.TestCase):
         )
         body = asm.split("count:", 1)[1].split(".L_count_ret:", 1)[0]
         self.assertEqual(body.count("call count"), 1)
-        self.assertIn("jmp .L_count_while", body)
+        self.assertRegex(body, r"j(?:ne|ge) \.L_count_while_1")
+
+    def test_tail_recursive_two_call_sum_becomes_a_loop(self):
+        asm, _, _ = self.compile_text(
+            """
+            noinline fn fib(n: i64) -> i64 {
+                if n < 2 { ret n; }
+                fib(n - 1) + fib(n - 2)
+            }
+            fn main() -> i64 { fib(10) }
+            """,
+            optimize_level=3,
+        )
+        body = asm.split("fib:", 1)[1].split(".L_fib_ret:", 1)[0]
+        self.assertEqual(body.count("call fib"), 1)
+        self.assertIn("sub r12, 2", body)
 
     def test_tail_recursive_accumulator_pointer_walk_becomes_a_loop(self):
         asm, _, _ = self.compile_text(
@@ -1340,7 +1748,7 @@ class ProteaCompilerTests(unittest.TestCase):
         )
         body = asm.split("count:", 1)[1].split(".L_count_ret:", 1)[0]
         self.assertEqual(body.count("call count"), 1)
-        self.assertIn("jmp .L_count_while", body)
+        self.assertRegex(body, r"j(?:ne|ge) \.L_count_while_1")
 
     def test_null_on_left_side_of_pointer_comparison(self):
         asm, _, _ = self.compile_text("""
@@ -1350,7 +1758,9 @@ class ProteaCompilerTests(unittest.TestCase):
                 if null != pointer { 1 } else { 0 }
             }
         """)
-        self.assertRegex(asm, r"cmp qword \[rbp - \d+\], 0")
+        # A store into a slot that is then compared against zero folds into a
+        # register test, so accept either the reload or the direct test.
+        self.assertRegex(asm, r"(?:cmp qword \[rbp - \d+\], 0|test r[0-9a-z]+, r[0-9a-z]+)")
 
     def test_raw_pointers_of_different_pointee_types_cannot_be_compared(self):
         with self.assertRaisesRegex(ProteaError, r"cannot compare \*i64 with \*u8"):
@@ -1563,7 +1973,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_u8_widens_to_i64(self):
         asm, _, _ = self.compile_text("""
-            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
+            use "lib/std/io/io.asm" { fn print_i64(value: i64); }
             @unsafe
             fn main() -> i64 {
                 @unused var b: u8 = 65;
@@ -1588,7 +1998,8 @@ class ProteaCompilerTests(unittest.TestCase):
         """, optimize_level=3)
         self.assertIn("movsx", asm)
         self.assertIn("movzx", asm)
-        self.assertIn("sub r8, rax", asm)
+        # The literal is an immediate, not a staged register.
+        self.assertIn("sub rax, 1", asm)
         self.assertIn("div r11", asm)
 
     def test_f16_helpers_are_emitted_only_when_needed(self):
@@ -1817,7 +2228,10 @@ class ProteaCompilerTests(unittest.TestCase):
         """)
         self.assertIn("Range<i64>", ir)
         self.assertGreaterEqual(asm.count("call count"), 2)
-        self.assertGreaterEqual(asm.count("lea rax, [rbp -"), 2)
+        # The range descriptor is passed in RDI directly; it never round-trips
+        # through RAX just to become the first argument.
+        self.assertGreaterEqual(asm.count("lea rdi, [rbp -"), 2)
+        self.assertNotIn("lea rax, [rbp -", asm)
 
     def test_ranges_support_contextual_integer_types_and_char_elements(self):
         asm, _imports, ir = self.compile_text("""
@@ -2337,6 +2751,41 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("call twice", asm)
         self.assertNotIn("call automatic", asm)
 
+    def test_a_let_bound_helper_body_is_inlined_as_one_expression(self):
+        asm, _imports, _ir = self.compile_text("""
+            fn sample(index: i64) -> f64 {
+                let scaled: f64 = (index % 1000) as f64;
+                ret scaled / 100.0 - 4.0;
+            }
+            fn main() {
+                @unused let value: f64 = sample(7);
+            }
+        """, optimize_level=3)
+        self.assertNotIn("call sample", asm)
+        # A local read twice would duplicate its initializer, so it stays a call.
+        asm, _imports, _ir = self.compile_text("""
+            fn square_twice(value: i64) -> i64 {
+                let doubled: i64 = value + value;
+                ret doubled * doubled;
+            }
+            fn main() {
+                @unused let result: i64 = square_twice(5);
+            }
+        """, optimize_level=3)
+        self.assertIn("call square_twice", asm)
+        # A written local is not a constant, so its body cannot be substituted.
+        asm, _imports, _ir = self.compile_text("""
+            fn accumulate(value: i64) -> i64 {
+                var total: i64 = 0;
+                total = total + value;
+                ret total;
+            }
+            fn main() {
+                @unused let result: i64 = accumulate(5);
+            }
+        """, optimize_level=3)
+        self.assertIn("call accumulate", asm)
+
     def test_rust_style_function_attributes_control_inlining(self):
         asm, _imports, ir = self.compile_text("""
             @inline
@@ -2659,11 +3108,24 @@ class ProteaCompilerTests(unittest.TestCase):
         body = asm.split("forward:", 1)[1].split("main:", 1)[0]
         call_at = body.index("jmp combine")
         call_setup = body[:call_at]
-        self.assertIn("mov rdi, rax", call_setup)
-        self.assertIn("mov rsi, rax", call_setup)
+        self.assertIn("lea rdi, [r9 + 1]", call_setup)
+        self.assertIn("mov rsi, r9", call_setup)
         self.assertNotIn("push rax", call_setup)
         self.assertNotIn("pop rdi", call_setup)
         self.assertNotIn("pop rsi", call_setup)
+
+    def test_subtracted_scalar_call_argument_uses_negative_lea_displacement(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn combine(a: i64, b: i64) -> i64 { a * 17 + b * 31 }
+            fn forward(value: i64) -> i64 {
+                combine(value - 1, value * 3 + 7)
+            }
+            fn main() -> i64 { forward(10) }
+        """, optimize_level=0)
+        body = asm.split("forward:", 1)[1].split("main:", 1)[0]
+        call_setup = body[:body.index("jmp combine")]
+        self.assertIn("lea rdi, [r9 - 1]", call_setup)
+        self.assertNotIn("lea rdi, [r9 + 1]", call_setup)
 
     def test_call_arguments_in_scratch_abi_slots_are_staged_safely(self):
         asm, _, _ = self.compile_text("""
@@ -2682,12 +3144,13 @@ class ProteaCompilerTests(unittest.TestCase):
         # The first argument is already in a preserved local register; the
         # remaining computed arguments are placed directly or staged safely.
         self.assertIn("mov rdi, rbx", setup)
-        self.assertIn("mov rsi, rax", setup)
-        self.assertIn("mov r8, rax", setup)
+        self.assertRegex(setup, r"(?:mov rsi, rax|lea rsi, \[)")
+        self.assertRegex(setup, r"(?:mov r8, rax|lea r8, \[)")
         self.assertIn("mov r9, rax", setup)
         self.assertIn("pop rcx", setup)
-        self.assertIn("pop rdx", setup)
-        self.assertLess(setup.rfind("pop rcx"), setup.rfind("pop rdx"))
+        self.assertIn("mov rdx, r12", setup)
+        self.assertNotIn("pop rdx", setup)
+        self.assertLess(setup.rfind("pop rcx"), setup.rfind("mov rdx, r12"))
 
     def test_scalar_tail_call_replaces_call_and_return_with_jump(self):
         asm, _, _ = self.compile_text("""
@@ -2724,7 +3187,7 @@ class ProteaCompilerTests(unittest.TestCase):
             fn main() -> i64 { descend(100, 0) }
         """, optimize_level=0)
         body = asm.split("descend:", 1)[1].split("main:", 1)[0]
-        self.assertIn("jmp descend", body)
+        self.assertIn("jmp .L_descend_tail_loop", body)
         self.assertNotIn("call descend", body)
 
     def test_o3_folds_tail_recursive_triangular_sum_to_a_formula(self):
@@ -2817,7 +3280,7 @@ class ProteaCompilerTests(unittest.TestCase):
         body = asm.split("squares:", 1)[1].split("main:", 1)[0]
         self.assertIn("imul", body)
 
-    def test_nested_call_arguments_keep_conservative_stack_staging(self):
+    def test_nested_call_arguments_use_callee_saved_staging(self):
         asm, _, _ = self.compile_text("""
             fn increment(value: i64) -> i64 { value + 1 }
             @unused fn combine(a: i64, b: i64) -> i64 { a + b }
@@ -2827,10 +3290,11 @@ class ProteaCompilerTests(unittest.TestCase):
         body = asm.split("forward:", 1)[1].split("main:", 1)[0]
         outer_call = body.index("jmp combine")
         setup = body[body.rfind("call increment", 0, outer_call):outer_call]
-        self.assertIn("push rax", setup)
-        self.assertNotIn("pop rsi", setup)
-        self.assertIn("mov rsi, qword [rbp - 16]", setup)
-        self.assertIn("pop rdi", setup)
+        self.assertRegex(setup, r"mov r1[2-5], rax")
+        self.assertNotIn("push rax", setup)
+        self.assertNotIn("pop rdi", setup)
+        self.assertRegex(setup, r"mov rdi, r1[2-5]")
+        self.assertRegex(setup, r"mov rsi, qword \[rbp - \d+\]")
 
     def test_void_tail_call_returns_zero_from_main(self):
         asm, _, _ = self.compile_text("use std::io; fn main() { io::println() }")
@@ -2925,6 +3389,22 @@ class ProteaCompilerTests(unittest.TestCase):
                 "fn pair() -> (i64, i64) { ret 1, 2; } "
                 "fn main() { ret pair(); }"
             )
+
+    def test_multi_return_literals_use_result_registers_directly(self):
+        # `ret 1, 0` used to stage 1 in a temp, evaluate 0 into RAX, copy RAX
+        # to RDX, and restore the temp. The literal pair needs two writes.
+        asm, _, _ = self.compile_text("""
+            fn test() -> (i64, i64) { ret 1, 0; }
+            fn main() {
+                let (a, b) = test();
+                @unused var total: i64 = a + b;
+            }
+        """, optimize_level=0, cpu_mode="baseline")
+        body = asm.split("\ntest:\n", 1)[1].split("\nmain:\n", 1)[0]
+        self.assertIn("mov rax, 1", body)
+        self.assertIn("xor edx, edx", body)
+        self.assertNotIn("mov r8, rax", body)
+        self.assertNotIn("mov rdx, rax", body)
 
     def test_unoptimized_mode_keeps_constant_expression(self):
         asm, _, _ = self.compile_text("fn main() -> i64 { var x: i64 = 40 + 2; x }", optimize_ir=False)
@@ -3109,6 +3589,413 @@ class ProteaCompilerTests(unittest.TestCase):
         body = asm.split("calculate:", 1)[1].split("main:", 1)[0]
         self.assertNotIn("__protea_cse_", ir)
         self.assertEqual(body.count("imul"), 2)
+
+    def test_f64_arithmetic_tree_stays_in_xmm(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn orbit(x: f64, y: f64) -> f64 {
+                let xx: f64 = x * x;
+                let yy: f64 = y * y;
+                let next: f64 = xx - yy + x;
+                next
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("orbit:", 1)[1].split("\nmain:", 1)[0]
+        # Squares use one load and a self-operand multiply; the difference is
+        # chained in XMM and stored straight from there instead of via RAX.
+        self.assertRegex(body, r"mulsd xmm\d+, xmm\d+")
+        self.assertRegex(body, r"subsd xmm\d+, xmm\d+")
+        self.assertRegex(body, r"movq (?:r\w+|qword \[rbp - \d+\]), xmm\d+")
+
+    def test_f64_loop_carried_locals_home_in_xmm_registers(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn settle(seed: f64, rounds: i64) -> f64 {
+                var value: f64 = seed;
+                var other: f64 = 1.0;
+                var i: i64 = 0;
+                while i < rounds {
+                    let square: f64 = value * value;
+                    let next: f64 = square - other + seed;
+                    other = 2.0 * value * other;
+                    value = next;
+                    i += 1;
+                }
+                value + other
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("settle:", 1)[1].split("\nmain:", 1)[0]
+        # The loop loads each carried local into its home once and copies
+        # between XMM registers inside the body. Nothing reads the mirrors
+        # after the epilogue, so the exit no longer writes them back.
+        self.assertRegex(body, r"movq xmm(?:[89]|1[0-5]), ")
+        self.assertRegex(body, r"movapd xmm\d+, xmm\d+")
+        exit = body.split(".L_settle_ret:", 1)[1]
+        self.assertNotRegex(exit, r"movq (?:r\w+|qword \[rbp - \d+\]), xmm(?:[89]|1[0-5])")
+        # Home-to-home copies must not use MOVSD, whose destination merge keeps
+        # a false dependency and measured 2x slower on the fractal loop.
+        self.assertNotRegex(body, r"movsd xmm(?:[89]|1[0-5]), xmm\d+")
+
+    def test_a_calling_loop_counter_lives_in_a_preserved_register(self):
+        asm, _, _ = self.compile_text("""
+            use std::io;
+            @unused fn trail(seed: f64, rounds: i64) -> i64 {
+                var value: f64 = seed;
+                var other: f64 = 1.0;
+                var i: i64 = 0;
+                while i < rounds {
+                    let square: f64 = value * value;
+                    let next: f64 = square - other + seed;
+                    other = 2.0 * value * other;
+                    value = next;
+                    io::println("tick");
+                    i += 1;
+                }
+                i
+            }
+            fn main() { }
+        """, optimize_level=3)
+        body = asm.split("trail:", 1)[1].split("\nmain:", 1)[0]
+        # The counter moves into a preserved temporary for the loop and the
+        # body only touches the register: the call inside does not force a
+        # spill because the callee has to preserve it.
+        counter = re.search(r"mov (r(?:bx|1[2-5])), 0\n", body)
+        self.assertIsNotNone(counter, body)
+        reg = counter.group(1)
+        loop = body.split(".L_trail_while_1:", 1)[1].split(".L_trail_endwhile_2:", 1)[0]
+        self.assertIn(f"inc {reg}", loop)
+        self.assertIn(f"cmp {reg}, qword [rbp - ", loop)
+        self.assertNotRegex(loop, rf"mov qword \[rbp - \d+\], {reg}\b")
+        self.assertNotRegex(loop, rf"mov {reg}, qword \[rbp - \d+\]")
+        # Taking the register must not cost the loop its XMM homes: mirrors
+        # only exist around a call, the counter is live throughout.
+        self.assertRegex(loop, r"movapd xmm\d+, xmm\d+")
+
+    def test_call_free_f64_loop_keeps_scratch_homed_locals_in_xmm(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn spin(real: f64, imaginary: f64, rounds: i64) -> i64 {
+                var z_real: f64 = 0.0;
+                var z_imaginary: f64 = 0.0;
+                var i: i64 = 0;
+                while i < rounds {
+                    let real_squared: f64 = z_real * z_real;
+                    let imaginary_squared: f64 = z_imaginary * z_imaginary;
+                    if real_squared + imaginary_squared > 4.0 {
+                        ret i;
+                    }
+                    let next_real: f64 = real_squared - imaginary_squared + real;
+                    z_imaginary = 2.0 * z_real * z_imaginary + imaginary;
+                    z_real = next_real;
+                    i += 1;
+                }
+                i
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("spin:", 1)[1].split("\nmain:", 1)[0]
+        loop = body.split(".L_spin_while_1:", 1)[1].split(".L_spin_while_latch_3:", 1)[0]
+        # A loop with no call cannot clobber a mirror held in a scratch GPR, so
+        # every f64 local the loop touches keeps its value in XMM. Each of them
+        # would otherwise pay a MOVQ round trip per use, and that round trip sat
+        # on the recurrence chain: 11.4 -> 9.1 cycles per iteration.
+        self.assertNotIn("movq", loop)
+        self.assertRegex(loop, r"mulsd xmm\d+, xmm\d+")
+        self.assertRegex(loop, r"addsd xmm\d+, xmm\d+")
+        # `spin` returns the counter, so the f64 locals are dead at every exit
+        # and the epilogue writes no mirror back.
+        exit = body.split(".L_spin_ret:", 1)[1]
+        self.assertNotRegex(exit, r"movq (?:r\w+|qword \[rbp - \d+\]), xmm\d+")
+
+    def test_f64_home_loads_and_stores_are_skipped_when_they_cannot_be_read(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn chain(r: f64, k: f64) -> f64 {
+                let a: f64 = r * r;
+                let b: f64 = a + 1.0;
+                b * k
+            }
+            @unused fn sink(value: f64) { }
+            @unused fn kept(r: f64) -> f64 {
+                var a: f64 = r * 2.0;
+                a = a + 1.0;
+                defer sink(a);
+                a * 3.0
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("chain:", 1)[1].split("\nkept:", 1)[0]
+        # `a` and `b` are assigned before anything reads them, so their entry
+        # loads were dead copies of an uninitialized mirror: only the two
+        # parameters are staged into XMM.
+        head = body.split("mulsd", 1)[0]
+        self.assertEqual(re.findall(r"movq xmm\d+, (.+)", head), ["rdi", "rsi"])
+        # Nothing runs after the epilogue, so no mirror is written back.
+        self.assertNotRegex(body.split(".L_chain_ret:", 1)[1], r"movq (?:r\w+|qword \[rbp - \d+\]), xmm")
+        # A `defer` body does run after the epilogue and reads the local, so
+        # that function keeps its store-back.
+        deferred = asm.split("kept:", 1)[1].split("\nmain:", 1)[0]
+        self.assertRegex(deferred.split(".L_kept_ret:", 1)[1], r"movq r\w+, xmm\d+")
+
+    def test_f64_locals_keep_an_xmm_home_across_the_function_body(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn series(r: f64) -> f64 {
+                let squared: f64 = r * r;
+                var even: f64 = 2.0;
+                even = even * squared + 3.0;
+                even = even * squared + 4.0;
+                even = even * squared + 5.0;
+                even
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("series:", 1)[1].split("\nmain:", 1)[0]
+        chain = body.split("mulsd ", 1)[1].split(".L_series_ret:")[0]
+        # Every step of the recurrence used to store the accumulator back to its
+        # GPR home and reload it on the next line, because only loop-carried
+        # locals had an XMM home. The body now runs entirely in XMM: the only
+        # GPR move left is the one that hands the result to RAX.
+        gpr_moves = re.findall(r"\bmovq (?:xmm\d+, r\w+|r\w+, xmm\d+)", body)
+        self.assertEqual(gpr_moves, ["movq xmm10, rdi", "movq rax, xmm8"], body)
+        # The accumulator is updated in place, and the constant of each step is
+        # a memory operand, so a Horner step is exactly one instruction.
+        self.assertEqual(body.count("mulsd xmm8, xmm9"), 3, body)
+        self.assertRegex(body, r"addsd xmm8, qword \[rel __protea_f64_\d+\]")
+        # No frame is left: the body addresses neither RBP nor RSP.
+        self.assertNotIn("rbp", body)
+        self.assertNotRegex(body, r"\brsp\b")
+
+    def test_f64_home_survives_a_call_through_a_frame_slot(self):
+        # Two locals shared one GPR mirror (the allocator reuses registers for
+        # disjoint live ranges), so parking homes there exchanged their values
+        # across a call.
+        source = """
+            use std::io;
+            fn twice(value: f64) -> f64 { value + value }
+            fn main() {
+                let first: f64 = 1.5;
+                var second: f64 = 4.25;
+                second = second * first;
+                let call_result: f64 = twice(second);
+                io::println(first + second + call_result);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-xmm-") as temp:
+            directory = Path(temp)
+            source_path = directory / "main.p"
+            executable = directory / "main"
+            source_path.write_text(normalize_legacy_main(source), encoding="utf-8")
+            built = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source_path), "-O3", "-o", str(executable)],
+                cwd=ROOT, check=False, capture_output=True, text=True,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            run = subprocess.run([str(executable)], capture_output=True, text=True, check=True)
+        self.assertEqual(run.stdout.strip(), "20.625")
+
+    def test_abs_of_an_f64_expression_lowers_to_one_andpd(self):
+        asm, _, _ = self.compile_text("""
+            use std::math;
+            @unused fn scaled(x: f64) -> f64 {
+                let total: f64 = math::abs_f64(x * 1.5 + 2.0) + 1.0;
+                total * 3.0
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("scaled:", 1)[1].split("\nmain:", 1)[0]
+        # `from_bits_f64(to_bits_f64(x) & 0x7FFF...)` is `fabs`, and SSE2 does it
+        # in one instruction when the value is already in an XMM register. The
+        # GPR path it replaces round-tripped the value through RAX and
+        # materialized the 64-bit mask in `r10` on every evaluation, and the
+        # call to `abs_f64` alone was 34 instructions per call in a loop.
+        self.assertIn("andpd", body)
+        self.assertIn("[rel __protea_f64v_9223372036854775807]", body)
+        self.assertNotIn("abs_f64", body)
+        self.assertNotIn("mov r10, 9223372036854775807", body)
+        # The mask the packed instruction reads must sit on a 16-byte boundary.
+        constant = asm.split("__protea_f64v_9223372036854775807:", 1)
+        self.assertEqual(len(constant), 2, asm)
+        self.assertIn("align 16", constant[0].rsplit("section .rodata", 1)[-1])
+
+    def test_a_call_to_a_function_that_never_touches_xmm8_keeps_the_home(self):
+        asm, _, _ = self.compile_text("""
+            @noinline fn clean(x: f64) -> f64 {
+                sqrt_f64(x * 1.5)
+            }
+            @noinline fn dirty(x: f64) -> f64 {
+                var total: f64 = 0.0;
+                var i: i64 = 0;
+                while i < 4 {
+                    total = total + x * (i as f64);
+                    i = i + 1;
+                }
+                total
+            }
+            @unused fn loop_clean(rounds: i64) -> f64 {
+                var sum: f64 = 0.0;
+                var i: i64 = 0;
+                while i < rounds {
+                    sum = sum + clean(i as f64);
+                    i = i + 1;
+                }
+                sum
+            }
+            @unused fn loop_dirty(rounds: i64) -> f64 {
+                var sum: f64 = 0.0;
+                var i: i64 = 0;
+                while i < rounds {
+                    sum = sum + dirty(i as f64);
+                    i = i + 1;
+                }
+                sum
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        clean_loop = asm.split("loop_clean:", 1)[1].split("\nloop_dirty:", 1)[0]
+        dirty_loop = asm.split("loop_dirty:", 1)[1].split("\nmain:", 1)[0]
+
+        def line_before_call(body, target):
+            lines = body.splitlines()
+            for index, line in enumerate(lines):
+                if line.strip() == f"call {target}":
+                    return lines[index - 1].strip()
+            raise AssertionError(f"no call to {target} in {body}")
+
+        # Every XMM register is caller-saved, so a loop-carried `f64` home is
+        # parked in a GPR before a call and reloaded after it. A callee whose
+        # body never names XMM8-XMM15 cannot disturb the value, and parking it
+        # anyway routes the accumulator through a GPR on every iteration.
+        self.assertIn("call clean", clean_loop)
+        self.assertNotIn("xmm8", line_before_call(clean_loop, "clean"))
+        # The addition folds into the home itself instead of going through RAX
+        # and a temporary register.
+        self.assertIn("addsd xmm8,", clean_loop)
+        self.assertNotIn("mov r14, rax", clean_loop)
+        self.assertNotIn("xmm1, r14", clean_loop)
+        # A callee that uses a home does need it, so that pair stays.
+        self.assertIn("call dirty", dirty_loop)
+        self.assertIn("movq rbx, xmm8", line_before_call(dirty_loop, "dirty"))
+        self.assertIn("movq xmm8, rbx", dirty_loop)
+
+    def test_sqrt_is_branchless_and_max_min_lower_to_one_instruction(self):
+        asm, _, _ = self.compile_text("""
+            use std::math;
+            @unused fn root(x: f64) -> f64 {
+                math::sqrt(x)
+            }
+            @unused fn clamped(x: f64, y: f64) -> f64 {
+                let hi: f64 = math::max_f64(x, y) * 2.0;
+                math::min_f64(x, y) + hi
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        root = asm.split("root:", 1)[1].split("\nclamped:", 1)[0]
+        self.assertIn("jmp __protea_user___protea_mod_std__math__sqrt", root)
+        body = asm.split("__protea_user___protea_mod_std__math__sqrt:", 1)[1].split("\nroot:", 1)[0]
+        # `sqrt` is `sqrt_f64(max_f64(0.0, value))`: one `maxsd` and one
+        # `sqrtsd`, with no comparison and no branch. It used to compare
+        # against zero and jump twice (`jp`/`ja`), and before that it was a
+        # call from every user.
+        self.assertIn("maxsd", body)
+        self.assertIn("sqrtsd", body)
+        self.assertNotIn("ucomisd", body)
+        self.assertNotIn("jmp", body)
+        clamped = asm.split("clamped:", 1)[1].split("\nmain:", 1)[0]
+        # The two-way select keeps the arms in the order the comparison spells
+        # them, which is exactly what `MAXSD`/`MINSD` return on NaN and ties.
+        self.assertIn("maxsd", clamped)
+        self.assertIn("minsd", clamped)
+        self.assertNotIn("max_f64", clamped)
+        self.assertNotIn("min_f64", clamped)
+
+    def test_negating_an_f64_inside_a_tree_is_one_xorpd(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn flipped(x: f64, y: f64) -> f64 {
+                let scaled: f64 = x * 1.5 + 2.0;
+                -scaled + y
+            }
+            @unused fn negate(x: f64) -> f64 {
+                -x
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        tree = asm.split("flipped:", 1)[1].split("\nnegate:", 1)[0]
+        # Negation used to leave the f64 tree to do `movq rax, xmmN`, `mov r10,
+        # 0x8000...` and `xor rax, r10`, and the whole expression around it fell
+        # back to the RAX path. Flipping the sign inside XMM is one instruction.
+        self.assertIn("xorpd xmm", tree)
+        self.assertIn("[rel __protea_f64v_9223372036854775808]", tree)
+        self.assertNotIn("mov r10, 9223372036854775808", tree)
+        standalone = asm.split("negate:", 1)[1].split("\nmain:", 1)[0]
+        # A value in a GPR flips its sign bit with one `btc`.
+        self.assertIn("btc rax, 63", standalone)
+        self.assertNotIn("mov r10, 9223372036854775808", standalone)
+
+    def test_clearing_the_top_bit_of_a_u64_is_one_btr(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn signless(value: u64) -> u64 {
+                value & 0x7FFFFFFFFFFFFFFF
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("signless:", 1)[1].split("\nmain:", 1)[0]
+        # The constant does not fit a sign-extended 32-bit immediate, so the
+        # generic path spent a 10-byte `mov r10, imm64` and a register on it.
+        self.assertIn("btr rax, 63", body)
+        self.assertNotIn("mov r10, 9223372036854775807", body)
+
+    def test_negated_f64_literal_folds_into_one_move(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn negate(r: f64) -> f64 {
+                let slope: f64 = -0.25;
+                r * slope
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("negate:", 1)[1].split("\nmain:", 1)[0]
+        # A negated float literal used to be spelled `mov rax, bits`, then a
+        # sign-mask `mov r10, 0x8000...` and `xor`. The literal already knows
+        # its sign, so it is an ordinary .rodata constant loaded straight into
+        # the XMM register that uses it.
+        self.assertIn("movsd xmm9, qword [rel __protea_f64_13821547256400052224]", body)
+        self.assertNotIn("mov r10, 9223372036854775808", body)
+        self.assertNotIn("mov rax, 13821547256400052224", body)
+
+    def test_f64_condition_branches_straight_from_the_sse_flags(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn escapes(x: f64, y: f64) -> i64 {
+                let sum: f64 = x * x + y * y;
+                var hits: i64 = 0;
+                if sum > 4.0 { hits += 1; }
+                if 0.5 <= sum { hits += 1; }
+                hits
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("escapes:", 1)[1].split("\nmain:", 1)[0]
+        # UCOMISD already answers the condition, so the branch jumps on its
+        # flags instead of setting a bool and testing it. Floats still need a
+        # parity guard because unordered comparisons set CF as well.
+        self.assertNotIn("setnp", body)
+        self.assertGreaterEqual(body.count("ucomisd"), 2)
+        self.assertRegex(body, r"jp \S+")
+
+    def test_f64_literals_load_from_rodata(self):
+        asm, _, _ = self.compile_text("""
+            @unused fn scaled(a: f64) -> f64 {
+                let twice: f64 = 2.0 * a;
+                let bump: f64 = twice + 0.5;
+                bump
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        body = asm.split("scaled:", 1)[1].split("\nmain:", 1)[0]
+        # The constant reaches the arithmetic as a memory operand instead of a
+        # separate load into a scratch register.
+        self.assertRegex(body, r"addsd xmm\d+, qword \[rel __protea_f64_\d+\]")
+        self.assertIn("section .rodata", asm)
+        # Doubling is exact, so `2.0 * a` folds to `a + a`: no multiply by a
+        # loaded constant and no 2.0 (0x4000000000000000) in the pool.
+        self.assertRegex(body, r"addsd xmm(\d+), xmm\1")
+        self.assertNotIn("__protea_f64_4611686018427387904", asm)
 
     def test_cse_benchmark_reuses_the_repeated_multiply_add_directly(self):
         asm, _, ir = compile_source(
@@ -3369,7 +4256,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_general_register_allocator_can_use_all_five_registers_without_temp_pressure(self):
         asm, _, _ = self.compile_text("""
-            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
+            use "lib/std/io/io.asm" { fn print_i64(value: i64); }
             @unsafe
             fn calculate(a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
                 io::print_i64(a); io::print_i64(a);
@@ -3732,7 +4619,9 @@ class ProteaCompilerTests(unittest.TestCase):
                 value
             }
         """)
-        self.assertRegex(asm, r"lea rax, \[rbp - \d+\]")
+        # The address may be formed straight in a preserved register instead of
+        # being computed in RAX and copied afterwards.
+        self.assertRegex(asm, r"lea r(?:ax|1[2-5]), \[rbp - \d+\]")
         self.assertIn("inc rbx", asm)
         # The pointer-dereference lvalue path owns R8, so it must not be
         # assigned to expression temporaries in this function.
@@ -3792,9 +4681,19 @@ class ProteaCompilerTests(unittest.TestCase):
         function = asm.split("sum:", 1)[1].split("main:", 1)[0]
         self.assertRegex(function, r"cmp (?:rbx|r12|r13|r14|r15), 4")
         self.assertRegex(function, r"inc (?:rbx|r12|r13|r14|r15)")
-        self.assertRegex(function, r"mov (?:rbx|r12|r13|r14|r15), qword \[rbp \+ (?:rbx|r12|r13|r14|r15)\*8 - \d+\]")
+        # The item value may reach the accumulator through a register or
+        # directly from the indexed slot; both address it RBP-relative.
+        self.assertRegex(
+            function,
+            r"(?:mov (?:rbx|r12|r13|r14|r15), qword \[rbp \+ (?:rbx|r12|r13|r14|r15)\*8 - \d+\]"
+            r"|add (?:rbx|r12|r13|r14|r15), qword \[rbp \+ (?:rbx|r12|r13|r14|r15)\*8 - \d+\])",
+        )
         self.assertNotIn("lea r11", function)
-        self.assertRegex(function, r"add (?:rbx|r12|r13|r14|r15), (?:rbx|r12|r13|r14|r15)")
+        self.assertRegex(
+            function,
+            r"add (?:rbx|r12|r13|r14|r15), "
+            r"(?:rbx|r12|r13|r14|r15|qword \[rbp \+ (?:rbx|r12|r13|r14|r15)\*8 - \d+\])",
+        )
         self.assertNotRegex(function, r"inc qword \[rbp - \d+\]")
 
     def test_O3_vectorizes_large_fixed_i64_array_sum_with_sse2(self):
@@ -4010,7 +4909,11 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("movdqu xmm8, [r11 + 112]", function)
         self.assertIn("paddq xmm7, xmm8", function)
         self.assertIn("add r8, qword [r11]", function)
-        self.assertIn("mov rbx, rcx", function)
+        # The trip count is parked in RDX before it becomes the vector-loop
+        # counter. The peephole removes the old dead RCX copy, so assert the
+        # live counter and the unroll-factor division instead.
+        self.assertIn("mov rdx, rsi", function)
+        self.assertIn("shr rdx, 4", function)
         self.assertNotIn(".L_sum_batch_while_", function)
 
     @unittest.skipUnless(
@@ -4035,7 +4938,8 @@ class ProteaCompilerTests(unittest.TestCase):
         """, optimize_level=3, cpu_mode="baseline")
         function = asm.split("sum_batch:", 1)[1].split("main:", 1)[0]
         function = function.replace("qword [", "qword ptr [")
-        function = function.replace("    align 16", "    .p2align 4")
+        # Function entries and loop headers both carry NASM's `align 16`.
+        function = function.replace("align 16", ".p2align 4")
         harness = (
             "#include <stdint.h>\n#include <stdio.h>\n#include <stddef.h>\n"
             "extern int64_t sum_batch(const int64_t *, int64_t);\n"
@@ -4209,7 +5113,11 @@ class ProteaCompilerTests(unittest.TestCase):
         function = asm.split("main:", 1)[1]
         inner = function.split(".L_main_for_in_", 1)[1]
         self.assertRegex(inner, r"cmp (?:rbx|r12|r13|r14|r15), 4")
-        self.assertRegex(inner, r"mov (?:rbx|r12|r13|r14|r15), qword \[rbp \+ (?:rbx|r12|r13|r14|r15)\*8 - \d+\]")
+        self.assertRegex(
+            inner,
+            r"(?:mov (?:rbx|r12|r13|r14|r15), qword \[rbp \+ (?:rbx|r12|r13|r14|r15)\*8 - \d+\]"
+            r"|add (?:rbx|r12|r13|r14|r15), qword \[rbp \+ (?:rbx|r12|r13|r14|r15)\*8 - \d+\])",
+        )
         self.assertRegex(inner, r"inc (?:rbx|r12|r13|r14|r15)")
 
     def test_membership_operator_for_fixed_array(self):
@@ -4628,7 +5536,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
 
     def test_dead_code_after_break_is_removed(self):
-        asm, _, _ = self.compile_text("import \"lib/std/io/io.asm\" { fn print_i64(value: i64); } @unsafe fn main() -> i64 { for { break; io::print_i64(123); } 0 }")
+        asm, _, _ = self.compile_text("use \"lib/std/io/io.asm\" { fn print_i64(value: i64); } @unsafe fn main() -> i64 { for { break; io::print_i64(123); } 0 }")
         self.assertNotIn("123", asm)
         self.assertNotIn("call print_i64", asm)
 
@@ -5350,10 +6258,17 @@ class ProteaCompilerTests(unittest.TestCase):
             fn main() -> i64 { walk(2, 1) }
         """, optimize_level=3, cpu_mode="baseline")
         function = asm.split("walk:", 1)[1].split("main:", 1)[0]
-        loop = function[function.index(".L_walk_while_") :]
-        self.assertIn("mov r10, rax", loop)
-        self.assertNotIn("mov qword [rbp", loop)
-        self.assertNotIn("push rax", loop)
+        # `index < 4` has a constant trip count, so the loop is fully unrolled
+        # and the carried values must stay in callee-saved registers across the
+        # straight-line body rather than being spilled per iteration.
+        self.assertNotIn(".L_walk_while_", function)
+        # The scaled accumulator is formed in a preserved register; folding the
+        # address computation into it skips the intermediate copy through RAX.
+        self.assertRegex(function, r"(?:mov r10, rax|lea r10, \[)")
+        self.assertNotIn("push rax", function)
+        self.assertNotRegex(function, r"mov qword \[rbp - \d+\], r1[2-5]")
+        self.assertNotRegex(function, r"mov r1[2-5], qword \[rbp - \d+\]")
+        self.assertNotRegex(function, r"mov rbx, qword \[rbp - \d+\]")
 
     def test_O3_does_not_use_r10_across_call_in_binary_rhs(self):
         asm, _, _ = self.compile_text("""
@@ -5502,14 +6417,16 @@ class ProteaCompilerTests(unittest.TestCase):
                 io::println(values);
             }
         """, optimize_level=0, cpu_mode="baseline")
-        self.assertIn("mov rax, qword [rbp - 24]", asm)
+        # The display formatter's first argument receives the local value
+        # directly from its frame slot instead of copying it through RAX.
+        self.assertIn("mov rdi, qword [rbp - 24]", asm)
         self.assertNotIn("lea rax, [rbp -", asm)
 
 
 
     def test_dynamic_i64_array_codegen_and_standard_io_builtins(self):
         asm, imports, _ir = self.compile_text("""
-            import "lib/std/array/array.asm" {
+            use "lib/std/array/array.asm" {
                 fn array_new_i64(capacity: i64) -> i64[];
                 fn array_push_i64(array: i64[], value: i64) -> bool;
                 fn array_free(array: i64[]);
@@ -5549,7 +6466,7 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_dynamic_array_legacy_extern_mutator_requires_mutable_binding(self):
         with self.assertRaisesRegex(ProteaError, "requires a mutable dynamic array"):
             self.compile_text("""
-                import "lib/std/array/array.asm" {
+                use "lib/std/array/array.asm" {
                     fn array_new_i64(capacity: i64) -> i64[];
                     fn array_push_i64(array: i64[], value: i64) -> bool;
                     fn array_free(array: i64[]);
@@ -5941,12 +6858,49 @@ class ProteaCompilerTests(unittest.TestCase):
             fn main() -> i64 { total(make(3, 4)) }
         """, optimize_level=0, cpu_mode="baseline")
         main_body = asm.split("\nmain:\n", 1)[1].split("\nsection .note", 1)[0]
-        # The caller hands the hidden destination pointer to the callee.
-        self.assertIn("lea rax, [rbp - ", main_body)
+        # The caller hands the hidden destination pointer directly to RDX, the
+        # slot after the two visible arguments, without an RAX round trip.
+        self.assertIn("lea rdx, [rbp - ", main_body)
+        self.assertNotIn("lea rax, [rbp - ", main_body)
         make_body = asm.split("\n__protea_generic", 1)[0]
         self.assertIn("make:", asm)
         self.assertIn("total:", asm)
         self.assertIn("qword [rbp - ", make_body)
+
+    def test_unused_six_slot_aggregate_return_is_rejected_at_declaration(self):
+        # Six scalar parameters fill RDI..R9; the hidden aggregate-result
+        # pointer needs a seventh slot. An unused function must not defer that
+        # error until its first call site.
+        with self.assertRaisesRegex(ProteaError, "aggregate return leaves no"):
+            self.compile_text("""
+                type Pair { left: i64, right: i64 }
+                @unused fn many(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> Pair {
+                    ret Pair { left: a, right: b };
+                }
+                fn main() {}
+            """)
+
+    def test_method_with_six_slots_and_aggregate_return_fails_at_declaration(self):
+        # `self` consumes the first slot, so five more parameters plus the
+        # hidden result pointer overflow the six ABI registers. The diagnostic
+        # must name the method, not the first call site.
+        with self.assertRaisesRegex(
+            ProteaError,
+            r"function Scale__too_many: an aggregate return leaves no",
+        ):
+            self.compile_text("""
+                type Pair { left: i64, right: i64 }
+                type Scale { factor: i64 }
+                class Scale {
+                    fn too_many(self: &Scale, a: i64, b: i64, c: i64, d: i64, e: i64) -> Pair {
+                        ret Pair { left: a + b + c, right: d + e };
+                    }
+                }
+                fn main() {
+                    var scale: Scale = Scale { factor: 1 };
+                    @unused var pair: Pair = scale.too_many(1, 2, 3, 4, 5);
+                }
+            """)
 
     def test_named_field_by_value_rejects_drop_managed_types(self):
         with self.assertRaisesRegex(ProteaError, "Drop-managed named-field types cannot be passed or returned by value"):
@@ -6248,7 +7202,9 @@ class ProteaCompilerTests(unittest.TestCase):
         """)
         self.assertIn("cvtsi2sd xmm0, rax", asm)
         self.assertIn("cvttsd2si rax, xmm0", asm)
-        self.assertIn("cvtss2sd xmm0, xmm0", asm)
+        # A float cast can be a leaf of the f64 tree now, so the widening lands
+        # in whichever XMM register the tree or the local's home uses.
+        self.assertRegex(asm, r"cvtss2sd xmm\d+, xmm\d+")
         self.assertIn("cvttss2si rax, xmm0", asm)
 
     def test_casts_follow_expression_precedence_and_can_be_chained(self):

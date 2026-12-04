@@ -141,10 +141,12 @@ class Parser:
         tokens: list[Token],
         cfg: CfgContext | None = None,
         path: str | None = None,
+        allow_await_identifier: bool = False,
     ):
         self.toks = tokens
         self.cfg = cfg or CfgContext.default()
         self.path = path
+        self.allow_await_identifier = allow_await_identifier
         self.i = 0
         self.loop_id = 0
         self.lambda_id = 0
@@ -218,7 +220,35 @@ class Parser:
         token = self.tok()
         if token.kind != "ID":
             raise ProteaError(f"{token.line}:{token.col}: expected an identifier, found {token.value!r}")
+        if token.value == "await" and not self.allow_await_identifier:
+            raise ProteaError(
+                f"{token.line}:{token.col}: 'await' is a reserved keyword",
+                code="E0306",
+            )
         return self.take().value
+
+    def _thread_fn_error(self, token: Any, *, method: bool = False) -> ProteaError:
+        if method:
+            detail = (
+                "methods cannot be thread entry points; use a free function "
+                "marked `@thread_entry`"
+            )
+        else:
+            detail = "use `@thread_entry fn` for a spawn-compatible function"
+        return ProteaError(
+            f"{token.line}:{token.col}: `thread fn` is not supported; {detail}",
+            code="E0203",
+        )
+
+    def _async_fn_error(self, token: Any) -> ProteaError:
+        return ProteaError(
+            f"{token.line}:{token.col}: `async fn` is not supported; this release has no futures or scheduler; use a plain `fn`, or mark a free function `@thread_entry` and spawn it",
+            code="E0204",
+            hint=(
+                "`await` only joins a thread handle from `thread::spawn` or "
+                "`async::spawn`"
+            ),
+        )
 
     def _peek_starts_type(self) -> bool:
         tok = self.peek()
@@ -495,8 +525,10 @@ class Parser:
             return (
                     t == "error" or (isinstance(t, NullableType) and getattr(t, "element", None) == "error")
                 )
-        if any(error_like(t) for t in items) and not error_like(items[1]):
-            raise ProteaError("when present, error must be the final function result (Go-style convention)")
+        if any(error_like(typ) for typ in items) and not error_like(items[-1]):
+            raise ProteaError(
+                "when present, error must be the final function result (Go-style convention)"
+            )
         return MultiReturnType(tuple(items))
 
     def parse_return_type(self, default: Any, allow_bare_multi: bool = False) -> Any:
@@ -506,21 +538,18 @@ class Parser:
         if self.at("("):
             self.take()
             items = [self.parse_type()]
-            self.expect(",")
-            items.append(self.parse_type())
-            if self.at(","):
-                raise ProteaError("Protea currently supports exactly two ret values")
+            while self.at(","):
+                self.take()
+                items.append(self.parse_type())
             self.expect(")")
             return self._multi_return_type(items)
         typ = self.parse_type()
         if allow_bare_multi and self.at(","):
-            # `-> i64, i64` is accepted as shorthand for `-> (i64, i64)`.
+            # `-> i64, i64, i64` is shorthand for `-> (i64, i64, i64)`.
             items = [typ]
             while self.at(","):
                 self.take()
                 items.append(self.parse_type())
-            if len(items) != 2:
-                raise ProteaError("Protea currently supports exactly two ret values")
             return self._multi_return_type(items)
         if isinstance(typ, ArrayType):
             raise ProteaError("functions cannot ret fixed-size arrays; dynamic arrays are returned as handles")
@@ -598,8 +627,8 @@ class Parser:
             self.take()
             items.append(self._parse_type_core())
         self.expect(")")
-        if len(items) != 2:
-            raise ProteaError("type aliases currently support exactly two tuple values")
+        if len(items) < 2:
+            raise ProteaError("a tuple type alias needs at least two values")
         return MultiReturnType(tuple(items))
 
     def parse_enum_decl(self) -> dict[str, Any]:
@@ -629,7 +658,6 @@ class Parser:
         *,
         public: bool = False,
         protected: bool = False,
-        async_fn: bool = False,
         method_owner: str | None = None,
         trait_name: str | None = None,
         declaration_only: bool = False,
@@ -639,6 +667,12 @@ class Parser:
         attribute_data: dict[str, dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         start = self.tok()
+        if self.at("async"):
+            raise self._async_fn_error(self.take())
+        if self.at("thread"):
+            raise self._thread_fn_error(
+                self.tok(), method=method_owner is not None or declaration_only
+            )
         self.expect("fn")
         previous_f16_allowed = self._f16_allowed
         previous_function_depth = self._function_depth
@@ -664,7 +698,6 @@ class Parser:
                 "explicit_ret": explicit_ret,
                 "lifetimes": lifetimes,
                 "type_params": type_params,
-                "async": async_fn,
                 "declaration_only": True,
                 "line": start.line,
                 "col": start.col,
@@ -685,7 +718,6 @@ class Parser:
             "lifetimes": lifetimes,
             "type_params": type_params,
             "body": body,
-            "async": async_fn,
             "method_owner": method_owner,
             "trait_name": trait_name,
             "noinline": noinline,
@@ -1098,9 +1130,6 @@ class Parser:
             elif self.at("prot"):
                 visibility = "prot"
                 self.take()
-            async_fn = self.at("async")
-            if async_fn:
-                self.take()
             keyword_noinline = self.at("noinline")
             keyword_inline = self.at("inline")
             if keyword_noinline or keyword_inline:
@@ -1116,7 +1145,6 @@ class Parser:
                 protected=visibility == "prot",
                 method_owner=owner_name,
                 trait_name=trait_name,
-                async_fn=async_fn,
                 noinline=noinline,
                 inline=inline,
                 attributes=attributes,
@@ -1503,7 +1531,6 @@ class Parser:
                     "alias": name,
                     "selected": [],
                     "selected_only": False,
-                    "legacy_keyword": False,
                     "exports": exports,
                 }
             )
@@ -1663,7 +1690,6 @@ class Parser:
                         "selected": [],
                         "selected_only": False,
                         "wildcard": False,
-                        "legacy_keyword": False,
                         "mod": True,
                         "attributes": attributes,
                         "line": mod_token.line,
@@ -1671,9 +1697,14 @@ class Parser:
                     }
                 )
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
-            elif self.at("use") or self.at("import"):
+            elif self.at("import"):
+                token = self.tok()
+                raise ProteaError(
+                    f"{token.line}:{token.col}: the `import` keyword was removed; use `use` instead"
+                )
+            elif self.at("use"):
                 keyword_token = self.tok()
-                keyword = self.take().value
+                self.take()
                 alias: str | None = None
                 selected: list[dict[str, str]] = []
                 symbols: list[dict[str, Any]] = []
@@ -1775,7 +1806,6 @@ class Parser:
                                 "selected": spec["selected"],
                                 "selected_only": True,
                                 "wildcard": False,
-                                "legacy_keyword": keyword == "import",
                                 "attributes": attributes,
                                 "line": keyword_token.line,
                                 "col": keyword_token.col,
@@ -1790,7 +1820,6 @@ class Parser:
                             "selected": [],
                             "selected_only": selected_only,
                             "wildcard": wildcard,
-                            "legacy_keyword": keyword == "import",
                             "attributes": attributes,
                             "line": keyword_token.line,
                             "col": keyword_token.col,
@@ -1972,11 +2001,12 @@ class Parser:
                     }
                 )
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
+            elif self.at("thread"):
+                raise self._thread_fn_error(self.take())
             elif (
                 self.at("pub")
                 or self.at("prot")
                 or self.at("async")
-                or self.at("thread")
                 or self.at("noinline")
                 or self.at("inline")
                 or self.at("fn")
@@ -1987,9 +2017,6 @@ class Parser:
                 protected = self.at("prot")
                 public = self.at("pub") or protected
                 if public:
-                    self.take()
-                async_fn = self.at("async")
-                if async_fn:
                     self.take()
                 keyword_noinline = self.at("noinline")
                 keyword_inline = self.at("inline")
@@ -2011,7 +2038,6 @@ class Parser:
                     # `prot` is public to the compilation unit and carries
                     # this marker for callers that later add stricter scopes.
                     protected=protected,
-                    async_fn=async_fn,
                         noinline=noinline,
                     inline=inline,
                     attributes=attributes,
@@ -2027,7 +2053,7 @@ class Parser:
             else:
                 token = self.tok()
                 raise ProteaError(
-                    f"{token.line}:{token.col}: expected a type/enum/iface/class declaration, mod, use/import, extern fn, inline/noinline fn, pub fn, or fn"
+                    f"{token.line}:{token.col}: expected a type/enum/iface/class declaration, mod, use, extern fn, inline/noinline fn, pub fn, or fn"
                 )
         funcs.extend(self.generated_functions)
         for implementation in impls:
@@ -2100,8 +2126,8 @@ class Parser:
                 self.take()
                 names.append(self.ident())
             self.expect(")")
-            if len(names) != 2:
-                raise ProteaError("Protea destructuring declarations currently require exactly two names")
+            if len(names) < 2:
+                raise ProteaError("a destructuring declaration needs at least two names")
             seen: set[str] = set()
             for name in names:
                 if name == "_":
@@ -2145,8 +2171,8 @@ class Parser:
             while self.at(","):
                 self.take()
                 names.append(self.ident())
-            if len(names) != 2:
-                raise ProteaError("Protea destructuring declarations currently require exactly two names")
+            if len(names) < 2:
+                raise ProteaError("a destructuring declaration needs at least two names")
             seen: set[str] = set()
             for item in names:
                 if item == "_":
@@ -2519,11 +2545,18 @@ class Parser:
                     self.take()
                     values.append(self.parse_expr())
             self.optional_semicolon()
-            if len(values) > 2:
-                raise ProteaError("Protea currently supports exactly two ret values")
             if len(values) <= 1:
                 return {"kind": "ret", "value": values[0] if values else None}
             return {"kind": "ret", "value": None, "values": values}
+        if self.at("defer"):
+            self.take()
+            if self.at("{"):
+                body = self.parse_block()
+            else:
+                value = self.parse_expr()
+                self.optional_semicolon()
+                body = [{"kind": "expr", "value": value}]
+            return {"kind": "block", "body": body, "defer": True}
         if self.at("break") or self.at("skip"):
             kind = self.take().value
             label = None
@@ -2577,14 +2610,12 @@ class Parser:
                 # `a, b` as the block's final statement is an implicit two-value
                 # ret, mirroring the `ret a, b;` form. Misplaced implicit values
                 # are reported by parse_block.
-                if len(targets) > 2:
-                    raise ProteaError("Protea currently supports exactly two implicit ret values")
                 return {"kind": "tail", "value": None, "values": targets}
             self.expect("=")
             value = self.parse_expr()
             self.optional_semicolon()
-            if len(targets) != 2:
-                raise ProteaError("Protea multiple assignment currently supports exactly two destinations")
+            if len(targets) < 2:
+                raise ProteaError("a multiple assignment needs at least two destinations")
             return {"kind": "assign_multi", "targets": targets, "value": value}
         if self.tok().value in self.ASSIGN_OPS:
             op = self.take().value
@@ -2887,7 +2918,7 @@ class Parser:
         elif token.value == "await":
             self.take()
             operand = self.parse_expr(self.UNARY_PRECEDENCE)
-            left = {"kind": "call", "name": "async::await", "args": [operand]}
+            left = {"kind": "call", "name": "std::async::await", "args": [operand]}
         elif token.value in ("-", "+", "!", "not", "~", "&", "*"):
             op = self.take().value
             if op == "not":

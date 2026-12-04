@@ -1,0 +1,5 @@
+module:
+  name: std::f32
+  description: Limits and special values of the f32 type.
+
+source: f32.p

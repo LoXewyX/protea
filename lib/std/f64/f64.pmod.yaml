@@ -1,0 +1,5 @@
+module:
+  name: std::f64
+  description: Limits and special values of the f64 type.
+
+source: f64.p

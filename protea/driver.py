@@ -360,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
                 0: "disable IR optimization passes (backend cleanup still applies)",
                 1: "folding, algebraic simplification, strength reduction, dead code",
                 2: "add constant propagation, dead-store and dead-loop-accumulator elimination, scalar CSE, small-function inlining, and static aggregate display folding",
-                3: "fixed point, affine recurrence exponentiation, strength reduction, safe LICM, and fixed-array/pointer-slice SSE2 reductions",
+                3: "fixed point, affine recurrence exponentiation, strength reduction, safe LICM, fixed-array/pointer-slice SSE2 reductions, and SSE2 array maps",
             }[level],
         )
     ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")

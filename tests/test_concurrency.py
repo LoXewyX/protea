@@ -95,6 +95,61 @@ class StandardConcurrencyTests(unittest.TestCase):
         finally:
             source.unlink(missing_ok=True)
 
+    def test_channel_batched_park_wakes_on_threshold_and_keeps_every_value(self):
+        source = ROOT / "tests" / "_generated_channel_batch_wake.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+            use std::thread;
+
+            @thread_entry
+            fn producer(queue: *u8) {
+                var value: i64 = 0;
+                while value < 2000 {
+                    channel::send(queue, value);
+                    value += 1;
+                }
+                channel::close(queue);
+            }
+
+            fn main() {
+                var queue: *u8 = channel::new(64);
+                channel::set_park(queue, true);
+                channel::set_park_batch(queue, 16);
+                var worker: *u8 = thread::spawn_ptr(producer, queue);
+                var received: i64 = 0;
+                var total: i64 = 0;
+                @unused var value: i64;
+                var ok: bool;
+                while received < 2000 {
+                    value, ok = channel::recv(queue);
+                    if not ok { ret; }
+                    total += value;
+                    received += 1;
+                }
+                if worker != null { thread::join(worker); }
+                io::println(received);
+                io::println(total);
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-channel-batch-wake-") as temp:
+                executable = Path(temp) / "channel-batch-wake"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=20,
+                )
+                self.assertEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, "2000\n1999000\n")
+        finally:
+            source.unlink(missing_ok=True)
+
     def test_channel_parked_batch_signals_once_and_keeps_every_value(self):
         source = ROOT / "tests" / "_generated_channel_batch_park.p"
         source.write_text("""
@@ -612,6 +667,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             "benchmark_channel_roundtrip.p": io_modules | {"channel.asm", "time.asm"},
             "benchmark_channel_capacity1.p": io_modules | {"channel.asm", "thread.asm", "time.asm"},
             "benchmark_channel_mpsc.p": io_modules | {"channel.asm", "thread.asm", "time.asm"},
+            "benchmark_channel_mpmc_2p2c.p": io_modules | {"array.asm", "channel.asm", "thread.asm", "time.asm"},
             "benchmark_channel_spsc.p": io_modules | {"channel.asm", "thread.asm", "time.asm"},
             "benchmark_channel_spsc_try.p": io_modules | {"channel.asm", "thread.asm", "time.asm"},
             "benchmark_channel_spsc_ring.p": io_modules | {"channel.asm", "thread.asm", "time.asm"},
@@ -1070,6 +1126,154 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertEqual(Path(workload["rust"]).name, "benchmark_channel_spsc_ring.rs")
         self.assertEqual(Path(workload["protea"]).name, "benchmark_channel_spsc_ring.p")
 
+    def test_mpmc_capacity_one_uses_per_pause_poll_and_delivers_every_value(self):
+        source = ROOT / "tests" / "_generated_mpmc_capacity_one.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+            use std::thread;
+
+            @thread_entry
+            fn producer(queue: *u8) {
+                var value: i64 = 0;
+                while value < 2000 {
+                    if not channel::send(queue, value) { ret; }
+                    value += 1;
+                }
+                channel::close(queue);
+            }
+
+            fn main() {
+                var queue: *u8 = channel::new(1);
+                var worker: *u8 = thread::spawn_ptr(producer, queue);
+                var received: i64 = 0;
+                var total: i64 = 0;
+                @unused var value: i64;
+                var ok: bool;
+                while received < 2000 {
+                    value, ok = channel::recv(queue);
+                    if not ok { ret; }
+                    total += value;
+                    received += 1;
+                }
+                if worker != null { thread::join(worker); }
+                io::println(received);
+                io::println(total);
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-mpmc-capacity-one-") as temp:
+                executable = Path(temp) / "mpmc-capacity-one"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=20,
+                )
+                self.assertEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, "2000\n1999000\n")
+        finally:
+            source.unlink(missing_ok=True)
+
+        runtime = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
+        self.assertIn("cmp qword [r9], 64\n    jb .mpsc_send_full_spin_tight", runtime)
+        self.assertIn("cmp qword [r9], 64\n    jb .send_full_spin_tight", runtime)
+        mpsc_grouped = runtime.split(".mpsc_send_full_spin:", 1)[1].split(
+            ".mpsc_send_full_spin_tight:", 1
+        )[0]
+        mpsc_tight = runtime.split(".mpsc_send_full_spin_tight:", 1)[1].split(
+            ".mpsc_send_full_spin_done:", 1
+        )[0]
+        generic_grouped = runtime.split(".send_full_spin:", 1)[1].split(
+            ".send_full_spin_tight:", 1
+        )[0]
+        generic_tight = runtime.split(".send_full_spin_tight:", 1)[1].split(
+            ".send_wait_recv_retry:", 1
+        )[0]
+        for grouped in (mpsc_grouped, generic_grouped):
+            self.assertIn("%rep 8\n    pause\n%endrep", grouped)
+            self.assertIn("sub ecx, 8", grouped)
+        for tight in (mpsc_tight, generic_tight):
+            self.assertEqual(tight.count("pause"), 1)
+            self.assertNotIn("%rep", tight)
+            self.assertIn("mov r11, qword [r9 + MPMC_HEAD]", tight)
+            self.assertIn("dec ecx", tight)
+
+    def test_spsc_capacity_one_uses_per_pause_poll_and_delivers_every_value(self):
+        source = ROOT / "tests" / "_generated_spsc_capacity_one.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+            use std::thread;
+
+            @thread_entry
+            fn producer(queue: *u8) {
+                var value: i64 = 0;
+                while value < 2000 {
+                    if not channel::spsc_send(queue, value) { ret; }
+                    value += 1;
+                }
+                channel::close(queue);
+            }
+
+            fn main() {
+                var queue: *u8 = channel::spsc_new(1);
+                var worker: *u8 = thread::spawn_ptr(producer, queue);
+                var received: i64 = 0;
+                var total: i64 = 0;
+                @unused var value: i64;
+                var ok: bool;
+                while received < 2000 {
+                    value, ok = channel::spsc_recv(queue);
+                    if not ok { ret; }
+                    total += value;
+                    received += 1;
+                }
+                if worker != null { thread::join(worker); }
+                io::println(received);
+                io::println(total);
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-spsc-capacity-one-") as temp:
+                executable = Path(temp) / "spsc-capacity-one"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=20,
+                )
+                self.assertEqual(run.returncode, 0)
+                self.assertEqual(run.stdout, "2000\n1999000\n")
+        finally:
+            source.unlink(missing_ok=True)
+
+        runtime = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
+        self.assertIn(
+            "cmp qword [r9 + SPSC_CAPACITY], 64\n    jb .spsc_send_spin_tight",
+            runtime,
+        )
+        grouped = runtime.split(".spsc_send_spin:", 1)[1].split(
+            ".spsc_send_spin_tight:", 1
+        )[0]
+        self.assertIn("%rep 8\n    pause\n%endrep", grouped)
+        self.assertIn("sub r11d, 8", grouped)
+        tight = runtime.split(".spsc_send_spin_tight:", 1)[1].split(
+            ".spsc_send_wait:", 1
+        )[0]
+        self.assertEqual(tight.count("pause"), 1)
+        self.assertNotIn("%rep", tight)
+        self.assertIn("mov rcx, qword [r9 + SPSC_HEAD]", tight)
+        self.assertIn("dec r11d", tight)
+
     def test_spsc_batch_publish_is_fence_free_and_park_is_bounded(self):
         # The batch paths follow the scalar protocol: plain cursor publication,
         # a hopeful plain load of the peer waiter word, then the locked XCHG as
@@ -1223,8 +1427,12 @@ class StandardConcurrencyTests(unittest.TestCase):
         # writes it directly instead of copying it to the ABI RSI register
         # inside every retry iteration.
         self.assertNotIn(f"mov rsi, {payload_stores[0]}", producer)
-        self.assertEqual(main.count("mov r13, qword [rdi + rcx * 8]"), 1)
-        self.assertNotIn("mov r13, rax", main)
+        payload_loads = re.findall(
+            r"(?m)^\s*mov (r(?:12|13|14|15)), qword \[rdi \+ rcx \* 8\]$", main
+        )
+        self.assertEqual(len(payload_loads), 1)
+        payload_reg = payload_loads[0]
+        self.assertNotIn(f"mov {payload_reg}, rax", main)
         self.assertNotIn("mov ebx, edx", main)
         self.assertNotIn("mov ebx, 1", main)
         self.assertNotIn("xor ebx, ebx", main)
@@ -1248,7 +1456,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertNotIn("test rbx, rbx", main_hot)
         self.assertNotIn("movzx rbx, bl", main_hot)
         self.assertNotIn("mov ebx, edx", main_hot)
-        self.assertNotIn("mov r13, rax", main_hot)
+        self.assertNotIn(f"mov {payload_reg}, rax", main_hot)
         # The cold retry helper is emitted after the function's RET. The hot
         # success path falls through instead of jumping over it per value.
         self.assertRegex(
@@ -1434,7 +1642,9 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertNotIn("test r9, r9", main_hot)
 
         # The producer discards the unchecked spin-send bool, and the consumer
-        # assigns only the value half of the unchecked spin-receive tuple.
+        # assigns only the value half of the unchecked spin-receive tuple. When
+        # that value is immediately accumulated, the payload is added straight
+        # from the ring slot instead of through a temporary register.
         self.assertNotIn("mov eax, 1", producer_hot)
         self.assertNotIn("mov edx, 1", main_hot)
         self.assertNotIn("xor edx, edx", main_hot)
@@ -1442,7 +1652,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov qword [r9 + 192],", producer_hot)
         self.assertIn("mov qword [r9 + 128],", main_hot)
         self.assertIn("mov qword [rdi + rcx * 8],", producer_hot)
-        self.assertRegex(main_hot, r"mov r1[2-5], qword \[rdi \+ rcx \* 8\]")
+        self.assertRegex(main_hot, r"(?:mov|add) r1[2-5], qword \[rdi \+ rcx \* 8\]")
         self.assertNotIn("mov rax, r8", main_hot)
         self.assertNotRegex(main_hot, r"mov r1[2-5], rax")
 
@@ -1758,7 +1968,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("%ifndef MPSC_SEND_LOCK_POLL_INTERVAL\n%define MPSC_SEND_LOCK_POLL_INTERVAL MPSC_SEND_LOCK_PAUSES\n%endif", source)
         self.assertIn("%ifndef MPSC_SEND_ADAPTIVE_SPINS\n%define MPSC_SEND_ADAPTIVE_SPINS 256\n%endif", source)
         self.assertIn("%ifndef MPSC_RECV_ADAPTIVE_SPINS\n%define MPSC_RECV_ADAPTIVE_SPINS 256\n%endif", source)
-        self.assertIn("%ifndef MPSC_SEND_RETRY_PAUSES\n%define MPSC_SEND_RETRY_PAUSES 256\n%endif", source)
+        self.assertIn("%ifndef MPSC_SEND_RETRY_PAUSES\n%define MPSC_SEND_RETRY_PAUSES 64\n%endif", source)
         self.assertIn("%ifndef MPMC_RECV_ADAPTIVE_SPINS\n%define MPMC_RECV_ADAPTIVE_SPINS 512\n%endif", source)
 
     def test_mpsc_api_uses_measured_shared_ring_and_single_consumer_fast_path(self):
@@ -1788,8 +1998,8 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertNotIn("MPSC_SLOT_WAITERS", source)
 
         # Specialized MPSC reserves positions lock-free with CAS on TAIL. The
-        # mode-2 receiver never recycles sequences, and the default 64-slot
-        # mode-3 ring publishes HEAD only after loading the payload, so both
+        # mode-2 receiver never recycles sequences, and small mode-3 rings (up
+        # to 128 slots) publish HEAD only after loading the payload, so both
         # skip the recycled-sequence probe. Larger mode-3 rings keep it because
         # it measured faster there. RECV_LOCK is used only by the waiter
         # handshake, not serialization of the producer fast path.
@@ -1801,7 +2011,7 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("mov ecx, dword [r9 + CHANNEL_MPSC_SEQ_SHIFT]", mpsc_send)
         self.assertIn("shl rax, cl", mpsc_send)
         self.assertIn("cmp qword [r9 + CHANNEL_MODE], 2", mpsc_send)
-        self.assertIn("cmp qword [r9], 64", mpsc_send)
+        self.assertIn("cmp qword [r9], 128", mpsc_send)
         self.assertIn("cmp qword [rsi], r10", mpsc_send)
         self.assertIn("lock cmpxchg qword [r9 + MPMC_TAIL], rdx", mpsc_send)
         self.assertIn("mov qword [rsi], rax", mpsc_send)
@@ -1852,14 +2062,15 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("MPSC_PARK_TIMEOUT_NS", mpsc_recv)
 
         # Multiple consumers claim HEAD with CMPXCHG instead of owning it. The
-        # default 64-slot path loads the payload before the claim and leaves the
-        # sequence producer-owned; larger rings keep the claim-then-recycle
-        # order. Both publish HEAD only after the payload was read.
+        # small-ring path (up to 128 slots) loads the payload before the claim
+        # and leaves the sequence producer-owned; larger rings keep the
+        # claim-then-recycle order. Both publish HEAD only after the payload was
+        # read.
         mc_recv = source.split("protea_channel_mc_recv:", 1)[1].split(
             "protea_channel_mc_try_recv:", 1
         )[0]
         self.assertIn("mov r10, qword [r9 + MPMC_HEAD]", mc_recv)
-        self.assertIn("cmp qword [r9], 64", mc_recv)
+        self.assertIn("cmp qword [r9], 128", mc_recv)
         mc_recv_64, mc_recv_large = mc_recv.split(".mc_recv_recycle_claim:", 1)
         self.assertLess(
             mc_recv_64.index("mov r8, qword [rsi + 8]"),
@@ -1880,6 +2091,138 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn("je protea_channel_mpsc_recv", shared_recv)
         self.assertIn("ja protea_channel_mc_recv", shared_recv)
         self.assertNotIn("lock cmpxchg qword [r9 + MPMC_HEAD]", shared_recv)
+
+    def test_mpmc_recv_inline_keeps_mpsc_slots_producer_owned(self):
+        # A mode-2 receiver publishes HEAD without recycling the sequence word.
+        # Its producer skips the sequence probe, so a recycle store delayed past
+        # the next lap's publication could overwrite the ready sequence and
+        # strand a full ring. The constructor marks which channels recycle, and
+        # the inline body tests that flag with the same instruction count as the
+        # capacity test it replaces.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::channel;
+            fn main() {
+                var queue: *u8 = channel::new(256);
+                @unused var value: i64;
+                var received: bool;
+                value, received = channel::recv(queue);
+                channel::close(queue);
+                channel::free(queue);
+            }
+        """)
+        self.assertRegex(
+            assembly,
+            r"cmp dword \[r9 \+ 124\], 0\n\s+jne \S*mpmc_recv_recycle_claim_\d+",
+        )
+        self.assertNotIn("mpmc_recv_mpsc_claim", assembly)
+        lines = assembly.splitlines()
+        recycle_index = next(
+            i
+            for i, line in enumerate(lines)
+            if "mpmc_recv_recycle_claim_" in line and line.strip().endswith(":")
+        )
+        recycle_block = "\n".join(lines[recycle_index : recycle_index + 6])
+        self.assertIn("add rax, qword [r9 + 88]", recycle_block)
+        # Everything before the recycle claim is the producer-owned path: it
+        # loads the payload before publishing HEAD and never recycles.
+        small_block = "\n".join(lines[:recycle_index])
+        self.assertLess(
+            small_block.index("mov r8, qword [r11 + 8]"),
+            small_block.index("lock cmpxchg qword [r9 + 128], rdx"),
+        )
+        self.assertNotIn("add rax, qword [r9 + 88]", small_block)
+
+        source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
+        self.assertIn("%define CHANNEL_RECYCLE_SEQ 124", source)
+        mpsc_new = source.split("protea_channel_mpsc_new:", 1)[1].split(
+            "protea_channel_spsc_new:", 1
+        )[0]
+        self.assertIn("mov dword [rbx + CHANNEL_RECYCLE_SEQ], 0", mpsc_new)
+        constructor = source.split("protea_channel_new:", 1)[1].split(
+            "protea_channel_mpsc_new:", 1
+        )[0]
+        self.assertIn("cmp r12, 128", constructor)
+        self.assertIn("mov dword [r13 + CHANNEL_RECYCLE_SEQ], eax", constructor)
+
+    @unittest.skipUnless(
+        shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld"
+    )
+    def test_mpmc_recv_inline_leaves_mpsc_sequence_producer_owned(self):
+        # Deterministic runtime check for the recycle race that used to strand
+        # a full mode-2 ring. After consuming position p, the producer-owned
+        # slot must still hold the producer's sequence (p+1); the old inline
+        # body recycled it to p + physical capacity, one behind the next lap's
+        # publication, so a late store could overwrite it. One thread makes the
+        # interleaving irrelevant.
+        source = ROOT / "tests" / "_generated_mpsc_inline_sequence.p"
+        source.write_text("""
+            use std::channel;
+            use std::io;
+
+            // CHANNEL_MPSC_SEQ (offset 104) points at the 16-byte slot array:
+            // the producer-owned sequence word comes first, then the payload.
+            @unsafe
+            fn slot_sequence(queue: *u8, index: i64) -> i64 {
+                let header: *u64 = queue as *u64;
+                let slots: *u64 = header[13] as *u64;
+                ret slots[index * 2] as i64;
+            }
+
+            fn main() {
+                var queue: *u8 = channel::mpsc_new(256);
+                var value: i64;
+                var ok: bool;
+
+                channel::send(queue, 42);
+                value, ok = channel::recv(queue);
+                io::println(value, ":", ok, ":", slot_sequence(queue, 0));
+
+                var index: i64 = 1;
+                while index < 256 {
+                    channel::send(queue, index);
+                    index += 1;
+                }
+                var total: i64 = 0;
+                var received: i64 = 0;
+                while received < 255 {
+                    value, ok = channel::recv(queue);
+                    if not ok { ret; }
+                    total += value;
+                    received += 1;
+                }
+                var recycled: i64 = 0;
+                index = 0;
+                while index < 256 {
+                    if slot_sequence(queue, index) != index + 1 {
+                        recycled += 1;
+                    }
+                    index += 1;
+                }
+                io::println(received, ":", total);
+                io::println(recycled);
+                channel::free(queue);
+            }
+        """, encoding="utf-8")
+        try:
+            with tempfile.TemporaryDirectory(prefix="protea-mpsc-inline-seq-") as temp:
+                executable = Path(temp) / "mpsc-inline-seq"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True, timeout=20
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                # The 256 slots still hold their producer sequence after every
+                # value was received; a single recycled word shows up here.
+                self.assertEqual(run.stdout, "42:true:1\n255:32640\n0\n")
+                assembly = Path(str(executable) + ".asm").read_text(encoding="utf-8")
+                self.assertIn("cmp dword [r9 + 124], 0", assembly)
+                self.assertNotIn("mpmc_recv_mpsc_claim", assembly)
+        finally:
+            source.unlink(missing_ok=True)
 
     def test_mpmc_lock_contention_uses_read_only_pause_backoff(self):
         source = (ROOT / "lib" / "std" / "channel" / "channel.asm").read_text(encoding="utf-8")
@@ -2884,6 +3227,67 @@ class StandardConcurrencyTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"),
                          "requires NASM and GNU ld")
+    def test_optimization_levels_agree_on_channel_round_trip(self):
+        # Concurrency is absent from the scalar fuzzer, so compile the same
+        # channel program unoptimized and fully optimized and require identical
+        # output. This covers the inlined send/recv fast paths and the same
+        # register/liveness machinery used by the loop tests.
+        with tempfile.TemporaryDirectory(prefix="protea-channel-levels-") as temp:
+            directory = Path(temp)
+            source = directory / "main.p"
+            source.write_text("""
+                use std::channel;
+                use std::io;
+                use std::thread;
+
+                @thread_entry
+                fn producer(queue: *u8) {
+                    var value: i64 = 0;
+                    while value < 200 {
+                        channel::send(queue, value);
+                        value += 1;
+                    }
+                    channel::close(queue);
+                }
+
+                fn main() {
+                    var queue: *u8 = channel::new(8);
+                    var worker: *u8 = thread::spawn_ptr(producer, queue);
+                    var received: i64 = 0;
+                    var total: i64 = 0;
+                    @unused var value: i64;
+                    var ok: bool;
+                    while received < 200 {
+                        value, ok = channel::recv(queue);
+                        if not ok { ret; }
+                        total += value * 3 + 1;
+                        received += 1;
+                    }
+                    if worker != null { thread::join(worker); }
+                    io::println(received);
+                    io::println(total);
+                    channel::free(queue);
+                }
+            """, encoding="utf-8")
+            outputs = []
+            for level in ("-O0", "-O3"):
+                executable = directory / f"channel{level}"
+                build = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), level, "-o", str(executable)],
+                    cwd=ROOT, check=False, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                run = subprocess.run(
+                    [str(executable)], check=False, capture_output=True, text=True,
+                    timeout=30,
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                outputs.append(run.stdout)
+            self.assertEqual(outputs[0], "200\n59900\n")
+            self.assertEqual(outputs[0], outputs[1])
+
+    @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"),
+                         "requires NASM and GNU ld")
     def test_channel_spsc_batch_round_trip_wraps_and_blocks(self):
         source = ROOT / "tests" / "_generated_channel_spsc_batch.p"
         source.write_text("""
@@ -2960,6 +3364,92 @@ class StandardConcurrencyTests(unittest.TestCase):
                 }
             """)
 
+    def test_thread_fn_keyword_reports_actionable_error(self):
+        for prefix in ("", "pub "):
+            with self.subTest(prefix=prefix):
+                with self.assertRaisesRegex(
+                    ProteaError, r"thread fn.*@thread_entry"
+                ):
+                    self.compile_text(f"""
+                        {prefix}thread fn worker(value: i64) {{ }}
+                        fn main() {{ }}
+                    """)
+        with self.assertRaisesRegex(
+            ProteaError, r"methods cannot be thread entry points"
+        ):
+            self.compile_text("""
+                type Foo { x: i64 }
+                class Foo {
+                    thread fn bar(self: &Foo) { }
+                }
+                fn main() { }
+            """)
+
+    def test_async_fn_is_rejected_everywhere(self):
+        with self.assertRaisesRegex(
+            ProteaError, r"`async fn` is not supported.*@thread_entry"
+        ):
+            self.compile_text("""
+                async fn add(value: i64) -> i64 { ret value + 1; }
+                fn main() { }
+            """)
+        for kind, source in {
+            "method": """
+                type Foo { x: i64 }
+                class Foo {
+                    async fn bar(self: &Foo) { }
+                }
+                fn main() { }
+            """,
+            "iface": """
+                iface Runner {
+                    async fn run(self: &Self) -> i64;
+                }
+                fn main() { }
+            """,
+        }.items():
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(
+                    ProteaError, r"`async fn` is not supported"
+                ):
+                    self.compile_text(source)
+
+    def test_await_lowers_to_join_in_a_non_async_function(self):
+        assembly, _imports, _ir = self.compile_text("""
+            use std::async;
+
+            @thread_entry
+            fn noop(value: i64) { }
+
+            fn main() {
+                var handle: *u8 = async::spawn(noop, 1);
+                if handle != null { await handle; }
+            }
+        """)
+        self.assertIn("call protea_thread_join", assembly)
+
+    def test_await_works_without_async_import(self):
+        assembly, _imports, _ir = self.compile_text("""
+            use std::thread;
+
+            @thread_entry
+            fn noop(value: i64) { }
+
+            fn main() {
+                var handle: *u8 = thread::spawn(noop, 1);
+                if handle != null { await handle; }
+            }
+        """)
+        self.assertIn("call protea_thread_join", assembly)
+
+    def test_await_is_reserved_as_an_identifier(self):
+        with self.assertRaisesRegex(ProteaError, r"await.*reserved"):
+            self.compile_text("""
+                fn main() {
+                    let await: i64 = 1;
+                }
+            """)
+
     def test_spawn_requires_exact_function_pointer_signature(self):
         with self.assertRaisesRegex(ProteaError, r"expects fn\(i64\) -> void"):
             self.compile_text("""
@@ -2977,6 +3467,7 @@ class StandardConcurrencyTests(unittest.TestCase):
             ("task", ROOT / "lib" / "std" / "thread" / "task.pmod.yaml"),
             ("runtime", ROOT / "lib" / "std" / "thread" / "runtime.pmod.yaml"),
             ("async", ROOT / "lib" / "std" / "async" / "async.pmod.yaml"),
+            ("async_select", ROOT / "lib" / "std" / "async" / "select.pmod.yaml"),
             ("channel", ROOT / "lib" / "std" / "channel" / "channel.pmod.yaml"),
             ("sync", ROOT / "lib" / "std" / "sync" / "sync.pmod.yaml"),
         ):

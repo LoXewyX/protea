@@ -1,8 +1,74 @@
+from copy import deepcopy
+
 from protea.optimizer import (
     _address_taken,
     _affine_state_closed_form,
     _expression_stats,
+    _loop_body_exits,
+    annotate_loop_exits,
 )
+
+
+def _bool(value=True):
+    return {"kind": "bool", "value": value}
+
+
+def test_loop_body_exits_distinguishes_the_target_loop():
+    inner = {
+        "kind": "while",
+        "cond": _bool(),
+        "body": [{"kind": "skip"}],
+    }
+    assert _loop_body_exits(inner["body"], None) is True
+    # An unlabeled jump in the nested body belongs to the inner loop, not the
+    # outer one, so the outer loop still has a single exit.
+    assert _loop_body_exits([inner], None) is False
+    assert _loop_body_exits([inner], "outer") is False
+
+    labeled = deepcopy(inner)
+    labeled["body"] = [{"kind": "break", "label": "outer"}]
+    assert _loop_body_exits([labeled], "outer") is True
+    assert _loop_body_exits([labeled], "other") is False
+    assert _loop_body_exits([labeled], None) is False
+
+
+def test_loop_body_exits_sees_through_ifs_and_blocks():
+    body = [
+        {
+            "kind": "if",
+            "cond": _bool(),
+            "yes": [{"kind": "block", "body": [{"kind": "break", "label": None}]}],
+            "no": [],
+        }
+    ]
+    assert _loop_body_exits(body, None) is True
+    assert _loop_body_exits([{"kind": "expr", "value": {"kind": "int", "value": 1}}], None) is False
+
+
+def test_annotate_loop_exits_marks_escaping_loops_only():
+    outer = {
+        "kind": "for_in",
+        "name": "item",
+        "iterable": {"kind": "var", "name": "items"},
+        "body": [
+            {
+                "kind": "while",
+                "cond": _bool(),
+                "body": [{"kind": "skip", "label": "outer"}],
+            }
+        ],
+        "label": "outer",
+    }
+    plain = {"kind": "while", "cond": _bool(), "body": [{"kind": "break"}]}
+    stale = {"kind": "while", "cond": _bool(), "body": [], "_contains_break_or_continue": True}
+
+    marked = annotate_loop_exits([outer, plain, stale])
+
+    assert marked == 2
+    assert outer["_contains_break_or_continue"] is True
+    assert "_contains_break_or_continue" not in outer["body"][0]
+    assert plain["_contains_break_or_continue"] is True
+    assert "_contains_break_or_continue" not in stale
 
 
 def test_address_taken_tracks_direct_and_indexed_borrows():
@@ -55,6 +121,61 @@ def test_expression_stats_combine_size_and_variable_counts():
     # _field_values references are preserved for dependency checks, but do
     # not inflate the expression-size budget used by function inlining.
     assert _expression_stats(expression) == (3, {"x": 2, "metadata_only": 1})
+
+
+def test_incremental_pressure_profile_matches_full_estimation():
+    from protea.codegen import FunctionCompiler
+
+    statements = [
+        {"kind": "var", "name": "a", "init": {"kind": "int", "value": 1}},
+        {
+            "kind": "assign",
+            "target": {"kind": "var", "name": "a"},
+            "value": {
+                "kind": "binary",
+                "op": "+",
+                "left": {"kind": "var", "name": "a"},
+                "right": {"kind": "int", "value": 2},
+            },
+        },
+        {
+            "kind": "if",
+            "cond": {
+                "kind": "binary",
+                "op": "==",
+                "left": {"kind": "var", "name": "a"},
+                "right": {"kind": "int", "value": 0},
+            },
+            "yes": [{"kind": "var", "name": "b", "init": {"kind": "int", "value": 3}}],
+            "no": [
+                {
+                    "kind": "assign",
+                    "target": {"kind": "var", "name": "b"},
+                    "value": {"kind": "int", "value": 4},
+                }
+            ],
+        },
+        {
+            "kind": "ret",
+            "value": {
+                "kind": "binary",
+                "op": "*",
+                "left": {"kind": "var", "name": "a"},
+                "right": {"kind": "var", "name": "b"},
+            },
+        },
+    ]
+    cache: dict[int, set[str]] = {}
+    profile = FunctionCompiler._pressure_profile(statements, cache)
+    assert profile.maximum() == FunctionCompiler._pressure_with_register_locals(
+        statements, set(), cache
+    )
+    for name in ("a", "b"):
+        profile.set_name(name, True)
+        assert profile.maximum() == FunctionCompiler._pressure_with_register_locals(
+            statements, {name}, cache
+        )
+        profile.set_name(name, False)
 
 
 def test_register_pressure_reuses_address_taken_analysis_across_trials():

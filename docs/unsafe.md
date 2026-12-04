@@ -81,8 +81,8 @@ Every external declaration written directly in Protea source is marked `unsafe`
 automatically, because the compiler cannot inspect a foreign body:
 
 - top-level `extern "C" fn ...;`
-- functions declared inside an `import "x.asm" { ... }` block
-  (and `import "x.s"`, `import "x.S"`)
+- functions declared inside an `use "x.asm" { ... }` block
+  (and `use "x.s"`, `use "x.S"`)
 
 ```protea
 extern "C" fn c_add(left: i32, right: i32) -> i32;

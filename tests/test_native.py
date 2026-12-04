@@ -71,6 +71,98 @@ class NativeProteaTests(unittest.TestCase):
             )
             self.assertEqual(result.stdout, "7:0:30:40\n")
 
+    def test_multi_return_beyond_two_values_and_bool_absence(self):
+        source_text = """
+            use std::io;
+
+            noinline fn triple(n: i64) -> (i64, i64, i64) {
+                ret n, n + 1, n + 2;
+            }
+
+            noinline fn quad(n: i64) -> (i64, i64, i64, i64) {
+                ret n, n + 1, n + 2, n + 3;
+            }
+
+            noinline fn positive(n: i64) -> (i64, bool) {
+                ret n, n > 0;
+            }
+
+            noinline fn doubled(n: i64) -> (i64, bool) {
+                let value = positive(n)?;
+                ret value * 2, true;
+            }
+
+            fn main() {
+                let (a, b, c) = triple(10);
+                io::println(a, ":", b, ":", c);
+                let (d, e, f, g) = quad(1);
+                io::println(d, ":", e, ":", f, ":", g);
+                let x, ok = doubled(4);
+                io::println(x, ":", ok);
+                let y, present = doubled(-1);
+                io::println(y, ":", present);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-multi-defer-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "multi.p"
+            executable = tempdir / "multi"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, "10:11:12\n1:2:3:4\n8:true\n0:false\n")
+
+    def test_defer_runs_lifo_on_every_return_and_preserves_results(self):
+        source_text = """
+            use std::io;
+
+            noinline fn work(n: i64) -> i64 {
+                defer { io::println("outer"); }
+                defer io::println("inner");
+                if n < 0 {
+                    ret -1;
+                }
+                ret n + 1;
+            }
+
+            noinline fn pair() -> (i64, i64) {
+                defer io::println("pair close");
+                ret 4, 9;
+            }
+
+            fn main() {
+                io::println(work(5));
+                io::println(work(-1));
+                let (a, b) = pair();
+                io::println(a, ":", b);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-defer-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "defer.p"
+            executable = tempdir / "defer"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(
+                result.stdout,
+                "inner\nouter\n6\ninner\nouter\n-1\npair close\n4:9\n",
+            )
+
     def test_unchecked_indexing_skips_the_length_check(self):
         # The safe read traps with status 101 for the same out-of-range index
         # that the unchecked read happily performs.
@@ -376,6 +468,88 @@ class NativeProteaTests(unittest.TestCase):
             # if join returns each stack for reuse.
             self.assertEqual(result.stdout, "40\ntrue\n")
 
+    def test_second_and_stale_join_return_false(self):
+        source_text = """
+            use std::async;
+            use std::io;
+            use std::thread;
+
+            @thread_entry
+            fn noop(value: i64) { }
+
+            fn main() {
+                var first: *u8 = thread::spawn(noop, 1);
+                if first != null {
+                    io::println(thread::join(first));
+                    io::println(thread::join(first));
+                }
+                var second: *u8 = thread::spawn(noop, 2);
+                if second != null {
+                    io::println(thread::join(first));
+                    io::println(async::await(second));
+                    io::println(async::await(second));
+                }
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-double-join-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "double_join.p"
+            executable = tempdir / "double_join"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=20
+            )
+            self.assertEqual(result.stdout, "true\nfalse\nfalse\ntrue\nfalse\n")
+
+    def test_thread_guard_joins_on_explicit_join_and_scope_exit(self):
+        source_text = """
+            use std::io;
+            use std::thread;
+            use std::thread::threads;
+
+            @thread_entry
+            fn worker(value: i64) {
+                thread::sleep_ms(30);
+                io::println(value);
+            }
+
+            fn main() {
+                {
+                    var first: Thread = Thread { handle: thread::spawn(worker, 1) };
+                    if first.handle == null { io::println("spawn failed"); ret; }
+                    io::println(first.join());
+                }
+                {
+                    var second: Thread = Thread { handle: thread::spawn(worker, 2) };
+                    if second.handle == null { io::println("spawn failed"); ret; }
+                }
+                io::println("main");
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-thread-guard-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "thread_guard.p"
+            executable = tempdir / "thread_guard"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=20
+            )
+            # The first join is explicit; the second scope relies on Drop to wait
+            # before `main` prints its line.
+            self.assertEqual(result.stdout, "1\ntrue\n2\nmain\n")
+
     def test_thread_spawn_bytes_copies_arbitrary_values(self):
         source_text = """
             use std::io;
@@ -473,6 +647,55 @@ class NativeProteaTests(unittest.TestCase):
             )
             self.assertNotIn("SYS_MMAP", preprocessed.stdout)
             self.assertNotIn("SYS_MUNMAP", preprocessed.stdout)
+
+    def test_async_join_all_and_select_helpers(self):
+        source_text = """
+            use std::array;
+            use std::async;
+            use std::async::select;
+            use std::channel;
+            use std::io;
+
+            @thread_entry
+            fn noop(value: i64) {}
+
+            fn main() {
+                var tasks: i64[] = array::new<i64>(2);
+                tasks.push(async::spawn(noop, 1) as i64);
+                tasks.push(async::spawn(noop, 2) as i64);
+                io::println(async::join_all(&tasks));
+                tasks.free();
+
+                var first: *u8 = channel::new(2);
+                var second: *u8 = channel::new(2);
+                channel::send(second, 42);
+                var index: i64;
+                var value: i64;
+                index, value = select::wait(first, second);
+                io::println(index, ":", value);
+                channel::close(first);
+                channel::close(second);
+                index, value = select::wait(first, second);
+                io::println(index, ":", value);
+                channel::free(first);
+                channel::free(second);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-async-helpers-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "async_helpers.p"
+            executable = tempdir / "async_helpers"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=20
+            )
+            self.assertEqual(result.stdout, "2\n1:42\n-1:0\n")
 
     def test_channels_return_null_when_the_static_region_is_exhausted(self):
         source_text = """
@@ -1243,7 +1466,7 @@ class NativeProteaTests(unittest.TestCase):
     def test_o3_sse2_fixed_array_reduction_matches_scalar_sum_with_tail(self):
         values = ", ".join(str(value) for value in range(1, 66))
         source_text = f"""
-            import "lib/std/io/io.asm" {{ fn print_i64(value: i64); }}
+            use "lib/std/io/io.asm" {{ fn print_i64(value: i64); }}
             @unsafe
             fn main() {{
                 var values: i64[65] = [{values}];
@@ -1264,6 +1487,130 @@ class NativeProteaTests(unittest.TestCase):
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "2145\n")
+
+    def test_o3_sse2_fixed_array_map_matches_scalar_with_tail(self):
+        source_text = """
+            use std::io;
+            use std::string;
+
+            fn main() {
+                var src: i64[64];
+                var dst: i64[64];
+                var i: i64 = 0;
+                while i < 64 {
+                    src[i] = i * 3 - 5;
+                    i += 1;
+                }
+                i = 0;
+                while i < 64 {
+                    dst[i] = src[i] + 7;
+                    i += 1;
+                }
+                var first: i64 = 0;
+                i = 0;
+                while i < 64 {
+                    first += dst[i];
+                    i += 1;
+                }
+
+                var small: i64[16];
+                var out: i64[16];
+                i = 0;
+                while i < 16 {
+                    small[i] = i * 2 + 1;
+                    i += 1;
+                }
+                i = 0;
+                while i < 13 {
+                    out[i] = (small[i] ^ 5) << 2;
+                    i += 1;
+                }
+                var second: i64 = 0;
+                i = 0;
+                while i < 13 {
+                    second += out[i];
+                    i += 1;
+                }
+                io::println(string::fmt("{} {}", first, second));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-simd-array-map-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "array_map.p"
+            executable = tempdir / "array_map"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            assembly = Path(str(executable) + ".asm").read_text(encoding="utf-8")
+            self.assertIn("movdqu xmm10, [r11 + rax*8]", assembly)
+            self.assertIn("paddq xmm10, xmm11", assembly)
+            self.assertIn("pxor xmm10, xmm11", assembly)
+            self.assertIn("psllq xmm10, 2", assembly)
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "6176 640\n")
+
+    def test_o3_sse2_array_map_handles_32_bit_and_wide_constants(self):
+        source_text = """
+            use std::io;
+            use std::string;
+
+            fn main() {
+                var small: u32[16];
+                var out: u32[16];
+                var i: i64 = 0;
+                while i < 16 {
+                    small[i] = (i * 37 - 400) as u32;
+                    i += 1;
+                }
+                i = 0;
+                while i < 13 {
+                    out[i] = (small[i] ^ 305419896) << 2;
+                    i += 1;
+                }
+                var total32: i64 = 0;
+                i = 0;
+                while i < 13 {
+                    total32 += out[i] as i64;
+                    i += 1;
+                }
+
+                var wide: u64[16];
+                var mapped: u64[16];
+                i = 0;
+                while i < 16 {
+                    wide[i] = (i * 37 - 400) as u64;
+                    i += 1;
+                }
+                i = 0;
+                while i < 13 {
+                    mapped[i] = (wide[i] ^ 1234567890123) + 7;
+                    i += 1;
+                }
+                var total64: i64 = 0;
+                i = 0;
+                while i < 13 {
+                    total64 += mapped[i] as i64;
+                    i += 1;
+                }
+                io::println(string::fmt("{} {}", total32, total64));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-simd-array-map32-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "array_map32.p"
+            executable = tempdir / "array_map32"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
+                cwd=ROOT, check=True, text=True, capture_output=True,
+            )
+            assembly = Path(str(executable) + ".asm").read_text(encoding="utf-8")
+            self.assertIn("pxor xmm10, xmm11", assembly)
+            self.assertIn("pslld xmm10, 2", assembly)
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "36249519608 -11111111011188\n")
 
     def test_o3_affine_sse2_recurrence_matches_wrapping_scalar_results(self):
         source_text = """
@@ -1321,7 +1668,7 @@ class NativeProteaTests(unittest.TestCase):
     def test_o3_sse2_array_reduction_uses_unaligned_safe_loads_for_256_elements(self):
         values = ", ".join(str(1 + 3 * index) for index in range(256))
         source_text = f"""
-            import "lib/std/io/io.asm" {{ fn print_i64(value: i64); }}
+            use "lib/std/io/io.asm" {{ fn print_i64(value: i64); }}
             @unsafe
             fn main() {{
                 var values: i64[256] = [{values}];
@@ -1442,9 +1789,85 @@ class NativeProteaTests(unittest.TestCase):
                 result.stdout, "3\n7\n7\n7\n-7\n9\n7\n40\n2\n13\n"
             )
 
+    def test_aggregate_and_string_arguments_at_the_six_slot_boundary(self):
+        source_text = """
+            use std::io;
+            use std::string;
+
+            type Pair { left: i64, right: i64 }
+            type Scale { factor: i64 }
+
+            fn five(a: i64, b: i64, c: i64, d: i64, e: i64) -> Pair {
+                ret Pair { left: a + b + c, right: d + e };
+            }
+
+            fn six(p: Pair, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 {
+                p.left * a + p.right * b + c * d - e
+            }
+
+            fn last_string(a: i64, b: i64, c: i64, d: i64, s: &str) -> i64 {
+                var joined: i8[] = string::concat(s, "!");
+                var size: i64 = joined.len();
+                joined.free();
+                a * 10000 + b * 1000 + c * 100 + d * 10 + size
+            }
+
+            class Scale {
+                fn pair(self: &Scale, a: i64, b: i64, c: i64, d: i64) -> Pair {
+                    ret Pair { left: (a + b) * self.factor, right: (c - d) * self.factor };
+                }
+            }
+
+            fn identity(p: Pair) -> Pair {
+                ret p;
+            }
+
+            fn main() {
+                var base: Pair = five(1, 2, 3, 4, 5);
+                io::println(base.left);
+                io::println(base.right);
+
+                io::println(six(base, 2, 3, 4, 5, 8));
+                io::println(last_string(1, 2, 3, 4, "hello"));
+
+                var scale: Scale = Scale { factor: 3 };
+                var scaled: Pair = scale.pair(1, 2, 5, 4);
+                io::println(scaled.left);
+                io::println(scaled.right);
+
+                var copy: Pair = identity(base);
+                copy.left = 99;
+                io::println(base.left);
+                io::println(copy.left);
+
+                // More than six display arguments are a call-like path that
+                // streams each value instead of consuming ABI slots.
+                io::println(1, 2, 3, 4, 5, 6, 7, 8, 9);
+                io::println("a", "b", "c", "d", "e", "f", "g");
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-call-slots-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "call_slots.p"
+            source.write_text(source_text, encoding="utf-8")
+            outputs = {}
+            for level in ("-O0", "-O2", "-O3"):
+                executable = tempdir / f"call_slots{level}"
+                subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), level, "-o", str(executable)],
+                    cwd=ROOT, check=True, text=True, capture_output=True,
+                )
+                outputs[level] = subprocess.run(
+                    [str(executable)], check=True, capture_output=True, text=True, timeout=60,
+                ).stdout
+        expected = "6\n9\n51\n12346\n9\n3\n6\n99\n123456789\nabcdefg\n"
+        self.assertEqual(outputs["-O0"], expected)
+        self.assertEqual(outputs["-O2"], expected)
+        self.assertEqual(outputs["-O3"], expected)
+
     def test_array_range_registers_survive_calls_inside_the_loop(self):
         source_text = """
-            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
+            use "lib/std/io/io.asm" { fn print_i64(value: i64); }
             fn increment(value: i64) -> i64 { value + 1 }
             @unsafe
             fn main() {
@@ -1703,7 +2126,7 @@ class NativeProteaTests(unittest.TestCase):
             -(1 << 63), -(1 << 63) + 1, -100, -10, -1, 0, 1, 10, 100,
             (1 << 63) - 2, (1 << 63) - 1,
         ]
-        source_lines = ['import "lib/std/io/io.asm" { fn print_i64(value: i64); }']
+        source_lines = ['use "lib/std/io/io.asm" { fn print_i64(value: i64); }']
         for index, divisor in enumerate(divisors):
             source_lines.append(f"fn divide_{index}(value: i64) -> i64 {{ value / ({divisor}) }}")
             source_lines.append(f"fn remainder_{index}(value: i64) -> i64 {{ value % ({divisor}) }}")
@@ -1742,7 +2165,7 @@ class NativeProteaTests(unittest.TestCase):
     def test_o3_affine_recurrence_exponentiation_matches_scalar_results(self):
         iterations = (0, 1, 7, 8, 9, 15, 16, 17, -1, -9, 31, 32, 33)
         source_lines = [
-            'import "lib/std/io/io.asm" { fn print_i64(value: i64); }',
+            'use "lib/std/io/io.asm" { fn print_i64(value: i64); }',
             "fn workload(iterations: i64) -> i64 {",
             "    var state: i64 = 1;",
             "    var i: i64 = 0;",
@@ -1780,7 +2203,7 @@ class NativeProteaTests(unittest.TestCase):
 
     def test_cross_statement_cse_reuses_values_and_invalidates_after_writes(self):
         source_text = """
-            import "lib/std/io/io.asm" { fn print_i64(value: i64); }
+            use "lib/std/io/io.asm" { fn print_i64(value: i64); }
             fn reuse(a: i64, b: i64, c: i64) -> i64 {
                 let first: i64 = a * b + c;
                 let unrelated: i64 = a + 1;
@@ -1865,6 +2288,66 @@ class NativeProteaTests(unittest.TestCase):
                                 [str(executable)], check=True, capture_output=True, text=True,
                             )
                             self.assertEqual(result.stdout, expected)
+
+    def test_f64_loop_state_in_xmm_registers_matches_lower_levels(self):
+        source_text = """
+            use std::io;
+            use std::math;
+
+            noinline fn settle(x: f64, y: f64) -> f64 { x * 0.5 + y }
+
+            fn orbit(seed: f64, rounds: i64) -> f64 {
+                var a: f64 = seed;
+                var b: f64 = 1.0;
+                var steps: i64 = 0;
+                while steps < rounds {
+                    let aa: f64 = a * a;
+                    let bb: f64 = b * b;
+                    if aa + bb > 100.0 {
+                        ret math::sqrt(aa + bb);
+                    }
+                    let next: f64 = aa - bb + seed;
+                    b = 2.0 * a * b + 0.25;
+                    a = next;
+                    steps += 1;
+                }
+                ret settle(a, b);
+            }
+
+            fn accumulate(step: f64, rounds: i64) -> f64 {
+                var total: f64 = 0.0;
+                var count: i64 = 0;
+                while count < rounds {
+                    total += step;
+                    total *= 0.5;
+                    count += 1;
+                }
+                ret total;
+            }
+
+            fn main() {
+                io::println(orbit(0.3, 40));
+                io::println(orbit(-1.1, 40));
+                io::println(accumulate(0.75, 12));
+            }
+        """
+        outputs = []
+        with tempfile.TemporaryDirectory(prefix="protea-f64-home-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "f64_home.p"
+            source.write_text(source_text, encoding="utf-8")
+            for level in ("-O0", "-O3"):
+                executable = tempdir / f"f64_home{level}"
+                subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), level, "-o", str(executable)],
+                    cwd=ROOT, check=True, text=True, capture_output=True,
+                )
+                result = subprocess.run(
+                    [str(executable)], check=True, capture_output=True, text=True,
+                )
+                outputs.append(result.stdout)
+        self.assertEqual(outputs[0], outputs[1])
+        self.assertEqual(len(outputs[0].splitlines()), 3)
 
     def test_runtime_traps_use_documented_exit_statuses(self):
         expected = {

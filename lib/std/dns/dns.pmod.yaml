@@ -4,5 +4,3 @@ module:
 
 source: dns.p
 
-dependencies:
-  - std::net

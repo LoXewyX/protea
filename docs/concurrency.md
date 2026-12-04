@@ -30,7 +30,11 @@ Measured on a 14-CPU x86-64 host with `benchmarks/rust_protea`, against Rust's
   same workloads then take 2.8x (single values) and 1.7x (batches) longer,
   against 11.6x and 24.7x when the spin budgets are forced on.
   `set_park(channel, true)` selects the parking policy explicitly and
-  `set_park(channel, false)` restores the spin path. Both sides stay well under
+  `set_park(channel, false)` restores the spin path. For bulk streams,
+  `set_park_batch(channel, n)` additionally wakes a parked receiver only once
+  `n` values are ready, trading up to the 1 ms park timeout of latency for one
+  wake per batch instead of one per value; `set_park_batch(channel, 1)`
+  restores per-value wakes. Both sides stay well under
   one futex per value either way (10 syscalls and 3 futex for Protea against
   101 and 10 for Rust on 200,000 values), so this remaining gap is user-space
   work per value, not sleep/wake overhead.

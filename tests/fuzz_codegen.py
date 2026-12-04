@@ -100,7 +100,7 @@ def gen_loop(rng: random.Random, shape: str, addend: str, limit: str) -> str:
 
 def gen_program(seed: int) -> str:
     rng = random.Random(seed)
-    lines = ["use std::io;"]
+    lines = ["use std::io;", "use std::array;", "use std::string;"]
     calls: list[str] = []
 
     # Scalar helpers: shifts, division, negation, and register-heavy calls.
@@ -117,6 +117,86 @@ def gen_program(seed: int) -> str:
         f"{{ {six} }}"
     )
     calls.append("io::println(six(1, -2, 3, -4, 5, -6));")
+
+    # Nested calls keep the argument registers live across two callees; a
+    # caller-saved temporary reused for the second call would show up here.
+    mix_body = gen_expr(rng, 1, ["a", "b"])
+    lines.append(f"noinline fn mix(a: i64, b: i64) -> i64 {{ {mix_body} }}")
+    combo_body = (
+        f"mix({gen_expr(rng, 1, ['a', 'b'])}, {gen_expr(rng, 1, ['b', 'c'])})"
+        f" + mix({gen_expr(rng, 1, ['c', 'a'])}, {gen_expr(rng, 1, ['a', 'b'])})"
+        f" + {gen_expr(rng, 1, ['a', 'b', 'c'])}"
+    )
+    lines.append(
+        "noinline fn combo(a: i64, b: i64, c: i64) -> i64 "
+        f"{{ {combo_body} }}"
+    )
+    for a, b, c in ((3, -5, 7), (-11, 0, 13), (999_999, -999_999, 1)):
+        calls.append(f"io::println(combo({a}, {b}, {c}));")
+
+    # Byte-sized match bindings exercise the aliased-register paths (`al`,
+    # `bl`, ...) and the guard spills around a partially live scrutinee.
+    lines.append(
+        "noinline fn classify(a: i64) -> i64 {\n"
+        "    var small: u8 = (a & 255) as u8;\n"
+        "    match small {\n"
+        "        n if n < 10 => n as i64,\n"
+        "        n if n < 100 => (n as i64) + 7,\n"
+        "        _ => 0 - (small as i64),\n"
+        "    }\n"
+        "}"
+    )
+    for value in (0, 5, 9, 10, 99, 100, 200, -1):
+        calls.append(f"io::println(classify({value}));")
+
+    # Enum dispatch and the two-result error ABI, including `?` propagation.
+    lines.append("enum Kind { Small, Large }")
+    lines.append(
+        "noinline fn kind_code(value: i64) -> i64 {\n"
+        "    var kind: Kind = Kind::Small;\n"
+        "    if value > 10 { kind = Kind::Large; }\n"
+        "    match kind {\n"
+        "        Kind::Small => 1,\n"
+        "        Kind::Large => 2,\n"
+        "    }\n"
+        "}"
+    )
+    for value in (0, 10, 11, -3):
+        calls.append(f"io::println(kind_code({value}));")
+
+    lines.append(
+        "noinline fn checked(value: i64) -> (i64, error?) {\n"
+        "    if value < 0 { ret 0, error(\"negative\"); }\n"
+        "    ret value * 2, null;\n"
+        "}"
+    )
+    lines.append(
+        "noinline fn forwarded(value: i64) -> (i64, error?) {\n"
+        "    let result = checked(value)?;\n"
+        "    ret result + 1, null;\n"
+        "}"
+    )
+    for index, value in enumerate((5, 0, -5)):
+        calls.append(
+            f"let (forwarded_value_{index}, forwarded_error_{index}) = forwarded({value});"
+        )
+        calls.append(
+            f"if forwarded_error_{index} != null {{ io::println(-1); }} "
+            f"else {{ io::println(forwarded_value_{index}); }}"
+        )
+
+    # `string::concat` allocates and copies through the string runtime; the
+    # resulting builder is an ordinary owned i8 array with cleanup at scope end.
+    lines.append(
+        "noinline fn labeled(n: i64) -> i64 {\n"
+        "    var text: i8[] = string::concat(\"protea\", \"-fuzz\");\n"
+        "    var count: i64 = text.len();\n"
+        "    text.free();\n"
+        "    count + (n & 7)\n"
+        "}"
+    )
+    for value in (1, 15, -1):
+        calls.append(f"io::println(labeled({value}));")
 
     # Tail recursion is a transform with its own lowering path: the call is the
     # returned expression and the accumulator is the second argument.
@@ -172,6 +252,67 @@ def gen_program(seed: int) -> str:
     for n in (0, 3, 15, -2):
         calls.append(f"io::println(slots({n}, 7));")
 
+    # Named-field types: scalar fields, nested types, field mutation, and a
+    # by-value struct parameter/return path. `Boxed` also checks that a nested
+    # aggregate field observes the same value after a field store.
+    lines.append("type Pair { left: i64, right: i64 }")
+    lines.append("type Boxed { pair: Pair, tag: i64 }")
+    pair_add = gen_expr(rng, 1, ["n", "a"])
+    lines.append(
+        "noinline fn pair_mix(n: i64, a: i64) -> i64 {\n"
+        "    var p: Pair = Pair { left: n, right: a };\n"
+        f"    p.left = p.left + ({pair_add});\n"
+        "    p.right = p.right ^ p.left;\n"
+        "    p.left + p.right\n"
+        "}"
+    )
+    for n, a in ((3, -5), (0, 11), (-7, 4)):
+        calls.append(f"io::println(pair_mix({n}, {a}));")
+
+    lines.append(
+        "noinline fn rotate(p: Pair) -> Pair {\n"
+        "    ret Pair { left: p.right, right: p.left + 1 };\n"
+        "}"
+    )
+    calls.append("var rotated: Pair = rotate(Pair { left: 4, right: 9 });")
+    calls.append("io::println(rotated.left);")
+    calls.append("io::println(rotated.right);")
+    lines.append(
+        "noinline fn nested(n: i64, a: i64) -> i64 {\n"
+        "    var b: Boxed = Boxed { pair: Pair { left: n, right: a }, tag: n + a };\n"
+        "    b.pair.right = b.pair.right + b.tag;\n"
+        "    b.pair.left + b.pair.right + b.tag\n"
+        "}"
+    )
+    for n, a in ((5, 7), (-2, 3), (0, -8)):
+        calls.append(f"io::println(nested({n}, {a}));")
+
+    # Dynamic arrays through the typed constructor: growth, push, `for value`
+    # iteration, indexed reads, and an explicit free inside the helper.
+    push_value = gen_expr(rng, rng.randint(1, 2), ["i", "a", "n"])
+    lines.append(
+        "noinline fn dynamic(n: i64, a: i64) -> i64 {\n"
+        "    var values: i64[] = array::new<i64>(0);\n"
+        "    var i: i64 = 0;\n"
+        f"    while i < n {{ values.push({push_value}); i += 1; }}\n"
+        "    var total: i64 = 0;\n"
+        "    for value in values { total += value; }\n"
+        "    var j: i64 = 0;\n"
+        "    while j < values.len() { total ^= values[j]; j += 1; }\n"
+        "    if n > 2 {\n"
+        "        var set_error: error? = values.set(1, 99);\n"
+        "        var got: i64 = 0;\n"
+        "        var got_error: error? = null;\n"
+        "        got, got_error = values.get(1);\n"
+        "        if set_error == null && got_error == null { total += got; }\n"
+        "    }\n"
+        "    values.free();\n"
+        "    total\n"
+        "}"
+    )
+    for n, a in ((0, 7), (1, 7), (5, -3), (17, 11)):
+        calls.append(f"io::println(dynamic({n}, {a}));")
+
     # Floating point arithmetic reduced back to an integer, so the printed
     # value stays exact across optimization levels.
     lines.append(
@@ -197,6 +338,48 @@ def gen_program(seed: int) -> str:
     )
     for bound in (0, 5, 64):
         calls.append(f"io::println(h({bound}));")
+
+    # Loop exits: the constant-trip unrollers, the periodic unroller, and the
+    # reduction hoisters all refuse a loop whose body can leave early. The
+    # literal bounds tempt the unroller, and the labeled `skip`/`break` cross
+    # a nested loop, which is where a broken exit scan misses them.
+    exit_cutoff = rng.choice([1, 2, 3, 5, 7])
+    lines.append(
+        "noinline fn exits(a: i64) -> i64 {\n"
+        "    var total: i64 = 0;\n"
+        "    var k: i64 = 0;\n"
+        "    while k < 12 {\n"
+        f"        if k == (a & 3) + 1 {{ break; }}\n"
+        "        total += k;\n"
+        "        k += 1;\n"
+        "    }\n"
+        "    var m: i64 = 0;\n"
+        "    while m < 10 {\n"
+        "        m += 1;\n"
+        "        if m % 3 == 0 { skip; }\n"
+        "        total += m * 2;\n"
+        "    }\n"
+        "    'outer: for i in 0..12 {\n"
+        "        for j in 0..12 {\n"
+        f"            if j > {exit_cutoff} {{ skip 'outer; }}\n"
+        "            if i * j == 30 { break 'outer; }\n"
+        "            total += i + j;\n"
+        "        }\n"
+        "    }\n"
+        "    total\n"
+        "}"
+    )
+    for a in (-9, 0, 3, 8):
+        calls.append(f"io::println(exits({a}));")
+
+    # User functions named exactly like NASM macros, registers, the entry point,
+    # and runtime symbols. Only colliding names are mangled, so a call that
+    # resolves the definition differently from the callee shows up here.
+    for name in ("at", "byte", "abs", "rel", "_start", "io_write_str"):
+        body = gen_expr(rng, 1, ["n", "a"])
+        lines.append(f"noinline fn {name}(n: i64, a: i64) -> i64 {{ {body} }}")
+        for n, a in ((3, 7), (-5, 2)):
+            calls.append(f"io::println({name}({n}, {a}));")
 
     body = "\n    ".join(calls)
     lines.append(f"fn main() -> error? {{\n    {body}\n    ret null;\n}}")

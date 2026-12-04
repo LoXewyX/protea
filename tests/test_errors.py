@@ -37,8 +37,12 @@ class GoStyleErrorTests(unittest.TestCase):
             }
         """)
         self.assertIn("fn split(value: i64) -> (i64, error?)", ir)
-        self.assertIn("mov rdx, rax", asm)
-        self.assertIn("mov qword [rbp -", asm)
+        self.assertIn("mov rax, rdi", asm)
+        self.assertIn("xor edx, edx", asm)
+        self.assertNotIn("mov rdx, rax", asm)
+        # The second result is either staged in the frame or tested straight
+        # from the register when that slot is a pure temporary.
+        self.assertRegex(asm, r"(?:mov qword \[rbp -|test rdx, rdx)")
 
     def test_error_literal_uses_nonlocal_rodata_symbol_across_functions(self):
         asm, _imports, _ir = self.compile_text("""
@@ -74,7 +78,7 @@ class GoStyleErrorTests(unittest.TestCase):
                 if err == null { 1 } else { 0 }
             }
         """)
-        self.assertIn("cmp", asm)
+        self.assertRegex(asm, r"(?:cmp qword \[rbp - \d+\], 0|test r[0-9a-z]+, r[0-9a-z]+)")
 
     def test_parse_errors_include_file_line_and_help(self):
         with tempfile.TemporaryDirectory(prefix="protea-errors-") as temp:
@@ -338,7 +342,7 @@ class GoStyleErrorTests(unittest.TestCase):
             }
             """
         )
-        self.assertIn("cmp qword", asm2)
+        self.assertRegex(asm2, r"(?:cmp qword \[rbp - \d+\], 0|test r[0-9a-z]+, r[0-9a-z]+)")
 
     def test_optional_error_propagates_with_question_mark(self):
         asm, _imports, _ir = self.compile_text("""
@@ -364,7 +368,9 @@ class GoStyleErrorTests(unittest.TestCase):
         """)
         self.assertIn("call inner", asm)
         self.assertIn("call outer", asm)
-        self.assertIn("mov qword [rbp -", asm)
+        # The second result is either staged in the frame or tested straight
+        # from the register when that slot is a pure temporary.
+        self.assertRegex(asm, r"(?:mov qword \[rbp -|test rdx, rdx)")
 
     def test_blank_identifier_discards_a_result(self):
         asm, _imports, _ir = self.compile_text("""
@@ -379,7 +385,7 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_external_function_can_use_two_register_return_convention(self):
         asm, imports, _ir = self.compile_text("""
-            import "lib/std/io/io.asm" {
+            use "lib/std/io/io.asm" {
                 fn write_str(value: &str) -> (i64, error?);
             }
             @unsafe
@@ -392,7 +398,9 @@ class GoStyleErrorTests(unittest.TestCase):
         """)
         self.assertIn("extern write_str", asm)
         self.assertEqual(len(imports), 1)
-        self.assertIn("mov qword [rbp -", asm)
+        # The second result is either staged in the frame or tested straight
+        # from the register when that slot is a pure temporary.
+        self.assertRegex(asm, r"(?:mov qword \[rbp -|test rdx, rdx)")
 
     def test_multiple_return_call_cannot_be_used_as_scalar(self):
         with self.assertRaisesRegex(ProteaError, "multi-ret call must be assigned"):
@@ -402,7 +410,7 @@ class GoStyleErrorTests(unittest.TestCase):
             """)
 
     def test_multiassignment_requires_two_results(self):
-        with self.assertRaisesRegex(ProteaError, "multiple assignment requires a function returning two values"):
+        with self.assertRaisesRegex(ProteaError, "multiple assignment requires a function returning multiple values"):
             self.compile_text("""
                 fn scalar() -> i64 { 1 }
                 fn main() -> i64 {
@@ -489,7 +497,9 @@ class GoStyleErrorTests(unittest.TestCase):
             }
         """)
         self.assertIn("ret 7, null  ; implicit", ir)
-        self.assertIn("mov rdx, rax", asm)
+        self.assertIn("mov rax, 7", asm)
+        self.assertIn("xor edx, edx", asm)
+        self.assertNotIn("mov rdx, rax", asm)
 
     def test_implicit_pair_return_works_in_if_branches(self):
         asm, _imports, ir = self.compile_text("""
@@ -524,7 +534,9 @@ class GoStyleErrorTests(unittest.TestCase):
             }
         """)
         self.assertIn("fn pair() -> (i64, error?)", ir)
-        self.assertIn("mov rdx, rax", asm)
+        self.assertIn("mov rax, 7", asm)
+        self.assertIn("xor edx, edx", asm)
+        self.assertNotIn("mov rdx, rax", asm)
 
     def test_implicit_pair_return_requires_pair_signature(self):
         with self.assertRaisesRegex(ProteaError, "multiple implicit ret values require"):
@@ -550,6 +562,32 @@ class GoStyleErrorTests(unittest.TestCase):
                     var err: error?;
                     owner, err = pair();
                     *borrowed
+                }
+            """)
+
+    def test_defer_must_appear_directly_in_the_function_body(self):
+        with self.assertRaisesRegex(ProteaError, "defer must appear directly in the function body"):
+            self.compile_text("""
+                fn main() {
+                    if true {
+                        defer { @unused var x: i64 = 1; }
+                    }
+                }
+            """)
+
+    def test_deferred_block_rejects_control_flow(self):
+        for body in ("ret;", "break;", "skip;"):
+            with self.assertRaisesRegex(
+                ProteaError,
+                "deferred block cannot contain ret, break, skip, or a tail value",
+            ):
+                self.compile_text(f"fn main() {{ defer {{ {body} }} }}")
+
+    def test_nested_defer_is_rejected(self):
+        with self.assertRaisesRegex(ProteaError, "nested defer is not supported"):
+            self.compile_text("""
+                fn main() {
+                    defer { defer { @unused var x: i64 = 1; } }
                 }
             """)
 
@@ -586,7 +624,7 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_write_apis_return_byte_count_and_error(self):
         asm, imports, _ir = self.compile_text("""
-            import "lib/std/io/io.asm" {
+            use "lib/std/io/io.asm" {
                 fn write_i64(value: i64) -> (i64, error?);
                 fn write_char(value: char) -> (i64, error?);
                 fn write_str(value: &str) -> (i64, error?);

@@ -1,0 +1,5 @@
+module:
+  name: std::f16
+  description: Limits and special values of the f16 type.
+
+source: f16.p

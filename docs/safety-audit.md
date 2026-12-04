@@ -29,7 +29,7 @@ only runs at scope exit.
 | ID | Surface | Impact | Status |
 |---|---|---|---|
 | SA-3 | Public pointer + length APIs (`array`, `net`, `io`, `channel`) | Out-of-bounds read or write when the caller supplies a length larger than the real object | **Mitigated**: first-class `&[T]`/`&mut [T]` views and slice-taking wrappers exist; raw pointer + length manifest functions are marked `unsafe` and require a `@unsafe` caller |
-| SA-4 | Raw file descriptors and handles (`net`, `thread`, `task`, `channel`, `arena`) | Double close/free, use-after-close, use-after-free | Open; wrap in move-only `Drop` owners |
+| SA-4 | Raw file descriptors and handles (`net`, `thread`, `task`, `channel`, `arena`) | Double close/free, use-after-close, use-after-free | **Partially mitigated**: `std::thread::threads::Thread` is a move-only `Drop` guard; `net`, `task`, `channel`, and `arena` still expose raw handles |
 | SA-5 | Manual pointer scans in `std::json` | A missed bound check would read past the input | Open; keep bounds checks and add differential fuzzing |
 | SA-6 | `@uninit` HTTP buffers | Unwritten bytes are uninitialized; reading them would expose stack data | Mitigated by reviewed bounds and stdlib trust; fuzz malformed requests |
 | SA-7 | `std::process::exit` / `std::os::exit` | Skips `Drop`, buffered I/O flush, and exit hooks | Documented; return an error instead when cleanup matters |
@@ -166,11 +166,14 @@ pub fn recv_into(connection: i64, buffer: &mut u8[]) -> (i64, error?) {
 }
 ```
 
-## SA-4: raw handles and manual lifetimes (open)
+## SA-4: raw handles and manual lifetimes (partially mitigated)
 
-`std::net` exposes `i64` file descriptors, while `std::thread`, `std::thread::task`,
-`std::channel`, and `std::arena` expose opaque `*u8` handles. They are
-move-only in practice but not in the type system:
+`std::thread::threads` now exports `Thread`, a move-only `Drop` guard around a
+raw thread handle: binding a handle to a `Thread` local joins it at scope exit,
+and `Thread.join()` can join early. The remaining handles are move-only in
+practice but not in the type system: `std::net` exposes `i64` file descriptors,
+while `std::thread::task`, `std::channel`, and `std::arena` expose opaque `*u8`
+handles.
 
 ```protea
 let listener, listen_error = net::listen(8080);
@@ -179,10 +182,14 @@ net::close(listener);
 net::send_bytes(listener, &raw data[0], 4);
 ```
 
-The same pattern applies to double `thread::join`, double `task::pool_free`,
-double `channel::free`, and `arena::free`. The assembly often guards against
-null and negative descriptors, but it cannot detect a reused descriptor or a
-second free.
+The same pattern applies to double `task::pool_free`, double `channel::free`,
+and `arena::free`. `thread::join` now rejects both a second join and a stale
+handle whose context slot has been reused, because handles carry a per-slot
+generation checked before joining. Spawn publishes the generation and active
+bit atomically, and join claims the context with a compare-exchange, so a stale
+join racing with slot reuse is rejected too. The other assembly often guards against null and
+negative descriptors, but it cannot detect a reused descriptor or a second
+free.
 
 Performant fix: owning wrapper types with `Drop`. The language already emits
 deterministic destructor calls and supports move-only named-field types:
@@ -204,8 +211,8 @@ adds no reference count. Methods that need the descriptor take `&Socket` or
 `&mut Socket`. The raw `net::*` functions can then become internal, like
 `os_native`, or be marked `@unsafe`.
 
-The same treatment applies to `Arena`, `Thread`, `TaskPool`, `Sender`, and
-`Receiver`. It is a type-system change, not a run-time check.
+The same treatment applies to `Arena`, `TaskPool`, `Sender`, and `Receiver`.
+It is a type-system change, not a run-time check.
 
 ## SA-5: manual pointer scans in `std::json` (open)
 
@@ -277,18 +284,18 @@ signature. `README.md` and `docs/api-reference.md` already say this.
 The zero-cost direction is an explicit unsafe context, as Rust does:
 
 - Raw pointer dereference, raw indexing, and calls to `@unsafe` functions
-  are allowed only inside a `@unsafe` function (or a future `unsafe { ... }`
-  block).
+  are allowed only inside a `@unsafe` function or an `unsafe { ... }` block.
 - Safe code can still hold and compare raw pointers; it just cannot
   dereference them.
 - Imported assembly declarations are marked `@unsafe` automatically.
 - No run-time check is added; the boundary becomes visible in source review.
 
-Implementado: la primera mitad de esa dirección. `protea/sema.py` rechaza
-ahora una desreferencia (`*pointer`) o una indexación (`pointer[i]`) de un
-puntero crudo cuando la función que la contiene no está marcada `@unsafe`.
-El chequeo es puramente semántico y no emite código: el IR y el ensamblado de
-los programas ya válidos no cambian.
+Implementado. `protea/sema.py` rechaza una desreferencia (`*pointer`) o una
+indexación (`pointer[i]`) de un puntero crudo cuando ni la función que la
+contiene está marcada `@unsafe` ni la operación vive dentro de un bloque
+`unsafe { ... }`. El bloque otorga el permiso solo a su cuerpo, mantiene el
+ámbito y la limpieza de un bloque normal, y el chequeo es puramente semántico:
+el IR y el ensamblado de los programas ya válidos no cambian.
 
 ```protea
 fn peek(pointer: *i64) -> bool { pointer != null }  // permitido
@@ -302,7 +309,7 @@ la restricción alcanza solo a las operaciones que acceden a memoria. Las
 funciones de los módulos fuente de la biblioteca estándar se consideran
 trusted (`_trusted_uninit`) y no necesitan el atributo, igual que con
 `@uninit`. Además, toda declaración externa escrita en código Protea
-(`extern "C" fn ...;` o `import "x.asm" { fn ...; }`) se marca `unsafe`
+(`extern "C" fn ...;` o `use "x.asm" { fn ...; }`) se marca `unsafe`
 automáticamente: el compilador no puede comprobar su cuerpo, así que cada
 llamada exige un llamador `@unsafe`. Las funciones de los manifiestos
 `.pmod.yaml` conservan su flag `unsafe` explícito (por defecto `false`),

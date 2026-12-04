@@ -1,0 +1,5 @@
+module:
+  name: std::u8
+  description: Range of the u8 type.
+
+source: u8.p

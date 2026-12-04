@@ -136,6 +136,17 @@ functions:
       - i64
     return: bool
     mutates_first_arg: true
+  append_bytes_u8:
+    symbol: array_append_bytes
+    unsafe: true
+    params:
+    - - values
+      - u8[]
+    - - source
+      - '*u8'
+    - - count
+      - i64
+    return: bool
   append_slice:
     symbol: array_append_bytes
     params:
@@ -1870,5 +1881,6 @@ impls:
       - - self
         - error?[]
       return: '*error?'
+
 dependencies:
 - std::convert

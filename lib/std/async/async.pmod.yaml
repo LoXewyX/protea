@@ -3,8 +3,7 @@ module:
   description: "Async runtime entry points backed by the thread runtime."
 
 # Protea standard-library module manifest (YAML 1.2)
-assembly:
-- ../thread/thread.asm
+source: async.p
 functions:
   spawn:
     symbol: protea_thread_spawn

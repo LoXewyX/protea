@@ -226,6 +226,14 @@ functions:
     - - park
       - bool
     return: void
+  set_park_batch:
+    symbol: protea_channel_set_park_batch
+    params:
+    - - channel
+      - '*u8'
+    - - batch
+      - i64
+    return: void
   free:
     symbol: protea_channel_free
     params:

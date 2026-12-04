@@ -72,6 +72,42 @@ def available_cpus() -> list[int]:
         return list(range(os.cpu_count() or 1))
 
 
+def _sibling_cpus(cpu: int) -> set[int]:
+    path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return {cpu}
+    siblings: set[int] = set()
+    for part in text.split(","):
+        if "-" in part:
+            first, last = part.split("-", 1)
+            siblings.update(range(int(first), int(last) + 1))
+        else:
+            siblings.add(int(part))
+    return siblings or {cpu}
+
+
+def benchmark_cpus() -> list[int]:
+    """Prefer one logical CPU per physical core.
+
+    The first N logical CPUs are often SMT siblings, which makes four threads
+    contend for two cores and understates the shard speedup. Keep the allowed
+    order but skip siblings; fall back to logical CPUs when the host has fewer
+    than THREADS physical cores.
+    """
+    cpus = available_cpus()
+    physical: list[int] = []
+    seen: set[int] = set()
+    for cpu in cpus:
+        key = min(_sibling_cpus(cpu))
+        if key in seen:
+            continue
+        seen.add(key)
+        physical.append(cpu)
+    return physical if len(physical) >= THREADS else cpus
+
+
 def build(source: Path, output: Path, std_path: Path | None = None) -> None:
     command = [
         sys.executable, str(ROOT / "proteac.py"), str(source),
@@ -163,7 +199,7 @@ def main() -> int:
     args = parser.parse_args()
     runs = max(3, args.runs)
 
-    cpus = available_cpus()
+    cpus = benchmark_cpus()
     single_cpus = cpus[:1]
     threaded_cpus = cpus[:THREADS]
 

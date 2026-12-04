@@ -16,6 +16,8 @@ class DiagnosticCodeTests(unittest.TestCase):
             "unknown type 'Point'": "E0303",
             "expected an expression": "E0202",
             "unexpected token '}'": "E0201",
+            "thread fn is not supported": "E0203",
+            "async fn is not supported": "E0204",
             "function main: call expects i64, got bool": "E0401",
             "method Point.hidden is priv to its module; mark it `pub` or `prot`": "E0602",
             "cannot find standard module 'std::nope'": "E0702",

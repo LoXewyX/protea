@@ -1,0 +1,9 @@
+module:
+  name: std::gfx
+  description: Software raster canvas with drawing primitives, box-filtered downsampling, PPM and PNG export, and truecolor terminal output.
+
+
+assembly:
+- gfx.asm
+
+source: gfx.p

@@ -84,6 +84,28 @@ FLOAT_INTRINSICS = {
     "from_bits_f32": ("u32", "f32"),
 }
 
+# SSE4.1 rounding. Each one is a single `roundsd` with a fixed immediate; the
+# fallback for `--cpu baseline` (and for CPUs without SSE4.1) is a truncation
+# plus the correction that the plain conversion misses. `ROUNDSD` leaves
+# infinities and NaN alone, which is exactly what floor/ceil/trunc mean for
+# them; the fallback gets there with an exponent test.
+# name -> (ROUNDSD immediate, direction of the correction)
+ROUNDING_INTRINSICS = {
+    "floor_f64": (1, -1),
+    "ceil_f64": (2, 1),
+    "trunc_f64": (3, 0),
+}
+
+# FMA3 multiply-add. `vfmadd213sd xmm1, xmm2, xmm3` computes `xmm1 * xmm2 +
+# xmm3` with a single rounding, so one Horner step of a polynomial is one
+# instruction instead of two. Only the VEX (register-source) encoding exists,
+# so the CPU must have both FMA3 and usable AVX state; the portable lowering is
+# `mulsd` plus `addsd`, which computes the same value with a rounding in the
+# middle. name -> (parameter types, return type)
+FMA_INTRINSICS = {
+    "fma_f64": (("f64", "f64", "f64"), "f64"),
+}
+
 AVX2_COMPARE_INTRINSICS = {
     "avx2_cmpeq_mask_i64x4": {
         "params": ("*i64", "*i64"),
@@ -100,7 +122,11 @@ AVX2_COMPARE_INTRINSICS = {
 BUILTIN_NAMES = frozenset(INTRINSICS) | frozenset(SIMD_INTRINSICS) | frozenset(
     AVX2_COMPARE_INTRINSICS
 ) | frozenset(
+    FMA_INTRINSICS
+) | frozenset(
     FLOAT_INTRINSICS
+) | frozenset(
+    ROUNDING_INTRINSICS
 ) | frozenset(
     {
         "assert",
@@ -119,7 +145,9 @@ BUILTIN_NAMES = frozenset(INTRINSICS) | frozenset(SIMD_INTRINSICS) | frozenset(
 )
 
 FEATURE_FLAGS = {
+    "fma": "__protea_has_fma",
     "popcnt": "__protea_has_popcnt",
+    "sse41": "__protea_has_sse41",
     "lzcnt": "__protea_has_lzcnt",
     "bmi1": "__protea_has_bmi1",
     "bmi2": "__protea_has_bmi2",

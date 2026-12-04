@@ -126,7 +126,9 @@ def _parse_manifest_signatures(
 
     try:
         parsed = Parser(
-            tokenize("\n".join(source_lines)), path=path
+            tokenize("\n".join(source_lines)),
+            path=path,
+            allow_await_identifier=True,
         ).parse()
     except ProteaError as exc:
         exc.add_location(path=path)

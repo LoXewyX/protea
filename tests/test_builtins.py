@@ -421,7 +421,7 @@ class BuiltinCompileTests(unittest.TestCase):
             )
 
     def test_destructuring_requires_two_result_call(self):
-        with self.assertRaisesRegex(ProteaError, "returning two values"):
+        with self.assertRaisesRegex(ProteaError, "returning multiple values"):
             compile_source(
                 self._write(
                     """
@@ -913,6 +913,35 @@ class NativeBuiltinTests(unittest.TestCase):
             ],
         )
 
+    def test_large_radix_sort_skips_empty_digits_and_keeps_order(self):
+        result = self.compile_and_run(
+            """
+            use std::array;
+            use std::io;
+
+            fn main() {
+                var values: i64[] = array::new<i64>(8);
+                var i: i64 = 0;
+                while i < 2000 {
+                    values.push((i * 2654435761) % 2000003 - 1000000);
+                    i += 1;
+                }
+                values.sort();
+                var ordered: bool = true;
+                var checksum: i64 = 0;
+                i = 0;
+                while i < values.len() {
+                    checksum = checksum * 31 + values[i];
+                    if i > 0 && values[i - 1] > values[i] { ordered = false; }
+                    i += 1;
+                }
+                io::println(ordered, checksum);
+                values.free();
+            }
+            """
+        )
+        self.assertEqual(result.stdout, "true1973114835104770015\n")
+
     def test_f16_conversion_edge_cases(self):
         cases = [
             (0x00000000, 0x00000000),
@@ -978,6 +1007,29 @@ class NativeBuiltinTests(unittest.TestCase):
         self.assertEqual(
             result.stdout.splitlines(),
             ["16", "8", "8", "true", "true", "true", "true"],
+        )
+
+    def test_float_bit_intrinsics_fold_literal_arguments(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn main() {
+                // A literal argument is a constant bit pattern, so these two are
+                // identities the optimizer resolves: `from_bits_f64` must keep
+                // the exact bits (including a NaN payload and negative zero),
+                // and `to_bits_f64` must read them back.
+                io::println(to_bits_f64(from_bits_f64(9221120237041090561)));
+                io::println(to_bits_f64(from_bits_f64(9223372036854775808)));
+                io::println(to_bits_f64(0.5));
+                io::println(from_bits_f64(9218868437227405312) > 1.0e308);
+                io::println(to_bits_f64(-0.0) == 9223372036854775808);
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["9221120237041090561", "9223372036854775808", "4602678819172646912", "true", "true"],
         )
 
     def test_math_sqrt_uses_sse2(self):

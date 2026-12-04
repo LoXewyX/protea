@@ -4,13 +4,14 @@
 ; Linux task with CLONE_VM/CLONE_THREAD and a dedicated stack. The stack comes
 ; from a static pool of 32 stacks, and join returns it for reuse.
 ;
-; thread_spawn(task: fn(i64)->void, arg: i64) -> context* (or null)
-; thread_join(context*) -> bool
+; thread_spawn(task: fn(i64)->void, arg: i64) -> handle (or null)
+; thread_join(handle) -> bool
 ; runtime_cpu_count() -> online CPUs in the calling process affinity mask
 ; runtime_parallelism()/runtime_set_parallelism() -> scheduler worker limit
 ;
-; A caller must join each successful handle exactly once. Do not free or reuse
-; an argument's storage before the child has completed.
+; A caller must join each successful handle exactly once. A repeated or stale
+; join returns false. Do not free or reuse an argument's storage before the
+; child has completed.
 
 bits 64
 default rel
@@ -31,6 +32,11 @@ default rel
 
 %define THREAD_STACK_SIZE    1048576
 %define THREAD_CONTEXT_PAGE   4096
+; Context stride is 64 bytes: fn, arg, stack top, stack size, child_tid,
+; static slot, and an atomic state word (generation + active/joined bits).
+%define THREAD_CONTEXT_STATE 48
+%define THREAD_STATE_JOINED 1
+%define THREAD_STATE_ACTIVE 2
 ; Payload page: thread_spawn_bytes copies the caller's value here so the child
 ; never reads the (possibly dead) caller stack frame.
 %define THREAD_PAYLOAD_PAGE   4096
@@ -223,7 +229,7 @@ protea_task_pool_static_alloc:
     pop rbx
     ret
 
-; RDI=function pointer RSI=argument. Returns opaque context pointer in RAX.
+; RDI=function pointer RSI=argument. Returns an opaque handle in RAX.
 
 protea_thread_spawn:
     xor edx, edx                   ; no payload copy: the argument is in RSI
@@ -301,6 +307,13 @@ protea_thread_spawn_common:
     mov qword [r14 + 24], THREAD_STACK_SIZE
     mov qword [r14 + 32], 0          ; kernel child_tid word
     mov qword [r14 + 40], r15        ; static pool index
+    mov rax, qword [r14 + THREAD_CONTEXT_STATE]
+    shr rax, 2                    ; previous generation
+    inc rax
+    mov rdx, rax
+    shl rdx, 2
+    or rdx, THREAD_STATE_ACTIVE
+    xchg rdx, qword [r14 + THREAD_CONTEXT_STATE]
     test rbx, rbx
     jle .spawn_payload_ready
     ; Payload area for this slot, copied byte-wise before the clone.
@@ -327,9 +340,15 @@ protea_thread_spawn_common:
     test rax, rax
     js .spawn_free_stack
 
-    ; Parent returns the context handle. The child_tid word is initialized by
-    ; the kernel because CLONE_CHILD_SETTID was requested.
-    mov rax, r14
+    ; Parent returns an opaque handle: slot index in the low byte, generation
+    ; in the upper bits. A stale handle is rejected before it can join a
+    ; recycled context. The child_tid word is initialized by the kernel because
+    ; CLONE_CHILD_SETTID was requested.
+    mov rax, qword [r14 + THREAD_CONTEXT_STATE]
+    shr rax, 2
+    shl rax, 8
+    lea rdx, [r15 + 1]
+    or rax, rdx
     add rsp, 16
     pop r15
     pop r14
@@ -349,6 +368,7 @@ protea_thread_spawn_common:
     ud2
 
 .spawn_free_stack:
+    lock btr qword [r14 + THREAD_CONTEXT_STATE], 1
     mov rdi, qword [r14 + 40]
     call protea_thread_static_free
 .spawn_release_slot:
@@ -363,13 +383,32 @@ protea_thread_spawn_common:
     pop rbx
     ret
 
-; RDI=context. Waits for kernel to clear child_tid and wakes on futex. Handles
-; exactly one joiner; success returns the context and stack slots to the pool.
+; RDI=opaque handle: slot index in the low byte, generation above it. Validate
+; the generation and claim the context by compare-exchanging the atomic state
+; word; then wait for the kernel to clear child_tid. A repeated or stale join
+; returns false instead of freeing or joining another context.
 protea_thread_join:
     test rdi, rdi
     jz .join_fail
     push r12
-    mov r12, rdi
+    mov rax, rdi
+    mov ecx, eax
+    and ecx, 0xff
+    dec ecx
+    cmp ecx, THREAD_STATIC_COUNT
+    jae .join_fail_pop
+    mov rdx, rcx
+    shl rdx, 6
+    lea r12, [rel protea_thread_contexts]
+    add r12, rdx
+    shr rax, 8
+    mov rdx, rax
+    shl rdx, 2
+    or rdx, THREAD_STATE_ACTIVE
+    lea rcx, [rdx + THREAD_STATE_JOINED]
+    mov rax, rdx
+    lock cmpxchg qword [r12 + THREAD_CONTEXT_STATE], rcx
+    jne .join_fail_pop
 .join_wait:
     mov eax, dword [r12 + 32]
     test eax, eax
@@ -384,9 +423,14 @@ protea_thread_join:
     syscall
     jmp .join_wait                 ; EAGAIN/EINTR and spurious wake are safe
 .join_done:
+    lock btr qword [r12 + THREAD_CONTEXT_STATE], 1
     mov rdi, qword [r12 + 40]
     call protea_thread_static_free
     mov eax, 1
+    pop r12
+    ret
+.join_fail_pop:
+    xor eax, eax
     pop r12
     ret
 .join_fail:

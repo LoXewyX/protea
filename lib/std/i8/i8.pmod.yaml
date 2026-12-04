@@ -1,0 +1,5 @@
+module:
+  name: std::i8
+  description: Range of the i8 type.
+
+source: i8.p

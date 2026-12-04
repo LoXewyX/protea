@@ -12,7 +12,9 @@ from .intrinsics import (
     BUILTIN_NAMES,
     FEATURE_FLAGS,
     FLOAT_INTRINSICS,
+    FMA_INTRINSICS,
     INTRINSICS,
+    ROUNDING_INTRINSICS,
     SIMD_INTRINSICS,
 )
 from .registers import (
@@ -46,6 +48,58 @@ from .typesys import (
     type_align,
     type_name,
     type_size,
+)
+
+# Home registers for loop-carried f64 locals. XMM0-XMM7 stay scratch for the
+# tree lowering and the float intrinsics; the vectorized array lowerings use
+# XMM8-XMM15, so a function containing one never takes these homes.
+XMM_F64_HOME_REGS = tuple(f"xmm{index}" for index in range(8, 16))
+
+# Registers that hold the mirror of an XMM home across a call. An XMM register
+# is caller-saved in the System V ABI, so the mirror has to live somewhere the
+# callee preserves.
+CALLEE_SAVED_MIRROR_REGS = ("rbx", *CALLEE_SAVED_TEMP_REGS)
+
+
+# Statement kinds, used to tell a nested block apart from a nested expression
+# while scanning a loop body for how it touches a candidate local.
+STATEMENT_KINDS = frozenset(
+    {
+        "var",
+        "assign_multi",
+        "assign",
+        "expr",
+        "discard",
+        "tail",
+        "ret",
+        "if",
+        "while",
+        "for",
+        "for_in",
+        "break",
+        "skip",
+        "block",
+    }
+)
+
+# The mask that turns an f64 into its absolute value: every bit but the sign.
+# `from_bits_f64(to_bits_f64(x) & F64_ABS_MASK)` is `fabs`, one `andpd` when the
+# value is already in an XMM register.
+F64_ABS_MASK = 0x7FFFFFFFFFFFFFFF
+
+# The sign bit alone. `xorpd` with it negates a value in an XMM register, which
+# is what `-x` means for every f64, including `-0.0`, infinities and NaN.
+F64_SIGN_MASK = 0x8000000000000000
+
+# A loop is skipped when it contains one of these lowerings, because they use
+# XMM8-XMM15 as scratch.
+XMM_HOME_BLOCKERS = (
+    "_vector_array_map",
+    "_vector_affine_i64_reduction",
+    "_vector_i64_pointer_sum",
+    "_vector_i64_xor_sum",
+    "_hoist_simd_dynamic_reduction",
+    "_hoist_simd_fixed_reduction",
 )
 
 
@@ -96,11 +150,14 @@ def struct_display_symbols(typ: StructType, formatters: dict[str, Any]) -> set[s
 def is_aggregate_return(typ: Any) -> bool:
     """Whether a value of this type is returned through a caller-owned buffer.
 
-    Named-field values and Range<T> descriptors are aggregates: a Protea
-    caller passes the destination address in the ABI slot after the declared
-    arguments, and the callee returns that address in RAX.
+    Named-field values, Range<T> descriptors, and multi-value returns with
+    more than two values are aggregates: a Protea caller passes the destination
+    address in the ABI slot after the declared arguments, and the callee
+    returns that address in RAX. Two-value returns keep the RAX/RDX pair.
     """
-    return isinstance(typ, (StructType, RangeType))
+    return isinstance(typ, (StructType, RangeType)) or (
+        isinstance(typ, MultiReturnType) and len(typ.items) > 2
+    )
 
 
 def signed_division_magic(divisor: int) -> tuple[int, int]:
@@ -175,6 +232,98 @@ def _trace_errors(method):
     return wrapper
 
 
+# Names NASM's preprocessor or parser already owns. A Protea function or global
+# with one of these spellings cannot be emitted as a bare label: `at`, `struc`,
+# `istruc` and `iend` are multi-line macros, and size/directive tokens such as
+# `byte`, `section`, `abs` or `rel` fail inside a symbol position. Instruction
+# mnemonics are accepted as labels, so they are deliberately left alone.
+NASM_RESERVED_IDENTIFIERS = frozenset(
+    """
+    abs align alignb at bits byte common cpu db dd default dq dt dw dy dz dword
+    endstruc equ extern far global iend incbin istruc lock near nosplit o16 o32
+    o64 org oword qword rel rep repe repne repnz repz resb resd reso resq rest
+    resw resy resz section segment seg short static strict struc times tword
+    use16 use32 use64 word wrt yword zword
+    """.split()
+) | frozenset(
+    reg
+    for width in ("", "b", "w", "d")
+    for index in range(8, 16)
+    for reg in (f"r{index}{width}",)
+) | frozenset(
+    """
+    ah al ax bh bl bp bpl bx ch cl cs cx dh dil di dl dr0 dr1 dr2 dr3 dr4 dr5
+    dr6 dr7 ds dx eax ebp ebx ecx edi edx eip es esi esp fs gs ip mm0 mm1 mm2
+    mm3 mm4 mm5 mm6 mm7 r8 r9 r10 r11 r12 r13 r14 r15 rax rbp rbx rcx rdi rdx
+    rip rsi rsp si sil sp spl ss st0 st1 st2 st3 st4 st5 st6 st7
+    """.split()
+) | frozenset(f"xmm{index}" for index in range(32)) | frozenset(
+    f"ymm{index}" for index in range(32)
+) | frozenset(f"zmm{index}" for index in range(32)) | frozenset(
+    f"k{index}" for index in range(8)
+)
+
+
+def asm_symbol_needs_escape(name: str) -> bool:
+    """Whether a user symbol would collide with assembler or runtime syntax."""
+    if name.startswith("__protea_inline_"):
+        # Inline-module names are already compiler-owned and namespaced; a
+        # second `__protea_user_` prefix only made them harder to recognize.
+        return False
+    return (
+        name in NASM_RESERVED_IDENTIFIERS
+        or name == "_start"
+        or name.startswith("__protea")
+    )
+
+
+class _PressureProfile:
+    """Incremental max of the per-statement pressure contributions.
+
+    With an empty register set every statement contributes ``base``; when the
+    statement's own local is register-backed it contributes ``reg`` instead.
+    No statement depends on any other local's allocation, so the function
+    pressure is just the maximum over these independent choices.
+    """
+
+    def __init__(self, records: list[tuple[str | None, int, int]], cap: int):
+        # Keep exact maxima above the temporary-register budget: the final
+        # ``required_temps`` is capped by the available pool, not by four.
+        cap = max(cap, max((max(base, reg) for _name, base, reg in records), default=0))
+        self.cap = cap
+        self.values: list[int] = []
+        self.base: list[int] = []
+        self.reg: list[int] = []
+        self.by_name: dict[str, list[int]] = {}
+        counts = [0] * (cap + 1)
+        for name, base, reg in records:
+            index = len(self.values)
+            base = min(base, cap)
+            reg = min(reg, cap)
+            self.values.append(base)
+            self.base.append(base)
+            self.reg.append(reg)
+            counts[base] += 1
+            if name is not None:
+                self.by_name.setdefault(name, []).append(index)
+        self.counts = counts
+
+    def maximum(self) -> int:
+        for value in range(self.cap, -1, -1):
+            if self.counts[value]:
+                return value
+        return 0
+
+    def set_name(self, name: str, active: bool) -> None:
+        for index in self.by_name.get(name, ()):
+            old = self.values[index]
+            new = self.reg[index] if active else self.base[index]
+            if old != new:
+                self.counts[old] -= 1
+                self.counts[new] += 1
+                self.values[index] = new
+
+
 class FunctionCompiler:
     ARG_REGS = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
     ARG_LOW_REGS = ["dil", "sil", "dl", "cl", "r8b", "r9b"]
@@ -201,18 +350,44 @@ class FunctionCompiler:
         self.compiler = compiler
         self.fn = fn
         self.name = fn["name"]
+        self.asm_name = compiler.symbol_for(fn["name"])
+        # How `fma_f64` is lowered in this body: "auto" probes once per call,
+        # which is what every body needs; the multiversioned variants set
+        # "hardware" or "portable" so the choice costs nothing inside a chain.
+        self.fma_mode = "auto"
         self.lines: list[str] = []
         # Cold loop-failure helpers are emitted after the function's RET so the
         # hot path can fall through on success without an unconditional jump.
         self.deferred_cold_blocks: list[tuple[str, str]] = []
+        # Slab fast paths fall through on success; their runtime fallback is
+        # emitted after the function's RET and jumps back to the inline result.
+        self.deferred_slab_blocks: list[tuple[str, str, str]] = []
+        # `if cond { ret ...; }` with no else is an early-exit guard. Emitting
+        # its body out of line keeps the common path falling through instead
+        # of jumping over the rare return, which is the hot shape of every
+        # recursion base case.
+        self.deferred_early_returns: list[tuple[str, list[dict[str, Any]]]] = []
+        # Inline lowerings use their own counters so they do not renumber the
+        # loop/flow labels that assembly regression tests identify.
+        self.slab_inline_id = 0
         self.vars: dict[str, dict[str, Any]] = {}
+        # Parameters (and locals) the body assigns to, filled in by the
+        # register allocator before frameless decisions are made.
+        self.written_names: set[str] = set()
         self.frame_size = 0
         self.stack_depth = 0
         self.label_id = 0
         self.return_label = f".L_{self.name}_ret"
+        self.self_tail_loop_label = f".L_{self.name}_tail_loop"
+        self.self_tail_body_label = f".L_{self.name}_tail_body"
         self.bounds_fail_label = f".L_{self.name}_bounds_fail"
         self.bounds_fail_used = False
         self.range_for_in_bounds: list[tuple[str, Any]] = []  # (index var name, end node)
+        # Dynamic arrays whose length was checked once against the enclosing
+        # counted loop's bound, so ``arr[i]`` no longer needs its own checks.
+        self.loop_array_bounds: list[tuple[str, str]] = []  # (array name, index var name)
+        self.loop_array_data_regs: list[tuple[str, str, str]] = []  # (array, index, data reg)
+        self.reserved_loop_regs: set[str] = set()
         self.null_fail_label = f".L_{self.name}_null_fail"
         self.null_fail_used = False
         self.arithmetic_fail_label = f".L_{self.name}_arithmetic_fail"
@@ -277,7 +452,31 @@ class FunctionCompiler:
         self.local_regs: list[str] = []
         self.loop_constant_regs: dict[int, str] = {}
         self.temp_regs: list[str] = []
+        # Locals in R9 whose live interval never contains a call (empty until
+        # the allocator runs).
+        self.volatile_local_names: set[str] = set()
+        # One entry per enclosing loop that keeps f64 locals in XMM registers:
+        # name -> "xmmN". While a frame is active the XMM register is the
+        # authoritative copy and the local's register/frame home is the mirror
+        # written at call boundaries and at loop exit.
+        self.xmm_home_frames: list[dict[str, str]] = []
+        self.body_home_plan: dict[str, str] = {}
+        self.xmm_home_spill_top = 0
+        self._exclusive_mirror_regs: set[str] = set()
+        self.xmm_f64_loops_allowed = self._xmm_f64_loops_allowed(fn["body"])
+        # Function-scoped deferred blocks, executed LIFO at the single return
+        # label. They stay in the body for type/liveness analysis and are
+        # skipped at their declaration point by gen_stmt.
+        self.defers: list[dict[str, Any]] = [
+            statement for statement in fn["body"] if statement.get("defer")
+        ]
         self.has_call = self._has_nonintrinsic_call(fn["body"]) or self.ownership_cleanup or self.drop_cleanup
+        # Reusing the frame for a direct self-tail call turns the whole body
+        # into a loop. That saves the prologue and callee-saved pops, but a
+        # body with many nested calls loses more from the larger loop than it
+        # saves in frame traffic (measured on Tak: four call sites regressed,
+        # while Ackermann's three improved). Keep the rewrite for small bodies.
+        self.self_tail_frame_reuse = self._nonintrinsic_call_count(fn["body"]) <= 4
         self.allocate_registers(fn["body"])
         # Named-field types are returned through a caller-provided destination
         # pointer (a hidden trailing argument). The callee keeps that pointer in
@@ -323,6 +522,7 @@ class FunctionCompiler:
         # assignments. Ordinary calls retain the public RAX/RDX multi-return ABI.
         self.spsc_multi_return_regs: tuple[str, str | None] | None = None
         self.spsc_multi_return_second_unused = False
+        self.spsc_accumulate_reg: str | None = None
         self.spsc_call_result_unused = False
         if self.spsc_cursor_plan is not None:
             available_cursor_regs = [
@@ -409,7 +609,51 @@ class FunctionCompiler:
                             # Compare the remote TAIL cursor directly so the
                             # inlined receiver does not clobber this mask.
                             self.spsc_cursor_plan["mask_reg"] = "r10"
-        self.frameless = self._can_omit_frame_pointer()
+        # Magic-constant division lowers to a one-operand IMUL/CQO pair that
+        # writes RDX:RAX. A third parameter kept in RDX would be destroyed
+        # before its first use, so those functions must spill parameters
+        # through the framed entry path instead of staying frameless.
+        incoming_uses_rdx = any(
+            self.ARG_REGS[slot + offset] == "rdx"
+            for _name, typ, slot in self._param_slots()
+            for offset in range(2 if is_str_type(typ) else 1)
+        )
+        incoming_uses_rcx = any(
+            self.ARG_REGS[slot + offset] == "rcx"
+            for _name, typ, slot in self._param_slots()
+            for offset in range(2 if is_str_type(typ) else 1)
+        )
+
+        def body_uses_division(node: Any) -> bool:
+            if isinstance(node, dict):
+                if (node.get("kind") == "binary" and node.get("op") in ("/", "%")) or (
+                    node.get("kind") == "assign" and node.get("op") in ("/=", "%=")
+                ):
+                    return True
+                return any(body_uses_division(child) for child in node.values())
+            if isinstance(node, (list, tuple)):
+                return any(body_uses_division(child) for child in node)
+            return False
+
+        def body_uses_variable_shift(node: Any) -> bool:
+            # Shifts with a non-constant count stage the count in CL, which is
+            # the fourth argument register; keep such parameters spilled.
+            if isinstance(node, dict):
+                if node.get("kind") == "binary" and node.get("op") in ("<<", ">>", ">>>"):
+                    if (node.get("right") or {}).get("kind") != "int":
+                        return True
+                if node.get("kind") == "assign" and node.get("op") in ("<<=", ">>=", ">>>="):
+                    if (node.get("value") or {}).get("kind") != "int":
+                        return True
+                return any(body_uses_variable_shift(child) for child in node.values())
+            if isinstance(node, (list, tuple)):
+                return any(body_uses_variable_shift(child) for child in node)
+            return False
+
+        self.frameless = self._can_omit_frame_pointer() and not (
+            (incoming_uses_rdx and body_uses_division(fn["body"]))
+            or (incoming_uses_rcx and body_uses_variable_shift(fn["body"]))
+        )
         if self.frameless:
             for name, _typ, slot in self._param_slots():
                 info = self.vars[name]
@@ -1314,6 +1558,30 @@ class FunctionCompiler:
         return {name: (bounds[0], bounds[1]) for name, bounds in intervals.items()}
 
     @staticmethod
+    def _call_end_positions(value: Any) -> list[int]:
+        """Return call positions in the same coordinate space as live intervals."""
+        positions: list[int] = []
+        position = 0
+
+        def walk(node: Any) -> None:
+            nonlocal position
+            if isinstance(node, (list, tuple)):
+                for item in node:
+                    walk(item)
+                return
+            if not isinstance(node, dict):
+                return
+            position += 1
+            kind = node.get("kind")
+            for child in node.values():
+                walk(child)
+            if kind == "call":
+                positions.append(position)
+
+        walk(value)
+        return positions
+
+    @staticmethod
     def _address_taken_by_block(value: Any) -> dict[int, set[str]]:
         """Collect address-taken locals for every AST list in one traversal.
 
@@ -1431,6 +1699,24 @@ class FunctionCompiler:
                 and not is_str_type(typ)
                 and scalar_size(typ) in (1, 2, 4, 8)
             )
+        if kind == "index":
+            # An array/pointer subscript lowers through RAX/R10/R11 and never
+            # touches the ABI argument registers.  It is safe to evaluate it
+            # after an earlier argument has been staged in RDI/RSI/R8/R9 as
+            # long as the subscript itself has no calls or mutations.
+            if FunctionCompiler._node_contains_call(node):
+                return False
+
+            def no_effect(value: Any) -> bool:
+                if isinstance(value, dict):
+                    if value.get("kind") in ("assign", "postfix", "prefix"):
+                        return False
+                    return all(no_effect(child) for child in value.values())
+                if isinstance(value, (list, tuple)):
+                    return all(no_effect(child) for child in value)
+                return True
+
+            return no_effect(node)
         if kind == "unary" and node.get("op") in ("+", "-", "!", "~"):
             return FunctionCompiler._call_argument_fastpath_safe(node.get("value"))
         if kind == "binary" and node.get("op") in (
@@ -1962,10 +2248,12 @@ class FunctionCompiler:
                         else 0
                     )
             elif kind in ("ret", "tail") and st.get("values") is not None:
-                first, second = st["values"]
                 pressure = max(
-                    expression_pressure(first, address_taken),
-                    1 + expression_pressure(second, address_taken),
+                    (
+                        index + expression_pressure(value, address_taken)
+                        for index, value in enumerate(st["values"])
+                    ),
+                    default=0,
                 )
             elif kind in ("expr", "tail", "ret"):
                 value = st.get("value")
@@ -1977,6 +2265,198 @@ class FunctionCompiler:
             result = max(result, pressure)
         return result
 
+    @staticmethod
+    def _pressure_contributions(
+        statements: list[dict[str, Any]],
+        address_taken_cache: dict[int, set[str]] | None = None,
+    ) -> list[tuple[str | None, int, int]]:
+        """Flatten pressure into independent per-statement base/register values.
+
+        This mirrors ``_pressure_with_register_locals`` but records the value a
+        statement contributes when its own local is in memory (``base``) and
+        when it is register-backed (``reg``). Control-flow nodes contribute
+        only their condition/iterable; their children are visited separately.
+        """
+        records: list[tuple[str | None, int, int]] = []
+        if address_taken_cache is None:
+            address_taken_cache = {}
+
+        def register_after_local_lowering(node: dict[str, Any] | None) -> int:
+            return FunctionCompiler._expression_pressure_after_direct_operands(
+                node,
+                address_taken,
+            )
+
+        def add(value: int, name: str | None = None, reg: int | None = None) -> None:
+            records.append((name, value, value if reg is None else reg))
+
+        def visit_block(block: list[dict[str, Any]]) -> None:
+            nonlocal address_taken
+            previous_address_taken = address_taken
+            address_taken = address_taken_cache.get(id(block))
+            if address_taken is None:
+                address_taken = FunctionCompiler._address_taken_names(block)
+                address_taken_cache[id(block)] = address_taken
+            for st in block:
+                kind = st.get("kind")
+                if kind == "assign":
+                    target, value = st["target"], st["value"]
+                    name = target.get("name") if target.get("kind") == "var" else None
+                    if name is not None and st.get("op", "=") == "=":
+                        base = expression_pressure(value, address_taken)
+                        update_pressure = FunctionCompiler._register_update_pressure(
+                            value,
+                            name,
+                            allow_calls=name not in address_taken,
+                            excluded_names=address_taken,
+                        )
+                        reg = (
+                            update_pressure
+                            if update_pressure is not None
+                            else register_after_local_lowering(value)
+                        )
+                        add(base, name, reg)
+                    elif (
+                        name is not None
+                        and st.get("op", "=")[:-1] in ("+", "-", "*", "&", "|", "^")
+                        and FunctionCompiler._simple_scalar_operand(value)
+                    ):
+                        base = statement_pressure([st], address_taken)
+                        add(base, name, 0)
+                    else:
+                        add(statement_pressure([st], address_taken))
+                elif kind == "if":
+                    add(
+                        0
+                        if FunctionCompiler._direct_comparison_condition(st["cond"])
+                        else register_after_local_lowering(st["cond"])
+                    )
+                    visit_block(st.get("yes", []))
+                    visit_block(st.get("no", []))
+                elif kind == "while":
+                    add(
+                        0
+                        if FunctionCompiler._direct_comparison_condition(st["cond"])
+                        else expression_pressure(st["cond"], address_taken)
+                    )
+                    visit_block(st.get("body", []))
+                elif kind == "for":
+                    add(
+                        0
+                        if FunctionCompiler._direct_comparison_condition(st["cond"])
+                        else expression_pressure(st["cond"], address_taken)
+                    )
+                    visit_block(st.get("init", []))
+                    visit_block(st.get("post", []))
+                    visit_block(st["body"])
+                elif kind == "for_in":
+                    add(expression_pressure(st["iterable"], address_taken))
+                    visit_block(st["body"])
+                elif kind == "block":
+                    visit_block(st["body"])
+                elif kind == "var":
+                    name = st.get("name")
+                    init = st.get("init")
+                    if st.get("_unroll_temp") and (st.get("hidden") or st.get("_pair_bound")):
+                        add(0, name, 0)
+                    elif init is None:
+                        add(0, name, 0)
+                    else:
+                        add(
+                            expression_pressure(init, address_taken),
+                            name,
+                            register_after_local_lowering(init),
+                        )
+                elif kind in ("ret", "tail") and st.get("values") is not None:
+                    add(
+                        max(
+                            (
+                                index + expression_pressure(value, address_taken)
+                                for index, value in enumerate(st["values"])
+                            ),
+                            default=0,
+                        )
+                    )
+                elif kind in ("expr", "tail", "ret"):
+                    value = st.get("value")
+                    add(expression_pressure(value, address_taken) if value is not None else 0)
+                elif kind == "assign_multi":
+                    add(expression_pressure(st["value"], address_taken))
+                else:
+                    add(0)
+            address_taken = previous_address_taken
+
+        address_taken: set[str] = set()
+        visit_block(statements)
+        return records
+
+    @staticmethod
+    def _pressure_profile(
+        statements: list[dict[str, Any]],
+        address_taken_cache: dict[int, set[str]] | None = None,
+    ) -> _PressureProfile:
+        return _PressureProfile(
+            FunctionCompiler._pressure_contributions(statements, address_taken_cache),
+            len(CALLEE_SAVED_TEMP_REGS),
+        )
+
+    def _spsc_retry_availability_names(self, statements: list[dict[str, Any]]) -> set[str]:
+        """Availability flags of SPSC retry loops that codegen fuses away.
+
+        ``while true { value, ok = try_recv(); if ok { break }; spin_loop() }``
+        is lowered to a branchy poll that never assigns ``ok``. Reserving a
+        register for it would otherwise displace the loop's accumulator.
+        """
+        names: set[str] = set()
+
+        def walk(items: list[dict[str, Any]]) -> None:
+            for st in items:
+                kind = st.get("kind")
+                if kind == "while":
+                    body = st.get("body", [])
+                    cond = st.get("cond", {})
+                    if cond.get("kind") == "bool" and cond.get("value") and len(body) == 3:
+                        receive, break_if, pause = body
+                        call = receive.get("value", {})
+                        targets = receive.get("targets", [])
+                        if (
+                            receive.get("kind") == "assign_multi"
+                            and break_if.get("kind") == "if"
+                            and call.get("kind") == "call"
+                            and self._external_link_name(call) == "protea_channel_spsc_try_recv"
+                            and len(targets) == 2
+                            and targets[0].get("kind") == "var"
+                            and targets[1].get("kind") == "var"
+                        ):
+                            available_name = targets[1]["name"]
+                            condition = break_if.get("cond", {})
+                            pause_call = pause.get("value", {}) if pause.get("kind") == "expr" else {}
+                            if (
+                                condition.get("kind") == "var"
+                                and condition.get("name") == available_name
+                                and not break_if.get("no")
+                                and len(break_if.get("yes", [])) == 1
+                                and break_if["yes"][0].get("kind") == "break"
+                                and pause_call.get("kind") == "call"
+                                and self._external_link_name(pause_call) == "protea_thread_spin_loop"
+                                and not pause_call.get("args")
+                                and not self._has_var_read_outside_node(
+                                    self.fn.get("body", []), available_name, condition
+                                )
+                            ):
+                                names.add(available_name)
+                    walk(body)
+                elif kind == "if":
+                    walk(st.get("yes", []))
+                    walk(st.get("no", []))
+                elif kind == "block":
+                    walk(st.get("body", []))
+                elif kind in ("for", "for_in"):
+                    walk(st.get("body", []))
+
+        walk(statements)
+        return names
+
     def allocate_registers(self, statements: list[dict[str, Any]]) -> None:
         """Allocate preserved registers to hot scalar locals and loop constants.
 
@@ -1987,6 +2467,7 @@ class FunctionCompiler:
         in memory. Calls are safe because allocated registers are callee-saved.
         """
         loop_scores: dict[str, int] = {}
+        branch_scores: dict[str, int] = {}
         excluded: set[str] = set()
 
         def scan(items: list[dict[str, Any]]) -> None:
@@ -2046,6 +2527,8 @@ class FunctionCompiler:
                                 loop_scores[target_name] = loop_scores.get(target_name, 0) + 5
                     scan(st.get("body", []))
                 elif kind == "if":
+                    for name, count in self._var_occurrences(st.get("cond")).items():
+                        branch_scores[name] = branch_scores.get(name, 0) + count
                     scan(st.get("yes", []))
                     scan(st.get("no", []))
                 elif kind == "block":
@@ -2053,11 +2536,44 @@ class FunctionCompiler:
 
         scan(statements)
         excluded |= self.address_taken_names
+        # A fused SPSC retry loop consumes its availability flag only to break;
+        # codegen never materializes that flag. Excluding it here keeps it from
+        # outscoring a real loop-carried accumulator for the last register.
+        excluded |= self._spsc_retry_availability_names(statements)
         # Extend the original loop-only heuristic to hot scalar values used
         # throughout ordinary straight-line code. A loop access is weighted
         # heavily so existing loop allocations remain preferred; non-loop
         # values need at least two references to justify a callee-save slot.
         all_counts = self._var_occurrences(statements)
+        # A parameter that the body writes cannot keep its incoming ABI register
+        # as its only home: there would be no storage to assign into. The local
+        # allocator may still give it a callee-saved register below, otherwise
+        # the function keeps a frame slot for it.
+        written_names: set[str] = set()
+
+        def collect_written(value: Any) -> None:
+            if isinstance(value, dict):
+                kind = value.get("kind")
+                if kind == "assign":
+                    target = value.get("target", {})
+                    if target.get("kind") == "var":
+                        written_names.add(target.get("name"))
+                elif kind == "assign_multi":
+                    for target in value.get("targets", []):
+                        if target.get("kind") == "var":
+                            written_names.add(target.get("name"))
+                elif kind == "postfix":
+                    target = value.get("target", {})
+                    if target.get("kind") == "var":
+                        written_names.add(target.get("name"))
+                for child in value.values():
+                    collect_written(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    collect_written(child)
+
+        collect_written(statements)
+        self.written_names = written_names
         allocation_scores: dict[str, int] = {}
 
         # In call-free functions, immutable scalar parameters can remain in
@@ -2072,16 +2588,24 @@ class FunctionCompiler:
         has_affine_exponentiation = False
         uses_power_of_two_division = False
         r10_pressure_unsafe = False
+        max_call_args = 0
+        uses_intrinsics = False
+        uses_indirect_call = False
 
         def inspect_function(node: Any) -> None:
             nonlocal function_has_call, uses_division, uses_string_values, uses_r8_r9_scratch
             nonlocal uses_non_scalar_values, has_affine_exponentiation, uses_power_of_two_division
-            nonlocal r10_pressure_unsafe
+            nonlocal r10_pressure_unsafe, max_call_args, uses_intrinsics, uses_indirect_call
             if isinstance(node, dict):
                 if node.get("_affine_exponentiation"):
                     has_affine_exponentiation = True
                 if node.get("kind") == "call":
                     function_has_call = True
+                    max_call_args = max(max_call_args, len(node.get("args", [])))
+                    if node.get("name") in BUILTIN_NAMES:
+                        uses_intrinsics = True
+                    if node.get("_indirect"):
+                        uses_indirect_call = True
                 if node.get("kind") in ("match", "for_in", "index", "arraylit") or (
                     node.get("kind") == "binary" and node.get("op") in ("**", "in")
                 ):
@@ -2153,6 +2677,7 @@ class FunctionCompiler:
                     incoming in safe_incoming
                     and (is_numeric(param_type) or param_type == "bool")
                     and param_name not in excluded
+                    and param_name not in written_names
                 ):
                     info["arg_reg"] = incoming
         # Register-allocation trials only change the proposed local-register set,
@@ -2182,10 +2707,9 @@ class FunctionCompiler:
                 volatile_temp_regs = []
         else:
             volatile_temp_regs = []
-        base_pressure = min(
-            self._pressure_with_register_locals(statements, set(), address_taken_cache),
-            len(CALLEE_SAVED_TEMP_REGS),
-        )
+        pressure_profile = self._pressure_profile(statements, address_taken_cache)
+        temp_cap = len(CALLEE_SAVED_TEMP_REGS)
+        base_pressure = min(pressure_profile.maximum(), temp_cap)
         # R10 can satisfy one expression temporary when the evaluated side is
         # the narrow integer subset in _r10_safe_expression. Counting that slot
         # lets a loop-carried local take the last callee-saved register without
@@ -2225,7 +2749,7 @@ class FunctionCompiler:
             # machine stack. The normal epilogue already saves these registers.
             leaf_temp_pool = [reg for reg in volatile_temp_regs if reg not in incoming_regs]
             leaf_temp_pool.extend(CALLEE_SAVED_TEMP_REGS)
-            leaf_pressure = self._pressure_with_register_locals(statements, set(), address_taken_cache)
+            leaf_pressure = pressure_profile.maximum()
             self.temp_regs = leaf_temp_pool[:leaf_pressure]
             return
         for name in set(all_counts) | set(loop_scores):
@@ -2235,7 +2759,17 @@ class FunctionCompiler:
             info = self.vars.get(name, {})
             if info.get("arg_reg") or info.get("reg"):
                 continue
-            score = in_loop * 8 + non_loop
+            score = in_loop * 8 + non_loop + branch_scores.get(name, 0) * 4
+            if (
+                in_loop >= 1
+                and info.get("mutable")
+                and info.get("type") == "f64"
+                and not info.get("cse_temp")
+            ):
+                # The XMM tree lowering makes f64 locals cheaper to keep in a
+                # GPR (one movq per use); prefer them over short-lived CSE
+                # temporaries that can be recomputed or spilled.
+                score += 20_000
             # CSE temporaries are deliberately short-lived but may sit on a
             # hot loop path. Prefer keeping them in a register to avoid turning
             # one saved multiply-add into a store plus repeated reloads.
@@ -2249,10 +2783,9 @@ class FunctionCompiler:
                 score += 20_000
             # A register-backed assignment target can remove the address temp
             # otherwise needed to hold its lvalue while evaluating the RHS.
-            pressure_saved = base_pressure - min(
-                self._pressure_with_register_locals(statements, {name}, address_taken_cache),
-                len(CALLEE_SAVED_TEMP_REGS),
-            )
+            pressure_profile.set_name(name, True)
+            pressure_saved = base_pressure - min(pressure_profile.maximum(), temp_cap)
+            pressure_profile.set_name(name, False)
             score += max(0, pressure_saved) * 100
             # For source locals, occurrences include the declaration itself;
             # require at least two real uses. Parameters have no declaration.
@@ -2342,7 +2875,13 @@ class FunctionCompiler:
             # refinement below reduces the number of simultaneously occupied
             # callee-saved registers without changing that preference.
             register_pool = ["rbx", *CALLEE_SAVED_TEMP_REGS, *volatile_local_regs]
-        reserve_const_slots = min(2, len(const_counts))
+        # An eligible SPSC plan keeps the endpoint cursor in a preserved
+        # register outside this allocator. Reserve exactly that one slot
+        # instead of two loop-constant slots, so a loop-carried accumulator
+        # (for example the receive loop's running total) can also stay in a
+        # register. The hot SPSC loops use immediate constants and do not
+        # need hoisted literals.
+        reserve_const_slots = min(1 if spsc_plan_candidate else 2, len(const_counts))
         max_local_registers = max(0, len(register_pool) - reserve_const_slots)
         register_intervals: dict[str, list[tuple[int, int, str]]] = {reg: [] for reg in register_pool}
         allocated_names: set[str] = set()
@@ -2351,15 +2890,53 @@ class FunctionCompiler:
         def intervals_overlap(left: tuple[int, int], right: tuple[int, int]) -> bool:
             return not (left[1] < right[0] or right[1] < left[0])
 
+        # R9 is caller-saved. In a scalar-only function it is not backend
+        # scratch, but a call clobbers it. Give it to locals whose lexical
+        # interval ends before the call and is reinitialized afterwards; this
+        # frees a preserved register for a value that really is call-carried.
+        call_positions = self._call_end_positions(statements)
+        r9_volatile_safe = (
+            function_has_call
+            and not uses_string_values
+            and not uses_non_scalar_values
+            and not uses_r8_r9_scratch
+            and not uses_intrinsics
+            and not uses_indirect_call
+            and max_call_args < 6
+            and not spsc_plan_candidate
+            and "r9" not in occupied_incoming
+        )
+        volatile_r9_names: set[str] = set()
+        if r9_volatile_safe:
+            volatile_entries: list[tuple[int, int, str]] = []
+            for name in candidates:
+                info = self.vars.get(name, {})
+                if info.get("reg") or info.get("arg_reg"):
+                    continue
+                bounds = intervals.get(name)
+                if bounds is None:
+                    continue
+                if any(bounds[0] <= position <= bounds[1] for position in call_positions):
+                    continue
+                if any(intervals_overlap(bounds, (start, end)) for start, end, _other in volatile_entries):
+                    continue
+                info["reg"] = "r9"
+                volatile_r9_names.add(name)
+                volatile_entries.append((bounds[0], bounds[1], name))
+                pressure_profile.set_name(name, True)
+            allocated_names.update(volatile_r9_names)
+
         for name in candidates:
+            if self.vars.get(name, {}).get("reg") or self.vars.get(name, {}).get("arg_reg"):
+                continue
             bounds = intervals.get(name, (0, 1 << 60))
             chosen_reg = None
-            trial_names = allocated_names | {name}
-            # Pressure depends on the proposed set of register-backed locals,
-            # not on which physical register receives the next local. Evaluate
-            # it lazily once per candidate instead of repeating the full AST
-            # walk for every non-overlapping register in the pool.
-            adjusted: int | None = None
+            # Pressure depends only on which locals are register-backed, not on
+            # which physical register receives the next one. The profile
+            # updates those contributions incrementally, so one candidate does
+            # not walk the whole AST.
+            pressure_profile.set_name(name, True)
+            adjusted = min(pressure_profile.maximum(), temp_cap)
             for reg in register_pool:
                 if any(intervals_overlap(bounds, (start, end)) for start, end, _other in register_intervals[reg]):
                     continue
@@ -2367,11 +2944,6 @@ class FunctionCompiler:
                     intervals_overlap(bounds, incoming_bounds) for incoming_bounds in incoming_intervals.get(reg, [])
                 ):
                     continue
-                if adjusted is None:
-                    adjusted = min(
-                        self._pressure_with_register_locals(statements, trial_names, address_taken_cache),
-                        len(CALLEE_SAVED_TEMP_REGS),
-                    )
                 trial_regs = {existing_reg for existing_reg, entries in register_intervals.items() if entries} | {reg}
                 # A hoisted read of a read-only global is only profitable when it
                 # stays in a register; let it use one slot beyond the usual cap.
@@ -2392,9 +2964,11 @@ class FunctionCompiler:
                     break
 
             if chosen_reg is None:
+                pressure_profile.set_name(name, False)
                 continue
             self.vars[name]["reg"] = chosen_reg
             allocated_names.add(name)
+            required_temps = adjusted
             register_intervals[chosen_reg].append((bounds[0], bounds[1], name))
 
         # A paired counted loop has a stable ``bound & -2`` limit. Prefer a
@@ -2406,16 +2980,14 @@ class FunctionCompiler:
                 continue
             bounds = intervals.get(name, (0, 1 << 60))
             chosen_reg = None
+            pressure_profile.set_name(name, True)
             for reg in reversed(register_pool):
                 if any(intervals_overlap(bounds, (start, end)) for start, end, _other in register_intervals[reg]):
                     continue
                 trial_regs = {existing_reg for existing_reg, entries in register_intervals.items() if entries} | {reg}
                 if len(trial_regs) > max_local_registers:
                     continue
-                adjusted = min(
-                    self._pressure_with_register_locals(statements, allocated_names | {name}, address_taken_cache),
-                    len(CALLEE_SAVED_TEMP_REGS),
-                )
+                adjusted = min(pressure_profile.maximum(), temp_cap)
                 available_temps = len(CALLEE_SAVED_TEMP_REGS) - sum(
                     1 for used_reg in trial_regs if used_reg in CALLEE_SAVED_TEMP_REGS
                 ) + r10_expression_slots
@@ -2423,12 +2995,19 @@ class FunctionCompiler:
                     chosen_reg = reg
                     required_temps = adjusted
                     break
-            if chosen_reg is not None:
+            if chosen_reg is None:
+                pressure_profile.set_name(name, False)
+            else:
                 info["reg"] = chosen_reg
                 allocated_names.add(name)
                 register_intervals[chosen_reg].append((bounds[0], bounds[1], name))
 
         self.local_regs = [reg for reg in register_pool if register_intervals[reg]]
+        if volatile_r9_names:
+            self.local_regs.append("r9")
+        # Locals in R9 whose live interval never contains a call. Their value is
+        # dead at every call site, so an XMM home for one needs no spill/reload.
+        self.volatile_local_names = set(volatile_r9_names)
 
         # Once local allocation is fixed, use any remaining eligible R8/R9
         # registers to satisfy expression pressure beyond the four preserved
@@ -2438,7 +3017,7 @@ class FunctionCompiler:
             reg for reg in volatile_temp_regs if reg not in self.local_regs
         ]
         required_temps = min(
-            self._pressure_with_register_locals(statements, allocated_names, address_taken_cache),
+            pressure_profile.maximum(),
             len(available_temp_registers),
         )
 
@@ -2469,7 +3048,78 @@ class FunctionCompiler:
             # functions retain the conservative preserved-register order.
             temp_pool = [reg for reg in volatile_temp_regs if reg not in used]
             temp_pool.extend(reg for reg in CALLEE_SAVED_TEMP_REGS if reg not in used)
-        self.temp_regs = temp_pool[:required_temps]
+        # A call with nested-call arguments keeps every earlier result live
+        # until the outer call is staged. Reserve enough callee-saved
+        # temporaries for those results; only non-final arguments need one,
+        # because the final result can go straight to its ABI register.
+        staging_pressure = self._nested_call_staging_pressure(statements)
+        temp_budget = max(required_temps, min(staging_pressure, len(temp_pool)))
+        self.temp_regs = temp_pool[:temp_budget]
+
+    @classmethod
+    def _nested_call_staging_pressure(cls, node: Any) -> int:
+        if isinstance(node, dict):
+            pressure = 0
+            if node.get("kind") == "call":
+                args = node.get("args") or []
+                pressure = sum(
+                    1
+                    for arg in args[:-1]
+                    if cls._node_contains_call(arg)
+                )
+            for value in node.values():
+                pressure = max(pressure, cls._nested_call_staging_pressure(value))
+            return pressure
+        if isinstance(node, (list, tuple)):
+            return max((cls._nested_call_staging_pressure(item) for item in node), default=0)
+        return 0
+
+    @classmethod
+    def _node_contains_call(cls, node: Any) -> bool:
+        if isinstance(node, dict):
+            if node.get("kind") == "call":
+                return True
+            return any(cls._node_contains_call(value) for value in node.values())
+        if isinstance(node, (list, tuple)):
+            return any(cls._node_contains_call(item) for item in node)
+        return False
+
+    @staticmethod
+    def _call_argument_without_division(node: Any) -> bool:
+        """Whether an argument expression never writes RDX via division."""
+        if isinstance(node, (list, tuple)):
+            return all(FunctionCompiler._call_argument_without_division(item) for item in node)
+        if not isinstance(node, dict):
+            return True
+        if node.get("kind") == "binary" and node.get("op") in ("/", "%"):
+            return False
+        return all(
+            FunctionCompiler._call_argument_without_division(child)
+            for key, child in node.items()
+            if key != "_type"
+        )
+
+    @staticmethod
+    def _loop_condition_repeatable(node: Any) -> bool:
+        """Whether a loop condition can be evaluated at both loop edges.
+
+        Rotated loops test a pure condition once on entry and again in the
+        latch. Reject calls and mutation so duplicating the test cannot repeat
+        an observable effect or change short-circuit evaluation.
+        """
+        if isinstance(node, (list, tuple)):
+            return all(FunctionCompiler._loop_condition_repeatable(item) for item in node)
+        if not isinstance(node, dict):
+            return True
+        if node.get("kind") in ("call", "assign", "postfix", "prefix"):
+            return False
+        if node.get("kind") == "unary" and node.get("op") in ("&", "&mut", "&raw"):
+            return False
+        return all(
+            FunctionCompiler._loop_condition_repeatable(child)
+            for key, child in node.items()
+            if key != "_type"
+        )
 
     @staticmethod
     def _has_nonintrinsic_call(statements: Any) -> bool:
@@ -2491,6 +3141,27 @@ class FunctionCompiler:
 
         walk(statements)
         return has_call
+
+    @staticmethod
+    def _nonintrinsic_call_count(statements: Any) -> int:
+        """Count real ABI call sites in a function body."""
+        count = 0
+
+        def walk(value: Any) -> None:
+            nonlocal count
+            if isinstance(value, dict):
+                if value.get("kind") == "call":
+                    name = value.get("name")
+                    if name not in BUILTIN_NAMES and not value.get("_standalone_syscall"):
+                        count += 1
+                for child in value.values():
+                    walk(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    walk(child)
+
+        walk(statements)
+        return count
 
     def _can_omit_frame_pointer(self) -> bool:
         """Omit RBP when every live value is register-resident.
@@ -2525,7 +3196,11 @@ class FunctionCompiler:
         if not self.has_call:
             parameter_only = not any(not info.get("param") for info in local_vars)
             if parameter_only:
-                return True
+                # A written parameter with no register home needs its frame slot.
+                return all(
+                    info.get("reg") or info.get("arg_reg") or name not in self.written_names
+                    for name, info in self.vars.items()
+                )
             return all(scalar(info) for info in local_vars) and all(
                 info.get("reg") or info.get("arg_reg") for info in local_vars
             )
@@ -3033,6 +3708,16 @@ class FunctionCompiler:
             cursor += 8
             self.struct_ret_offset = cursor
 
+        if any(info.get("type") == "f64" for info in self.vars.values()):
+            # One 8-byte spill slot per XMM home register. A call parks its
+            # XMM homes here instead of in the GPR mirror, because the
+            # allocator hands the same register to locals whose live ranges are
+            # disjoint and a flush through it would exchange their values.
+            cursor = (cursor + 7) // 8 * 8
+            cursor += 8 * len(XMM_F64_HOME_REGS)
+            self.xmm_home_spill_top = cursor
+
+
         if self.ownership_cleanup or self.drop_cleanup:
             cursor = (cursor + 7) // 8 * 8
             cursor += 8
@@ -3087,13 +3772,14 @@ class FunctionCompiler:
             and "r10" not in used_regs
             and "r10" not in self.local_regs
             and "r10" not in self.loop_constant_regs.values()
+            and "r10" not in self.reserved_loop_regs
         ):
             self.emit("mov r10, rax")
             ref = ("reg", "r10")
             self.active_temps.append(ref)
             return ref
         for reg in self.temp_regs:
-            if reg not in used_regs:
+            if reg not in used_regs and reg not in self.reserved_loop_regs:
                 self.emit(f"mov {reg}, rax")
                 ref = ("reg", reg)
                 self.active_temps.append(ref)
@@ -3128,6 +3814,81 @@ class FunctionCompiler:
                         break
         self.pop(target)
         return target
+
+    def _emit_slab_inline(self, link_name: str) -> None:
+        """Inline the hot path of the generational slot-table runtime.
+
+        An entity-table loop calls `insert`/`get`/`remove` once per element.
+        Each runtime entry is a small leaf, so the call/return and its argument
+        staging cost more than the work itself. The success path is emitted
+        here; a null table, a stale handle, or free-list exhaustion still calls
+        the runtime, so error codes and growth behavior are unchanged. Only the
+        scratch registers at a call site (RAX, RCX, RDX, R8, R9) are used, so
+        RDI/RSI still carry the runtime arguments for that slow path.
+        """
+        self.slab_inline_id += 1
+        slow = f".L_{self.name}_slab_slow_{self.slab_inline_id}"
+        done = f".L_{self.name}_slab_done_{self.slab_inline_id}"
+        if link_name == "protea_slab_get":
+            self.emit("test rdi, rdi")
+            self.emit(f"jz {slow}")
+            self.emit("mov rax, rsi")
+            self.emit("shr rax, 32")
+            self.emit("mov r8d, esi")
+            self.emit("cmp r8, qword [rdi + 16]")
+            self.emit(f"jae {slow}")
+            self.emit("mov r9, qword [rdi]")
+            self.emit("shl r8, 4")
+            self.emit("add r8, r9")
+            self.emit("cmp qword [r8 + 8], rax")
+            self.emit(f"jne {slow}")
+            self.emit("mov rax, qword [r8]")
+            self.emit("xor edx, edx")
+        elif link_name == "protea_slab_insert":
+            self.emit("test rdi, rdi")
+            self.emit(f"jz {slow}")
+            self.emit("mov r8, qword [rdi + 24]")
+            self.emit("test r8, r8")
+            self.emit(f"js {slow}")
+            self.emit("mov r9, qword [rdi]")
+            self.emit("mov rcx, r8")
+            self.emit("shl rcx, 4")
+            self.emit("add rcx, r9")
+            self.emit("mov rax, qword [rcx]")
+            self.emit("mov qword [rdi + 24], rax")
+            self.emit("mov qword [rcx], rsi")
+            self.emit("mov rdx, qword [rdi + 40]")
+            self.emit("mov qword [rcx + 8], rdx")
+            self.emit("inc qword [rdi + 40]")
+            self.emit("shl rdx, 32")
+            self.emit("or rdx, r8")
+            self.emit("inc qword [rdi + 32]")
+            self.emit("mov rax, rdx")
+        else:
+            self.emit("test rdi, rdi")
+            self.emit(f"jz {slow}")
+            self.emit("test rsi, rsi")
+            self.emit(f"jz {slow}")
+            self.emit("mov rax, rsi")
+            self.emit("shr rax, 32")
+            self.emit("mov r8d, esi")
+            self.emit("cmp r8, qword [rdi + 16]")
+            self.emit(f"jae {slow}")
+            self.emit("mov r9, qword [rdi]")
+            self.emit("mov rcx, r8")
+            self.emit("shl rcx, 4")
+            self.emit("add rcx, r9")
+            self.emit("cmp qword [rcx + 8], rax")
+            self.emit(f"jne {slow}")
+            self.emit("mov rax, qword [rcx]")
+            self.emit("mov rdx, qword [rdi + 24]")
+            self.emit("mov qword [rcx], rdx")
+            self.emit("mov qword [rdi + 24], r8")
+            self.emit("mov qword [rcx + 8], 0")
+            self.emit("dec qword [rdi + 32]")
+            self.emit("xor edx, edx")
+        self.deferred_slab_blocks.append((slow, done, link_name))
+        self.emit(f"{done}:")
 
     def _emit_spsc_send_inline(self, name: str) -> None:
         """Inline the uncontended SPSC send path; retain the blocking slow path.
@@ -3345,12 +4106,13 @@ class FunctionCompiler:
         self.emit("add r11, rax")
         self.emit("mov rcx, r10")
         # Mode-2 (MPSC) slots are not recycled by the receiver, so skip the
-        # sequence probe entirely. Mode-3 keeps the recycled-sequence handshake
-        # for rings larger than the default 64 slots.
+        # sequence probe entirely. Mode-3 keeps the producer-owned sequence for
+        # small rings (up to 128 slots); larger rings use the recycled-sequence
+        # handshake, which measured faster once the producer runs far ahead.
         self.emit("cmp qword [r9 + 80], 2")
         self.emit(f"je {slot_ready}")
-        self.emit("cmp qword [r9 + 0], 64")
-        self.emit(f"je {slot_ready}")
+        self.emit("cmp qword [r9 + 0], 128")
+        self.emit(f"jbe {slot_ready}")
         self.emit("cmp qword [r11], r10")
         self.emit(f"jne {slow}")
         self.emit(slot_ready + ":")
@@ -3403,9 +4165,10 @@ class FunctionCompiler:
 
         Mirrors protea_channel_mc_recv: load the packed payload when the slot
         sequence is ready, then claim HEAD with CAS and wake a registered
-        sender. The default 64-slot ring does not recycle the sequence back to
-        the producer; larger rings keep the recycled-sequence claim path. The
-        MPSC specialization owns HEAD, so it advances it with a plain store.
+        sender. The constructor marks the channels whose receiver recycles the
+        sequence word; only those (mode 3 above 128 slots) take the recycle
+        path. The single-consumer MPSC mode keeps the sequence producer-owned,
+        so it loads the payload before advancing HEAD and never recycles.
         Empty, null, mode-1, or lost claims fall back to the runtime, which
         blocks and retries with its futex protocol.
         """
@@ -3439,9 +4202,14 @@ class FunctionCompiler:
         self.emit("lea rdx, [rax + 1]")
         self.emit("cmp qword [r11], rdx")
         self.emit(f"jne {slow}")  # empty: runtime blocks
-        self.emit("cmp qword [r9 + 0], 64")
+        # CHANNEL_RECYCLE_SEQ is computed once by the constructor: only mode-3
+        # rings above 128 slots recycle the sequence word. Replacing the
+        # capacity test keeps the hot path's instruction count unchanged while
+        # sending mode 2 (whose producer skips the sequence probe and whose
+        # receiver must not recycle) through the producer-owned small path.
+        self.emit("cmp dword [r9 + 124], 0")
         self.emit(f"jne {recycle_claim}")
-        # 64-slot fast path: load before claiming HEAD so a published HEAD
+        # Small-ring fast path: load before claiming HEAD so a published HEAD
         # implies the payload was read; the sequence stays producer-owned.
         self.emit("mov r8, qword [r11 + 8]")
         if cas_claim:
@@ -3638,7 +4406,14 @@ class FunctionCompiler:
         self.emit(has_data + ":")
         self.emit(f"mov rcx, {cursor_value_reg}")
         self.emit(f"and rcx, {mask_reg}" if mask_reg else "and rcx, qword [r9 + 96]")
-        if value_dest_reg:
+        accumulate_reg = self.spsc_accumulate_reg
+        if accumulate_reg is not None and value_dest_reg:
+            if channel_preloaded:
+                self.emit(f"add {accumulate_reg}, qword [rdi + rcx * 8]")
+            else:
+                self.emit("lea rdx, [r9 + 512]")
+                self.emit(f"add {accumulate_reg}, qword [rdx + rcx * 8]")
+        elif value_dest_reg:
             if channel_preloaded:
                 self.emit(f"mov {value_dest_reg}, qword [rdi + rcx * 8]")
             else:
@@ -3808,7 +4583,14 @@ class FunctionCompiler:
         self.emit(has_data + ":")
         self.emit(f"mov rcx, {cursor_value_reg}")
         self.emit(f"and rcx, {mask_reg}" if mask_reg else "and rcx, qword [r9 + 96]")
-        if channel_preloaded:
+        accumulate_reg = self.spsc_accumulate_reg
+        if accumulate_reg is not None and value_dest_reg:
+            if channel_preloaded:
+                self.emit(f"add {accumulate_reg}, qword [rdi + rcx * 8]")
+            else:
+                self.emit("lea rdx, [r9 + 512]")
+                self.emit(f"add {accumulate_reg}, qword [rdx + rcx * 8]")
+        elif channel_preloaded:
             destination = value_dest_reg or "r8"
             self.emit(f"mov {destination}, qword [rdi + rcx * 8]")
         else:
@@ -3840,14 +4622,30 @@ class FunctionCompiler:
             self.emit(done + ":")
 
     def call(self, name: str) -> None:
+        # Every XMM register is caller-saved, so a loop-local home would not
+        # survive the callee. Write each home to its preserved mirror first and
+        # restore it afterwards.
+        homes = {
+            local_name: xmm
+            for local_name, xmm in self._active_xmm_homes().items()
+            if self._xmm_home_needs_flush(self.lookup(local_name))
+        }
+        for local_name, xmm in homes.items():
+            self._emit_xmm_home_park(local_name, xmm)
         pad = self.stack_depth % 16 != 0
         if pad:
             self.emit("sub rsp, 8")
         external = self.compiler.externs.get(name)
-        target = external.get("link_name", name) if external is not None else name
+        target = (
+            external.get("link_name", name)
+            if external is not None
+            else self.compiler.symbol_for(name)
+        )
         self.emit(f"call {target}")
         if pad:
             self.emit("add rsp, 8")
+        for local_name, xmm in homes.items():
+            self._emit_xmm_home_restore(local_name, xmm)
 
     @staticmethod
     def _tail_scalar_type(typ: Any) -> bool:
@@ -3898,7 +4696,11 @@ class FunctionCompiler:
             except (ProteaError, KeyError, TypeError):
                 return None
         external = self.compiler.externs.get(name)
-        return external.get("link_name", name) if external is not None else name
+        return (
+            external.get("link_name", name)
+            if external is not None
+            else self.compiler.symbol_for(name)
+        )
 
     def _array_free_symbol(self) -> str:
         for external_name, external in self.compiler.externs.items():
@@ -3982,6 +4784,8 @@ class FunctionCompiler:
         index = 0
         while index < len(statements):
             consumed = self._emit_xorshift_pipeline(statements, index)
+            if not consumed:
+                consumed = self._emit_spsc_receive_accumulate(statements, index)
             if consumed:
                 index += consumed
             else:
@@ -3989,6 +4793,88 @@ class FunctionCompiler:
                 index += 1
         self._emit_scope_cleanup(names)
         self.scope_cleanup_stack.pop()
+
+    def _emit_spsc_receive_accumulate(self, statements: list[dict[str, Any]], index: int) -> int:
+        """Fuse `value, ok = spsc_recv(...); total += value` into one add.
+
+        The inline receiver can add the slot directly to the accumulator,
+        removing the temporary payload register and the separate add. This is
+        limited to adjacent statements, a dead payload local, and the inline
+        spin/try receive forms that already write registers directly.
+        """
+        if index + 1 >= len(statements):
+            return 0
+        receive = statements[index]
+        add = statements[index + 1]
+        if receive.get("kind") != "assign_multi" or add.get("kind") != "assign":
+            return 0
+        targets = receive.get("targets", [])
+        call = receive.get("value", {})
+        if len(targets) != 2 or targets[0].get("name") == "_" or call.get("kind") != "call":
+            return 0
+        if self._external_link_name(call) not in {
+            "protea_channel_spsc_spin_recv",
+            "protea_channel_spsc_spin_recv_unchecked",
+            "protea_channel_spsc_try_recv",
+        }:
+            return 0
+        target = add.get("target", {})
+        rhs = add.get("value", {})
+        if target.get("kind") != "var":
+            return 0
+        payload_name = targets[0].get("name")
+        if rhs.get("kind") == "var" and rhs.get("name") == payload_name:
+            matches = True
+        elif rhs.get("kind") == "binary" and rhs.get("op") == "+":
+            # The parser desugars `total += value` to `total = total + value`,
+            # and the optimizer may keep the binary while switching op to `+=`.
+            left, right = rhs.get("left", {}), rhs.get("right", {})
+            matches = (
+                left.get("kind") == "var"
+                and left.get("name") == target.get("name")
+                and right.get("kind") == "var"
+                and right.get("name") == payload_name
+            ) or (
+                right.get("kind") == "var"
+                and right.get("name") == target.get("name")
+                and left.get("kind") == "var"
+                and left.get("name") == payload_name
+            )
+        else:
+            matches = False
+        if not matches:
+            return 0
+        total_info = self.lookup(target["name"])
+        if total_info.get("type") != "i64":
+            return 0
+        total_reg = total_info.get("reg")
+        if total_reg is None:
+            return 0
+        plan = self.spsc_cursor_plan or {}
+        reserved = {
+            reg
+            for reg in (
+                plan.get("reg"),
+                plan.get("peer_reg"),
+                plan.get("mask_reg"),
+                plan.get("capacity_reg"),
+            )
+            if reg
+        }
+        if total_reg in reserved:
+            return 0
+        direct = self._spsc_direct_receive_result_registers(receive)
+        if direct is None or direct[0] == total_reg:
+            return 0
+        if self._has_var_read_outside_statement(self.fn.get("body", []), payload_name, add):
+            return 0
+        previous = self.spsc_accumulate_reg
+        self.spsc_accumulate_reg = total_reg
+        try:
+            self.gen_stmt_assign_multi(receive)
+        finally:
+            self.spsc_accumulate_reg = previous
+        return 2
 
     def _emit_xorshift_pipeline(self, statements: list[dict[str, Any]], index: int) -> int:
         """Fuse an adjacent final/next xorshift step around an accumulation.
@@ -4193,6 +5079,31 @@ class FunctionCompiler:
         source = {1: "al", 2: "ax", 4: "eax", 8: "rax"}[width]
         self.emit(f"mov {suffix} [{addr_reg}], {source}")
 
+    def _float64_constant_label(self, bits: int) -> str:
+        """Label of the .rodata slot holding an f64 literal bit pattern."""
+        constants = self.compiler.float64_constants
+        label = constants.get(bits)
+        if label is None:
+            label = f"__protea_f64_{bits}"
+            constants[bits] = label
+        return label
+
+    def _float64_vector_label(self, bits: int) -> str:
+        """Label of a 16-byte aligned .rodata slot for a packed logic operand.
+
+        `andpd`/`orpd`/`xorpd` fault on an unaligned memory operand and the
+        scalar f64 pool is only aligned to 8, so a mask those instructions read
+        needs a slot of its own. Both halves hold the same pattern because the
+        instruction works on all 128 bits; only the low half is ever read back
+        as a value.
+        """
+        constants = self.compiler.float64_vector_constants
+        label = constants.get(bits)
+        if label is None:
+            label = f"__protea_f64v_{bits}"
+            constants[bits] = label
+        return label
+
     def _emit_float_bits(self, node: dict[str, Any], typ: Any) -> None:
         value = float(node["value"])
         if typ == "f16":
@@ -4213,16 +5124,29 @@ class FunctionCompiler:
         """Convert the binary32 bits in EAX to binary16 bits in EAX."""
         self.call("__protea_f32_to_f16")
 
+    def _emit_int_to_float(self, mnemonic: str, source: str) -> None:
+        """Convert integer `source` to an FP scalar in XMM0.
+
+        `cvtsi2sd`/`cvtsi2ss` write only the low half of the destination, so
+        they read whatever XMM0 held before. That false dependency chains
+        unrelated work: a loop that converts an index and then calls a function
+        which also uses XMM0 serializes every iteration on the call. Zeroing the
+        register first breaks the chain and costs no execution port, the same
+        idiom compilers use for this instruction.
+        """
+        self.emit("xorps xmm0, xmm0")
+        self.emit(f"{mnemonic} xmm0, {source}")
+
     def _emit_integer_to_float(self, typ: Any) -> None:
         """Convert the signed i64 bit pattern in RAX to an IEEE scalar in RAX."""
         if typ == "f16":
             self._emit_integer_to_float("f32")
             self._emit_f32_to_f16()
         elif typ == "f32":
-            self.emit("cvtsi2ss xmm0, rax")
+            self._emit_int_to_float("cvtsi2ss", "rax")
             self.emit("movd eax, xmm0")
         else:
-            self.emit("cvtsi2sd xmm0, rax")
+            self._emit_int_to_float("cvtsi2sd", "rax")
             self.emit("movq rax, xmm0")
 
     def _emit_float_constant(self, value: float, float_type: Any, xmm: str = "xmm1") -> None:
@@ -4237,10 +5161,10 @@ class FunctionCompiler:
             self.emit(f"movd {xmm}, r11d")
         else:
             bits = struct.unpack("<Q", struct.pack("<d", value))[0]
-            if bits >= (1 << 63):
-                bits -= 1 << 64
-            self.emit(f"mov r11, {bits}")
-            self.emit(f"movq {xmm}, r11")
+            # One `movsd` from the .rodata pool instead of `mov r11, imm64`
+            # followed by `movq`; the pool also merges repeated literals.
+            label = self._float64_constant_label(bits)
+            self.emit(f"movsd {xmm}, qword [rel {label}]")
 
     def _emit_float_to_integer_cast(self, source_type: Any, target_type: Any) -> None:
         """Truncate float-to-int casts, saturating at bounds; NaN converts to zero."""
@@ -4406,15 +5330,15 @@ class FunctionCompiler:
                 self.emit("shr r10, 1")
                 self.emit("and eax, 1")
                 self.emit("or r10, rax")
-                self.emit("cvtsi2ss xmm0, r10")
+                self._emit_int_to_float("cvtsi2ss", "r10")
                 self.emit("addss xmm0, xmm0")
                 self.emit(f"jmp {converted}")
                 self.emit(f"{signed}:")
-                self.emit("cvtsi2ss xmm0, rax")
+                self._emit_int_to_float("cvtsi2ss", "rax")
                 self.emit(f"{converted}:")
             else:
                 self._normalize_register("rax", source_type)
-                self.emit("cvtsi2ss xmm0, rax")
+                self._emit_int_to_float("cvtsi2ss", "rax")
             self.emit("movd eax, xmm0")
             self._emit_f32_to_f16()
             return
@@ -4450,15 +5374,15 @@ class FunctionCompiler:
                 self.emit("shr r10, 1")
                 self.emit("and eax, 1")
                 self.emit("or r10, rax")
-                self.emit(f"{conversion} xmm0, r10")
+                self._emit_int_to_float(conversion, "r10")
                 self.emit(add)
                 self.emit(f"jmp {converted}")
                 self.emit(f"{signed}:")
-                self.emit(f"{conversion} xmm0, rax")
+                self._emit_int_to_float(conversion, "rax")
                 self.emit(f"{converted}:")
             else:
                 self._normalize_register("rax", source_type)
-                self.emit(f"{conversion} xmm0, rax")
+                self._emit_int_to_float(conversion, "rax")
             self.emit(result_move)
             return
 
@@ -4578,6 +5502,917 @@ class FunctionCompiler:
             raise ProteaError(f"unsupported numeric operator {op}")
         self._normalize_register("rax", typ)
 
+    def _emit_typed_immediate_op(
+        self, op: str, left: dict[str, Any], right: dict[str, Any], typ: Any
+    ) -> None:
+        """Apply a literal operand to a non-`i64` integer in RAX.
+
+        Every ALU immediate on x86-64 is a sign-extended 32-bit value, so a
+        wider constant (a mantissa mask, for instance) has to go through a
+        register. The shift count is masked by the operand width, matching what
+        the two-operand path does with `and ecx, bits - 1`.
+        """
+        bits = scalar_size(typ) * 8
+        value = 0 if right.get("kind") == "null" else int(right["value"])
+        self.gen_expr(left)
+        if op in ("<<", ">>", ">>>"):
+            count = value & (bits - 1)
+            shift = "shl" if op == "<<" else ("sar" if op == ">>" and is_signed_integer(typ) else "shr")
+            self.emit(f"{shift} rax, {count}")
+        else:
+            mnemonic = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor"}[op]
+            if op == "&" and value == (1 << (bits - 1)) - 1 and bits == 64:
+                # Clearing the top bit of a 64-bit value is `btr rax, 63`: one
+                # instruction where the sign-extended immediate rule would have
+                # spent a 10-byte `mov r10, imm64` and taken a register.
+                self.emit(f"btr rax, {bits - 1}")
+                self._normalize_register("rax", typ)
+                return
+            if not -(1 << 31) <= value < (1 << 31):
+                self.emit(f"mov r10, {value & ((1 << 64) - 1)}")
+                operand = "r10"
+            else:
+                operand = str(value)
+            if op == "*" and operand != "r10":
+                self.emit(f"imul rax, rax, {operand}")
+            else:
+                self.emit(f"{mnemonic} rax, {operand}")
+        self._normalize_register("rax", typ)
+
+    def _active_xmm_homes(self) -> dict[str, str]:
+        """f64 locals that currently have an XMM home, innermost loop last."""
+        merged: dict[str, str] = {}
+        for frame in self.xmm_home_frames:
+            merged.update(frame)
+        return merged
+
+    @staticmethod
+    def _xmm_home_mirror_operand(info: dict[str, Any]) -> str:
+        """The preserved register or frame slot that mirrors an XMM home."""
+        return info.get("reg") or info.get("arg_reg") or f"qword [rbp - {info['offset']}]"
+
+    def _xmm_home_needs_flush(self, info: dict[str, Any]) -> bool:
+        """Whether an XMM home must be mirrored around a call."""
+        reg = info.get("reg")
+        if reg in CALLEE_SAVED_MIRROR_REGS or "offset" in info:
+            return True
+        # A caller-saved mirror only survives because the value is dead there.
+        return False
+
+    def _xmm_home_spill_operand(self, xmm: str) -> str:
+        """The frame slot a call parks one XMM home in."""
+        index = int(xmm[3:]) - 8
+        # No size keyword: `movsd` takes its width from the mnemonic and NASM
+        # rejects a size override on the store form.
+        return f"[rbp - {self.xmm_home_spill_top - 8 * index}]"
+
+    def _emit_xmm_home_sync(self, info: dict[str, Any]) -> None:
+        """Copy the mirror of an XMM-homed local into the XMM register.
+
+        Generic store paths write the register/frame home; copying afterwards
+        keeps the authoritative XMM copy in step without duplicating every
+        store sequence.
+        """
+        home = info.get("xmm_reg")
+        if home:
+            self.emit(f"movq {home}, {self._xmm_home_mirror_operand(info)}")
+
+    @staticmethod
+    def _xmm_f64_loops_allowed(statements: list[dict[str, Any]]) -> bool:
+        """Whether this function may keep loop locals in XMM8-XMM15.
+
+        The vectorized array lowerings use those registers as scratch for the
+        whole function, so a function containing one keeps every f64 local in
+        its GPR home.
+        """
+
+        def walk(value: Any) -> bool:
+            if isinstance(value, dict):
+                if any(value.get(marker) for marker in XMM_HOME_BLOCKERS):
+                    return False
+                return all(walk(child) for child in value.values())
+            if isinstance(value, (list, tuple)):
+                return all(walk(child) for child in value)
+            return True
+
+        return walk(statements)
+
+    def _xmm_home_candidate(self, body: list[dict[str, Any]], name: str) -> int | None:
+        """How many plain `=` writes `name` receives inside this loop.
+
+        Returns None when the local must stay in its GPR home. Reads are safe:
+        they all lower through gen_expr or the XMM tree, both of which know
+        about the home. A compound update, an increment, or a multi-assignment
+        target would read or rewrite the mirror through the generic path
+        instead. Zero writes means the loop only reads the value.
+        """
+        writes = 0
+        ok = True
+
+        def mentions(value: Any) -> bool:
+            if isinstance(value, dict):
+                if value.get("kind") == "var" and value.get("name") == name:
+                    return True
+                return any(mentions(child) for child in value.values())
+            if isinstance(value, (list, tuple)):
+                return any(mentions(child) for child in value)
+            return False
+
+        def self_update(value: Any) -> bool:
+            if isinstance(value, dict):
+                if value.get("kind") in ("postfix", "prefix"):
+                    target = value.get("target", {})
+                    if target.get("kind") == "var" and target.get("name") == name:
+                        return True
+                return any(self_update(child) for child in value.values())
+            if isinstance(value, (list, tuple)):
+                return any(self_update(child) for child in value)
+            return False
+
+        def walk(statements_here: list[dict[str, Any]]) -> None:
+            nonlocal writes, ok
+            for statement in statements_here:
+                if not ok:
+                    return
+                kind = statement.get("kind")
+                if kind == "assign":
+                    target = statement.get("target", {})
+                    if target.get("kind") == "var" and target.get("name") == name:
+                        if statement.get("op", "=") != "=" or self.expr_type(statement.get("value", {})) != "f64":
+                            ok = False
+                            return
+                        writes += 1
+                        continue
+                    if mentions(target):
+                        ok = False
+                        return
+                elif kind == "var" and statement.get("name") == name:
+                    init = statement.get("init")
+                    # A declaration without an initializer is zero-filled through
+                    # the generic store path, which the home would not see.
+                    if init is None or self.expr_type(init) != "f64":
+                        ok = False
+                        return
+                    writes += 1
+                    continue
+                elif kind in ("assign_multi", "for", "for_in"):
+                    if mentions(statement):
+                        ok = False
+                        return
+                    continue
+                if self_update(statement):
+                    ok = False
+                    return
+                if kind not in STATEMENT_KINDS and mentions(statement):
+                    # An unrecognized statement kind is walked structurally; if
+                    # it even mentions the local, assume it can rewrite it.
+                    ok = False
+                    return
+                for key, child in statement.items():
+                    if key == "target":
+                        continue
+                    if isinstance(child, dict) and self._is_statement_node(child):
+                        walk([child])
+                    elif isinstance(child, list):
+                        walk([item for item in child if isinstance(item, dict) and self._is_statement_node(item)])
+
+        walk(body)
+        return writes if ok else None
+
+    def _xmm_home_first_access_is_write(self, body: list[dict[str, Any]], name: str) -> bool:
+        """Whether the body assigns `name` before anything can read it.
+
+        Only top-level statements are considered, in order: a mention nested in
+        a conditional or a loop might not run, and a write there cannot make an
+        entry load dead. A plain `=`/initializer whose value does not mention
+        the local is the first mention, so the XMM home is written before any
+        read and the mirror load at function entry can be skipped.
+        """
+        for statement in body:
+            kind = statement.get("kind")
+            if kind == "assign":
+                target = statement.get("target", {})
+                if target.get("kind") == "var" and target.get("name") == name:
+                    return statement.get("op", "=") == "=" and not self._count_name_uses(
+                        statement.get("value", {}), name
+                    )
+                if self._count_name_uses(statement, name):
+                    return False
+                continue
+            if kind == "var" and statement.get("name") == name:
+                init = statement.get("init")
+                return init is not None and not self._count_name_uses(init, name)
+            if self._count_name_uses(statement, name):
+                return False
+        return False
+
+    @staticmethod
+    def _is_statement_node(node: dict[str, Any]) -> bool:
+        """Tell a statement apart from an expression with the same kind.
+
+        `var` names both a declaration statement and a reference to a local, so
+        only the declaration form (which carries an `init` key) is a statement.
+        """
+        kind = node.get("kind")
+        if kind == "var":
+            return "init" in node
+        return kind in STATEMENT_KINDS
+
+    @classmethod
+    def _count_calls_in(cls, node: Any) -> int:
+        """Count real call sites, ignoring intrinsics.
+
+        An intrinsic is a single instruction, so it neither pays a frame nor
+        clobbers the XMM homes that the caller keeps across a call.
+        """
+        if isinstance(node, dict):
+            own = 0
+            if node.get("kind") == "call":
+                name = node.get("name")
+                lowered = isinstance(name, str) and (
+                    name in INTRINSICS
+                    or name in SIMD_INTRINSICS
+                    or name in FLOAT_INTRINSICS
+                    or name in FMA_INTRINSICS
+                    or name in ROUNDING_INTRINSICS
+                )
+                if not lowered:
+                    own = 1
+            return own + sum(cls._count_calls_in(child) for child in node.values())
+        if isinstance(node, (list, tuple)):
+            return sum(cls._count_calls_in(child) for child in node)
+        return 0
+
+    @classmethod
+    def _statement_contains_call(cls, node: Any) -> bool:
+        if isinstance(node, dict):
+            if node.get("kind") == "call":
+                return True
+            return any(cls._statement_contains_call(child) for child in node.values())
+        if isinstance(node, (list, tuple)):
+            return any(cls._statement_contains_call(child) for child in node)
+        return False
+
+    def _xmm_home_use_score(self, body: list[dict[str, Any]], name: str) -> int:
+        """Use count weighted toward statements that contain no call.
+
+        A value used by the escape branch of a loop runs once per exit, while a
+        value used by the recurrence runs every iteration; weighting the
+        call-free statements keeps the limited home registers on the hot path.
+        """
+
+        def visit(statements: list[dict[str, Any]]) -> int:
+            total = 0
+            for statement in statements:
+                nested: list[dict[str, Any]] = []
+                own = 0
+                for key, child in statement.items():
+                    if key == "target":
+                        continue
+                    if isinstance(child, dict):
+                        if self._is_statement_node(child):
+                            nested.append(child)
+                        else:
+                            own += self._count_name_uses(child, name)
+                    elif isinstance(child, list):
+                        for item in child:
+                            if isinstance(item, dict) and self._is_statement_node(item):
+                                nested.append(item)
+                            else:
+                                own += self._count_name_uses(item, name)
+                weight = 1 if self._statement_contains_call(statement) else 4
+                total += own * weight + visit(nested)
+            return total
+
+        return visit(body)
+
+    @staticmethod
+    def _count_name_uses(value: Any, name: str) -> int:
+        if isinstance(value, dict):
+            count = 1 if value.get("kind") == "var" and value.get("name") == name else 0
+            return count + sum(FunctionCompiler._count_name_uses(child, name) for child in value.values())
+        if isinstance(value, (list, tuple)):
+            return sum(FunctionCompiler._count_name_uses(child, name) for child in value)
+        return 0
+
+    def _xmm_home_flush_operand(self, local_name: str, xmm: str) -> str:
+        """Where a call parks one XMM home.
+
+        Frameless functions have no frame to spill into, so they keep the GPR
+        mirror they have always used.
+        """
+        info = self.lookup(local_name)
+        mirror = self._xmm_home_mirror_operand(info)
+        # A mirror register that no other local uses is the cheapest parking
+        # spot: `movq` between two registers, no memory traffic. A shared one
+        # (the allocator reuses registers for disjoint live ranges) would swap
+        # the values of two locals, so those go through the frame.
+        if mirror.startswith("[") or mirror in self._exclusive_mirror_regs or self.frameless:
+            return mirror.removeprefix("qword ")
+        if not self.xmm_home_spill_top:
+            return mirror.removeprefix("qword ")
+        return self._xmm_home_spill_operand(xmm)
+
+    def _emit_xmm_home_park(self, local_name: str, xmm: str) -> None:
+        """Write one XMM home to its call spill slot (or mirror)."""
+        operand = self._xmm_home_flush_operand(local_name, xmm)
+        # GPR-to-XMM moves use `movq`, memory operands `movsd`.
+        self.emit(f"{'movsd' if operand.startswith('[') else 'movq'} {operand}, {xmm}")
+
+    def _emit_xmm_home_restore(self, local_name: str, xmm: str) -> None:
+        operand = self._xmm_home_flush_operand(local_name, xmm)
+        self.emit(f"{'movsd' if operand.startswith('[') else 'movq'} {xmm}, {operand}")
+
+    def _xmm_f64_loop_plan(self, st: dict[str, Any], require_frame: bool = False) -> tuple[dict[str, str], set[str]]:
+        """Pick the f64 locals this loop keeps in XMM registers.
+
+        Returns the home assignment plus the names that must be written back to
+        their mirror at loop exit. Read-only values (typically parameters used
+        inside the loop) are loaded once and never stored back.
+        """
+        if not self.xmm_f64_loops_allowed:
+            return {}, set()
+
+        body = st.get("body") or []
+        if not body or any(st.get(marker) for marker in XMM_HOME_BLOCKERS):
+            return {}, set()
+        active = self._active_xmm_homes()
+        address_taken: set[str] = set()
+        for names in self.address_taken_by_block.values():
+            address_taken.update(names)
+        free = [reg for reg in XMM_F64_HOME_REGS if reg not in active.values()]
+        if not free:
+            return {}, set()
+        loop_has_call = self._statement_contains_call(body)
+        scored: list[tuple[int, str, int]] = []
+        for name, info in self.vars.items():
+            if info.get("type") != "f64" or info.get("xmm_reg") or info.get("external_global"):
+                continue
+            if name in active or name in address_taken:
+                continue
+            # The mirror must survive the loop: a preserved GPR, a frame slot,
+            # or any register at all when the loop contains no call to clobber
+            # it. The XMM copy is authoritative inside the loop, so a scratch
+            # register holding the mirror can be reused freely; the exit store
+            # rewrites it before the mirror is read again.
+            mirror_ok = self._xmm_home_needs_flush(info)
+            if not mirror_ok and not loop_has_call:
+                mirror_ok = True
+            if not mirror_ok and info.get("reg") == "r9":
+                mirror_ok = not self.has_call or name in self.volatile_local_names
+            if not mirror_ok:
+                continue
+            writes = self._xmm_home_candidate(body, name)
+            if writes is None:
+                continue
+            if writes > 0 and not (info.get("reg") or "offset" in info):
+                # The mirror is the incoming argument register; a loop that
+                # reassigns the value would have to write it back there, which
+                # is not a home the allocator tracks. Read-only parameters are
+                # fine: they are loaded once and never stored back.
+                continue
+            if writes == 0 and loop_has_call:
+                # A read-only value would have to be reloaded after every call,
+                # which costs more than the frame load it replaces.
+                continue
+            uses = self._xmm_home_use_score(body, name)
+            if uses == 0:
+                continue
+            scored.append((uses, name, writes))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        chosen = scored[: len(free)]
+        if self.frameless and require_frame:
+            # No frame, so a home can only be parked across a call in a mirror
+            # register that no other local shares.
+            chosen = [
+                entry
+                for entry in chosen
+                if self._xmm_home_mirror_operand(self.vars[entry[1]]) in self._exclusive_mirror_regs
+            ]
+        if require_frame and chosen:
+            # Every call parks and restores each home, because XMM registers are
+            # caller-saved. When calls outnumber the reads that the homes save
+            # staging for, the plan costs more than it earns (this is what made
+            # `sin`/`cos` 8% slower, while call-light bodies like `exp` gained
+            # 40%), so leave that function on its GPR homes.
+            call_sites = self._count_calls_in(body)
+            uses = sum(use_count for use_count, _name, _writes in chosen)
+            if uses < 4 * len(chosen) * call_sites:
+                return {}, set()
+        plan = {name: free[index] for index, (_uses, name, _writes) in enumerate(chosen)}
+        store_back = {name for _uses, name, writes in chosen if writes > 0}
+        return plan, store_back
+
+    @staticmethod
+    def _folded_float_literal(node: dict[str, Any]) -> float | None:
+        """The value of a float literal, including a negated one.
+
+        Sign folding matters for initializers such as `var s: f64 = -4.9e-07`:
+        as a literal it becomes one `movsd` from .rodata, while the generic
+        unary path materializes its bit pattern through RAX and the stack.
+        """
+        if node.get("kind") == "float":
+            return float(node["value"])
+        value = node.get("value")
+        if (
+            node.get("kind") == "unary"
+            and node.get("op") in ("+", "-")
+            and isinstance(value, dict)
+            and value.get("kind") == "float"
+        ):
+            number = float(value["value"])
+            return -number if node["op"] == "-" else number
+        return None
+
+    @staticmethod
+    def _float64_cast_tree_source(node: dict[str, Any]) -> str | None:
+        """Source type of an `<int or f32> as f64` cast that can stay in XMM.
+
+        Such a cast is one instruction, so it can be a leaf of a tree instead
+        of forcing the whole expression back through RAX. The source must be a
+        plain integer (or f32) computation: a call would clobber the scratch
+        registers a partially built tree lives in, and an `f64` or `f16`
+        source would need the SSE scratch that the leaf is about to use.
+        """
+        if node.get("kind") != "cast" or node.get("target") != "f64":
+            return None
+        value = node.get("value", {})
+        source_type = node.get("_source_type") or FunctionCompiler.expr_type(node)
+        if source_type not in (
+            "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "f32",
+        ):
+            return None
+        if source_type == "f32" and value.get("kind") not in ("var", "member", "index"):
+            # Reading an f32 place is a plain load; f32 arithmetic would use the
+            # SSE scratch that the tree is holding its left operand in.
+            return None
+        if FunctionCompiler._tree_mentions_call_or_float(value):
+            return None
+        return source_type
+
+    @staticmethod
+    def _tree_mentions_call_or_float(node: Any) -> bool:
+        """Whether `node` contains a call (intrinsic included) or an FP value.
+
+        Intrinsic calls count here because `to_bits_f64` and friends move data
+        through XMM registers, which is exactly what a cast leaf cannot share.
+        """
+        if isinstance(node, dict):
+            kind = node.get("kind")
+            if kind == "call" or kind in ("float", "f16", "f32", "f64"):
+                return True
+            if kind == "cast" and any(
+                str(node.get(key, "")).startswith("f") for key in ("target", "_source_type")
+            ):
+                return True
+            return any(FunctionCompiler._tree_mentions_call_or_float(value) for value in node.values())
+        if isinstance(node, list):
+            return any(FunctionCompiler._tree_mentions_call_or_float(item) for item in node)
+        return False
+
+    def _float64_abs_source(self, node: dict[str, Any]) -> dict[str, Any] | None:
+        """The operand of `from_bits_f64(to_bits_f64(x) & 0x7FFF...)`, if that.
+
+        Clearing the sign bit is what `fabs` does, and SSE2 does it in one
+        instruction when the value is already in an XMM register, so the
+        pattern is worth recognizing as a leaf of the arithmetic tree instead
+        of leaving it to the GPR path, which round-trips the value through RAX
+        and materializes the 64-bit mask in `r10` on every evaluation.
+        """
+        if node.get("kind") != "call" or node.get("name") != "from_bits_f64":
+            return None
+        args = node.get("args")
+        if not isinstance(args, list) or len(args) != 1:
+            return None
+        masked = args[0]
+        if not isinstance(masked, dict) or masked.get("kind") != "binary" or masked.get("op") != "&":
+            return None
+        operands = [masked.get("left"), masked.get("right")]
+        for index, operand in enumerate(operands):
+            mask = operands[1 - index]
+            if (
+                isinstance(operand, dict)
+                and operand.get("kind") == "call"
+                and operand.get("name") == "to_bits_f64"
+                and isinstance(operand.get("args"), list)
+                and len(operand["args"]) == 1
+                and isinstance(mask, dict)
+                and mask.get("kind") == "int"
+                and mask.get("value") == 0x7FFFFFFFFFFFFFFF
+                and self.expr_type(operand["args"][0]) == "f64"
+            ):
+                return operand["args"][0]
+        return None
+
+    @staticmethod
+    def _same_expression(left: Any, right: Any) -> bool:
+        """Structural equality that ignores position and type annotations."""
+        if isinstance(left, dict) and isinstance(right, dict):
+            keys = [key for key in left if not key.startswith("_")]
+            if keys != [key for key in right if not key.startswith("_")]:
+                return False
+            return all(FunctionCompiler._same_expression(left[key], right[key]) for key in keys)
+        if isinstance(left, list) and isinstance(right, list):
+            return len(left) == len(right) and all(
+                FunctionCompiler._same_expression(a, b) for a, b in zip(left, right, strict=True)
+            )
+        return left == right
+
+    def _float64_select_source(
+        self, node: dict[str, Any]
+    ) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
+        """`if a > b { a } else { b }` as `maxsd`, and the `<` form as `minsd`.
+
+        The operands have to appear in the same order as the arms: `MAXSD`
+        returns its second source when either operand is NaN or when the two
+        are equal, which is exactly what the `else` arm of this shape returns,
+        so the swapped spelling (`if a > b { b } else { a }`) is a different
+        function and is left alone.
+        """
+        if node.get("kind") != "if_expr" or self.expr_type(node) != "f64":
+            return None
+        cond = node.get("cond")
+        if not isinstance(cond, dict) or cond.get("kind") != "compare_chain":
+            return None
+        operands, ops = cond.get("operands"), cond.get("ops")
+        if not isinstance(operands, list) or len(operands) != 2 or ops not in ([">"], ["<"]):
+            return None
+        mnemonic = "max" if ops == [">"] else "min"
+        arms = []
+        for branch in (node.get("yes"), node.get("no")):
+            if not isinstance(branch, list) or len(branch) != 1:
+                return None
+            statement = branch[0]
+            if statement.get("kind") != "tail" or statement.get("values") is not None:
+                return None
+            arms.append(statement.get("value"))
+        if not all(self.expr_type(arm) == "f64" for arm in arms):
+            return None
+        if not self._same_expression(arms[0], operands[0]) or not self._same_expression(arms[1], operands[1]):
+            return None
+        return mnemonic, operands[0], operands[1]
+
+    def _is_float64_tree(self, node: dict[str, Any], depth: int = 0) -> bool:
+        """Whether a pure f64 arithmetic tree can stay in XMM registers."""
+        if depth > 6:
+            return False
+        kind = node.get("kind")
+        if kind == "float" or self._folded_float_literal(node) is not None:
+            return self.expr_type(node) == "f64"
+        if kind == "cast":
+            return self._float64_cast_tree_source(node) is not None
+        select = self._float64_select_source(node)
+        if select is not None:
+            return self._is_float64_tree(select[1], depth + 1) and self._is_float64_tree(select[2], depth + 1)
+        abs_source = self._float64_abs_source(node)
+        if abs_source is not None:
+            return self.expr_type(node) == "f64" and self._is_float64_tree(abs_source, depth + 1)
+        if kind == "unary" and node.get("op") == "-":
+            return self.expr_type(node) == "f64" and self._is_float64_tree(node.get("value", {}), depth + 1)
+        if kind == "var":
+            info = self.lookup(node.get("name"))
+            return (
+                info is not None
+                and info.get("type") == "f64"
+                and bool(info.get("reg") or info.get("arg_reg") or info.get("xmm_reg") or "offset" in info)
+            )
+        if kind == "binary" and node.get("op") in ("+", "-", "*", "/"):
+            return (
+                self.expr_type(node) == "f64"
+                and self._is_float64_tree(node.get("left", {}), depth + 1)
+                and self._is_float64_tree(node.get("right", {}), depth + 1)
+            )
+        return False
+
+    @staticmethod
+    def _is_float64_double_literal(node: dict[str, Any]) -> bool:
+        """Whether a tree node is the literal 2.0."""
+        return node.get("kind") == "float" and float(node["value"]) == 2.0
+
+    def _emit_float64_tree(self, node: dict[str, Any], slot: int) -> int:
+        """Emit a pure f64 tree into XMM registers and return its register."""
+        kind = node["kind"]
+        folded = self._folded_float_literal(node)
+        if folded is not None:
+            bits = struct.unpack("<Q", struct.pack("<d", folded))[0]
+            self.emit(f"movsd xmm{slot}, qword [rel {self._float64_constant_label(bits)}]")
+            return slot
+        cast_source = self._float64_cast_tree_source(node)
+        if cast_source is not None:
+            self._emit_float64_cast_leaf(node, f"xmm{slot}", cast_source)
+            return slot
+        select = self._float64_select_source(node)
+        if select is not None:
+            mnemonic, left_node, right_node = select
+            register = self._emit_float64_tree(left_node, slot)
+            operand = self._float64_tree_leaf_operand(right_node)
+            if operand is not None and operand != f"xmm{register}":
+                self.emit(f"{mnemonic}sd xmm{register}, {operand}")
+                return register
+            other = self._emit_float64_tree(right_node, slot + 1)
+            self.emit(f"{mnemonic}sd xmm{register}, xmm{other}")
+            return register
+        abs_source = self._float64_abs_source(node)
+        if abs_source is not None:
+            register = self._emit_float64_tree(abs_source, slot)
+            self.emit(f"andpd xmm{register}, [rel {self._float64_vector_label(F64_ABS_MASK)}]")
+            return register
+        if kind == "unary" and node.get("op") == "-":
+            register = self._emit_float64_tree(node["value"], slot)
+            self.emit(f"xorpd xmm{register}, [rel {self._float64_vector_label(F64_SIGN_MASK)}]")
+            return register
+        if kind == "var":
+            info = self.lookup(node["name"])
+            if info.get("xmm_reg"):
+                self.emit(f"movapd xmm{slot}, {info['xmm_reg']}")
+            elif info.get("reg"):
+                self.emit(f"movq xmm{slot}, {info['reg']}")
+            elif info.get("arg_reg"):
+                self.emit(f"movq xmm{slot}, {info['arg_reg']}")
+            else:
+                self.emit(f"movq xmm{slot}, qword [rbp - {info['offset']}]")
+            return slot
+        left_node = node["left"]
+        right_node = node["right"]
+        mnemonic = {"+": "add", "-": "sub", "*": "mul", "/": "div"}[node["op"]]
+        if node["op"] == "*":
+            # Doubling is exact, so `2.0 * x` is the same value as `x + x`.
+            # ADDSD has half the latency of MULSD on current cores and needs no
+            # constant from .rodata, which shortens the chain when the result
+            # feeds the next operation.
+            doubled = None
+            if self._is_float64_double_literal(left_node):
+                doubled = right_node
+            elif self._is_float64_double_literal(right_node):
+                doubled = left_node
+            if doubled is not None:
+                reg = self._emit_float64_tree(doubled, slot)
+                self.emit(f"addsd xmm{reg}, xmm{reg}")
+                return reg
+        if (
+            left_node.get("kind") == "var"
+            and right_node.get("kind") == "var"
+            and left_node.get("name") == right_node.get("name")
+        ):
+            left = self._emit_float64_tree(left_node, slot)
+            self.emit(f"{mnemonic}sd xmm{left}, xmm{left}")
+            return left
+        left = self._emit_float64_tree(left_node, slot)
+        operand = self._float64_tree_leaf_operand(right_node)
+        if operand is not None and operand != f"xmm{left}":
+            self.emit(f"{mnemonic}sd xmm{left}, {operand}")
+            return left
+        right = self._emit_float64_tree(right_node, slot + 1)
+        self.emit(f"{mnemonic}sd xmm{left}, xmm{right}")
+        return left
+
+    def _emit_float64_cast_leaf(self, node: dict[str, Any], dest: str, source_type: str) -> None:
+        """Convert an integer or f32 leaf straight into an XMM register.
+
+        The integer side stays in the GPR it already occupies, so the value
+        never has to be handed back to RAX and reloaded, which is what the
+        generic cast path pays per operation.
+        """
+        self.gen_expr(node["value"])
+        if source_type == "f32":
+            self.emit(f"movd {dest}, eax")
+            self.emit(f"cvtss2sd {dest}, {dest}")
+            return
+        self._normalize_register("rax", source_type)
+        # `cvtsi2sd` writes only the low half of the destination, so it inherits
+        # whatever the register held before; zeroing first breaks that false
+        # dependency without using an execution port.
+        self.emit(f"xorps {dest}, {dest}")
+        self.emit(f"cvtsi2sd {dest}, rax")
+
+    def _float64_tree_leaf_operand(self, node: dict[str, Any]) -> str | None:
+        """An operand that reads a leaf's value without moving it first.
+
+        SSE2 arithmetic takes its source straight from memory, and a local
+        already homed in XMM needs no copy either, so a leaf operand removes
+        one instruction per polynomial step.
+        """
+        kind = node.get("kind")
+        folded = self._folded_float_literal(node)
+        if folded is not None:
+            bits = struct.unpack("<Q", struct.pack("<d", folded))[0]
+            return f"qword [rel {self._float64_constant_label(bits)}]"
+        if kind == "var":
+            info = self.lookup(node["name"])
+            if info.get("xmm_reg"):
+                return info["xmm_reg"]
+            if not info.get("reg") and not info.get("arg_reg") and "offset" in info:
+                return f"qword [rbp - {info['offset']}]"
+        return None
+
+    @staticmethod
+    def _float64_tree_reads(node: dict[str, Any], name: str) -> int:
+        """How many times a pure f64 tree reads `name`."""
+        kind = node.get("kind")
+        if kind == "var":
+            return 1 if node.get("name") == name else 0
+        if kind == "binary":
+            return FunctionCompiler._float64_tree_reads(node.get("left", {}), name) + FunctionCompiler._float64_tree_reads(
+                node.get("right", {}), name
+            )
+        return 0
+
+    def _float64_tree_fits_home(self, node: dict[str, Any], name: str) -> bool:
+        """Whether `node` can be computed straight into `name`'s XMM home.
+
+        Writing the home destroys the previous value, so `name` may only be
+        read as the leftmost leaf of the left spine: every level there would
+        otherwise have to reload it. Any other read of `name` sees the old
+        value and forces the usual copy through xmm0.
+        """
+        info = self.lookup(name)
+        if not info or not info.get("xmm_reg"):
+            return False
+        leaf = node
+        while leaf.get("kind") == "binary" and leaf.get("op") in ("+", "-", "*", "/"):
+            leaf = leaf.get("left", {})
+        reads = self._float64_tree_reads(node, name)
+        if leaf.get("kind") == "var" and leaf.get("name") == name:
+            return reads == 1
+        return reads == 0
+
+    def _emit_xmm_home_accumulate(self, info: dict[str, Any], op: str, rhs: dict[str, Any]) -> None:
+        """Fold `value = value <op> rhs` into the XMM home of `value`.
+
+        Every XMM register is caller-saved, so `call()` parks each live home in
+        a preserved mirror before the call and reloads it afterwards: when the
+        right-hand side finishes, the home still holds the accumulator. That
+        is what makes the update readable in place, and doing it here keeps a
+        loop-carried `f64` in the register the next iteration reads instead of
+        sending it through RAX, a temporary GPR and back.
+        """
+        home = info["xmm_reg"]
+        if self._is_float64_tree(rhs):
+            operand = f"xmm{self._emit_float64_tree(rhs, 0)}"
+        else:
+            self.gen_expr(rhs)
+            self.emit("movq xmm0, rax")
+            operand = "xmm0"
+        mnemonic = {"+": "add", "-": "sub", "*": "mul", "/": "div"}[op]
+        self.emit(f"{mnemonic}sd {home}, {operand}")
+        # The XMM copy is authoritative inside the region, but the generic
+        # paths still read the mirror, so bring it up to date once.
+        mirror = self._xmm_home_mirror_operand(info)
+        self.emit(f"{'movsd' if mirror.startswith('[') else 'movq'} {mirror}, {home}")
+
+    def _emit_fma_home_accumulate(
+        self, name: str, info: dict[str, Any], node: dict[str, Any]
+    ) -> bool:
+        """Fold `name = fma_f64(name, x, c)` into the XMM home of `name`.
+
+        This is the fused twin of `_emit_xmm_home_accumulate`: without it the
+        result of the intrinsic leaves for RAX and comes back through a GPR on
+        every term, which costs more than the fused instruction saves. Only the
+        shape a Horner chain uses is handled -- both other operands must be a
+        leaf, so the whole step is one instruction -- and anything else falls
+        back to the generic path.
+        """
+        args = node.get("args") or []
+        if len(args) != 3:
+            return False
+        first, second, third = args
+        if first.get("kind") != "var" or first.get("name") != name:
+            return False
+        home = info.get("xmm_reg")
+        if not home:
+            return False
+        source_operand = self._float64_tree_leaf_operand(second)
+        addend_operand = self._float64_tree_leaf_operand(third)
+        if source_operand is None or addend_operand is None:
+            return False
+        if source_operand.startswith("xmm"):
+            source = source_operand
+        else:
+            source = "xmm0"
+            self.emit(f"movsd {source}, {source_operand}")
+        if self.fma_mode == "hardware":
+            self.emit(f"vfmadd213sd {home}, {source}, {addend_operand}")
+        elif self.fma_mode == "portable":
+            self.emit(f"mulsd {home}, {source}")
+            self.emit(f"addsd {home}, {addend_operand}")
+        elif self.compiler.probe_cpu:
+            portable = self.label(f"{name}_fma_home_portable")
+            done = self.label(f"{name}_fma_home_done")
+            self.emit(f"cmp byte [rel {FEATURE_FLAGS['fma']}], 0")
+            self.emit(f"je {portable}")
+            self.emit(f"vfmadd213sd {home}, {source}, {addend_operand}")
+            self.emit(f"jmp {done}")
+            self.emit(portable + ":")
+            self.emit(f"mulsd {home}, {source}")
+            self.emit(f"addsd {home}, {addend_operand}")
+            self.emit(done + ":")
+        else:
+            self.emit(f"mulsd {home}, {source}")
+            self.emit(f"addsd {home}, {addend_operand}")
+        # The XMM copy owns the value inside the region, but the generic paths
+        # read the mirror, so it is brought up to date once per step.
+        mirror = self._xmm_home_mirror_operand(info)
+        self.emit(f"{'movsd' if mirror.startswith('[') else 'movq'} {mirror}, {home}")
+        return True
+
+    def _self_accumulation(self, node: dict[str, Any], name: str) -> bool:
+        """Whether `node` is `name <op> something` for an op the home can fold.
+
+        Only the left operand may be the target: `addsd`/`subsd`/`divsd` are
+        not commutative, so `something - name` has to keep its own order.
+        """
+        if node.get("kind") != "binary" or node.get("op") not in ("+", "-", "*", "/"):
+            return False
+        left = node.get("left", {})
+        return left.get("kind") == "var" and left.get("name") == name and not left.get("_move_out")
+
+    def _emit_float64_tree_into_home(self, node: dict[str, Any], home: str, slot: int = 0) -> str:
+        """Emit a pure f64 tree into `home` in place and return that register.
+
+        The left spine accumulates in the home, exactly like a Horner step, so
+        an update such as `s = s * t + c` needs no register copy at all. Right
+        operands use xmm0-xmm7: those never hold a local, so a nested tree can
+        reuse them without clobbering another home.
+
+        Writing the home straight from `.rodata` is safe even though the value
+        of the register from the previous call is still there: the load form of
+        `MOVSD` zeroes the upper half of the destination, so it is a
+        full-register write. `movsd xmm, xmm` is the one that merges, which is
+        why home-to-home copies use `movapd`.
+        """
+        kind = node["kind"]
+        folded = self._folded_float_literal(node)
+        if folded is not None:
+            bits = struct.unpack("<Q", struct.pack("<d", folded))[0]
+            self.emit(f"movsd {home}, qword [rel {self._float64_constant_label(bits)}]")
+            return home
+        cast_source = self._float64_cast_tree_source(node)
+        if cast_source is not None:
+            self._emit_float64_cast_leaf(node, home, cast_source)
+            return home
+        select = self._float64_select_source(node)
+        if select is not None:
+            mnemonic, left_node, right_node = select
+            self._emit_float64_tree_into_home(left_node, home, slot)
+            operand = self._float64_tree_leaf_operand(right_node)
+            if operand is not None and operand != home:
+                self.emit(f"{mnemonic}sd {home}, {operand}")
+                return home
+            other = self._emit_float64_tree(right_node, slot)
+            self.emit(f"{mnemonic}sd {home}, xmm{other}")
+            return home
+        abs_source = self._float64_abs_source(node)
+        if abs_source is not None:
+            self._emit_float64_tree_into_home(abs_source, home, slot)
+            self.emit(f"andpd {home}, [rel {self._float64_vector_label(F64_ABS_MASK)}]")
+            return home
+        if kind == "unary" and node.get("op") == "-":
+            self._emit_float64_tree_into_home(node["value"], home, slot)
+            self.emit(f"xorpd {home}, [rel {self._float64_vector_label(F64_SIGN_MASK)}]")
+            return home
+        if kind == "var":
+            info = self.lookup(node["name"])
+            if info.get("xmm_reg") == home:
+                return home
+            if info.get("xmm_reg"):
+                self.emit(f"movapd {home}, {info['xmm_reg']}")
+            elif info.get("reg"):
+                self.emit(f"movq {home}, {info['reg']}")
+            elif info.get("arg_reg"):
+                self.emit(f"movq {home}, {info['arg_reg']}")
+            else:
+                self.emit(f"movq {home}, qword [rbp - {info['offset']}]")
+            return home
+        left_node = node["left"]
+        right_node = node["right"]
+        mnemonic = {"+": "add", "-": "sub", "*": "mul", "/": "div"}[node["op"]]
+        if node["op"] == "*":
+            doubled = None
+            if self._is_float64_double_literal(left_node):
+                doubled = right_node
+            elif self._is_float64_double_literal(right_node):
+                doubled = left_node
+            if doubled is not None:
+                self._emit_float64_tree_into_home(doubled, home, slot)
+                self.emit(f"addsd {home}, {home}")
+                return home
+        if (
+            left_node.get("kind") == "var"
+            and right_node.get("kind") == "var"
+            and left_node.get("name") == right_node.get("name")
+        ):
+            self._emit_float64_tree_into_home(left_node, home, slot)
+            self.emit(f"{mnemonic}sd {home}, {home}")
+            return home
+        self._emit_float64_tree_into_home(left_node, home, slot)
+        operand = self._float64_tree_leaf_operand(right_node)
+        if operand is not None and operand != home:
+            self.emit(f"{mnemonic}sd {home}, {operand}")
+            return home
+        right = self._emit_float64_tree(right_node, slot)
+        self.emit(f"{mnemonic}sd {home}, xmm{right}")
+        return home
+
     def _emit_float_comparison(self, op: str, left_reg: str, typ: Any) -> None:
         if typ == "f16":
             self._emit_f16_to_f32()  # right operand in RAX
@@ -4605,7 +6440,9 @@ class FunctionCompiler:
 
     def _load_local_to_register(self, info: dict[str, Any], target: str) -> None:
         typ = info["type"]
-        if info.get("reg"):
+        if info.get("xmm_reg"):
+            self.emit(f"movq {target}, {info['xmm_reg']}")
+        elif info.get("reg"):
             if info["reg"] != target:
                 self.emit(f"mov {target}, {info['reg']}")
         elif info.get("arg_reg"):
@@ -5116,10 +6953,11 @@ class FunctionCompiler:
                 self.gen_expr(node["index"])
                 self.pop("r11")
                 self.pop("r10")
-                self.emit("mov rdx, rax")
-                self.emit("sar rdx, 63")
-                self.emit("and rdx, r11")
-                self.emit("add rax, rdx")
+                if not self._index_non_negative(node):
+                    self.emit("mov rdx, rax")
+                    self.emit("sar rdx, 63")
+                    self.emit("and rdx, r11")
+                    self.emit("add rax, rdx")
                 self.emit("cmp rax, r11")
                 self.emit(f"jae {self.bounds_fail_label}")
                 self.bounds_fail_used = True
@@ -5143,12 +6981,16 @@ class FunctionCompiler:
                 or is_raw_pointer_type(base_type)
                 else scalar_size(elem_type)
             )
-            self.gen_expr(node["base"])
-            if is_raw_pointer_type(base_type) and not self._trusted_raw_pointer(node["base"]):
-                self.emit("test rax, rax")
-                self.emit(f"jz {self.null_fail_label}")
-                self.null_fail_used = True
-            base_temp = self.save_rax_temp()
+            cached_base = self._loop_array_data_reg(node, base_type)
+            if cached_base is None:
+                self.gen_expr(node["base"])
+                if is_raw_pointer_type(base_type) and not self._trusted_raw_pointer(node["base"]):
+                    self.emit("test rax, rax")
+                    self.emit(f"jz {self.null_fail_label}")
+                    self.null_fail_used = True
+                base_temp = self.save_rax_temp(allow_r10=True)
+            else:
+                base_temp = None
             index_reg = None
             if is_raw_pointer_type(base_type):
                 index_node = node["index"]
@@ -5173,6 +7015,20 @@ class FunctionCompiler:
                         in ("i8", "i16", "i32", "u8", "u16", "u32", "char", "bool")
                     ):
                         index_reg = candidate_info["reg"]
+            if (
+                index_reg is None
+                and isinstance(base_type, DynamicArrayType)
+                and self._index_non_negative(node)
+                and isinstance(node["index"], dict)
+                and node["index"].get("kind") == "var"
+                and scale in (1, 2, 4, 8)
+            ):
+                # A non-negative subscript that already lives in a register can
+                # be used directly for both the bounds test and the scaled LEA,
+                # instead of being copied into RAX first.
+                candidate_reg = self.lookup(node["index"]["name"]).get("reg")
+                if candidate_reg is not None:
+                    index_reg = candidate_reg
             if index_reg is None:
                 self.gen_expr(node["index"])
             if isinstance(base_type, ArrayType):
@@ -5194,36 +7050,46 @@ class FunctionCompiler:
                         if end_val is not None and end_val == base_type.count:
                             skip_bounds = True
                 if not skip_bounds:
-                    self.emit("mov rdx, rax")
-                    self.emit("sar rdx, 63")
-                    self.emit(f"and rdx, {base_type.count}")
-                    self.emit("add rax, rdx")
+                    if not self._index_non_negative(node):
+                        self.emit("mov rdx, rax")
+                        self.emit("sar rdx, 63")
+                        self.emit(f"and rdx, {base_type.count}")
+                        self.emit("add rax, rdx")
                     self.emit(f"cmp rax, {base_type.count}")
                     self.emit(f"jae {self.bounds_fail_label}")
                     self.bounds_fail_used = True
-            base_reg = self.release_temp(base_temp)
+            base_reg = self.release_temp(base_temp) if base_temp is not None else cached_base
             if isinstance(base_type, DynamicArrayType):
-                self.emit(f"test {base_reg}, {base_reg}")
-                self.emit(f"jz {self.null_fail_label}")
-                self.null_fail_used = True
-                self.emit("mov rdx, rax")
-                self.emit("sar rdx, 63")
-                self.emit(f"and rdx, qword [{base_reg}]")
-                self.emit("add rax, rdx")
-                self.emit(f"cmp rax, qword [{base_reg}]")
-                self.emit(f"jae {self.bounds_fail_label}")
-                self.bounds_fail_used = True
-                self.emit(f"mov r11, qword [{base_reg} + 16]")
+                proven = self._loop_array_index_proven(node, base_type)
+                if not proven:
+                    self.emit(f"test {base_reg}, {base_reg}")
+                    self.emit(f"jz {self.null_fail_label}")
+                    self.null_fail_used = True
+                source = index_reg or "rax"
+                if not self._index_non_negative(node):
+                    self.emit("mov rdx, rax")
+                    self.emit("sar rdx, 63")
+                    self.emit(f"and rdx, qword [{base_reg}]")
+                    self.emit("add rax, rdx")
+                if not proven:
+                    self.emit(f"cmp {source}, qword [{base_reg}]")
+                    self.emit(f"jae {self.bounds_fail_label}")
+                    self.bounds_fail_used = True
+                if cached_base is not None:
+                    data_reg = base_reg
+                else:
+                    self.emit(f"mov r11, qword [{base_reg} + 16]")
+                    data_reg = "r11"
                 if scale == 1:
-                    self.emit("lea rax, [r11 + rax]")
+                    self.emit(f"lea rax, [{data_reg} + {source}]")
                 elif scale in (2, 4, 8):
-                    self.emit(f"lea rax, [r11 + rax*{scale}]")
+                    self.emit(f"lea rax, [{data_reg} + {source}*{scale}]")
                 elif scale == 16:
                     self.emit("shl rax, 4")
-                    self.emit("add rax, r11")
+                    self.emit(f"add rax, {data_reg}")
                 else:
                     self.emit(f"imul rax, {scale}")
-                    self.emit("add rax, r11")
+                    self.emit(f"add rax, {data_reg}")
             elif scale == 1:
                 source = index_reg or "rax"
                 self.emit(f"lea rax, [{base_reg} + {source}]")
@@ -5237,6 +7103,269 @@ class FunctionCompiler:
                 self.emit(f"add rax, {base_reg}")
             return
         raise ProteaError(f"function {self.name}: expression is not assignable (not an l-value)")
+
+    def _tail_arg_is_deferred_param_update(
+        self, arg: dict[str, Any], param_name: str, param_type: Any
+    ) -> bool:
+        """Whether a tail argument is a pure update of only its own parameter.
+
+        Such an argument may be computed after the other tail arguments have
+        been evaluated and written, because it reads no other value and cannot
+        trap or call.  This lets ``f(m - 1, g(m, n - 1))`` keep ``m - 1`` in
+        the destination register instead of staging it in a temporary.
+        """
+        if not isinstance(param_type, str) or param_type not in ("i64", "u64"):
+            return False
+
+        def pure(node: Any) -> bool:
+            if not isinstance(node, dict):
+                return False
+            kind = node.get("kind")
+            if kind in ("int", "bool", "char"):
+                return True
+            if kind == "var":
+                return node.get("name") == param_name
+            if kind == "unary":
+                return node.get("op") in ("+", "-", "!", "~") and pure(node.get("value"))
+            if kind == "binary":
+                return (
+                    node.get("op") in (
+                        "+", "-", "*", "&", "|", "^", "<<", ">>", ">>>",
+                        "==", "!=", "<", "<=", ">", ">=",
+                    )
+                    and pure(node.get("left"))
+                    and pure(node.get("right"))
+                )
+            if kind == "cast":
+                return pure(node.get("value"))
+            return False
+
+        return pure(arg) and param_name in self._var_occurrences([arg])
+
+    @staticmethod
+    def _index_non_negative(node: dict[str, Any]) -> bool:
+        """Whether a subscript is known not to wrap from the end.
+
+        The optimizer flags a subscript whose range is provably non-negative;
+        a literal subscript is decided here. Both let the bounds check skip the
+        sign fixup and use one unsigned comparison.
+        """
+        subscript = node.get("index")
+        if isinstance(subscript, dict) and subscript.get("kind") == "int":
+            return int(subscript.get("value", 0)) >= 0
+        return bool(node.get("_non_negative_index"))
+
+    def _loop_array_data_reg(self, node: dict[str, Any], base_type: Any) -> str | None:
+        if not isinstance(base_type, DynamicArrayType):
+            return None
+        base = node.get("base", {})
+        index = node.get("index", {})
+        if base.get("kind") != "var" or index.get("kind") != "var":
+            return None
+        if not self._index_non_negative(node):
+            return None
+        for array_name, counter_name, data_reg in reversed(self.loop_array_data_regs):
+            if array_name == base.get("name") and counter_name == index.get("name"):
+                return data_reg
+        return None
+
+    def _loop_array_index_proven(self, node: dict[str, Any], base_type: Any) -> bool:
+        """Whether ``arr[i]`` was covered by a counted loop's length guard."""
+        if not isinstance(base_type, DynamicArrayType):
+            return False
+        base = node.get("base", {})
+        index = node.get("index", {})
+        if base.get("kind") != "var" or index.get("kind") != "var":
+            return False
+        if not self._index_non_negative(node):
+            return False
+        return any(
+            array_name == base.get("name") and counter_name == index.get("name")
+            for array_name, counter_name in self.loop_array_bounds
+        )
+
+    def _emit_counted_loop_array_guards(
+        self, statement: dict[str, Any], update: dict[str, Any]
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
+        """Hoist dynamic-array null/length checks out of a counted loop.
+
+        Accepts ``while i < n { ... arr[i] ...; i += 1 }`` where every access
+        to ``arr`` is an unconditional ``arr[i]``.  A single check that the
+        array is non-null and has at least ``n`` elements then covers every
+        iteration, because the loop only runs with ``i < n`` and ``i`` cannot
+        be rewritten elsewhere in the body.  Anything less certain keeps the
+        per-access checks.
+        """
+        if statement.get("_unrolled_by2") or statement.get("_unrolled_by4"):
+            return [], []
+        condition = statement.get("cond", {})
+        if condition.get("kind") == "binary":
+            op = condition.get("op")
+            induction, bound = condition.get("left", {}), condition.get("right", {})
+        elif (
+            condition.get("kind") == "compare_chain"
+            and len(condition.get("operands", [])) == 2
+            and len(condition.get("ops", [])) == 1
+        ):
+            op = condition["ops"][0]
+            induction, bound = condition["operands"]
+        else:
+            return [], []
+        if op != "<" or induction.get("kind") != "var":
+            return [], []
+        counter = induction.get("name")
+        if update.get("target", {}).get("kind") != "var" or update["target"].get("name") != counter:
+            return [], []
+
+        if bound.get("kind") == "int":
+            bound_operand = str(bound["value"])
+        elif bound.get("kind") == "var":
+            bound_name = bound["name"]
+            bound_info = self.vars.get(bound_name)
+            if bound_info is None or bound_info.get("external_global"):
+                return []
+            bound_operand = (
+                bound_info.get("reg")
+                or bound_info.get("arg_reg")
+                or f"qword [rbp - {bound_info['offset']}]"
+            )
+        else:
+            return []
+
+        prefix = statement.get("body", [])[:-1]
+        candidates: dict[str, bool] = {}
+
+        def bare_array_use(node: Any, name: str) -> bool:
+            """True when the array is used as a value, not only as ``arr[i]``.
+
+            A move, a whole-array argument, ``&arr``, an element address, or
+            an assignment can change the descriptor and invalidate the guard.
+            """
+            if isinstance(node, dict):
+                if (
+                    node.get("kind") == "index"
+                    and node.get("base", {}).get("kind") == "var"
+                    and node["base"].get("name") == name
+                ):
+                    return bare_array_use(node.get("index"), name)
+                if node.get("kind") == "var":
+                    return node.get("name") == name
+                return any(
+                    bare_array_use(child, name)
+                    for key, child in node.items()
+                    if key != "_type"
+                )
+            if isinstance(node, (list, tuple)):
+                return any(bare_array_use(child, name) for child in node)
+            return False
+
+        def transfers_control(node: Any) -> bool:
+            if isinstance(node, dict):
+                if node.get("kind") in ("break", "skip", "ret", "tail"):
+                    return True
+                return any(transfers_control(child) for child in node.values())
+            if isinstance(node, (list, tuple)):
+                return any(transfers_control(child) for child in node)
+            return False
+
+        def walk(node: Any, conditional: bool = False) -> None:
+            if isinstance(node, dict):
+                kind = node.get("kind")
+                if kind == "index":
+                    base = node.get("base", {})
+                    if base.get("kind") == "var":
+                        array_name = base.get("name")
+                        array_info = self.vars.get(array_name)
+                        if isinstance(array_info.get("type"), DynamicArrayType):
+                            index = node.get("index", {})
+                            safe = (
+                                not conditional
+                                and index.get("kind") == "var"
+                                and index.get("name") == counter
+                            )
+                            candidates[array_name] = candidates.get(array_name, True) and safe
+                nested = conditional or kind in (
+                    "if",
+                    "while",
+                    "for",
+                    "for_in",
+                    "match",
+                    "ternary",
+                    "if_expr",
+                ) or (kind == "binary" and node.get("op") in ("&&", "||"))
+                for key, child in node.items():
+                    if key != "_type":
+                        walk(child, nested)
+            elif isinstance(node, (list, tuple)):
+                for child in node:
+                    walk(child, conditional)
+
+        walk(prefix)
+        register_names = {
+            "rax", "rbx", "rcx", "rdx", "rsi", "rdi",
+            "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+        }
+        unavailable = set(self.local_regs) | set(self.loop_constant_regs.values()) | set(self.reserved_loop_regs)
+        guards: list[tuple[str, str]] = []
+        caches: list[tuple[str, str, str]] = []
+        for array_name, safe in sorted(candidates.items()):
+            info = self.vars.get(array_name)
+            if not safe or info is None or not isinstance(info.get("type"), DynamicArrayType):
+                continue
+            if self._writes_local(prefix, array_name) or bare_array_use(prefix, array_name):
+                continue
+            if transfers_control(prefix):
+                continue
+            owner_operand = (
+                info.get("reg")
+                or info.get("arg_reg")
+                or f"qword [rbp - {info['offset']}]"
+            )
+            used = {operand for operand in (owner_operand, bound_operand) if operand in register_names}
+            scratch = [
+                reg for reg in ("r10", "r11", "r8", "r9")
+                if reg not in unavailable and reg not in used
+            ]
+            if not scratch:
+                continue
+            if owner_operand in register_names:
+                owner_reg = owner_operand
+            else:
+                owner_reg = scratch.pop(0)
+                self.emit(f"mov {owner_reg}, {owner_operand}")
+            if bound_operand in register_names:
+                bound_reg = bound_operand
+            else:
+                if not scratch:
+                    continue
+                bound_reg = scratch.pop(0)
+                self.emit(f"mov {bound_reg}, {bound_operand}")
+            self.emit(f"test {owner_reg}, {owner_reg}")
+            self.emit(f"jz {self.null_fail_label}")
+            self.null_fail_used = True
+            self.emit(f"cmp qword [{owner_reg}], {bound_reg}")
+            self.emit(f"jb {self.bounds_fail_label}")
+            self.bounds_fail_used = True
+            guards.append((array_name, counter))
+            # Element writes (`arr[i] = ...`) do not change the descriptor.
+            # Whole-array uses, resizes and calls that receive the array were
+            # rejected above, so the data pointer is stable for the whole loop.
+            data_reg = next(
+                (
+                    reg
+                    for reg in ("r15", "r14")
+                    if reg in self.temp_regs
+                    and reg not in unavailable
+                    and reg not in used
+                    and reg not in self.reserved_loop_regs
+                ),
+                None,
+            )
+            if data_reg is not None:
+                self.emit(f"mov {data_reg}, qword [{owner_reg} + 16]")
+                self.reserved_loop_regs.add(data_reg)
+                caches.append((array_name, counter, data_reg))
+        return guards, caches
 
     def _simple_compare_operand(self, node: dict[str, Any]) -> tuple[str, Any, Any] | None:
         """Describe a scalar comparison operand without emitting instructions."""
@@ -5301,7 +7430,7 @@ class FunctionCompiler:
     ) -> bool:
         """Emit a direct compare/branch for simple scalar operands."""
         if is_float_type(self.expr_type(left)) or is_float_type(self.expr_type(right)):
-            return False
+            return self._emit_float64_comparison_branch(left, right, op, target, jump_when_true)
         incremented_left = (
             left.get("kind") == "binary"
             and left.get("op") == "+"
@@ -5391,6 +7520,46 @@ class FunctionCompiler:
         self.emit(f"{true_cc if jump_when_true else false_cc} {target}")
         return True
 
+    def _emit_float64_comparison_branch(
+        self, left: dict[str, Any], right: dict[str, Any], op: str, target: str, jump_when_true: bool
+    ) -> bool:
+        """Branch on an f64 comparison straight from the SSE flags.
+
+        Materializing the result as a bool costs a setcc, a movzx and a test;
+        when the comparison is an `if`/`while` condition the flags are already
+        the answer. UCOMISD sets CF and ZF for ordered comparisons and both for
+        NaN as well, so `<` and `<=` need a parity guard to stay false on NaN,
+        just like the arithmetic comparison path.
+        """
+        if (
+            op not in ("<", "<=", ">", ">=")
+            or self.expr_type(left) != "f64"
+            or self.expr_type(right) != "f64"
+            or not self._is_float64_tree(left)
+            or not self._is_float64_tree(right)
+        ):
+            return False
+        left_xmm = self._emit_float64_tree(left, 0)
+        right_xmm = self._emit_float64_tree(right, 1)
+        self.emit(f"ucomisd xmm{left_xmm}, xmm{right_xmm}")
+        # On NaN, `<` and `<=` would otherwise branch on CF=1 as if true.
+        unordered_is_false = op in ("<", "<=")
+        true_cc = {"<": "jb", "<=": "jbe", ">": "ja", ">=": "jae"}[op]
+        false_cc = {"<": "jae", "<=": "ja", ">": "jbe", ">=": "jb"}[op]
+        if jump_when_true:
+            if unordered_is_false:
+                skip = self.label("fcmp_ordered")
+                self.emit(f"jp {skip}")
+                self.emit(f"{true_cc} {target}")
+                self.emit(skip + ":")
+            else:
+                self.emit(f"{true_cc} {target}")
+        else:
+            if unordered_is_false:
+                self.emit(f"jp {target}")
+            self.emit(f"{false_cc} {target}")
+        return True
+
     def gen_simple_value_into_register(self, node: dict[str, Any], target: str) -> bool:
         """Move a simple scalar argument directly to its ABI register."""
         kind = node.get("kind")
@@ -5427,6 +7596,133 @@ class FunctionCompiler:
         if not (info.get("reg") or info.get("arg_reg")) and "offset" not in info:
             return False
         self._load_local_to_register(info, target)
+        return True
+
+    def _scalar_leaf_into_register_supported(self, node: dict[str, Any], target: str) -> bool:
+        """Whether a leaf can be loaded directly without using RAX."""
+        kind = node.get("kind")
+        if kind in ("int", "bool", "char", "null", "float"):
+            return True
+        if kind == "var" and "_enum_value" in node:
+            return True
+        if kind != "var":
+            return False
+        info = self.vars.get(node["name"])
+        if info is None or info.get("_external_global"):
+            return False
+        if not (info.get("reg") or info.get("arg_reg")) and "offset" not in info:
+            return False
+        typ = info["type"]
+        return (
+            not isinstance(typ, (ArrayType, DynamicArrayType, RangeType, StructType))
+            and not is_str_type(typ)
+            and scalar_size(typ) in (1, 2, 4, 8)
+        )
+
+    def _scalar_into_register_supported(self, node: dict[str, Any], target: str) -> bool:
+        """Preflight a direct-to-register scalar expression lowering."""
+        kind = node.get("kind")
+        if kind in ("int", "bool", "char", "null"):
+            return True
+        typ = node.get("_type")
+        if typ is not None and is_integer_type(typ) and scalar_size(typ) != 8:
+            return False
+        # This fast path emits integer ADD/SUB/IMUL on the raw register. A
+        # float value is stored as its bit pattern there, so only integer
+        # (or bool/char) expressions may use it.
+        if typ is not None and not is_integer_type(typ) and typ not in ("bool", "char"):
+            return False
+        if self._scalar_leaf_into_register_supported(node, target):
+            return True
+        if kind == "unary" and node.get("op") in ("+", "-", "~"):
+            return self._scalar_into_register_supported(node.get("value", {}), target)
+        if kind != "binary" or node.get("op") not in (
+            "+", "-", "*", "&", "|", "^", "<<", ">>", ">>>"
+        ):
+            return False
+        left, right = node.get("left", {}), node.get("right", {})
+        op = node["op"]
+        right_operand = self._direct_i64_operand(right)
+        if right_operand is not None and right_operand != target:
+            if op in ("<<", ">>", ">>>"):
+                return target != "rcx" and self._scalar_into_register_supported(left, target)
+            return self._scalar_into_register_supported(left, target)
+        if right.get("kind") == "int" and self._fits_signed_imm32(int(right.get("value", 0))):
+            if op in ("<<", ">>", ">>>"):
+                value = int(right.get("value", 0))
+                return 0 <= value < 64 and self._scalar_into_register_supported(left, target)
+            return self._scalar_into_register_supported(left, target)
+        left_operand = self._direct_i64_operand(left)
+        if (
+            left_operand is not None
+            and left_operand != target
+            and op in ("+", "*", "&", "|", "^")
+        ):
+            return self._scalar_into_register_supported(right, target)
+        return False
+
+    @staticmethod
+    def _fits_signed_imm32(value: int) -> bool:
+        return -(1 << 31) <= value < (1 << 31)
+
+    def gen_scalar_expr_into_register(self, node: dict[str, Any], target: str) -> bool:
+        """Evaluate a pure integer expression directly in an ABI register."""
+        if self.gen_simple_value_into_register(node, target):
+            return True
+        if not self._scalar_into_register_supported(node, target):
+            return False
+        kind = node.get("kind")
+        if kind == "unary":
+            if not self.gen_scalar_expr_into_register(node.get("value", {}), target):
+                return False
+            if node.get("op") == "+":
+                return True
+            self.emit({"-": "neg", "~": "not"}[node["op"]] + f" {target}")
+            return True
+        if node.get("kind") != "binary" or "left" not in node or "right" not in node:
+            return False
+        left, right = node["left"], node["right"]
+        op = node["op"]
+        mnemonic = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor"}.get(op)
+        shift_mnemonic = "shl" if op == "<<" else (
+            "shr" if op == ">>>" or is_unsigned_integer(node.get("_type")) else "sar"
+        )
+        right_operand = self._direct_i64_operand(right)
+        if right_operand is not None and right_operand != target:
+            if not self.gen_scalar_expr_into_register(left, target):
+                return False
+            if op in ("<<", ">>", ">>>"):
+                self.emit(f"mov rcx, {right_operand}")
+                self.emit(f"{shift_mnemonic} {target}, cl")
+            else:
+                self.emit(f"{mnemonic} {target}, {right_operand}")
+            return True
+        if right.get("kind") == "int" and self._fits_signed_imm32(int(right.get("value", 0))):
+            left_operand = self._direct_i64_operand(left)
+            value = int(right.get("value", 0))
+            if op in ("+", "-") and left_operand is not None and not left_operand.startswith(
+                ("qword [", "dword [", "word [", "byte [")
+            ):
+                # Keep an add/sub immediate in the target register without a
+                # separate move: LEA is one instruction and leaves flags alone.
+                if op == "-":
+                    value = -value
+                displacement = f" + {value}" if value > 0 else f" - {-value}" if value < 0 else ""
+                self.emit(f"lea {target}, [{left_operand}{displacement}]")
+                return True
+            if not self.gen_scalar_expr_into_register(left, target):
+                return False
+            if op in ("<<", ">>", ">>>"):
+                self.emit(f"{shift_mnemonic} {target}, {value}")
+            else:
+                self.emit(f"{mnemonic} {target}, {self._format_int_immediate(value)}")
+            return True
+        left_operand = self._direct_i64_operand(left)
+        if left_operand is None or left_operand == target:
+            return False
+        if not self.gen_scalar_expr_into_register(right, target):
+            return False
+        self.emit(f"{mnemonic} {target}, {left_operand}")
         return True
 
     def _gen_member_load_into_register(self, node: dict[str, Any], target: str) -> bool:
@@ -5560,41 +7856,78 @@ class FunctionCompiler:
 
         return visit(statements)
 
-    def _emit_spsc_try_recv_break_retry_loop(self, statement: dict[str, Any], start: str, end: str) -> bool:
-        """Fuse `recv; if available { break }; spin_loop()` into a branchy poll.
+    def _has_var_read_outside_statement(self, statements: Any, name: str, excluded: dict[str, Any]) -> bool:
+        """Return whether ``name`` is read outside one whole statement.
 
-        The pattern is deliberately strict: the loop must be `while true`,
-        contain exactly a try-receive assignment, an availability-only break,
-        and `thread::spin_loop()`, and the availability local must have no
-        other reads in the function. The payload destination must already be
+        Unlike ``_has_var_read_outside_node``, this skips the statement by its
+        source location, so it still works when the optimizer hands codegen a
+        clone of the node that is being fused.
+        """
+
+        def visit(value: Any) -> bool:
+            if isinstance(value, dict):
+                if (
+                    value.get("kind") == excluded.get("kind")
+                    and value.get("_line") == excluded.get("_line")
+                    and value.get("_col") == excluded.get("_col")
+                ):
+                    return False
+                if (
+                    value.get("kind") == "var"
+                    and value.get("name") == name
+                    and "init" not in value
+                    and "type" not in value
+                ):
+                    return True
+                kind = value.get("kind")
+                for key, child in value.items():
+                    if (kind == "assign" and key == "target") or (kind == "assign_multi" and key == "targets"):
+                        continue
+                    if visit(child):
+                        return True
+                return False
+            if isinstance(value, (list, tuple)):
+                return any(visit(child) for child in value)
+            return False
+
+        return visit(statements)
+
+    def _spsc_try_recv_break_retry_parts(
+        self, statement: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any], str] | None:
+        """Validate `recv; if available { break }; spin_loop()`.
+
+        Returns the receive call, its payload target, and the payload register
+        when the loop can be lowered to a branchy poll. The availability local
+        must have no reads outside the break condition, and the payload must be
         register-backed and must not alias SPSC state.
         """
         if statement.get("cond", {}).get("kind") != "bool" or not statement["cond"].get("value"):
-            return False
+            return None
         body = statement.get("body", [])
         if len(body) != 3:
-            return False
+            return None
         receive, break_if, pause = body
         if receive.get("kind") != "assign_multi" or break_if.get("kind") != "if":
-            return False
+            return None
         targets = receive.get("targets", [])
         call = receive.get("value", {})
         if len(targets) != 2 or call.get("kind") != "call":
-            return False
+            return None
         if self._external_link_name(call) != "protea_channel_spsc_try_recv":
-            return False
+            return None
         if not self._spsc_channel_preloaded_for_call(call):
-            return False
+            return None
         args = call.get("args", [])
         if (
             len(args) != 1
             or args[0].get("kind") != "var"
             or args[0].get("name") != self.spsc_cursor_plan.get("channel")
         ):
-            return False
+            return None
         payload_target, available_target = targets
         if payload_target.get("kind") != "var" or available_target.get("kind") != "var":
-            return False
+            return None
         available_name = available_target.get("name")
         condition = break_if.get("cond", {})
         if (
@@ -5604,26 +7937,26 @@ class FunctionCompiler:
             or len(break_if.get("yes", [])) != 1
             or break_if["yes"][0].get("kind") != "break"
         ):
-            return False
+            return None
         if pause.get("kind") != "expr":
-            return False
+            return None
         pause_call = pause.get("value", {})
         if (
             pause_call.get("kind") != "call"
             or self._external_link_name(pause_call) != "protea_thread_spin_loop"
             or pause_call.get("args")
         ):
-            return False
+            return None
         # If the bool is read elsewhere, skipping its assignment would change
         # observable program state. Exclude only this exact condition node.
         if self._has_var_read_outside_node(self.fn.get("body", []), available_name, condition):
-            return False
+            return None
         payload_info = self.lookup(payload_target["name"])
         if payload_info.get("type") != "i64":
-            return False
+            return None
         payload_reg = payload_info.get("reg")
         if payload_reg not in CALLEE_SAVED_TEMP_REGS:
-            return False
+            return None
         plan = self.spsc_cursor_plan or {}
         reserved = {
             reg
@@ -5636,12 +7969,22 @@ class FunctionCompiler:
             if reg
         }
         if payload_reg in reserved:
-            return False
+            return None
+        return call, payload_target, payload_reg
 
+    def _emit_spsc_try_recv_break_retry_loop(self, statement: dict[str, Any], start: str, end: str) -> bool:
+        """Fuse `recv; if available { break }; spin_loop()` into a branchy poll.
+
+        The cold empty/null block is emitted after the function's RET. A
+        successful receive therefore falls straight through to the loop exit,
+        while only the rare empty case jumps out of line and back.
+        """
+        parts = self._spsc_try_recv_break_retry_parts(statement)
+        if parts is None:
+            return False
+        call, _payload_target, payload_reg = parts
+        plan = self.spsc_cursor_plan or {}
         fail = self.label("spsc_try_recv_retry_fail")
-        # The cold empty/null block is emitted after the function's RET. A
-        # successful receive therefore falls straight through to the loop exit,
-        # while only the rare empty case jumps out of line and back.
         self.deferred_cold_blocks.append((fail, start))
         self.emit(start + ":")
         self._emit_spsc_try_recv_inline(
@@ -6454,12 +8797,21 @@ class FunctionCompiler:
             self.gen_expr(node["value"])
             if isinstance(self.expr_type(node["value"]), MultiReturnType):
                 ok_label = self.label("try_ok")
-                self.emit("test rdx, rdx")
-                self.emit(f"jz {ok_label}")
-                if isinstance(self.fn["ret"], MultiReturnType):
+                if node.get("_propagates_absence"):
+                    # RDX is the ok flag: true continues, false returns the
+                    # enclosing function's absence result.
+                    self.emit("test rdx, rdx")
+                    self.emit(f"jnz {ok_label}")
                     self.emit("xor eax, eax")
+                    if isinstance(self.fn["ret"], MultiReturnType):
+                        self.emit("xor edx, edx")
                 else:
-                    self.emit("mov rax, rdx")
+                    self.emit("test rdx, rdx")
+                    self.emit(f"jz {ok_label}")
+                    if isinstance(self.fn["ret"], MultiReturnType):
+                        self.emit("xor eax, eax")
+                    else:
+                        self.emit("mov rax, rdx")
                 self.emit(f"jmp {self.return_label}")
                 self.emit(ok_label + ":")
             else:
@@ -6469,7 +8821,7 @@ class FunctionCompiler:
             raise ProteaError(f"internal error: unknown expression kind {k}")
 
     def gen_expr_fn_ref(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
-        self.emit(f"lea rax, [rel {node['name']}]")
+        self.emit(f"lea rax, [rel {self.compiler.symbol_for(node['name'])}]")
 
     @staticmethod
     def _format_int_immediate(value: int) -> str:
@@ -6568,6 +8920,8 @@ class FunctionCompiler:
                 self.emit(f"mov rax, qword [rel {symbol}]")
             else:
                 raise ProteaError(f"unsupported imported assembly global type {type_name(typ)}")
+        elif info.get("xmm_reg"):
+            self.emit(f"movq rax, {info['xmm_reg']}")
         elif info.get("reg"):
             if info["reg"] != "rax":
                 self.emit(f"mov rax, {info['reg']}")
@@ -6920,15 +9274,29 @@ class FunctionCompiler:
                 ):
                     self.emit(f"mov rax, {literal}")
                     return
+            # A negated float literal folds into the literal itself: the
+            # generic path emitted `mov rax, bits`, then `mov r10, sign_bit`
+            # and `xor`, three instructions to spell a constant whose bit
+            # pattern is already known.
+            if op == "-" and node["value"].get("kind") == "float":
+                folded_type = node.get("_coerce_to") or self.expr_type(node)
+                if is_float_type(folded_type):
+                    self._emit_float_bits(
+                        {"kind": "float", "value": -float(node["value"]["value"])},
+                        folded_type,
+                    )
+                    return
             self.gen_expr(node["value"])
             typ = node.get("_coerce_to", self.expr_type(node))
             if is_float_type(typ) and self.expr_type(node["value"]) == "i64":
                 self._emit_integer_to_float(typ)
             if op == "-":
                 if is_float_type(typ):
-                    bits = 0x8000 if typ == "f16" else 0x80000000 if typ == "f32" else 0x8000000000000000
-                    self.emit(f"mov r10, {bits}")
-                    self.emit("xor rax, r10")
+                    # Negating a float is flipping its sign bit, which is one
+                    # `btc` where the mask spelling cost `mov r10, mask` plus
+                    # `xor` (and the 64-bit mask does not fit an immediate).
+                    bit = 15 if typ == "f16" else 31 if typ == "f32" else 63
+                    self.emit(f"btc rax, {bit}")
                 else:
                     self.emit("neg rax")
                     self._normalize_register("rax", typ)
@@ -7078,7 +9446,7 @@ class FunctionCompiler:
         if len(arms) < 3:
             return False
         used = {reg for kind, reg in self.active_temps if kind == "reg"}
-        free_register = next((reg for reg in self.temp_regs if reg not in used), None)
+        free_register = next((reg for reg in self.temp_regs if reg not in used and reg not in self.reserved_loop_regs), None)
         self.gen_expr(default)
         if free_register is not None:
             selection = self.save_rax_temp()
@@ -7117,6 +9485,21 @@ class FunctionCompiler:
         return True
 
     def gen_expr_if_expr(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
+        select = self._float64_select_source(node)
+        if select is not None and all(self._is_float64_tree(operand) for operand in select[1:]):
+            # A value-level `if a > b { a } else { b }` is `maxsd` (`minsd` for
+            # `<`), so it needs no branch at all: one instruction computes the
+            # result in XMM and the value goes back to the GPR it lives in.
+            mnemonic, left_node, right_node = select
+            register = self._emit_float64_tree(left_node, 0)
+            operand = self._float64_tree_leaf_operand(right_node)
+            if operand is not None and operand != f"xmm{register}":
+                self.emit(f"{mnemonic}sd xmm{register}, {operand}")
+            else:
+                other = self._emit_float64_tree(right_node, 1)
+                self.emit(f"{mnemonic}sd xmm{register}, xmm{other}")
+            self.emit(f"movq rax, xmm{register}")
+            return
         if self._try_gen_branchless_if_chain(node):
             return
         no_label = self.label("ifexpr_else")
@@ -7249,6 +9632,48 @@ class FunctionCompiler:
 
     def gen_expr_index_or_member(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         typ = self.expr_type(node)
+        if (
+            node.get("kind") == "index"
+            and not is_str_type(typ)
+            and not isinstance(typ, (ArrayType, StructType))
+        ):
+            base_type = self.expr_type(node.get("base", {}))
+            data_reg = self._loop_array_data_reg(node, base_type)
+            index = node.get("index", {})
+            index_reg = (
+                self.lookup(index["name"]).get("reg")
+                if index.get("kind") == "var"
+                else None
+            )
+            if (
+                data_reg is not None
+                and index_reg in ("rbx", "r12", "r13", "r14", "r15")
+                and scalar_size(typ) in (1, 2, 4, 8)
+            ):
+                scale = scalar_size(typ)
+                mem = (
+                    f"[{data_reg} + {index_reg}]"
+                    if scale == 1
+                    else f"[{data_reg} + {index_reg}*{scale}]"
+                )
+                width = scalar_size(typ)
+                if width == 1:
+                    self.emit(
+                        f"{'movsx rax, byte' if is_signed_integer(typ) else 'movzx eax, byte'} {mem}"
+                    )
+                elif width == 2:
+                    self.emit(
+                        f"{'movsx rax, word' if is_signed_integer(typ) else 'movzx eax, word'} {mem}"
+                    )
+                elif width == 4:
+                    self.emit(
+                        f"movsxd rax, dword {mem}"
+                        if is_signed_integer(typ)
+                        else f"mov eax, dword {mem}"
+                    )
+                else:
+                    self.emit(f"mov rax, qword {mem}")
+                return
         if node.get("kind") == "member" and not is_str_type(typ) and not isinstance(
             typ, (ArrayType, StructType)
         ):
@@ -7318,6 +9743,10 @@ class FunctionCompiler:
         self.emit(f"lea rax, [rbp - {info['offset']}]")
 
     def gen_expr_call(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
+        if self.defers:
+            # A tail jump leaves this frame without passing through the return
+            # label, so defers must force an ordinary call and return.
+            tail_call = False
         name = node["name"]
         args = node["args"]
         pool_op = node.get("_pool_op")
@@ -7600,6 +10029,12 @@ class FunctionCompiler:
         if name in FLOAT_INTRINSICS:
             self.gen_float_intrinsic(name, args)
             return
+        if name in FMA_INTRINSICS:
+            self.gen_fma_intrinsic(name, args)
+            return
+        if name in ROUNDING_INTRINSICS:
+            self.gen_rounding_intrinsic(name, args)
+            return
         if name in ("size_of", "align_of", "offset_of"):
             self.emit(f"mov rax, {node['_layout_value']}")
             return
@@ -7674,6 +10109,43 @@ class FunctionCompiler:
                 raise ProteaError(f"call to {name} uses {len(slot_types)} ABI argument registers; Protea supports six")
 
         channel_preloaded = self._spsc_channel_preloaded_for_call(node)
+        # A direct self-tail call can deliver its arguments straight into the
+        # registers that hold the parameters and re-enter the body, instead of
+        # staging them through the System V argument registers only to reload
+        # them at the loop header. That round trip costs three extra moves per
+        # iteration on Tak/Ackermann. The rewrite is limited to functions whose
+        # parameters are all one-word scalars already held in callee-saved
+        # registers (the frameless call lowering), and to bodies whose argument
+        # evaluation cannot observe a destination register being overwritten:
+        # every argument is evaluated before the final moves are emitted.
+        self_tail_dests: list[str] | None = None
+        if (
+            tail_call
+            and not indirect
+            and not channel_preloaded
+            and struct_ret_offset is None
+            and self.spsc_cursor_plan is None
+            and sig.get("abi") != "C"
+            and self.frameless
+            and self.self_tail_frame_reuse
+            and self._tail_call_target(node) == self.name
+        ):
+            dests: list[str] = []
+            for p_name, p_type in self.fn["params"]:
+                info = self.vars.get(p_name, {})
+                reg = info.get("reg")
+                if (
+                    not reg
+                    or info.get("arg_reg")
+                    or is_str_type(p_type)
+                    or isinstance(p_type, (ArrayType, StructType, RangeType))
+                    or scalar_size(p_type) != 8
+                ):
+                    dests = []
+                    break
+                dests.append(reg)
+            if dests and len(dests) == len(args):
+                self_tail_dests = dests
         scalar_args = (
             (indirect or sig.get("abi") != "C")
             and struct_ret_offset is None
@@ -7714,7 +10186,62 @@ class FunctionCompiler:
             if candidate in CALLEE_SAVED_TEMP_REGS and candidate not in plan_regs:
                 spsc_send_payload_reg = candidate
 
-        if scalar_args:
+        self_tail_direct = self_tail_dests is not None
+        if self_tail_dests is not None:
+            # Evaluate every argument before writing any destination that a
+            # later argument still reads, so a parameter keeps its old value
+            # for the rest of the argument list. Otherwise the value can go
+            # straight to its destination register, which is what removes the
+            # argument-register round trip from the hot recursive loop.
+            #
+            # A pure update of the argument's *own* parameter (the common
+            # ``m - 1`` tail step) can wait until every other argument has
+            # been evaluated: it reads no other parameter and has no effects,
+            # so computing it last into its final register removes the staging
+            # temporary and one callee-saved register from the loop.
+            staged_tail_args: list[tuple[int, tuple[str, str | None]]] = []
+            deferred_tail_args: list[tuple[int, str]] = []
+            last_index = len(args) - 1
+            for index, arg in enumerate(args):
+                target = self_tail_dests[index]
+                later_reads = (
+                    set()
+                    if index == last_index
+                    else set(self._var_occurrences(args[index + 1:]))
+                )
+                dest_name = self.fn["params"][index][0]
+                if dest_name not in later_reads:
+                    if target != "rax" and self.gen_scalar_expr_into_register(arg, target):
+                        continue
+                    self.gen_expr(arg)
+                    if target != "rax":
+                        self.emit(f"mov {target}, rax")
+                    continue
+                if self._tail_arg_is_deferred_param_update(
+                    arg, dest_name, self.fn["params"][index][1]
+                ):
+                    deferred_tail_args.append((index, target))
+                    continue
+                self.gen_expr(arg)
+                staged_tail_args.append((index, self.save_rax_temp()))
+            for index, ref in reversed(staged_tail_args):
+                target = self_tail_dests[index]
+                kind, reg = ref
+                if kind == "reg":
+                    assert reg is not None
+                    if reg != target:
+                        self.emit(f"mov {target}, {reg}")
+                    self.release_temp(ref)
+                else:
+                    self.release_temp(ref, target)
+            for index, target in deferred_tail_args:
+                arg = args[index]
+                if target != "rax" and self.gen_scalar_expr_into_register(arg, target):
+                    continue
+                self.gen_expr(arg)
+                if target != "rax":
+                    self.emit(f"mov {target}, rax")
+        elif scalar_args:
             # The pure suffix of a call's argument list can be staged in
             # ABI registers without stack traffic. An earlier argument is
             # direct-register-safe only when every later argument is also
@@ -7728,28 +10255,66 @@ class FunctionCompiler:
                 safe_suffix[index] = suffix_ok
 
             direct_slots = {0: "rdi", 1: "rsi", 4: "r8", 5: "r9"}
-            staged_slots: list[tuple[int, str]] = []
-            for index, arg in enumerate(args):
-                if index == 0 and channel_preloaded:
-                    # R9 was initialized in the loop preheader and remains
-                    # live throughout this call-free SPSC loop.
-                    continue
-                if index == 1 and spsc_send_payload_reg is not None:
-                    # The inline SPSC emitter reads the stable source local
-                    # directly; staging it in RSI would add a hot-path MOV.
-                    continue
-                target = direct_slots.get(index)
-                if target is not None and safe_suffix[index] and self.gen_simple_value_into_register(arg, target):
-                    continue
-                self.gen_expr(arg)
-                if target is not None and safe_suffix[index]:
-                    self.emit(f"mov {target}, rax")
-                else:
+            no_division = all(self._call_argument_without_division(arg) for arg in args)
+            if (
+                no_division
+                and not channel_preloaded
+                and spsc_send_payload_reg is None
+                and all(safe)
+            ):
+                # Every argument is pure scalar arithmetic. RDI/RSI/R8/R9 are
+                # not backend scratch, and RDX stays free because no argument
+                # uses division or remainder. Stage the RCX-bound argument last
+                # because shifts use CL. This avoids a push/pop round trip for
+                # the third and fourth ABI arguments.
+                order = [index for index in (0, 1, 4, 5) if index < len(args)]
+                if len(args) > 2:
+                    order.append(2)
+                if len(args) > 3:
+                    order.append(3)
+                for index in order:
                     target = self.ARG_REGS[index]
-                    self.push_rax()
-                    staged_slots.append((index, target))
-            for _index, target in reversed(staged_slots):
-                self.pop(target)
+                    if not self.gen_scalar_expr_into_register(args[index], target):
+                        self.gen_expr(args[index])
+                        self.emit(f"mov {target}, rax")
+            else:
+                staged_slots: list[tuple[int, str, tuple[str, str | None]]] = []
+                for index, arg in enumerate(args):
+                    if index == 0 and channel_preloaded:
+                        # R9 was initialized in the loop preheader and remains
+                        # live throughout this call-free SPSC loop.
+                        continue
+                    if index == 1 and spsc_send_payload_reg is not None:
+                        # The inline SPSC emitter reads the stable source local
+                        # directly; staging it in RSI would add a hot-path MOV.
+                        continue
+                    target = direct_slots.get(index)
+                    if target is not None and safe_suffix[index] and self.gen_simple_value_into_register(arg, target):
+                        continue
+                    self.gen_expr(arg)
+                    if target is not None and safe_suffix[index]:
+                        self.emit(f"mov {target}, rax")
+                    elif index == len(args) - 1:
+                        # Nothing is evaluated after the final argument, so its
+                        # result can go straight to the ABI register even when
+                        # it came from a nested call.
+                        self.emit(f"mov {self.ARG_REGS[index]}, rax")
+                    else:
+                        target = self.ARG_REGS[index]
+                        # A nested call result has to survive the following
+                        # argument evaluations. Prefer a free callee-saved
+                        # temporary over a stack round trip; recursive call
+                        # chains such as Tak otherwise push and pop every
+                        # result even though R14/R15 are unused.
+                        staged_slots.append((index, target, self.save_rax_temp()))
+                for _index, target, ref in reversed(staged_slots):
+                    kind, reg = ref
+                    if kind == "reg":
+                        assert reg is not None
+                        self.emit(f"mov {target}, {reg}")
+                        self.release_temp(ref)
+                    else:
+                        self.release_temp(ref, target)
         elif not indirect and sig.get("abi") == "C":
             # System V AMD64 uses independent GP and SSE argument-register
             # sequences. Stage values first so nested calls cannot clobber
@@ -7800,8 +10365,23 @@ class FunctionCompiler:
                 raise ProteaError(f"internal compiler error: indirect tail call in {self.name}")
             if self.stack_depth != 0 or self.active_temps:
                 raise ProteaError(f"internal compiler error: unbalanced temporaries before tail call in {self.name}")
-            self._emit_frame_teardown()
-            self.emit(f"jmp {tail_target}")
+            if tail_target == self.asm_name and self.self_tail_frame_reuse:
+                # The prologue saved this frame and staged the original
+                # parameters. Jump back only for the body, keeping the frame
+                # alive across the transfer. When the arguments were written
+                # directly into the parameter registers, re-enter after the
+                # parameter reload instead of doing it again.
+                target_label = self.self_tail_body_label if self_tail_direct else self.self_tail_loop_label
+                if target_label == self.self_tail_body_label:
+                    # Re-entering after the parameter reload skips the body's
+                    # XMM home loads, and those variables now hold the new
+                    # arguments, so refresh every home from its mirror.
+                    for local_name, home in self.body_home_plan.items():
+                        self.emit(f"movq {home}, {self._xmm_home_mirror_operand(self.vars[local_name])}")
+                self.emit(f"jmp {target_label}")
+            else:
+                self._emit_frame_teardown()
+                self.emit(f"jmp {tail_target}")
         elif indirect:
             self.pop("r10")
             self.emit("call r10")
@@ -7813,6 +10393,12 @@ class FunctionCompiler:
             # retry loop. O0 keeps the same instruction-level semantics.
             if link_name == "protea_thread_spin_loop":
                 self.emit("pause")
+            elif int(self.compiler.program.get("_opt_level", 1)) >= 2 and link_name in (
+                "protea_slab_insert",
+                "protea_slab_get",
+                "protea_slab_remove",
+            ):
+                self._emit_slab_inline(link_name)
             # Only optimize release/optimized builds. The inlined fast path
             # still calls the runtime for null/closed/full/empty cases, so
             # blocking and wakeup semantics remain centralized there.
@@ -7971,6 +10557,54 @@ class FunctionCompiler:
             self.gen_power(node)
             return
         operand_type = node["left"].get("_coerce_to", self.expr_type(node["left"]))
+        if (
+            op in ("==", "!=", "<", "<=", ">", ">=")
+            and operand_type == "f64"
+            and self.expr_type(node["right"]) == "f64"
+            and self._is_float64_tree(node["left"])
+            and self._is_float64_tree(node["right"])
+        ):
+            left_xmm = self._emit_float64_tree(node["left"], 0)
+            right_xmm = self._emit_float64_tree(node["right"], 1)
+            self.emit(f"ucomisd xmm{left_xmm}, xmm{right_xmm}")
+            if op == "!=":
+                self.emit("setne al")
+                self.emit("setp dl")
+                self.emit("or al, dl")
+            else:
+                cc = {"==": "e", "<": "b", "<=": "be", ">": "a", ">=": "ae"}[op]
+                self.emit(f"set{cc} al")
+                if op != ">":
+                    self.emit("setnp dl")
+                    self.emit("and al, dl")
+            self.emit("movzx rax, al")
+            return
+        if (
+            operand_type == "f64"
+            and op in ("+", "-", "*", "/")
+            and self._is_float64_tree(node)
+        ):
+            result = self._emit_float64_tree(node, 0)
+            self.emit(f"movq rax, xmm{result}")
+            return
+        if (
+            is_float_type(operand_type)
+            and operand_type != "f16"
+            and op in ("+", "-", "*", "/")
+            and node["left"].get("kind") == "var"
+            and node["right"].get("kind") == "var"
+            and node["left"].get("name") == node["right"].get("name")
+        ):
+            # Square-like expressions need one evaluation and one XMM operand,
+            # not two loads through RAX plus a staging register.
+            self.gen_expr(node["left"])
+            suffix = "ss" if operand_type == "f32" else "sd"
+            move = "movd" if operand_type == "f32" else "movq"
+            mnemonic = {"+": "add", "-": "sub", "*": "mul", "/": "div"}[op]
+            self.emit(f"{move} xmm0, {'eax' if operand_type == 'f32' else 'rax'}")
+            self.emit(f"{mnemonic}{suffix} xmm0, xmm0")
+            self.emit(f"{move} {'eax' if operand_type == 'f32' else 'rax'}, xmm0")
+            return
         if is_numeric(operand_type) and operand_type != "i64":
             right_node = node["right"]
             if (
@@ -7984,6 +10618,19 @@ class FunctionCompiler:
                 cc = {"==": "sete", "!=": "setne", "<": "setl", "<=": "setle", ">": "setg", ">=": "setge"}[op]
                 self.emit(f"{cc} al")
                 self.emit("movzx rax, al")
+                return
+            if (
+                not is_float_type(operand_type)
+                and right_node.get("kind") in ("int", "bool", "char", "null")
+                and op in ("+", "-", "*", "&", "|", "^", "<<", ">>", ">>>")
+            ):
+                # The two-operand path below never folds a literal, so a wider
+                # or narrower integer paid a load for it: `bits >> 52` on a
+                # u64 was `mov rax, 52 / mov rcx, rax / and ecx, 63 /
+                # shr r14, cl` instead of `shr rax, 52`. Apply the constant the
+                # same way the i64 path does and normalize to the operand width
+                # afterwards, which is what the generic path ends with.
+                self._emit_typed_immediate_op(op, node["left"], right_node, operand_type)
                 return
             self.gen_expr(node["left"])
             left_temp = self.save_rax_temp()
@@ -8051,6 +10698,30 @@ class FunctionCompiler:
                 # lowering through `x / d` and `x - (x / d) * d`.
                 magic_divisor = magnitude if op == "%" else imm_value
                 magic, shift = signed_division_magic(magic_divisor)
+                if op == "%" and imm_value > 1 and node.get("_non_negative_dividend"):
+                    # A non-negative dividend needs neither the signed-product
+                    # correction nor the truncation fixup. Interpreting the
+                    # two's-complement magic as unsigned makes the high half
+                    # already include the add-the-dividend step.
+                    original_operand = self._direct_i64_operand(node["left"])
+                    self.gen_expr(node["left"])
+                    if original_operand in (None, "rax", "rdx"):
+                        self.emit("mov r11, rax")
+                        original_operand = "r11"
+                    self.emit(f"mov r10, {magic & ((1 << 64) - 1)}")
+                    self.emit("mul r10")
+                    self.emit("mov rax, rdx")
+                    if shift:
+                        self.emit(f"shr rax, {shift}")
+                    if magnitude <= (1 << 31) - 1:
+                        self.emit(f"imul r10, rax, {magnitude}")
+                    else:
+                        self.emit(f"mov r10, {magnitude}")
+                        self.emit("imul r10, rax")
+                    if original_operand != "rax":
+                        self.emit(f"mov rax, {original_operand}")
+                    self.emit("sub rax, r10")
+                    return
                 original_operand = self._direct_i64_operand(node["left"])
                 self.gen_expr(node["left"])
                 needs_original = op == "%" or (magic_divisor > 0 and magic < 0) or (magic_divisor < 0 and magic > 0)
@@ -8183,6 +10854,34 @@ class FunctionCompiler:
             else:
                 shift = imm_value & 63
                 self.emit(f"{'shl' if op == '<<' else 'shr' if op == '>>>' else 'sar'} rax, {shift}")
+            return
+        left_immediate = node["left"].get("kind") in ("int", "bool", "char", "null")
+        left_value = (
+            0 if node["left"].get("kind") == "null" else (int(node["left"]["value"]) if left_immediate else None)
+        )
+        if (
+            left_immediate
+            and left_value is not None
+            and operand_type == "i64"
+            and op in ("+", "*", "&", "|", "^")
+            and -(1 << 31) <= left_value < (1 << 31)
+            and self._call_argument_fastpath_safe(right)
+        ):
+            # A literal on the left of a commutative operation needs no
+            # register of its own. Evaluate the right operand into RAX and fold
+            # the constant into the final instruction, instead of materializing
+            # the constant and round-tripping it through the stack. Before this, a
+            # fully unrolled ``index ^ (a >> 29)`` with a literal index emitted
+            # ``mov rax, 3`` + ``push rax`` + ``pop rcx`` + ``xor rax, rcx``.
+            self.gen_expr(right)
+            if op == "*" and abs(left_value) in (3, 5, 9):
+                self.emit(f"lea rax, [rax + rax*{abs(left_value) - 1}]")
+                if left_value < 0:
+                    self.emit("neg rax")
+            elif op == "*":
+                self.emit(f"imul rax, rax, {left_value}")
+            else:
+                self.emit(f"{ {'+': 'add', '&': 'and', '|': 'or', '^': 'xor'}[op] } rax, {left_value}")
             return
         direct_rhs = self._direct_i64_operand(right)
         if direct_rhs is not None and op in ("+", "-", "*", "&", "|", "^"):
@@ -8345,21 +11044,61 @@ class FunctionCompiler:
             self.emit(f"{cc} al")
             self.emit("movzx rax, al")
 
+    def _chain_scratch_register(self) -> str:
+        """A scratch register a stacked comparison chain can pop into.
+
+        `gen_expr` has finished by the time the chain pops its saved value, so
+        only the registers that outlive an expression matter: local homes and
+        loop constants.
+        """
+        busy = {reg for kind, reg in self.active_temps if kind == "reg"}
+        busy |= set(self.loop_constant_regs.values())
+        busy |= set(self.local_regs)
+        for candidate in ("rcx", "r11", "rdx", "r10"):
+            if candidate not in busy:
+                return candidate
+        return "rcx"
+
     def gen_compare_chain(self, node: dict[str, Any]) -> None:
         operands = node["operands"]
         operators = node["ops"]
         if not operands or len(operators) != len(operands) - 1:
             raise ProteaError("internal IR error: malformed comparison chain")
 
+        if (
+            len(operands) == 2
+            and self.expr_type(operands[0]) == "f64"
+            and self.expr_type(operands[1]) == "f64"
+            and self._is_float64_tree(operands[0])
+            and self._is_float64_tree(operands[1])
+            and operators[0] in ("<", "<=", ">", ">=")
+        ):
+            left_xmm = self._emit_float64_tree(operands[0], 0)
+            right_xmm = self._emit_float64_tree(operands[1], 1)
+            self.emit(f"ucomisd xmm{left_xmm}, xmm{right_xmm}")
+            failed = self.label("chain_false")
+            done = self.label("chain_done")
+            fail_cc = {"<": "jae", "<=": "ja", ">": "jbe", ">=": "jb"}[operators[0]]
+            self.emit(f"{fail_cc} {failed}")
+            self.emit(f"jp {failed}")
+            self.emit("mov eax, 1")
+            self.emit(f"jmp {done}")
+            self.emit(failed + ":")
+            self.emit("xor eax, eax")
+            self.emit(done + ":")
+            return
         self.gen_expr(operands[0])
         next_operands_safe = all(self._r10_safe_expression(operand) for operand in operands[1:])
         previous_ref = self.save_rax_temp(allow_r10=next_operands_safe)
-        if previous_ref[0] != "reg":
-            # The chain keeps one value live for the entire expression. Pressure
-            # planning should reserve a callee-saved register for it.
-            raise ProteaError("internal compiler error: chained comparison did not reserve a register")
+        # The chain keeps one value live for the entire expression. A register is
+        # the cheap case, but an operand that contains a call cannot keep it in
+        # the caller-saved scratch registers and pressure planning may not have
+        # reserved a callee-saved one: `save_rax_temp` then spills it to the
+        # stack, and the value is popped into a scratch register only for the
+        # moment of comparing. That path used to be an internal compiler error on
+        # valid code (`(f(2.0) > 1.0e300)` with a call in `f`).
+        stacked = previous_ref[0] == "stack"
         previous_reg = previous_ref[1]
-        assert previous_reg is not None
         failed = self.label("chain_false")
         done = self.label("chain_done")
         value_type = operands[0].get("_coerce_to", self.expr_type(operands[0]))
@@ -8372,6 +11111,14 @@ class FunctionCompiler:
         }
         for op, operand in zip(operators, operands[1:], strict=False):
             self.gen_expr(operand)
+            if stacked:
+                # Bring the saved value back into a scratch register and put the
+                # current one in its place *before* any branch. Doing it after
+                # the comparison would leave the stack one word short on the
+                # path that jumps out early.
+                previous_reg = self._chain_scratch_register()
+                self.pop(previous_reg)
+                self.push_reg("rax")
             if is_float_type(value_type):
                 if value_type == "f16":
                     self.emit("mov r11, rax")
@@ -8403,13 +11150,101 @@ class FunctionCompiler:
                 self.emit(f"{fail_cc[op]} {failed}")
             # Reuse the current right operand as the next left operand. Every
             # middle expression is evaluated exactly once.
-            self.emit(f"mov {previous_reg}, rax")
+            if not stacked:
+                # Reuse the current right operand as the next left operand. Every
+                # middle expression is evaluated exactly once.
+                self.emit(f"mov {previous_reg}, rax")
         self.emit("mov eax, 1")
         self.emit(f"jmp {done}")
         self.emit(failed + ":")
         self.emit("xor eax, eax")
         self.emit(done + ":")
         self.release_temp(previous_ref)
+
+    def gen_fma_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
+        """Lower `fma_f64(a, b, c)` to `a * b + c` in one rounded operation.
+
+        `vfmadd213sd xmm1, xmm2, xmm3` computes `xmm1 * xmm2 + xmm3`, so a
+        Horner step is one instruction where `mulsd` plus `addsd` needs two and
+        rounds twice. It is VEX-encoded on top of FMA3, so the probe covers AVX
+        state as well; `--cpu baseline` takes the portable sequence below.
+        """
+        if len(args) != 3:
+            raise ProteaError(f"intrinsic {name} expects exactly three arguments")
+        first, second, third = args
+        done = self.label(f"{name}_done")
+        portable = self.label(f"{name}_portable")
+        # `auto` is the safe default for a body that may be reached on any CPU:
+        # one probe per call. A function that uses the intrinsic is emitted
+        # twice instead (see AssemblyCompiler), and those bodies take `hardware`
+        # or `portable` and pay no branch at all.
+        if self.fma_mode == "hardware":
+            fused = True
+        elif self.fma_mode == "portable":
+            fused = False
+        else:
+            fused = bool(self.compiler.probe_cpu)
+            if fused:
+                self.emit(f"cmp byte [rel {FEATURE_FLAGS['fma']}], 0")
+                self.emit(f"je {portable}")
+
+        # The fused form keeps `a * b` and adds `c`, so the accumulator wants to
+        # be in a register already: when every operand is a leaf, `c` stays in
+        # its home, `b` becomes the register source, and `a` -- usually the
+        # polynomial coefficient -- is read straight from .rodata.
+        operand_a = self._float64_tree_leaf_operand(first)
+        operand_b = self._float64_tree_leaf_operand(second)
+        operand_c = self._float64_tree_leaf_operand(third)
+        if operand_a is not None and operand_b is not None and operand_c is not None:
+            # XMM6/XMM7 are the scratch pair: the tree slots stop at 6, and the
+            # homes start at 8, so neither can be live here.
+            accumulator = operand_a if operand_a.startswith("xmm") else "xmm6"
+            if not operand_a.startswith("xmm"):
+                self.emit(f"movsd {accumulator}, {operand_a}")
+            source = operand_b if operand_b.startswith("xmm") else "xmm7"
+            if source == accumulator:
+                # Loading the addend must not overwrite the multiplicand when
+                # both live in the same register (`fma_f64(x, y, y)`).
+                self.emit(f"movapd xmm7, {source}")
+                source = "xmm7"
+            elif source == "xmm7":
+                self.emit(f"movsd {source}, {operand_b}")
+            if fused:
+                self.emit(f"vfmadd213sd {accumulator}, {source}, {operand_c}")
+                self.emit(f"movq rax, {accumulator}")
+                self.emit(f"jmp {done}")
+            if not fused or self.fma_mode != "hardware":
+                self.emit(portable + ":")
+                self.emit(f"mulsd {accumulator}, {source}")
+                self.emit(f"addsd {accumulator}, {operand_c}")
+                self.emit(f"movq rax, {accumulator}")
+            self.emit(done + ":")
+            return
+
+        # Any operand that is not a leaf is evaluated per operand and parked on
+        # the stack. Two pushes per value keep RSP 16-byte aligned, which the
+        # argument evaluation may need before a call of its own.
+        self.gen_expr(first)
+        self.emit("push rax")
+        self.emit("push rax")
+        self.gen_expr(second)
+        self.emit("push rax")
+        self.emit("push rax")
+        self.gen_expr(third)
+        self.emit("movq xmm1, qword [rsp]")
+        self.emit("movq xmm0, qword [rsp + 16]")
+        self.emit("movq xmm2, rax")
+        self.emit("add rsp, 32")
+        if fused:
+            self.emit("vfmadd213sd xmm0, xmm1, xmm2")
+            self.emit("movq rax, xmm0")
+            self.emit(f"jmp {done}")
+        if not fused or self.fma_mode != "hardware":
+            self.emit(portable + ":")
+            self.emit("mulsd xmm0, xmm1")
+            self.emit("addsd xmm0, xmm2")
+            self.emit("movq rax, xmm0")
+        self.emit(done + ":")
 
     def gen_float_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         """Lower the floating-point bit intrinsics.
@@ -8420,6 +11255,18 @@ class FunctionCompiler:
         """
         if len(args) != 1:
             raise ProteaError(f"intrinsic {name} expects exactly one argument")
+        if (
+            name == "sqrt_f64"
+            and self.expr_type(args[0]) == "f64"
+            and self._is_float64_tree(args[0])
+        ):
+            # The argument is already an XMM tree, so the value never has to
+            # visit a GPR: square it where the tree left it. `f32` keeps the
+            # old path because that tree only produces f64 values.
+            register = self._emit_float64_tree(args[0], 0)
+            self.emit(f"sqrtsd xmm{register}, xmm{register}")
+            self.emit(f"movq rax, xmm{register}")
+            return
         self.gen_expr(args[0])
         if name == "sqrt_f64":
             self.emit("movq xmm0, rax")
@@ -8430,6 +11277,62 @@ class FunctionCompiler:
             self.emit("sqrtss xmm0, xmm0")
             self.emit("movd eax, xmm0")
         # to_bits/from_bits are identities over the bit representation.
+
+    def gen_rounding_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
+        """Round an f64 to an integer value with SSE4.1 `roundsd`.
+
+        `ROUNDSD` is one instruction and leaves infinities and NaN untouched,
+        which is what floor/ceil/trunc mean for them. It is SSE4.1 rather than
+        baseline x86-64, so with `--cpu auto` the program probes the CPU once
+        at startup and takes the SSE2 sequence below when it is missing.
+        """
+        immediate, correction = ROUNDING_INTRINSICS[name]
+        self.gen_expr(args[0])
+        done = self.label(f"{name}_done")
+        if self.compiler.probe_cpu:
+            fallback = self.label(f"{name}_fallback")
+            self.emit(f"cmp byte [rel {FEATURE_FLAGS['sse41']}], 0")
+            self.emit(f"je {fallback}")
+            self.emit("movq xmm0, rax")
+            self.emit(f"roundsd xmm0, xmm0, {immediate}")
+            self.emit("movq rax, xmm0")
+            self.emit(f"jmp {done}")
+            self.emit(fallback + ":")
+        integral = self.label(f"{name}_integral")
+        # |value| >= 2^52 has no fractional part left to remove, and the same
+        # test catches infinities and NaN, which must come back unchanged.
+        self.emit("mov r10, rax")
+        self.emit("shr r10, 52")
+        self.emit("and r10d, 2047")
+        self.emit("cmp r10d, 1075")
+        self.emit(f"jae {integral}")
+        self.emit("movq xmm0, rax")
+        self.emit("cvttsd2si rax, xmm0")
+        self.emit("cvtsi2sd xmm1, rax")
+        # Truncation already equals floor for positives and ceil for negatives;
+        # the other side needs the truncated value nudged by one. The comparison
+        # produces a mask, `andpd` turns it into 1.0, and the correction is a
+        # subtraction (floor) or an addition (ceil), so there is no branch.
+        if correction:
+            # floor drops one when the truncation landed above the value
+            # (`value < back`); ceil raises one when it landed below
+            # (`back < value`).
+            self.emit("movapd xmm2, xmm0" if correction < 0 else "movapd xmm2, xmm1")
+            self.emit("cmpltsd xmm2, xmm1" if correction < 0 else "cmpltsd xmm2, xmm0")
+            self.emit(f"andpd xmm2, [rel {self._float64_vector_label(0x3FF0000000000000)}]")
+            self.emit(f"{'subsd' if correction < 0 else 'addsd'} xmm1, xmm2")
+        # A zero result keeps the sign of the input: ceil and trunc of a value in
+        # (-1, 0) are `-0.0`, which `cvtsi2sd` cannot produce (it is always
+        # positive) while `roundsd` does. Neither path can flip a non-zero
+        # result here, because the rounded value of a fractional input has the
+        # same sign as the input, so the sign bit is copied unconditionally.
+        self.emit("movapd xmm2, xmm0")
+        self.emit(f"andpd xmm2, [rel {self._float64_vector_label(0x8000000000000000)}]")
+        self.emit("orpd xmm1, xmm2")
+        self.emit("movq rax, xmm1")
+        self.emit(f"jmp {done}")
+        self.emit(integral + ":")
+        self.emit(done + ":")
 
     def gen_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         if len(args) != 1:
@@ -8939,6 +11842,23 @@ class FunctionCompiler:
                 self.emit(f"cmove {register}, rax")
             self.emit(f"mov rax, {register}")
             self.release_temp(selection)
+        elif reg != "r10" and all(-(1 << 31) <= value < (1 << 31) for value, _ in cases):
+            # No temp is free to hold the choice, so the scrutinee is what goes
+            # to the stack instead: it is only read from here on, and keeping the
+            # running choice in its register replaces a store/load round trip
+            # (about five cycles of latency through store forwarding) with one
+            # conditional move per arm. `r10` is excluded because the wider
+            # immediate path in `_emit_flags_compare` borrows it.
+            self.push_reg(reg)
+            self.emit(f"mov {reg}, rax")
+            for value, arm_value in reversed(cases):
+                self.gen_expr(arm_value)
+                self._emit_flags_compare(
+                    ("mem", "qword [rsp]", scrutinee_type), ("imm", value, scrutinee_type)
+                )
+                self.emit(f"cmove {reg}, rax")
+            self.emit(f"mov rax, {reg}")
+            self.pop(reg)
         else:
             self.push_rax()
             for value, arm_value in reversed(cases):
@@ -9571,6 +12491,131 @@ class FunctionCompiler:
             self.emit(f"mov {counter['arg_reg']}, rcx")
         else:
             self.emit(f"mov qword [rbp - {counter['offset']}], rcx")
+
+    def gen_vectorized_array_map(self, st: dict[str, Any], spec: dict[str, Any]) -> None:
+        """Emit an SSE2 element-wise loop over fixed integer arrays.
+
+        Two 64-bit or four 32-bit lanes are processed per trip. The source and
+        destination element are independent, so PADDQ/PADDD and the
+        bitwise/logical forms give exactly the scalar loop's wrap-around
+        result. Up to three chained operations are applied per element, and
+        the constant operands are broadcast once outside the loop.
+        """
+        source_info = self.lookup(spec["source"])
+        target_info = self.lookup(spec["target"])
+        counter_info = self.lookup(spec["counter"])
+        if (
+            not source_info.get("offset")
+            or not target_info.get("offset")
+            or counter_info.get("type") != "i64"
+        ):
+            raise ProteaError("internal compiler error: invalid SIMD array map storage")
+
+        count = int(spec["bound"])
+        steps = spec["steps"]
+        element = spec["element"]
+        lanes = 2 if element in ("i64", "u64") else 4
+        suffix = "q" if lanes == 2 else "d"
+        scale = 8 if lanes == 2 else 4
+        # A full vector starts at most `lanes - 1` elements before the end.
+        pair_limit = count - (lanes - 1)
+        counter_operand = self._direct_i64_operand(
+            {"kind": "var", "name": spec["counter"], "_type": "i64"}
+        )
+        if counter_operand is None:
+            raise ProteaError("internal compiler error: invalid SIMD map counter")
+
+        loop = self.label("simd_map")
+        tail = self.label("simd_map_tail")
+        done = self.label("simd_map_done")
+
+        # Read the induction value before claiming the scratch registers.
+        self.emit(f"mov rax, {counter_operand}")
+        self.emit(f"lea r11, [rbp - {source_info['offset']}]")
+        self.emit(f"lea r10, [rbp - {target_info['offset']}]")
+        # XMM11..XMM13 hold the broadcast scalar operand of each step; the data
+        # lane lives in XMM10 so hoisted reductions in XMM0-XMM7 stay intact.
+        for index, step in enumerate(steps):
+            if step["op"] == "<<":
+                continue
+            self.emit(f"mov rcx, {int(step['constant'])}")
+            if lanes == 2:
+                self.emit(f"movq xmm{11 + index}, rcx")
+                self.emit(f"punpcklqdq xmm{11 + index}, xmm{11 + index}")
+            else:
+                self.emit(f"movd xmm{11 + index}, ecx")
+                self.emit(f"pshufd xmm{11 + index}, xmm{11 + index}, 0")
+        self.emit(f"mov rcx, {pair_limit}")
+        self.emit("cmp rax, rcx")
+        self.emit(f"jge {tail}")
+        self.emit(loop + ":")
+        self.emit(f"movdqu xmm10, [r11 + rax*{scale}]")
+        for index, step in enumerate(steps):
+            op = step["op"]
+            source = f"xmm{11 + index}"
+            if op == "+":
+                self.emit(f"padd{suffix} xmm10, {source}")
+            elif op == "-":
+                self.emit(f"psub{suffix} xmm10, {source}")
+            elif op == "^":
+                self.emit(f"pxor xmm10, {source}")
+            elif op == "&":
+                self.emit(f"pand xmm10, {source}")
+            elif op == "|":
+                self.emit(f"por xmm10, {source}")
+            elif op == "<<":
+                self.emit(f"psll{suffix} xmm10, {int(step['constant'])}")
+        self.emit(f"movdqu [r10 + rax*{scale}], xmm10")
+        self.emit(f"add rax, {lanes}")
+        self.emit("cmp rax, rcx")
+        self.emit(f"jl {loop}")
+        self.emit(tail + ":")
+        # Fewer than `lanes` elements remain; finish them one at a time.
+        self.emit(f"cmp rax, {count}")
+        self.emit(f"jge {done}")
+        self.emit(tail + "_body:")
+        if lanes == 2:
+            self.emit(f"mov rcx, qword [r11 + rax*{scale}]")
+        else:
+            self.emit(f"mov ecx, dword [r11 + rax*{scale}]")
+        for step in steps:
+            op = step["op"]
+            constant = int(step["constant"])
+            register = "rcx" if lanes == 2 else "ecx"
+            # ALU immediates are sign-extended imm32, so a wider constant must
+            # be materialized; only shifts are guaranteed to fit.
+            if op == "<<":
+                self.emit(f"shl {register}, {constant}")
+                continue
+            operand = "rdx" if lanes == 2 else "edx"
+            self.emit(f"mov rdx, {constant}")
+            if op == "+":
+                self.emit(f"add {register}, {operand}")
+            elif op == "-":
+                self.emit(f"sub {register}, {operand}")
+            elif op == "^":
+                self.emit(f"xor {register}, {operand}")
+            elif op == "&":
+                self.emit(f"and {register}, {operand}")
+            elif op == "|":
+                self.emit(f"or {register}, {operand}")
+        if lanes == 2:
+            self.emit(f"mov qword [r10 + rax*{scale}], rcx")
+        else:
+            self.emit(f"mov dword [r10 + rax*{scale}], ecx")
+        self.emit("inc rax")
+        self.emit(f"cmp rax, {count}")
+        self.emit(f"jl {tail}_body")
+        self.emit(done + ":")
+
+        # RAX is the loop counter whether the loop ran (count) or was skipped
+        # (its original start), which matches the scalar loop's exit value.
+        if counter_info.get("reg"):
+            self.emit(f"mov {counter_info['reg']}, rax")
+        elif counter_info.get("arg_reg"):
+            self.emit(f"mov {counter_info['arg_reg']}, rax")
+        else:
+            self.emit(f"mov qword [rbp - {counter_info['offset']}], rax")
 
     def gen_vectorized_i64_array_sum(self, st: dict[str, Any], accumulator_name: str) -> None:
         """Emit an SSE2 eight-accumulator reduction for a fixed i64 array."""
@@ -10379,6 +13424,9 @@ class FunctionCompiler:
 
     @_trace_errors
     def gen_stmt(self, st: dict[str, Any]) -> None:
+        if st.get("defer"):
+            # Emitted once at the return label, not at this lexical position.
+            return
         k = st["kind"]
         if k == "var":
             self.gen_stmt_var(st)
@@ -10482,10 +13530,27 @@ class FunctionCompiler:
                 )
         elif init is not None:
             self.check_expected(self.expr_type(init), typ, f"initializer for {st['name']}", init)
-            if info.get("reg"):
+            if (
+                typ == "f64"
+                and self._is_float64_tree(init)
+                and not info.get("external_global")
+            ):
+                if self._float64_tree_fits_home(init, st["name"]):
+                    self._emit_float64_tree_into_home(init, info["xmm_reg"])
+                else:
+                    xmm = self._emit_float64_tree(init, 0)
+                    if info.get("xmm_reg"):
+                        self.emit(f"movapd {info['xmm_reg']}, xmm{xmm}")
+                    elif info.get("reg"):
+                        self.emit(f"movq {info['reg']}, xmm{xmm}")
+                    else:
+                        self.emit(f"movq qword [rbp - {info['offset']}], xmm{xmm}")
+            elif info.get("reg"):
                 if typ == "i64" and self.gen_cse_mul_add_initializer(st):
                     return
                 if typ == "i64" and self.gen_register_expression_initializer(st):
+                    return
+                if typ == "i64" and self.gen_scalar_expr_into_register(init, info["reg"]):
                     return
                 if init.get("kind") == "int":
                     value = init["value"]
@@ -10502,6 +13567,8 @@ class FunctionCompiler:
                         self.gen_expr(init)
                         self.emit(f"mov {info['reg']}, rax")
                         self._normalize_register(info["reg"], typ)
+                if typ == "f64":
+                    self._emit_xmm_home_sync(info)
             else:
                 addr = f"[rbp - {info['offset']}]"
                 if not self.emit_immediate_store(addr, typ, init):
@@ -10511,12 +13578,41 @@ class FunctionCompiler:
                         self.emit_store("rcx", typ)
                     else:
                         self._store_rax_at_local_offset(info["offset"], typ)
+                if typ == "f64":
+                    self._emit_xmm_home_sync(info)
         if (
             self.spsc_cursor_plan is not None
             and st.get("name") == self.spsc_cursor_plan["channel"]
             and not info.get("param")
         ):
             self._emit_spsc_cursor_init()
+
+    def _store_multi_target(self, target: dict[str, Any], source_reg: str, canonical_bool: bool) -> None:
+        if target["name"] == "_":
+            return
+        info = self.lookup(target["name"])
+        typ = info["type"]
+        if info.get("reg"):
+            if typ == "bool" and source_reg == "rdx" and canonical_bool:
+                # A 32-bit MOV zero-extends the full destination GPR.
+                self.emit(f"mov {self.REG_PARTS[info['reg']][2]}, edx")
+            else:
+                self.emit(f"mov {info['reg']}, {source_reg}")
+                if is_numeric(typ) or typ == "bool":
+                    self._normalize_register(info["reg"], typ)
+            return
+        addr = f"[rbp - {info['offset']}]"
+        if scalar_size(typ) == 1:
+            low = "al" if source_reg == "rax" else "dl"
+            self.emit(f"mov byte {addr}, {low}")
+        elif scalar_size(typ) == 2:
+            word = "ax" if source_reg == "rax" else "dx"
+            self.emit(f"mov word {addr}, {word}")
+        elif scalar_size(typ) == 4:
+            dword = "eax" if source_reg == "rax" else "edx"
+            self.emit(f"mov dword {addr}, {dword}")
+        else:
+            self.emit(f"mov qword {addr}, {source_reg}")
 
     def gen_stmt_assign_multi(self, st: dict[str, Any]) -> None:
         # Protea's Go-style two-result convention: first result in RAX,
@@ -10539,6 +13635,16 @@ class FunctionCompiler:
             self.gen_expr(st["value"])
         finally:
             self.spsc_multi_return_second_unused = previous_second_unused
+        value_type = self.expr_type(st["value"])
+        if isinstance(value_type, MultiReturnType) and len(value_type.items) > 2:
+            # The call returned the address of the caller-owned buffer in RAX.
+            self.emit("mov r11, rax")
+            for index, target in enumerate(st["targets"]):
+                if target["name"] == "_":
+                    continue
+                self.emit(f"mov rax, qword [r11 + {index * 8}]")
+                self._store_multi_target(target, "rax", False)
+            return
         second_bool_is_canonical = False
         value_node = st.get("value", {})
         if value_node.get("kind") == "call":
@@ -10554,31 +13660,7 @@ class FunctionCompiler:
                 "protea_channel_spsc_spin_recv_unchecked",
             }
         for target, source_reg in zip(st["targets"], ("rax", "rdx"), strict=False):
-            if target["name"] == "_":
-                continue
-            info = self.lookup(target["name"])
-            typ = info["type"]
-            if info.get("reg"):
-                if typ == "bool" and source_reg == "rdx" and second_bool_is_canonical:
-                    # A 32-bit MOV zero-extends the full destination GPR.
-                    self.emit(f"mov {self.REG_PARTS[info['reg']][2]}, edx")
-                else:
-                    self.emit(f"mov {info['reg']}, {source_reg}")
-                    if is_numeric(typ) or typ == "bool":
-                        self._normalize_register(info["reg"], typ)
-                continue
-            addr = f"[rbp - {info['offset']}]"
-            if scalar_size(typ) == 1:
-                low = "al" if source_reg == "rax" else "dl"
-                self.emit(f"mov byte {addr}, {low}")
-            elif scalar_size(typ) == 2:
-                word = "ax" if source_reg == "rax" else "dx"
-                self.emit(f"mov word {addr}, {word}")
-            elif scalar_size(typ) == 4:
-                dword = "eax" if source_reg == "rax" else "edx"
-                self.emit(f"mov dword {addr}, {dword}")
-            else:
-                self.emit(f"mov qword {addr}, {source_reg}")
+            self._store_multi_target(target, source_reg, second_bool_is_canonical)
 
     def gen_stmt_assign(self, st: dict[str, Any]) -> None:
         target_type = self.expr_type(st["target"])
@@ -10595,6 +13677,47 @@ class FunctionCompiler:
                 return
         if op == "=":
             self.check_expected(value_type, target_type, "assignment", st["value"])
+            if (
+                target_type == "f64"
+                and st["target"].get("kind") == "var"
+                and st["value"].get("kind") == "call"
+                and st["value"].get("name") in FMA_INTRINSICS
+            ):
+                fma_name = st["target"]["name"]
+                fma_info = self.lookup(fma_name) or {}
+                if self._emit_fma_home_accumulate(fma_name, fma_info, st["value"]):
+                    return
+            if (
+                target_type == "f64"
+                and st["target"].get("kind") == "var"
+                and self._is_float64_tree(st["value"])
+            ):
+                target_info = self.lookup(st["target"]["name"])
+                if target_info.get("reg") or (
+                    "offset" in target_info and not target_info.get("external_global")
+                ):
+                    if self._float64_tree_fits_home(st["value"], st["target"]["name"]):
+                        self._emit_float64_tree_into_home(st["value"], target_info["xmm_reg"])
+                        return
+                    xmm = self._emit_float64_tree(st["value"], 0)
+                    if target_info.get("xmm_reg"):
+                        self.emit(f"movapd {target_info['xmm_reg']}, xmm{xmm}")
+                    elif target_info.get("reg"):
+                        self.emit(f"movq {target_info['reg']}, xmm{xmm}")
+                    else:
+                        self.emit(f"movq qword [rbp - {target_info['offset']}], xmm{xmm}")
+                    return
+            if (
+                target_type == "f64"
+                and st["target"].get("kind") == "var"
+                and self._self_accumulation(st["value"], st["target"]["name"])
+            ):
+                accumulate_info = self.lookup(st["target"]["name"])
+                if accumulate_info.get("xmm_reg"):
+                    self._emit_xmm_home_accumulate(
+                        accumulate_info, st["value"]["op"], st["value"]["right"]
+                    )
+                    return
             if isinstance(target_type, DynamicArrayType) and st["target"].get("kind") == "var":
                 target_info = self.lookup(st["target"]["name"])
                 if target_info.get("external_global"):
@@ -10698,9 +13821,13 @@ class FunctionCompiler:
                     if source_reg != target_reg:
                         self.emit(f"mov {target_reg}, {source_reg}")
                     return
+                if target_type == "i64" and self.gen_scalar_expr_into_register(st["value"], target_reg):
+                    return
                 self.gen_expr(st["value"])
                 self.emit(f"mov {target_reg}, rax")
                 self._normalize_register(target_reg, target_type)
+                if target_type == "f64":
+                    self._emit_xmm_home_sync(self.lookup(target_name))
                 return
             static_addr = self.static_lvalue_address(st["target"])
             if static_addr is not None and self.emit_immediate_store(static_addr, target_type, st["value"]):
@@ -10723,6 +13850,8 @@ class FunctionCompiler:
                         self.emit(f"mov dword {addr}, eax")
                     else:
                         self.emit(f"mov qword {addr}, rax")
+                        if target_type == "f64":
+                            self._emit_xmm_home_sync(info)
                     return
             if (
                 op == "="
@@ -10755,6 +13884,37 @@ class FunctionCompiler:
                         source = {1: "al", 2: "ax", 4: "eax", 8: "rax"}[width]
                         self.emit(f"mov {suffix} {mem}, {source}")
                         return
+            if (
+                op == "="
+                and st["target"].get("kind") == "index"
+                and scalar_size(target_type) in (1, 2, 4, 8)
+                and not isinstance(target_type, (StructType, ArrayType, RangeType))
+                and not is_str_type(target_type)
+            ):
+                target = st["target"]
+                base_type = self.expr_type(target.get("base", {}))
+                data_reg = self._loop_array_data_reg(target, base_type)
+                index = target.get("index", {})
+                index_reg = (
+                    self.lookup(index["name"]).get("reg")
+                    if index.get("kind") == "var"
+                    else None
+                )
+                # The cached data pointer and the loop counter are callee-saved,
+                # so the RHS may call without forcing an address spill. Store
+                # straight through the cache instead of materializing the address.
+                if data_reg is not None and index_reg in ("rbx", "r12", "r13", "r14", "r15"):
+                    self.gen_expr(st["value"])
+                    scale = scalar_size(target_type)
+                    mem = (
+                        f"[{data_reg} + {index_reg}]"
+                        if scale == 1
+                        else f"[{data_reg} + {index_reg}*{scale}]"
+                    )
+                    suffix = {1: "byte", 2: "word", 4: "dword", 8: "qword"}[scale]
+                    source = {1: "al", 2: "ax", 4: "eax", 8: "rax"}[scale]
+                    self.emit(f"mov {suffix} {mem}, {source}")
+                    return
             self.gen_addr(st["target"])
             target_temp = self.save_rax_temp()
             self.gen_expr(st["value"])
@@ -10765,6 +13925,9 @@ class FunctionCompiler:
                 info = self.lookup(st["target"]["name"])
                 compound_op = op[:-1]
                 rhs = st["value"]
+                if target_type == "f64" and info.get("xmm_reg") and compound_op in ("+", "-", "*", "/"):
+                    self._emit_xmm_home_accumulate(info, compound_op, rhs)
+                    return
                 if (
                     target_type == "i64"
                     and compound_op in ("+", "-", "*", "&", "|", "^")
@@ -10834,6 +13997,10 @@ class FunctionCompiler:
         is_discarded_main_tail = self.name == "main" and self.fn["ret"] == "void"
         if self.fn["ret"] != "infer" and not is_discarded_main_tail:
             self.check_expected(self.expr_type(st["value"]), self.fn["ret"], f"return from {self.name}", st["value"])
+        if isinstance(self.fn["ret"], MultiReturnType) and len(self.fn["ret"].items) > 2:
+            self._emit_multi_buffer_forward(st["value"])
+            self.emit(f"jmp {self.return_label}")
+            return
         if isinstance(self.fn["ret"], RangeType):
             self._emit_range_return(st["value"])
             self.emit(f"jmp {self.return_label}")
@@ -10843,7 +14010,7 @@ class FunctionCompiler:
             self._emit_struct_return()
             self.emit(f"jmp {self.return_label}")
             return
-        if self._tail_call_target(st["value"]) is not None:
+        if not self.defers and self._tail_call_target(st["value"]) is not None:
             self.gen_expr(st["value"], tail_call=True)
             return
         self.gen_expr(st["value"])
@@ -10851,10 +14018,91 @@ class FunctionCompiler:
             self.emit("xor eax, eax")
         self.emit(f"jmp {self.return_label}")
 
+    @staticmethod
+    def _multi_return_literal(node: Any) -> int | None:
+        """Value of a side-effect-free scalar literal, or None.
+
+        Only literals are folded here: their evaluation order is observable to
+        nothing, so they can be written straight into the result registers.
+        """
+        if not isinstance(node, dict):
+            return None
+        kind = node.get("kind")
+        if kind == "int":
+            value = node.get("value")
+            return int(value) if isinstance(value, int) else None
+        if kind == "bool":
+            return 1 if node.get("value") else 0
+        if kind == "char":
+            value = node.get("value")
+            return int(value) if isinstance(value, int) else None
+        if kind == "null":
+            return 0
+        return None
+
+    def _emit_multi_const(self, register: str, value: int) -> None:
+        if value == 0:
+            # A 32-bit XOR clears the whole 64-bit register in one short op.
+            self.emit(f"xor {self.REG_PARTS[register][2]}, {self.REG_PARTS[register][2]}")
+        else:
+            self.emit(f"mov {register}, {self._format_int_immediate(value)}")
+
+    def _emit_multi_buffer_forward(self, value: dict[str, Any]) -> None:
+        """Forward a multi-value call result into this function's buffer."""
+        if self.struct_ret_offset is None or not isinstance(self.fn["ret"], MultiReturnType):
+            raise ProteaError(
+                f"internal compiler error: multi-value return slot for {self.name} is unavailable"
+            )
+        self.gen_expr(value)
+        self.emit("mov r10, rax")
+        self.emit(f"mov r11, qword [rbp - {self.struct_ret_offset}]")
+        for index in range(len(self.fn["ret"].items)):
+            self.emit(f"mov rax, qword [r10 + {index * 8}]")
+            self.emit(f"mov qword [r11 + {index * 8}], rax")
+        self.emit("mov rax, r11")
+
     def gen_multi_values(self, values: list[dict[str, Any]]) -> None:
-        """Evaluate two values into RAX and RDX, the multi-ret ABI pair."""
-        if not isinstance(self.fn["ret"], MultiReturnType) or len(values) != 2:
+        """Evaluate the declared results into the multi-ret ABI.
+
+        Two values stay in RAX/RDX; three or more are written to the
+        caller-owned buffer captured from the hidden ABI argument slot.
+        """
+        if not isinstance(self.fn["ret"], MultiReturnType) or len(values) != len(self.fn["ret"].items):
             raise ProteaError(f"function {self.name}: invalid multiple return")
+        if len(values) > 2:
+            if self.struct_ret_offset is None:
+                raise ProteaError(
+                    f"internal compiler error: multi-value return slot for {self.name} is unavailable"
+                )
+            for index, value in enumerate(values):
+                self.gen_expr(value)
+                self.emit(f"mov r11, qword [rbp - {self.struct_ret_offset}]")
+                self.emit(f"mov qword [r11 + {index * 8}], rax")
+            self.emit(f"mov r11, qword [rbp - {self.struct_ret_offset}]")
+            self.emit("mov rax, r11")
+            return
+        first_literal = self._multi_return_literal(values[0])
+        second_literal = self._multi_return_literal(values[1])
+        if first_literal is not None and second_literal is not None:
+            # `ret 1, 0` becomes `mov rax, 1; xor edx, edx`: no staging
+            # temporary, no intermediate copy, and no zero materialization.
+            self._emit_multi_const("rax", first_literal)
+            self._emit_multi_const("rdx", second_literal)
+            return
+        if second_literal is not None:
+            # The second value has no effects, so the first can stay in RAX
+            # and the second is formed directly in RDX. This is the common
+            # `ret value, null` / `ret value, false` shape.
+            self.gen_expr(values[0])
+            self._emit_multi_const("rdx", second_literal)
+            return
+        if first_literal is not None and self._call_argument_fastpath_safe(values[1]):
+            # The second value is pure, so it can be evaluated first without
+            # changing observable order; the literal then lands in RAX.
+            self.gen_expr(values[1])
+            self.emit("mov rdx, rax")
+            self._emit_multi_const("rax", first_literal)
+            return
         self.gen_expr(values[0])
         first = self.save_rax_temp()
         self.gen_expr(values[1])
@@ -10880,6 +14128,10 @@ class FunctionCompiler:
                 self.check_expected(
                     self.expr_type(st["value"]), self.fn["ret"], f"return from {self.name}", st["value"]
                 )
+            if isinstance(self.fn["ret"], MultiReturnType) and len(self.fn["ret"].items) > 2:
+                self._emit_multi_buffer_forward(st["value"])
+                self.emit(f"jmp {self.return_label}")
+                return
             if isinstance(self.fn["ret"], RangeType):
                 self._emit_range_return(st["value"])
                 self.emit(f"jmp {self.return_label}")
@@ -10889,7 +14141,11 @@ class FunctionCompiler:
                 self._emit_struct_return()
                 self.emit(f"jmp {self.return_label}")
                 return
-            if not is_discarded_main_return and self._tail_call_target(st["value"]) is not None:
+            if (
+                not is_discarded_main_return
+                and not self.defers
+                and self._tail_call_target(st["value"]) is not None
+            ):
                 self.gen_expr(st["value"], tail_call=True)
                 return
             self.gen_expr(st["value"])
@@ -10955,6 +14211,33 @@ class FunctionCompiler:
     def gen_stmt_if(self, st: dict[str, Any]) -> None:
         if self._try_gen_branchless_stmt_if(st):
             return
+        # A guard clause (`if cond { ret ...; }` with no else) is a base case
+        # or validation exit: almost every execution of the enclosing block
+        # falls through it. Inverting the branch and placing the return after
+        # the function's epilogue keeps the common path free of a taken jump.
+        if (
+            int(self.compiler.program.get("_opt_level", 1)) >= 2
+            and not st.get("no")
+            and len(st.get("yes", [])) == 1
+            and st["yes"][0].get("kind") == "ret"
+            and not self.ownership_cleanup
+            and not self.drop_cleanup
+            and not self.active_temps
+            and self.stack_depth == 0
+            # The deferred block is emitted at the epilogue, after the enclosing
+            # loop has already flushed its XMM homes; keep the return inline so
+            # it reads the active home instead of a stale mirror.
+            and not self.xmm_home_frames
+        ):
+            # Allocate the same two labels the generic path would, so the
+            # numbering of the remaining flow labels is unchanged. The cold
+            # block takes the else label; the endif label is not needed because
+            # the deferred return terminates.
+            cold = self.label("else")
+            self.label("endif")
+            self.gen_cond_jump(st["cond"], cold, True)
+            self.deferred_early_returns.append((cold, st["yes"]))
+            return
         no_label = self.label("else")
         end_label = self.label("endif")
         bit_test_name = st.get("_affine_exponent_bit_test")
@@ -11001,7 +14284,167 @@ class FunctionCompiler:
             self._gen_scoped_statements(st["no"])
             self.emit(end_label + ":")
 
+    def _loop_counter_candidate(self, st: dict[str, Any]) -> str | None:
+        """The induction name of a loop whose counter can stay in a register.
+
+        Only `i < bound` with one `i64` counter living in the frame qualifies,
+        and the body must write it exactly once (`i = i + k`, `i += k`,
+        `i -= k` or `i++`). The loop also has to call something: a call-free
+        body already keeps its counter in a register through the ordinary
+        allocator. A `break` disqualifies the loop because leaving early would
+        leave the frame slot stale for the code after it.
+        """
+        if st.get("_unrolled_by2") or st.get("_unrolled_by4"):
+            return None
+        if any(
+            st.get(marker)
+            for marker in (
+                "_vector_array_map",
+                "_vector_affine_i64_reduction",
+                "_vector_i64_pointer_sum",
+                "_vector_i64_xor_sum",
+                "_affine_exponentiation",
+            )
+        ):
+            return None
+        condition = st.get("cond", {})
+        if condition.get("kind") == "compare_chain":
+            operands, ops = condition.get("operands") or [], condition.get("ops") or []
+            if len(operands) != 2 or ops != ["<"]:
+                return None
+            induction = operands[0]
+        elif condition.get("kind") == "binary" and condition.get("op") == "<":
+            induction = condition.get("left", {})
+        else:
+            return None
+        if induction.get("kind") != "var":
+            return None
+        name = induction["name"]
+        info = self.vars.get(name)
+        if info is None or info.get("type") != "i64":
+            return None
+        # Frame-backed only: an allocated local already has a home the
+        # allocator tracks, and a parameter may still live in an incoming
+        # register a call would clobber.
+        if info.get("reg") or info.get("arg_reg") or info.get("external_global"):
+            return None
+        if "offset" not in info or name in self.address_taken_names:
+            return None
+        body = st.get("body") or []
+        if not body or not self._statement_contains_call(body):
+            return None
+        writes = 0
+        ok = True
+
+        def scan(value: Any) -> None:
+            nonlocal writes, ok
+            if not ok:
+                return
+            if isinstance(value, dict):
+                kind = value.get("kind")
+                target = value.get("target") or {}
+                if kind == "assign" and target.get("kind") == "var" and target.get("name") == name:
+                    op = value.get("op", "=")
+                    rhs = value.get("value") or {}
+                    self_update = (
+                        op == "="
+                        and rhs.get("kind") == "binary"
+                        and rhs.get("op") in ("+", "-")
+                        and (rhs.get("left") or {}).get("kind") == "var"
+                        and rhs["left"].get("name") == name
+                        and (rhs.get("right") or {}).get("kind") == "int"
+                    )
+                    step_update = op in ("+=", "-=") and (rhs.get("kind") == "int")
+                    if self_update or step_update:
+                        writes += 1
+                    else:
+                        ok = False
+                    return
+                if kind == "assign_multi":
+                    for multi_target in value.get("targets") or []:
+                        if multi_target.get("name") == name:
+                            ok = False
+                            return
+                if kind in ("postfix", "prefix") and target.get("name") == name:
+                    writes += 1
+                    return
+                if kind == "break":
+                    ok = False
+                    return
+                for child in value.values():
+                    scan(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    scan(child)
+
+        scan(body)
+        if not ok or writes != 1:
+            return None
+        return name
+
+    def _pick_loop_counter_register(self) -> str | None:
+        """A preserved temporary nothing else is using for this loop.
+
+        The register stays in `temp_regs`, so the prologue still saves it and
+        the frame layout does not move: the XMM home plan keeps the mirrors it
+        was compiled with. While the loop runs it is reserved, so expression
+        lowering will not hand it to a nested call or an operand.
+        """
+        occupied = {
+            operand
+            for info in self.vars.values()
+            for operand in (info.get("reg"), info.get("arg_reg"))
+            if operand
+        }
+        occupied |= set(self.loop_constant_regs.values())
+        occupied |= {reg for _kind, reg in self.active_temps if reg}
+        for reg in self.temp_regs:
+            if reg in CALLEE_SAVED_TEMP_REGS and reg not in occupied:
+                return reg
+        return None
+
     def gen_stmt_while(self, st: dict[str, Any]) -> None:
+        counter = self._loop_counter_candidate(st) if self.has_call else None
+        counter_reg = self._pick_loop_counter_register() if counter is not None else None
+        if counter is not None and counter_reg is not None:
+            info = self.lookup(counter)
+            # The register is authoritative for the loop: reads and the single
+            # update lower through `info["reg"]`, so the body never touches the
+            # slot. A `ret` inside the loop abandons it, and nothing reads the
+            # stale slot then; the exit store covers every other path.
+            self.emit(f"mov {counter_reg}, qword [rbp - {info['offset']}]")
+            info["reg"] = counter_reg
+            self.reserved_loop_regs.add(counter_reg)
+            try:
+                self._gen_stmt_while_with_homes(st)
+            finally:
+                info.pop("reg", None)
+                self.reserved_loop_regs.discard(counter_reg)
+                self.emit(f"mov qword [rbp - {info['offset']}], {counter_reg}")
+            return
+        self._gen_stmt_while_with_homes(st)
+
+    def _gen_stmt_while_with_homes(self, st: dict[str, Any]) -> None:
+        plan, store_back = self._xmm_f64_loop_plan(st)
+        if not plan:
+            self._gen_stmt_while(st)
+            return
+        for name, xmm in plan.items():
+            info = self.lookup(name)
+            info["xmm_reg"] = xmm
+            self.emit(f"movq {xmm}, {self._xmm_home_mirror_operand(info)}")
+        self.xmm_home_frames.append(plan)
+        try:
+            self._gen_stmt_while(st)
+        finally:
+            self.xmm_home_frames.pop()
+        for name, xmm in plan.items():
+            info = self.lookup(name)
+            info.pop("xmm_reg", None)
+            if name in store_back:
+                self.emit(f"movq {self._xmm_home_mirror_operand(info)}, {xmm}")
+
+    def _gen_stmt_while(self, st: dict[str, Any]) -> None:
         # A hoisted packed reduction keeps its lane accumulators live across
         # this loop, so they are zeroed once here instead of once per
         # traversal.
@@ -11022,7 +14465,9 @@ class FunctionCompiler:
         for name in self._marked_dynamic_array_names(st.get("body", [])):
             self._preload_dynamic_array_cache(name)
             self._mark_dynamic_array_cache_preloaded(st.get("body", []), name)
-        if st.get("_vector_affine_i64_reduction"):
+        if st.get("_vector_array_map"):
+            self.gen_vectorized_array_map(st, st["_vector_array_map"])
+        elif st.get("_vector_affine_i64_reduction"):
             self.gen_vectorized_affine_i64_reduction(st, st["_vector_affine_i64_reduction"])
         elif st.get("_vector_i64_pointer_sum"):
             self.gen_vectorized_i64_pointer_sum(st, st["_vector_i64_pointer_sum"])
@@ -11153,8 +14598,17 @@ class FunctionCompiler:
                     }
                     occupied |= set(self.temp_regs)
                     occupied |= set(self.loop_constant_regs.values())
-                    for candidate in ("r11", "r10", "rsi", "rcx", "r8"):
-                        if candidate in occupied:
+                    # The countdown must outlive the whole body, including
+                    # calls and the division/shift scratch registers (R10, R11,
+                    # RDX, RCX). Caller-saved candidates were silently
+                    # overwritten by the body, so the latch then decremented
+                    # garbage and the loop never terminated. Only use a
+                    # callee-saved temporary, and reserve it while the body is
+                    # generated so expression lowering cannot reuse it.
+                    for candidate in (*CALLEE_SAVED_TEMP_REGS, "rbx"):
+                        if candidate not in self.temp_regs:
+                            continue
+                        if candidate in occupied or candidate in self.reserved_loop_regs:
                             continue
                         if candidate in (pair_bound_operand, left_operand):
                             continue
@@ -11171,6 +14625,11 @@ class FunctionCompiler:
                 else:
                     self.emit(f"test {pair_bound_operand}, {pair_bound_operand}")
                     self.emit(f"jle {end}")
+                loop_array_guards, loop_array_caches = (
+                    self._emit_counted_loop_array_guards(st, counted_update)
+                    if pair_bound_operand is None
+                    else ([], [])
+                )
                 self.emit("align 16")
                 self.emit(start + ":")
                 # A source-level continue jumps to the condition latch,
@@ -11195,7 +14654,22 @@ class FunctionCompiler:
                         _rf_end = _r
                 if _rf_name is not None:
                     self.range_for_in_bounds.append((_rf_name, _rf_end))
+                if loop_array_guards:
+                    self.loop_array_bounds.extend(loop_array_guards)
+                if loop_array_caches:
+                    self.loop_array_data_regs.extend(loop_array_caches)
+                if countdown_reg is not None:
+                    self.reserved_loop_regs.add(countdown_reg)
                 self._gen_scoped_statements(st["body"][:-1])
+                if countdown_reg is not None:
+                    self.reserved_loop_regs.discard(countdown_reg)
+                if loop_array_caches:
+                    for _cache in loop_array_caches:
+                        self.loop_array_data_regs.pop()
+                        self.reserved_loop_regs.discard(_cache[2])
+                if loop_array_guards:
+                    for _guard in loop_array_guards:
+                        self.loop_array_bounds.pop()
                 if _rf_name is not None:
                     self.range_for_in_bounds.pop()
                 self.loop_scope_depths.pop()
@@ -11223,9 +14697,19 @@ class FunctionCompiler:
                 if not retry_emitted:
                     retry_emitted = self._emit_spsc_try_recv_break_retry_loop(st, start, end)
                 if not retry_emitted:
+                    condition = st["cond"]
+                    test = self.label("while_test")
+                    if self._loop_condition_repeatable(condition):
+                        # Test once before entering, then keep the hot path in
+                        # the latch. A pure condition may be evaluated twice on
+                        # the first iteration; this avoids the unconditional
+                        # back edge that the top-test form needs every time.
+                        self.gen_cond_jump(condition, end, False)
+                    else:
+                        self.emit(f"jmp {test}")
+                    self.emit("align 16")
                     self.emit(start + ":")
-                    self.gen_cond_jump(st["cond"], end, False)
-                    self._push_loop(end, start, st.get("label"))
+                    self._push_loop(end, test, st.get("label"))
                     self.loop_scope_depths.append(len(self.scope_cleanup_stack))
                     _cond = st.get("cond", {})
                     _rf_name = None
@@ -11250,7 +14734,8 @@ class FunctionCompiler:
                         self.range_for_in_bounds.pop()
                     self.loop_scope_depths.pop()
                     self._pop_loop()
-                    self.emit(f"jmp {start}")
+                    self.emit(test + ":")
+                    self.gen_cond_jump(condition, start, True)
                     self.emit(end + ":")
         if hoisted_reduction:
             self._emit_hoisted_dynamic_simd_epilogue(hoisted_reduction["accumulator"])
@@ -11954,20 +15439,28 @@ class FunctionCompiler:
         return index
 
     def _prune_unused_saved_temp_regs(self) -> None:
-        """Drop prologue saves for callee-saved temps the body never touches.
+        """Drop prologue saves for callee-saved registers the body never touches.
 
         The pressure estimator is deliberately conservative and can reserve a
-        preserved register that lowering never reaches. In call-free functions
-        there is no pre-call alignment constraint: a removed save simply turns
-        its eight bytes into frame padding, so local offsets keep pointing at
-        the same addresses.
+        preserved register that lowering never reaches; an f64 local that ends
+        up in an XMM home keeps its GPR allocation even though no instruction
+        writes it. In call-free functions there is no pre-call alignment
+        constraint: a removed save simply turns its eight bytes into frame
+        padding, so local offsets keep pointing at the same addresses.
         """
-        if not self.temp_regs:
+        named = set(self._saved_local_regs()) | set(self._saved_temp_regs())
+        if not named:
             return
         removable: list[str] = []
-        for reg in self._saved_temp_regs():
-            pattern = re.compile(rf"\b{re.escape(reg)}[bdw]?\b")
-            if any(pattern.search(line) for line in self.lines if line.strip() not in (f"push {reg}", f"pop {reg}")):
+        for reg in sorted(named):
+            # Match every alias of the family, not just the 64-bit spelling: a
+            # reachable `mov bl, ...` still needs the RBX save even though the
+            # text never contains `rbx` outside the prologue.
+            if any(
+                reg in _gpr_tokens(line)
+                for line in self.lines
+                if line.strip() not in (f"push {reg}", f"pop {reg}")
+            ):
                 continue
             removable.append(reg)
         if not removable:
@@ -11976,6 +15469,7 @@ class FunctionCompiler:
         drop = {f"push {reg}" for reg in removable} | {f"pop {reg}" for reg in removable}
         old_saved = len(self._saved_local_regs()) + len(self.loop_constant_regs) + len(self._saved_temp_regs())
         self.temp_regs = [reg for reg in self.temp_regs if reg not in removable]
+        self.local_regs = [reg for reg in self.local_regs if reg not in removable]
         new_saved = len(self._saved_local_regs()) + len(self.loop_constant_regs) + len(self._saved_temp_regs())
         old_frame = self.frame_size
         if self.frameless:
@@ -12004,9 +15498,28 @@ class FunctionCompiler:
         self.lines = rewritten
         self.frame_size = new_frame
 
+    def _defer_saved_registers(self) -> tuple[str, ...]:
+        """Result registers a deferred block must preserve, if any.
+
+        Keeping this set minimal means a void or scalar function pays only one
+        push/pop pair across its deferred code; two pushes keep the stack
+        16-byte aligned for calls made inside the block.
+        """
+        if not self.defers:
+            return ()
+        ret = self.fn.get("ret")
+        if ret in ("void", "infer"):
+            return ()
+        two_words = (
+            (isinstance(ret, MultiReturnType) and len(ret.items) == 2)
+            or is_str_type(ret)
+            or isinstance(ret, (SliceType, UnionType))
+        )
+        return ("rax", "rdx") if two_words else ("rax",)
+
     def compile(self) -> str:
         self._param_slots()  # Validate ABI register usage before generating code.
-        self.emit(f"{self.name}:")
+        self.emit(f"{self.asm_name}:")
         if not self.frameless:
             self.emit("push rbp")
             self.emit("mov rbp, rsp")
@@ -12018,6 +15531,8 @@ class FunctionCompiler:
             self.emit(f"push {reg}")
         if self.frame_size:
             self.emit(f"sub rsp, {self.frame_size}")
+        if self.self_tail_frame_reuse:
+            self.emit(f"{self.self_tail_loop_label}:")
         for name in [*self.owned_array_names, *self.droppable_struct_names]:
             info = self.vars[name]
             flag_offset = info.get("owner_flag_offset", info.get("drop_flag_offset"))
@@ -12123,18 +15638,100 @@ class FunctionCompiler:
 
                 zero_array(typ)
 
-        for st in self.fn["body"]:
-            self.gen_stmt(st)
+        if self.self_tail_frame_reuse:
+            # Re-entry point for a direct self-tail call whose arguments were
+            # delivered into the parameter registers by the caller side of the
+            # loop. Parameter initialization already ran on the first pass.
+            self.emit(f"{self.self_tail_body_label}:")
+        # Mirror registers shared by two locals cannot hold both values while a
+        # home is live, so the flush sends those to the frame instead.
+        mirror_owners: dict[str, int] = {}
+        for info in self.vars.values():
+            if info.get("type") == "f64":
+                mirror = self._xmm_home_mirror_operand(info)
+                mirror_owners[mirror] = mirror_owners.get(mirror, 0) + 1
+        self._exclusive_mirror_regs = {mirror for mirror, count in mirror_owners.items() if count == 1}
+        # The same home plan the loops use, applied to the whole body: a `f64`
+        # local that only sees plain `=` assignments and reads can live in
+        # XMM8-XMM15 for the entire function instead of going back to its GPR
+        # mirror after every statement. Calls still flush and reload around
+        # themselves, and the mirror is rewritten once at the epilogue. A
+        # self-tail loop re-enters the body with new parameter values; it jumps
+        # back past these loads, so it refreshes the homes itself.
+        body_plan: dict[str, str] = {}
+        body_store_back: set[str] = set()
+        body_plan, body_store_back = self._xmm_f64_loop_plan({"body": self.fn["body"]}, require_frame=True)
+        self.body_home_plan = body_plan
+        for name, xmm in body_plan.items():
+            info = self.vars[name]
+            info["xmm_reg"] = xmm
+            # A local assigned before anything reads it has no live mirror to
+            # load: the home is written first, so the entry copy is dead code.
+            # The mirror still exists for the generic store paths, which sync
+            # the home after writing it, and for a self-tail refresh.
+            if not self._xmm_home_first_access_is_write(self.fn["body"], name):
+                self.emit(f"movq {xmm}, {self._xmm_home_mirror_operand(info)}")
+        self.xmm_home_frames.append(body_plan)
+        try:
+            for st in self.fn["body"]:
+                self.gen_stmt(st)
+        finally:
+            self.xmm_home_frames.pop()
+        for name in body_plan:
+            self.vars[name].pop("xmm_reg", None)
         if not _block_terminates(self.fn["body"]):
             self.emit("xor eax, eax")
         self.emit(self.return_label + ":")
+        # Every exit converges here, so one store per homed local brings its
+        # mirror up to date before the deferred blocks, the ownership cleanup
+        # and any other generic path reads it.
+        # The mirrors only have to be current for code that runs after this
+        # point: deferred blocks, `defer` bodies, and the ownership cleanup.
+        # Without any of those the epilogue reads nothing, so the store-back is
+        # dead and every homed local exits without touching memory.
+        mirrors_live = bool(
+            self.defers
+            or self.owned_array_names
+            or self.droppable_struct_names
+            or self.deferred_early_returns
+        )
+        for name in sorted(body_store_back):
+            if not mirrors_live:
+                break
+            info = self.vars[name]
+            self.emit(f"movq {self._xmm_home_mirror_operand(info)}, {body_plan[name]}")
+        # Every ret jumps here, so one inline copy runs on every exit path in
+        # LIFO order. No closure, list, or runtime state is involved. Calls in
+        # the deferred body would clobber the result registers, so park them
+        # in the frame first and restore them afterwards.
+        saved_return = self._defer_saved_registers()
+        # An odd number of saved words would leave RSP 8 mod 16 for any call
+        # made inside a deferred block.
+        pad = len(saved_return) % 2 == 1
+        if pad:
+            self.emit("sub rsp, 8")
+        for register in saved_return:
+            self.emit(f"push {register}")
+        for deferred in reversed(self.defers):
+            self._gen_scoped_statements(deferred["body"])
+        for register in reversed(saved_return):
+            self.emit(f"pop {register}")
+        if pad:
+            self.emit("add rsp, 8")
         self._emit_ownership_cleanup()
         self._emit_frame_teardown()
         self.emit("ret")
+        for label, statements in self.deferred_early_returns:
+            self.emit(label + ":")
+            self._gen_scoped_statements(statements)
         for fail, start in self.deferred_cold_blocks:
             self.emit(fail + ":")
             self.emit("pause")
             self.emit(f"jmp {start}")
+        for slow, done, link_name in self.deferred_slab_blocks:
+            self.emit(slow + ":")
+            self.emit(f"call {link_name}")
+            self.emit(f"jmp {done}")
         if self.bounds_fail_used:
             self.emit(self.bounds_fail_label + ":")
             self.emit("mov edi, 101")
@@ -12219,6 +15816,25 @@ _PEEPHOLE_GPRS = {
 
 _PEEPHOLE_NON_WRITERS = {"cmp", "test", "push", "call", "jmp"}
 
+# The branch that skips an empty block: `j<cc> L1 / jmp L2 / L1: / L2:` is the
+# same as `j<!cc> L2`, because falling through reaches L2 as well.
+_INVERTED_JCC = {
+    "je": "jne",
+    "jz": "jnz",
+    "jne": "je",
+    "jnz": "jz",
+    "jl": "jge",
+    "jle": "jg",
+    "jg": "jle",
+    "jge": "jl",
+    "jb": "jae",
+    "jbe": "ja",
+    "ja": "jbe",
+    "jae": "jb",
+    "js": "jns",
+    "jns": "js",
+}
+
 
 def _split_assembly(line: str) -> tuple[str, list[str]] | None:
     """Split one NASM line into its mnemonic and comma-separated operands."""
@@ -12231,12 +15847,260 @@ def _split_assembly(line: str) -> tuple[str, list[str]] | None:
     return mnemonic, operands
 
 
+_FLAG_WRITING_MNEMONICS = frozenset(
+    """
+    add sub cmp test and or xor inc dec neg imul mul idiv div shl shr sar sal
+    adc sbb rol ror rcl rcr bt bts btr btc popcnt lzcnt tzcnt
+    """.split()
+)
+
+
+def _fuse_tail_loop_backedges(text: str) -> str:
+    """Reuse a decrement's flags in the test a self-tail loop re-enters.
+
+    A self-tail call is lowered to a loop whose body starts with the base-case
+    test. Every back edge decrements a parameter and jumps to that test, so the
+    loop pays a compare (and keeps it in the critical path) on every iteration.
+    ``lea REG, [REG - 1] / jmp BODY`` can set the flags itself, and the body's
+    ``cmp REG, 0 / je`` can be skipped on that path when the next instruction
+    overwrites the flags, which removes the compare from the hot path.
+    """
+    lines = text.splitlines()
+    labels: dict[str, int] = {}
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.endswith(":") and not stripped.startswith(";"):
+            labels.setdefault(stripped[:-1], index)
+
+    pending: list[tuple[int, int, int, str, str, str]] = []
+    for jump_index, line in enumerate(lines):
+        match = re.fullmatch(r"\s*jmp\s+(\S+)\s*", line)
+        if match is None:
+            continue
+        label_index = labels.get(match.group(1))
+        if label_index is None or label_index >= jump_index:
+            continue
+        block = []
+        for offset in (1, 2, 3):
+            if label_index + offset >= len(lines):
+                break
+            parsed = _split_assembly(lines[label_index + offset])
+            if parsed is None:
+                break
+            block.append(parsed)
+        if len(block) != 3:
+            continue
+        (compare_mnemonic, compare_operands), (branch_mnemonic, branch_operands), (after_mnemonic, _) = block
+        branch_target = re.fullmatch(
+            r"\s*j(?:e|z)\s+(\S+)\s*", lines[label_index + 2]
+        )
+        if (
+            compare_mnemonic != "cmp"
+            or len(compare_operands) != 2
+            or compare_operands[1] != "0"
+            or branch_mnemonic not in ("je", "jz")
+            or len(branch_operands) != 1
+            or branch_target is None
+            or after_mnemonic not in _FLAG_WRITING_MNEMONICS
+        ):
+            continue
+        register = compare_operands[0]
+        if register not in _PEEPHOLE_GPRS:
+            continue
+        # Only neutral MOVs may sit between the flag-setting update and the
+        # jump; any other instruction could observe or replace the flags.
+        update_index = None
+        for candidate in range(jump_index - 1, max(jump_index - 5, label_index), -1):
+            parsed = _split_assembly(lines[candidate])
+            if parsed is None:
+                break
+            mnemonic, operands = parsed
+            if mnemonic == "mov":
+                if len(operands) != 2 or register in operands[0]:
+                    break
+                continue
+            if mnemonic == "lea" and operands == [register, f"[{register} - 1]"]:
+                update_index = candidate
+                break
+            if mnemonic in ("dec", "sub") and operands and operands[0] == register:
+                update_index = candidate
+                break
+            break
+        if update_index is None:
+            continue
+        pending.append(
+            (
+                update_index,
+                jump_index,
+                label_index,
+                register,
+                branch_target.group(1),
+                match.group(1),
+            )
+        )
+
+    if not pending:
+        return text
+
+    # Replacements first: they do not change line numbers. Then insert the
+    # skip labels bottom-up, which leaves the earlier indices valid.
+    insertions: dict[int, str] = {}
+    for update_index, jump_index, label_index, register, target, body_target in pending:
+        # Local labels keep NASM's `enclosing_function.label` scoping. Naming it
+        # after the body label makes every back edge to the same body share one
+        # skip label, and keeps different bodies in the same function distinct.
+        after_label = f"{body_target}_after_test"
+        lines[update_index] = f"    sub {register}, 1"
+        lines[jump_index] = f"    je {target}\n    jmp {after_label}"
+        insertions[label_index + 3] = f"{after_label}:"
+    for position, label_line in sorted(insertions.items(), reverse=True):
+        lines.insert(position, label_line)
+    return "\n".join(lines) + "\n"
+
+
 def _reads_register(operand: str, register: str) -> bool:
     return re.search(rf"(?<![a-z0-9]){register}(?![a-z0-9])", operand) is not None
 
 
+_HIGH_XMM_RE = re.compile(r"\b(?:x|y)mm(?:8|9|1[0-5])\b")
+_FUNCTION_ENTRY_RE = re.compile(r"^[A-Za-z_][\w.$]*:\s*$")
+_CALL_RE = re.compile(r"^\s*call\s+([\w.$]+)\s*$")
+# A tail jump runs the target's body just like a call, and a multiversioned
+# entry point is nothing but two of them, so the clobber analysis below has to
+# follow them as edges or it would take the dispatch stub for a body that never
+# touches XMM8-XMM15.
+_TAIL_JUMP_RE = re.compile(r"^\s*jmp\s+([\w.$]+)\s*$")
+_PARK_TO_GPR_RE = re.compile(r"^\s*movq\s+(r(?:bx|1[2-5])),\s*(xmm(?:8|9|1[0-5]))\s*$")
+_PARK_TO_SLOT_RE = re.compile(r"^\s*movsd\s+(qword\s*\[rbp\s*-\s*\d+\]),\s*(xmm(?:8|9|1[0-5]))\s*$")
+_RESTORE_FROM_GPR_RE = re.compile(r"^\s*movq\s+(xmm(?:8|9|1[0-5])),\s*(r(?:bx|1[2-5]))\s*$")
+_RESTORE_FROM_SLOT_RE = re.compile(r"^\s*movsd\s+(xmm(?:8|9|1[0-5])),\s*(qword\s*\[rbp\s*-\s*\d+\])\s*$")
+
+
+def eliminate_redundant_xmm_parking(assembly: str) -> str:
+    """Drop park/restore pairs around calls that cannot touch XMM8-XMM15.
+
+    Every XMM register is caller-saved, so a `f64` home writes itself to a
+    preserved mirror before each call and reloads afterwards. A callee whose
+    body never names XMM8-XMM15 -- and that calls nothing which does -- cannot
+    disturb the value, so the round trip is dead work: in a loop that
+    accumulates an `f64` across a call it costs two instructions and, worse,
+    routes the loop-carried value through a GPR on every iteration.
+
+    The clobber set is read from the finished assembly instead of being guessed
+    from the IR, because whether a local earns an XMM home is a decision of that
+    function's own home planner, and a call whose target is not defined here
+    (an `extern`, a hand-written `.asm` routine, or an indirect `call reg`) is
+    assumed to clobber. A pair is only removed when the restore mirrors the
+    park exactly, in the same order, which is how `call()` emits them.
+    """
+    lines = assembly.splitlines()
+    starts = [index for index, line in enumerate(lines) if _FUNCTION_ENTRY_RE.match(line)]
+    if len(starts) < 2:
+        return assembly
+    bounds = [
+        (lines[start].rstrip()[:-1], start, starts[position + 1] if position + 1 < len(starts) else len(lines))
+        for position, start in enumerate(starts)
+    ]
+    clobbers: dict[str, bool] = {}
+    callees: dict[str, list[str]] = {}
+    for name, start, end in bounds:
+        body = lines[start:end]
+        clobbers[name] = any(_HIGH_XMM_RE.search(line) for line in body)
+        callees[name] = [
+            match.group(1)
+            for match in (_CALL_RE.match(line) or _TAIL_JUMP_RE.match(line) for line in body)
+            if match
+        ]
+    known = set(clobbers)
+    for name, targets in callees.items():
+        # Anything this file does not define may clobber, and an indirect call
+        # (`call rax`) matches the same pattern with a register name.
+        if not clobbers[name] and any(target not in known for target in targets):
+            clobbers[name] = True
+    changed = True
+    while changed:
+        changed = False
+        for name, targets in callees.items():
+            if clobbers[name] or not any(clobbers[target] for target in targets if target in known):
+                continue
+            clobbers[name] = True
+            changed = True
+    clean = {name for name, dirty in clobbers.items() if not dirty}
+    if not clean:
+        return assembly
+
+    drop: set[int] = set()
+    for _name, start, end in bounds:
+        for index in range(start, end):
+            call = _CALL_RE.match(lines[index])
+            if call is None or call.group(1) not in clean:
+                continue
+            cursor = index - 1
+            while cursor > start and lines[cursor].strip() == "sub rsp, 8":
+                cursor -= 1
+            parks: list[tuple[str, str]] = []
+            park_lines: list[int] = []
+            while cursor > start:
+                park = _PARK_TO_GPR_RE.match(lines[cursor]) or _PARK_TO_SLOT_RE.match(lines[cursor])
+                if park is None:
+                    break
+                parks.append((park.group(1), park.group(2)))
+                park_lines.append(cursor)
+                cursor -= 1
+            if not parks:
+                continue
+            tail = index + 1
+            while tail < end and lines[tail].strip() == "add rsp, 8":
+                tail += 1
+            restores: list[tuple[str, str]] = []
+            restore_lines: list[int] = []
+            while tail < end:
+                restore = _RESTORE_FROM_GPR_RE.match(lines[tail])
+                if restore is None:
+                    restore = _RESTORE_FROM_SLOT_RE.match(lines[tail])
+                    if restore is not None:
+                        pair = (restore.group(2), restore.group(1))
+                    else:
+                        break
+                else:
+                    pair = (restore.group(2), restore.group(1))
+                restores.append(pair)
+                restore_lines.append(tail)
+                tail += 1
+            if restores != list(reversed(parks)):
+                continue
+            # The alignment padding stays: it belongs to the call, not the park.
+            drop.update(park_lines)
+            drop.update(restore_lines)
+    if not drop:
+        return assembly
+    return "\n".join(line for index, line in enumerate(lines) if index not in drop)
+
+
+_LEGACY_16_BIT_REGS = frozenset({"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"})
+_LEGACY_32_BIT_REGS = frozenset({"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"})
+
+
+def _register_write_width(operand: str, family: str) -> int:
+    """Bit width of the first alias of ``family`` written by ``operand``."""
+    for token in re.findall(r"[a-z][a-z0-9]*", operand):
+        if _GPR_ALIASES.get(token) != family:
+            continue
+        if token in _ALL_GPR_FAMILIES:
+            return 64
+        if token in _LEGACY_32_BIT_REGS or token.endswith("d"):
+            return 32
+        if token in _LEGACY_16_BIT_REGS or token.endswith("w"):
+            return 16
+        if token.endswith("d"):
+            return 32
+        return 8
+    return 0
+
+
 def _register_dead_after(source: list[str], start: int, register: str) -> bool:
     """True when ``register`` is rewritten before any later instruction reads it."""
+    family = _GPR_ALIASES.get(register.lower(), register.lower())
     for line in source[start:]:
         split = _split_assembly(line)
         if split is None:
@@ -12245,13 +16109,394 @@ def _register_dead_after(source: list[str], start: int, register: str) -> bool:
         mnemonic, operands = split
         if not operands:
             return False
-        if mnemonic in _PEEPHOLE_NON_WRITERS or mnemonic.startswith("j"):
-            if any(_reads_register(operand, register) for operand in operands):
-                return False
+        uses, defs = _instruction_registers(mnemonic, operands)
+        # A read-modify-write such as `sub rbx, 2` both reads and writes the
+        # register; it is a use, not a kill. Only a pure overwrite (MOV, LEA,
+        # POP, ...) ends the live range.
+        if family in uses:
+            return False
+        if family in defs:
+            # `mov bl, ...` leaves the upper bits of RBX live; it is not a
+            # kill of the family. A 32-bit write does clear them.
+            if _register_write_width(operands[0], family) >= 32:
+                return True
+    return False
+
+
+# Register families: every spelling of a general-purpose register maps to the
+# 64-bit name, so a write through `r14d` kills the whole `r14` family.
+_GPR_FAMILIES: dict[str, set[str]] = {
+    "rax": {"rax", "eax", "ax", "al", "ah"},
+    "rbx": {"rbx", "ebx", "bx", "bl", "bh"},
+    "rcx": {"rcx", "ecx", "cx", "cl", "ch"},
+    "rdx": {"rdx", "edx", "dx", "dl", "dh"},
+    "rsi": {"rsi", "esi", "si", "sil"},
+    "rdi": {"rdi", "edi", "di", "dil"},
+    "rbp": {"rbp", "ebp", "bp", "bpl"},
+    "rsp": {"rsp", "esp", "sp", "spl"},
+}
+_GPR_FAMILIES.update(
+    {f"r{index}": {f"r{index}", f"r{index}d", f"r{index}w", f"r{index}b"} for index in range(8, 16)}
+)
+_GPR_ALIASES: dict[str, str] = {
+    alias: family for family, aliases in _GPR_FAMILIES.items() for alias in aliases
+}
+_GPR_32: dict[str, str] = {
+    "rax": "eax", "rbx": "ebx", "rcx": "ecx", "rdx": "edx",
+    "rsi": "esi", "rdi": "edi", "rbp": "ebp", "rsp": "esp",
+    **{f"r{index}": f"r{index}d" for index in range(8, 16)},
+}
+_GPR_8: dict[str, str] = {
+    "rax": "al", "rbx": "bl", "rcx": "cl", "rdx": "dl",
+    "rsi": "sil", "rdi": "dil", "rbp": "bpl", "rsp": "spl",
+    **{f"r{index}": f"r{index}b" for index in range(8, 16)},
+}
+_ALL_GPR_FAMILIES = frozenset(_GPR_FAMILIES)
+_CALLER_SAVED_FAMILIES = frozenset({"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"})
+
+# Mnemonics whose first operand is written without reading its previous value.
+_REGISTER_OVERWRITES = {"mov", "movabs", "movzx", "movsx", "movsxd", "lea", "pop"}
+
+
+def _gpr_tokens(operand: str) -> set[str]:
+    """The 64-bit register families named by an operand."""
+    families: set[str] = set()
+    for token in re.findall(r"[a-z][a-z0-9]*", operand):
+        family = _GPR_ALIASES.get(token)
+        if family is not None:
+            families.add(family)
+    return families
+
+
+def _instruction_registers(mnemonic: str, operands: list[str]) -> tuple[set[str], set[str]]:
+    """Return the ``(uses, defs)`` register families of one instruction."""
+    if mnemonic in ("lock", "rep", "repe", "repne", "repz", "repnz"):
+        # Prefixes carry the real mnemonic in the first operand slot. The
+        # string forms additionally read and write RCX as their counter, even
+        # though no explicit operand names it.
+        if not operands:
+            return set(), set()
+        parts = operands[0].split(None, 1)
+        rest = [operand.strip() for operand in parts[1].split(",")] if len(parts) > 1 else []
+        inner_operands = rest + operands[1:]
+        uses, defs = _instruction_registers(parts[0], inner_operands)
+        if mnemonic != "lock":
+            uses.add("rcx")
+            defs.add("rcx")
+        return uses, defs
+    if mnemonic in ("push", "pushf", "pushfq"):
+        # PUSH reads its operand; the generic first-operand rule would mark it
+        # as a write. Both forms update RSP.
+        return set().union(*(_gpr_tokens(operand) for operand in operands)), {"rsp"}
+    if mnemonic in ("pop", "popf", "popfq"):
+        defs = {"rsp"}
+        if operands and "[" in operands[0]:
+            # The address registers are read, not overwritten.
+            return _gpr_tokens(operands[0]), defs
+        if operands:
+            defs |= _gpr_tokens(operands[0])
+        return {"rsp"}, defs
+    if mnemonic == "leave":
+        return {"rbp"}, {"rbp", "rsp"}
+    if mnemonic == "enter":
+        return {"rsp"}, {"rbp", "rsp"}
+    if mnemonic == "xchg":
+        uses = set().union(*(_gpr_tokens(operand) for operand in operands))
+        defs = set()
+        for operand in operands:
+            if "[" in operand:
+                continue
+            defs |= {
+                family for family in _gpr_tokens(operand)
+                if _register_write_width(operand, family) >= 32
+            }
+        return uses, defs
+    if mnemonic in ("xadd", "cmpxchg"):
+        uses = set().union(*(_gpr_tokens(operand) for operand in operands))
+        defs = set()
+        if operands and "[" not in operands[0]:
+            partial = {
+                family for family in _gpr_tokens(operands[0])
+                if _register_write_width(operands[0], family) < 32
+            }
+            defs |= _gpr_tokens(operands[0]) - partial
+        if mnemonic == "cmpxchg":
+            uses.add("rax")
+            # The accumulator takes part at the operation's width, which a
+            # memory destination does not spell out.
+            width = max(
+                (
+                    _register_write_width(operand, family)
+                    for operand in operands
+                    if "[" not in operand
+                    for family in _gpr_tokens(operand)
+                ),
+                default=0,
+            )
+            if width >= 32:
+                defs.add("rax")
+        return uses, defs
+    if mnemonic in ("cmpxchg8b", "cmpxchg16b"):
+        return {"rax", "rdx", "rbx", "rcx"}, {"rax", "rdx"}
+    if mnemonic in ("rdtsc", "rdtscp"):
+        return set(), {"rax", "rdx", "rcx"} if mnemonic == "rdtscp" else {"rax", "rdx"}
+    if mnemonic == "cpuid":
+        return {"rax", "rcx"}, {"rax", "rbx", "rcx", "rdx"}
+    if mnemonic in ("loop", "loope", "loopne", "loopz", "loopnz"):
+        return {"rcx"}, {"rcx"}
+    if not operands and mnemonic in ("movsb", "movsw", "movsd", "movsq"):
+        return {"rsi", "rdi"}, {"rsi", "rdi"}
+    if not operands and mnemonic in ("stosb", "stosw", "stosd", "stosq"):
+        return {"rax", "rdi"}, {"rdi"}
+    if not operands and mnemonic in ("lodsb", "lodsw"):
+        # Loading AL/AX preserves the upper bits of RAX, so the family is
+        # read, not fully overwritten.
+        return {"rsi", "rax"}, {"rsi"}
+    if not operands and mnemonic in ("lodsd", "lodsq"):
+        return {"rsi"}, {"rsi", "rax"}
+    if not operands and mnemonic in ("scasb", "scasw", "scasd", "scasq"):
+        return {"rax", "rdi"}, {"rdi"}
+    if not operands and mnemonic in ("cmpsb", "cmpsw", "cmpsd", "cmpsq"):
+        return {"rsi", "rdi"}, {"rsi", "rdi"}
+    if mnemonic == "int" and operands == ["0x80"]:
+        return {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp"}, set(_CALLER_SAVED_FAMILIES)
+    if mnemonic == "syscall":
+        # The generated code only issues exit and write: arguments in RAX/RDI/
+        # RSI/RDX, clobbers in RAX/RCX/R11.
+        return {"rax", "rdi", "rsi", "rdx"}, {"rax", "rcx", "r11"}
+    if mnemonic == "call":
+        return set(_CALLER_SAVED_FAMILIES), set(_CALLER_SAVED_FAMILIES)
+    if mnemonic == "ret":
+        # The function result leaves in RAX, and the multi-value ABI adds RDX.
+        # Without this, a preceding `mov rax, r12` looks dead and is removed.
+        return {"rax", "rdx"}, set()
+    if mnemonic == "ud2":
+        return set(), set()
+    if mnemonic in ("mul", "imul") and len(operands) == 1:
+        # One-operand forms multiply RAX by the operand and write RAX:RDX.
+        return {"rax"} | _gpr_tokens(operands[0]), {"rax", "rdx"}
+    if mnemonic in ("mul", "imul") and len(operands) == 3:
+        # The three-operand form overwrites its destination from two sources;
+        # unlike the two-operand form it does not read the old destination.
+        uses = _gpr_tokens(operands[1]) | _gpr_tokens(operands[2])
+        return uses, _gpr_tokens(operands[0])
+    if mnemonic in ("mul", "imul") and len(operands) == 2:
+        # The two-operand form also reads its destination. Treating it as an
+        # implicit-RAX consumer dropped the source register from the use set,
+        # so its load looked dead and was removed.
+        uses = set().union(*(_gpr_tokens(operand) for operand in operands))
+        return uses, _gpr_tokens(operands[0])
+    if mnemonic in ("div", "idiv"):
+        return {"rax", "rdx"} | _gpr_tokens(operands[0] if operands else ""), {"rax", "rdx"}
+    if mnemonic in ("cdq", "cqo", "cdqe", "cbw", "cwd"):
+        return {"rax"}, {"rdx"}
+    if mnemonic in _IMPLICIT_RAX_CONSUMERS:
+        # Unknown implicit RAX users are treated as clobbering the scratch set.
+        return set(_CALLER_SAVED_FAMILIES), set(_CALLER_SAVED_FAMILIES)
+    uses: set[str] = set()
+    defs: set[str] = set()
+    zeroing = mnemonic in ("xor", "sub") and len(operands) == 2 and operands[0] == operands[1]
+    for position, operand in enumerate(operands):
+        families = _gpr_tokens(operand)
+        if position == 0 and "[" not in operand and families:
+            # A write through an 8- or 16-bit alias leaves the upper bits of
+            # the family untouched, so it reads the old value rather than
+            # killing the live range. Treating `mov bl, ...` as a full RBX
+            # def let dead-store removal drop an earlier full write.
+            partial = {family for family in families if _register_write_width(operand, family) < 32}
+            defs |= families - partial
+            uses |= partial
+            if mnemonic not in _REGISTER_OVERWRITES and not zeroing:
+                uses |= families
+        else:
+            uses |= families
+    return uses, defs
+
+
+def _live_after_lines(source: list[str]) -> list[set[str]]:
+    """Registers live immediately after each line, from a CFG dataflow pass.
+
+    Labels start basic blocks, jumps and returns end them, and a ``call``
+    clobbers the caller-saved set. Lines that are not instructions get the full
+    register set, so a query on a label or a directive stays conservative.
+    """
+    live_after: list[set[str]] = [set(_ALL_GPR_FAMILIES) for _ in source]
+    blocks: list[list[int]] = []
+    block_of_line: dict[int, int] = {}
+    label_blocks: dict[str, int] = {}
+    pending_labels: list[str] = []
+    start_block = True
+    for index, line in enumerate(source):
+        body = line.strip()
+        if not body or body.startswith(";"):
             continue
-        if operands[0] == register:
+        if body.endswith(":"):
+            # Operands from ``_split_assembly`` are lowercased, so jump targets
+            # must be looked up in the same case. Generated labels are unique
+            # apart from their ``.L`` prefix, which is the only case difference.
+            pending_labels.append(body[:-1].lower())
+            start_block = True
+            continue
+        if start_block:
+            blocks.append([])
+            for label in pending_labels:
+                label_blocks[label] = len(blocks) - 1
+            pending_labels.clear()
+            start_block = False
+        blocks[-1].append(index)
+        block_of_line[index] = len(blocks) - 1
+        mnemonic = body.split(None, 1)[0].lower()
+        if mnemonic.startswith("j") or mnemonic in ("ret", "ud2"):
+            start_block = True
+    if not blocks:
+        return live_after
+    successors: list[list[int]] = []
+    for position, block in enumerate(blocks):
+        last = _split_assembly(source[block[-1]])
+        targets: list[int] = []
+        if last is not None:
+            mnemonic, operands = last
+            if mnemonic == "jmp" and operands and operands[0] in label_blocks:
+                targets.append(label_blocks[operands[0]])
+            elif mnemonic.startswith("j"):
+                if operands and operands[0] in label_blocks:
+                    targets.append(label_blocks[operands[0]])
+                if position + 1 < len(blocks):
+                    targets.append(position + 1)
+            elif mnemonic not in ("ret", "ud2") and position + 1 < len(blocks):
+                targets.append(position + 1)
+        successors.append(targets)
+    block_uses: list[set[str]] = []
+    block_defs: list[set[str]] = []
+    for block in blocks:
+        uses: set[str] = set()
+        defs: set[str] = set()
+        for index in reversed(block):
+            split = _split_assembly(source[index])
+            if split is None:
+                continue
+            line_uses, line_defs = _instruction_registers(*split)
+            uses = (uses - line_defs) | line_uses
+            defs |= line_defs
+        block_uses.append(uses)
+        block_defs.append(defs)
+    live_in = [set() for _ in blocks]
+    live_out = [set() for _ in blocks]
+    changed = True
+    while changed:
+        changed = False
+        for position in reversed(range(len(blocks))):
+            outgoing: set[str] = set()
+            for target in successors[position]:
+                outgoing |= live_in[target]
+            incoming = block_uses[position] | (outgoing - block_defs[position])
+            if incoming != live_in[position] or outgoing != live_out[position]:
+                live_in[position] = incoming
+                live_out[position] = outgoing
+                changed = True
+    for position, block in enumerate(blocks):
+        running = set(live_out[position])
+        for index in reversed(block):
+            live_after[index] = set(running)
+            split = _split_assembly(source[index])
+            if split is None:
+                continue
+            line_uses, line_defs = _instruction_registers(*split)
+            running = (running - line_defs) | line_uses
+    return live_after
+
+
+def _register_live_after(live_after: list[set[str]] | None, index: int, register: str) -> bool:
+    """True when ``register`` may still be read after line ``index``."""
+    if live_after is None or index < 0 or index >= len(live_after):
+        return True
+    family = _GPR_ALIASES.get(register.lower())
+    if family is None:
+        return True
+    return family in live_after[index]
+
+
+# Instructions whose destination is written without reading its previous value.
+# Every other mnemonic with RAX as its first operand (`add`, `sar`, `imul`, ...)
+# reads that value, so RAX is not dead there.
+_RAX_OVERWRITE_MNEMONICS = {"mov", "movabs", "movzx", "movsx", "movsxd", "lea", "pop"}
+
+# Two-operand integer operations that read only their explicit operands. When
+# the destination is RAX, the whole sequence can move to the register that
+# receives the result without changing the flags or the values produced.
+_FOLDABLE_RAX_ALU = {"add", "sub", "and", "or", "xor", "shl", "shr", "sar", "imul"}
+
+_IMPLICIT_RAX_CONSUMERS = {
+    "mul",
+    "imul",
+    "div",
+    "idiv",
+    "cdq",
+    "cqo",
+    "cwd",
+    "cdqe",
+    "cwde",
+    "cbw",
+    "ret",
+    "leave",
+    "syscall",
+    "stosb",
+    "stosd",
+    "stosq",
+    "movsb",
+    "movsd",
+    "movsq",
+    "scasb",
+    "scasd",
+    "scasq",
+    "lodsb",
+    "lodsd",
+    "lodsq",
+}
+
+
+def _rax_dead_after(source: list[str], start: int) -> bool:
+    """True when RAX is provably rewritten before any later read.
+
+    Unlike ``_register_dead_after``, this refuses to look through instructions
+    that read RAX implicitly (``mul``/``div``/``imul`` with one operand write
+    RDX:RAX, ``cdq``/``cdqe`` extend it, ``ret`` returns it). The magic-division
+    lowering relies on those forms, and folding an explicit RAX write in front
+    of one of them silently changes the result.
+    """
+    for line in source[start:]:
+        split = _split_assembly(line)
+        if split is None:
+            # A label or blank line ends the block: give up conservatively.
+            return False
+        mnemonic, operands = split
+        if not operands and mnemonic != "call":
+            return False
+        implicit_rax = mnemonic in _IMPLICIT_RAX_CONSUMERS
+        if mnemonic in ("mul", "imul"):
+            # Only the one-operand form multiplies RAX; the two- and
+            # three-operand forms never read it unless an operand names it.
+            implicit_rax = len(operands) == 1
+        if implicit_rax and not any(_reads_register(operand, "rax") for operand in operands):
+            return False
+        if mnemonic == "call":
+            # Every generated call follows the integer ABI, so the old RAX is
+            # dead after it; the callee result replaces it. A call through RAX
+            # (or through memory based on it) names the register explicitly
+            # and is still a read.
+            return not any(_reads_register(operand, "rax") for operand in operands)
+        reads_rax = any(_reads_register(operand, "rax") for operand in operands)
+        if mnemonic in _RAX_OVERWRITE_MNEMONICS and operands[0] == "rax":
             return True
-        if any(_reads_register(operand, register) for operand in operands):
+        if (
+            mnemonic in ("xor", "sub")
+            and len(operands) == 2
+            and operands[0] == operands[1]
+            and operands[0] in ("rax", "eax")
+        ):
+            # Zeroing forms overwrite RAX without depending on its old value.
+            return True
+        if reads_rax:
             return False
     return False
 
@@ -12293,7 +16538,14 @@ def fold_dead_copy_xor(text: str) -> str:
                 register = first[1][1]
                 operand = second[1][1]
                 target = third[1][0]
-                if target != register and _register_dead_after(source, i + 3, register):
+                if (
+                    target != register
+                    and _register_dead_after(source, i + 3, register)
+                    # The third instruction consumes RAX. If anything still
+                    # reads it afterwards, dropping the copy leaves stale data
+                    # there even though the copied register itself is dead.
+                    and _rax_dead_after(source, i + 4)
+                ):
                     output.append(f"    xor {register}, {operand}")
                     output.append(f"    {third[0]} {target}, {register}")
                     i += 3
@@ -12303,9 +16555,92 @@ def fold_dead_copy_xor(text: str) -> str:
     return "\n".join(output)
 
 
+_FRAME_LINE_RE = re.compile(r"(?:push rbp|mov rbp, rsp|sub rsp, \d+|lea rsp, \[rbp - \d+\]|leave)")
+
+
+def drop_unused_frames(text: str) -> str:
+    """Remove RBP frames from leaf functions whose body never touches the stack.
+
+    A function whose f64 values all live in registers or XMM homes keeps its
+    frame only because the allocator reserved one before the body was lowered,
+    so `push rbp`, `sub rsp`, `lea rsp` and `leave` become pure overhead. The
+    pass runs on finished text, after the peepholes that drop the last frame
+    reference, and refuses any block with a call (needs an aligned stack) or
+    any other mention of RBP/RSP.
+    """
+    output: list[str] = []
+    block: list[str] = []
+
+    def flush() -> None:
+        if not block:
+            return
+        drop: list[int] = []
+        for index, line in enumerate(block):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(("call ", "syscall")):
+                break
+            if _FRAME_LINE_RE.fullmatch(stripped):
+                drop.append(index)
+                continue
+            if "rbp" in stripped or "rsp" in stripped:
+                break
+        else:
+            for index in reversed(drop):
+                del block[index]
+        output.extend(block)
+
+    for line in text.splitlines():
+        name = line.split(":", 1)[0] if line.endswith(":") and not line.startswith((" ", "\t")) else ""
+        if name and not name.startswith("."):
+            flush()
+            block = []
+        elif line.startswith(("section ", "global ", "align ", "default ", "bits ")):
+            flush()
+            block = []
+        block.append(line)
+    flush()
+    return "\n".join(output)
+
+
+_FUNCTION_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*:$")
+
+
+def align_function_entries(text: str) -> str:
+    """Start every generated function on a 16-byte boundary.
+
+    Hot loops already carry an `align 16`, but function entries did not, so
+    every function after the first started wherever the previous body ended.
+    That makes per-function timings depend on how many bytes an unrelated edit
+    added earlier in the file: 4 bytes of padding anywhere in `math::cbrt` moved
+    it between 14.7M and 15.1M cycles for 200k calls, and the same 4 bytes
+    recovered the regression a code change had produced. Padding the entries
+    costs at most 15 bytes per function and removes that source of noise.
+    """
+    output: list[str] = []
+    in_text = False
+    for line in text.splitlines():
+        if line.startswith("section "):
+            in_text = line.strip() == "section .text"
+        elif in_text and _FUNCTION_LABEL_RE.match(line):
+            output.append("align 16")
+        output.append(line)
+    return "\n".join(output)
+
+
 def peephole_assembly(text: str) -> str:
     """Apply small, semantics-preserving NASM peepholes to generated blocks."""
     source = fold_dead_copy_xor(text).splitlines()
+    # How often each frame slot is mentioned in the whole function. A slot that
+    # appears exactly twice is the exclusive temporary of one store and one
+    # read, which lets the store be replaced by a register test.
+    slot_mentions: dict[str, int] = {}
+    for candidate in source:
+        for slot in re.findall(r"\[rbp\s*-\s*\d+\]", candidate):
+            normalized = re.sub(r"\s+", " ", slot)
+            slot_mentions[normalized] = slot_mentions.get(normalized, 0) + 1
+    live_after = _live_after_lines(source)
     output: list[str] = []
     i = 0
     discard_until_label = False
@@ -12326,6 +16661,12 @@ def peephole_assembly(text: str) -> str:
         "r13d",
         "r14d",
         "r15d",
+    }
+    word_gprs = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"} | {
+        f"r{index}w" for index in range(8, 16)
+    }
+    byte_gprs = {"al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl"} | {
+        f"r{index}b" for index in range(8, 16)
     }
     while i < len(source):
         line = source[i]
@@ -12369,6 +16710,437 @@ def peephole_assembly(text: str) -> str:
                 if destination == source_operand and destination not in dword_gprs:
                     i += 1
                     continue
+
+        # A result check can separate `mov A, rax` from the reload that follows
+        # it. `test`/`cmp` and the conditional branch do not modify RAX, so the
+        # reload is redundant on the fall-through path. This is the shape of a
+        # successful `let value, err = call()` immediately used in an `if`.
+        if i + 3 < len(source):
+            first = _split_assembly(source[i])
+            check = _split_assembly(source[i + 1])
+            branch = _split_assembly(source[i + 2])
+            reload = _split_assembly(source[i + 3])
+            if (
+                first is not None
+                and check is not None
+                and branch is not None
+                and reload is not None
+                and first[0] == "mov"
+                and len(first[1]) == 2
+                and first[1][1] == "rax"
+                and first[1][0] in _PEEPHOLE_GPRS
+                and first[1][0] not in ("rax", "rsp", "rbp")
+                and check[0] in ("test", "cmp")
+                and branch[0].startswith("j")
+                and branch[0] != "jmp"
+                and reload[0] == "mov"
+                and len(reload[1]) == 2
+                and reload[1][0] == "rax"
+                and reload[1][1] == first[1][0]
+            ):
+                output.extend(source[i : i + 3])
+                i += 4
+                continue
+
+        # A copy back into a register that just received the value is
+        # redundant (`mov rbx, rax` followed by `mov rax, rbx`). Storing a
+        # register-local result and then reading it back is common after a
+        # scalar assignment, and the second MOV costs a slot in every loop
+        # iteration.
+        if stripped.lower().startswith("mov ") and output:
+            operands = stripped[4:].split(",", 1)
+            previous = output[-1].strip().lower()
+            if len(operands) == 2 and previous.startswith("mov "):
+                destination = operands[0].strip()
+                source_operand = operands[1].strip()
+                previous_operands = previous[4:].split(",", 1)
+                if (
+                    len(previous_operands) == 2
+                    and previous_operands[0].strip() == source_operand
+                    and previous_operands[1].strip() == destination
+                    and destination not in dword_gprs
+                    and source_operand not in dword_gprs
+                ):
+                    i += 1
+                    continue
+
+        # `lea rax, [address]` followed by `mov DST, rax` only parks the address
+        # of a destination element in a callee-saved register so that it
+        # survives a branch. Forming the address straight in DST removes the
+        # copy from every iteration of an array-writing loop.
+        if stripped.lower().startswith("lea rax, [") and i + 1 < len(source):
+            current = _split_assembly(line)
+            following = _split_assembly(source[i + 1])
+            if (
+                current is not None
+                and following is not None
+                and len(current[1]) == 2
+                and following[0] == "mov"
+                and len(following[1]) == 2
+                and following[1][1] == "rax"
+                and following[1][0] in _PEEPHOLE_GPRS
+                and following[1][0] not in ("rax", "rsp", "rbp")
+                and _rax_dead_after(source, i + 2)
+            ):
+                # Emit the address from the original line: lowercasing it would
+                # corrupt symbol names such as `[rel __Protea_table]`.
+                address = line.strip()[4:].split(",", 1)[1].strip()
+                destination = source[i + 1].strip()[4:].split(",", 1)[0].strip()
+                indent = line[: len(line) - len(line.lstrip())]
+                output.append(f"{indent}lea {destination}, {address}")
+                i += 2
+                continue
+
+        # A zeroing XOR whose only result is the old RAX is dead when RAX is
+        # rewritten before any later read. The adjacent instruction must not
+        # consume the flags the XOR sets; a conditional branch, SETcc, CMOVcc or
+        # carry-chain operation would still observe them.
+        if stripped.lower() in ("xor eax, eax", "xor rax, rax") and i + 1 < len(source):
+            following = _split_assembly(source[i + 1])
+            flags_consumer = (
+                following is not None
+                and (
+                    following[0].startswith(("j", "set", "cmov"))
+                    or following[0] in ("adc", "sbb", "rcl", "rcr", "loop", "pushf", "pushfq")
+                )
+            )
+            if (
+                following is not None
+                and not flags_consumer
+                and _rax_dead_after(source, i + 1)
+            ):
+                i += 1
+                continue
+
+        # `mov rax, SRC / cmp rax, 0 / set<cc> al / movzx rax, al / mov DST, rax`
+        # materializes a boolean in RAX and then copies it to the argument
+        # register. Compare SRC directly and set the byte in DST instead.
+        if stripped.lower().startswith("mov rax, ") and i + 4 < len(source):
+            load = _split_assembly(line)
+            compare = _split_assembly(source[i + 1])
+            setcc = _split_assembly(source[i + 2])
+            extend = _split_assembly(source[i + 3])
+            result = _split_assembly(source[i + 4])
+            if (
+                load is not None
+                and compare is not None
+                and setcc is not None
+                and extend is not None
+                and result is not None
+                and len(load[1]) == 2
+                and (load[1][1] in _PEEPHOLE_GPRS or load[1][1].startswith("qword "))
+                and compare[0] in ("cmp", "test")
+                and len(compare[1]) == 2
+                and compare[1][0] == "rax"
+                and (
+                    (compare[0] == "cmp" and compare[1][1] in ("0", "0x0"))
+                    or (compare[0] == "test" and compare[1][1] == "rax")
+                )
+                and setcc[0].startswith("set")
+                and setcc[1] == ["al"]
+                and extend[0] == "movzx"
+                and extend[1] == ["rax", "al"]
+                and result[0] == "mov"
+                and len(result[1]) == 2
+                and result[1][1] == "rax"
+                and result[1][0] in _GPR_8
+                and result[1][0] not in ("rax", "rsp", "rbp")
+                and _rax_dead_after(source, i + 5)
+            ):
+                indent = line[: len(line) - len(line.lstrip())]
+                destination = result[1][0]
+                operand = load[1][1]
+                if compare[0] == "test":
+                    if operand in _PEEPHOLE_GPRS:
+                        output.append(f"{indent}test {operand}, {operand}")
+                    else:
+                        output.append(f"{indent}cmp {operand}, 0")
+                else:
+                    output.append(f"{indent}cmp {operand}, {compare[1][1]}")
+                output.append(f"{indent}{setcc[0]} {_GPR_8[destination]}")
+                output.append(f"{indent}movzx {_GPR_32[destination]}, {_GPR_8[destination]}")
+                i += 5
+                continue
+
+        # A load whose only consumer is the immediately following compare or
+        # zero test can feed it directly. The liveness pass understands branches,
+        # so a value still needed on either path is left alone.
+        if stripped.lower().startswith("mov rax, ") and i + 1 < len(source):
+            load = _split_assembly(line)
+            compare = _split_assembly(source[i + 1])
+            if (
+                load is not None
+                and compare is not None
+                and len(load[1]) == 2
+                and (load[1][1] in _PEEPHOLE_GPRS or load[1][1].startswith("qword "))
+                and len(compare[1]) == 2
+                and compare[1][0] == "rax"
+                and not _register_live_after(live_after, i + 1, "rax")
+            ):
+                operand = load[1][1]
+                if compare[0] == "cmp" and compare[1][1] in ("0", "0x0"):
+                    indent = line[: len(line) - len(line.lstrip())]
+                    output.append(f"{indent}cmp {operand}, {compare[1][1]}")
+                    i += 2
+                    continue
+                if compare[0] == "test" and compare[1][1] == "rax":
+                    indent = line[: len(line) - len(line.lstrip())]
+                    if operand in _PEEPHOLE_GPRS:
+                        output.append(f"{indent}test {operand}, {operand}")
+                    else:
+                        output.append(f"{indent}cmp {operand}, 0")
+                    i += 2
+                    continue
+
+        # `mov rax, A / <alu> rax, B / mov DST, rax` computes into RAX only to
+        # copy the result out. Start the operation in DST instead, saving the
+        # copy. B must not name DST: DST has already been changed to A by the
+        # time the operation runs. The operation still computes the same value
+        # and the same flags.
+        if stripped.lower().startswith("mov rax, ") and i + 2 < len(source):
+            first = _split_assembly(line)
+            operation = _split_assembly(source[i + 1])
+            result = _split_assembly(source[i + 2])
+            if (
+                first is not None
+                and operation is not None
+                and result is not None
+                and len(first[1]) == 2
+                and first[1][1] in _PEEPHOLE_GPRS
+                and operation[0] in _FOLDABLE_RAX_ALU
+                and len(operation[1]) == 2
+                and operation[1][0] == "rax"
+                and result[0] == "mov"
+                and len(result[1]) == 2
+                and result[1][1] == "rax"
+                and result[1][0] in _PEEPHOLE_GPRS
+                and result[1][0] not in ("rax", "rsp", "rbp")
+                and not (_gpr_tokens(operation[1][1]) & _gpr_tokens(result[1][0]))
+                # The operation must not read RAX itself: after removing the
+                # first MOV, RAX no longer holds the copied source value.
+                and not (_gpr_tokens(operation[1][1]) & {"rax"})
+                and _rax_dead_after(source, i + 3)
+            ):
+                indent = line[: len(line) - len(line.lstrip())]
+                output.append(f"{indent}mov {result[1][0]}, {first[1][1]}")
+                output.append(f"{indent}{operation[0]} {result[1][0]}, {operation[1][1]}")
+                i += 3
+                continue
+
+        # `mov rax, SRC` followed by `mov DST, rax` is a single copy: the value
+        # is loaded into RAX only to be moved straight into a local register.
+        # Every expression is evaluated in RAX, so this pattern appears once per
+        # reloaded pointer or accumulator per loop iteration; folding it into
+        # `mov DST, SRC` removes that instruction when RAX is dead afterwards.
+        if stripped.lower().startswith("mov rax, ") and i + 1 < len(source):
+            current = _split_assembly(line)
+            following = _split_assembly(source[i + 1])
+            if current is not None and following is not None and len(current[1]) == 2:
+                source_operand = current[1][1]
+                if (
+                    (source_operand in _PEEPHOLE_GPRS or source_operand.startswith("qword "))
+                    and following[0] == "mov"
+                    and len(following[1]) == 2
+                    and following[1][1] == "rax"
+                    and following[1][0] in _PEEPHOLE_GPRS
+                    and following[1][0] != "rax"
+                    and _rax_dead_after(source, i + 2)
+                ):
+                    indent = line[: len(line) - len(line.lstrip())]
+                    output.append(f"{indent}mov {following[1][0]}, {source_operand}")
+                    i += 2
+                    continue
+        # `add REG, [rbp - N]` followed by storing REG back to that slot is an
+        # accumulator update: add straight into the slot when REG is dead
+        # afterwards. This is what `total += value` emits once the sum is
+        # frame-resident, and it removes the store plus its store-forwarding
+        # latency from every loop iteration.
+        if stripped.lower().startswith("add ") and i + 1 < len(source):
+            current = _split_assembly(line)
+            following = _split_assembly(source[i + 1])
+            if (
+                current is not None
+                and following is not None
+                and len(current[1]) == 2
+                and len(following[1]) == 2
+                and current[1][0] in _PEEPHOLE_GPRS
+                and current[1][0] not in ("rsp", "rbp")
+                and current[1][1].startswith("qword [rbp - ")
+                and following[0] == "mov"
+                and following[1][0].replace("qword ", "").strip()
+                == current[1][1].replace("qword ", "").strip()
+                and following[1][1] == current[1][0]
+                and not _register_live_after(live_after, i + 1, current[1][0])
+            ):
+                indent = line[: len(line) - len(line.lstrip())]
+                output.append(f"{indent}add {current[1][1]}, {current[1][0]}")
+                i += 2
+                continue
+
+        # A load whose only consumer is the next ALU instruction can stay in
+        # memory: `mov r12, qword [addr] / xor rax, r12` becomes
+        # `xor rax, [addr]`, removing a register copy from the hot loop. The
+        # ALU sets the same flags, and the load must not fault at a different
+        # point than the operation that consumes it.
+        if stripped.lower().startswith("mov ") and live_after is not None:
+            load = _split_assembly(line)
+            if (
+                load is not None
+                and len(load[1]) == 2
+                and load[1][0] in _PEEPHOLE_GPRS
+                and load[1][0] not in ("rsp", "rbp")
+                and "[" in load[1][1]
+                and not _reads_register(load[1][1], load[1][0])
+            ):
+                register = load[1][0]
+                consumed: tuple[int, str, list[str]] | None = None
+                for offset in range(1, 5):
+                    index = i + offset
+                    if index >= len(source):
+                        break
+                    candidate = _split_assembly(source[index])
+                    if candidate is None:
+                        break
+                    mnemonic, operands = candidate
+                    if (
+                        mnemonic in ("add", "sub", "xor", "or", "and", "cmp", "test")
+                        and len(operands) == 2
+                        and operands[0] in _PEEPHOLE_GPRS
+                        and operands[0] not in ("rsp", "rbp")
+                        and operands[0] != register
+                        and operands[1] == register
+                        and not _register_live_after(live_after, index, register)
+                    ):
+                        consumed = (index, mnemonic, operands)
+                        break
+                    # The load may move past register-only work that neither
+                    # reads nor rewrites the loaded register or the address
+                    # registers: rewriting a base would change what the folded
+                    # operation reads. LEA's bracketed operand is arithmetic,
+                    # not a memory access.
+                    filler_defs = _instruction_registers(mnemonic, operands)[1]
+                    safe_filler = (
+                        mnemonic
+                        in (
+                            "mov", "lea", "add", "sub", "xor", "or", "and",
+                            "shl", "shr", "sar", "sal", "inc", "dec", "neg",
+                            "not", "cmp", "test",
+                        )
+                        and (mnemonic == "lea" or "[" not in " ".join(operands))
+                        and not _reads_register(" ".join(operands), register)
+                        and register not in filler_defs
+                        and not (filler_defs & _gpr_tokens(load[1][1]))
+                    )
+                    if not safe_filler:
+                        break
+                if consumed is not None:
+                    index, mnemonic, operands = consumed
+                    indent = line[: len(line) - len(line.lstrip())]
+                    output.extend(source[i + 1 : index])
+                    output.append(f"{indent}{mnemonic} {operands[0]}, {load[1][1]}")
+                    i = index + 1
+                    continue
+
+        # A `mov` into a register that is never read again is dead code. A
+        # discarded result (`let _value, err = f()`) is otherwise parked in a
+        # preserved register on every iteration. Only fault-free sources are
+        # accepted, so removing the load cannot suppress a trap.
+        if stripped.lower().startswith("mov ") and live_after is not None:
+            current = _split_assembly(line)
+            if current is not None and len(current[1]) == 2:
+                destination, origin = current[1]
+                safe_origin = (
+                    origin in _PEEPHOLE_GPRS
+                    or origin.startswith("[rbp - ")
+                    or re.fullmatch(r"-?(?:0x[0-9a-f]+|[0-9]+)", origin) is not None
+                )
+                if (
+                    destination in _PEEPHOLE_GPRS
+                    and destination not in ("rsp", "rbp")
+                    and destination != origin
+                    and safe_origin
+                    and not _register_live_after(live_after, i, destination)
+                ):
+                    i += 1
+                    continue
+
+        # `movapd A, B` immediately followed by `movapd B, A` is a no-op: after
+        # the first copy both registers hold the same value. The XMM home plan
+        # emits that pair at every step of a Horner chain, because a statement
+        # stores the accumulator back to its home and the next one reloads it.
+        # Restrict the fold to the same mnemonic: `movsd A, B` keeps A's upper
+        # half, so mixing widths would make the second copy observable.
+        if stripped.lower().startswith(("movapd ", "movsd ")) and output:
+            current = _split_assembly(line)
+            previous = _split_assembly(output[-1])
+            if (
+                current is not None
+                and previous is not None
+                and previous[0] == current[0]
+                and len(current[1]) == 2
+                and len(previous[1]) == 2
+                and previous[1][0] == current[1][1]
+                and previous[1][1] == current[1][0]
+            ):
+                i += 1
+                continue
+
+        # `mov <width> [rbp - N], rX` immediately followed by a comparison of
+        # that same slot against zero is the shape of `let v, err = f(); if err
+        # == null` and of a bool local consumed right after its assignment.
+        # When the slot is mentioned nowhere else in the function it is a pure
+        # temporary: test the register and skip the frame round trip.
+        store = _split_assembly(line)
+        if (
+            store is not None
+            and store[0] == "mov"
+            and len(store[1]) == 2
+            and re.fullmatch(r"(?:byte|word|dword|qword) \[rbp - \d+\]", store[1][0])
+            and i + 1 < len(source)
+        ):
+            following = _split_assembly(source[i + 1])
+            width = store[1][0].split(" ", 1)[0]
+            register = store[1][1]
+            width_registers = {
+                "byte": byte_gprs,
+                "word": word_gprs,
+                "dword": dword_gprs,
+                "qword": _PEEPHOLE_GPRS,
+            }[width]
+            if (
+                following is not None
+                and following[0] == "cmp"
+                and len(following[1]) == 2
+                and following[1][0] == store[1][0]
+                and following[1][1] in ("0", "0x0")
+                and register in width_registers
+                and slot_mentions.get(store[1][0].split(" ", 1)[1].strip(), 0) == 2
+            ):
+                indent = line[: len(line) - len(line.lstrip())]
+                output.append(f"{indent}test {register}, {register}")
+                i += 2
+                continue
+
+        # `j<cc> L1 / jmp L2 / L1: / L2:` jumps to the next instruction when the
+        # condition holds, so the branch is dead: invert the condition to target
+        # L2 and drop both jumps. This is the shape of `if x != null { }` with an
+        # empty body, which appears once per iteration in error-checked loops.
+        if stripped.lower().startswith("j") and i + 3 < len(source):
+            # Labels are case-sensitive in NASM, so keep the original spelling.
+            head = stripped.split(None, 1)
+            following_jump = source[i + 1].strip().split(None, 1)
+            inverted = _INVERTED_JCC.get(head[0].lower()) if len(head) == 2 else None
+            if (
+                inverted is not None
+                and len(following_jump) == 2
+                and following_jump[0].lower() == "jmp"
+                and source[i + 2].strip() == head[1].strip() + ":"
+                and source[i + 3].strip() == following_jump[1].strip() + ":"
+            ):
+                indent = line[: len(line) - len(line.lstrip())]
+                output.append(f"{indent}{inverted} {following_jump[1].strip()}")
+                i += 2
+                continue
 
         # A 64-bit LEA with no displacement and the same base/destination is
         # just a self-move. It has no flag effects and is safe to drop. Keep
@@ -12423,7 +17195,7 @@ def peephole_assembly(text: str) -> str:
         output.append(line)
         i += 1
 
-    return "\n".join(output).rstrip() + "\n"
+    return _fuse_tail_loop_backedges("\n".join(output).rstrip() + "\n")
 
 
 class Compiler:
@@ -12444,6 +17216,16 @@ class Compiler:
         self.functions: dict[str, dict[str, Any]] = {fn["name"]: fn for fn in program["funcs"]}
         self.externs: dict[str, dict[str, Any]] = {fn["name"]: fn for fn in program["externs"]}
         self.asm_globals: dict[str, dict[str, Any]] = program.get("_asm_globals", {})
+        # Runtime symbols are linked in as separate objects. A Protea function
+        # or global with the same assembly name is a multiple-definition link
+        # error, so those spellings escape too.
+        self.reserved_asm_symbols: set[str] = {
+            info.get("link_name", name) for name, info in self.externs.items()
+        } | {
+            info["link_name"]
+            for info in self.asm_globals.values()
+            if isinstance(info, dict) and "link_name" in info
+        }
         self.drop_methods: dict[str, str] = {
             fn["method_owner"]: fn["name"]
             for fn in program["funcs"]
@@ -12457,6 +17239,14 @@ class Compiler:
         # decimal integers, booleans and Unicode scalar values). These are raw
         # byte spans, not NUL-terminated C strings.
         self.output_string_labels: dict[tuple[tuple[str, ...], bool], str] = {}
+        # Raw IEEE-754 patterns for the f64 literals that SSE code loads. A
+        # literal in .rodata costs one `movsd xmm, [rel ...]` instead of
+        # `mov rax, imm64` + `movq xmm, rax`, which pays off in hot loops.
+        self.float64_constants: dict[int, str] = {}
+        # The same patterns for the packed logic instructions (`andpd` and
+        # friends), which need a 16-byte aligned operand: `andpd xmm, [mem]`
+        # faults on an 8-byte aligned slot.
+        self.float64_vector_constants: dict[int, str] = {}
         # Imported modules declare generic process-exit hooks in their manifests.
         self.process_exit_hooks = list(program.get("_process_exit_hooks", []))
 
@@ -13144,7 +17934,14 @@ class Compiler:
 
         for fn in program["funcs"]:
             try:
-                FunctionCompiler(self, fn)._param_slots()
+                function = FunctionCompiler(self, fn)
+                function._param_slots()
+                # An aggregate return carries a hidden destination pointer in
+                # the slot after the declared arguments. Validate it for every
+                # function, not only for the ones reachable from main: an
+                # unused method otherwise declared an impossible ABI and only
+                # failed at its first call site.
+                function._struct_ret_slot()
             except ProteaError as exc:
                 exc.add_location(path=fn.get("path"), line=fn.get("line"), col=fn.get("col"))
                 raise
@@ -13188,6 +17985,21 @@ class Compiler:
                         "use void, integer scalars, or raw pointers"
                     )
 
+    def symbol_for(self, name: str) -> str:
+        """Return the assembly label for a user-defined function or global.
+
+        Only colliding names are escaped: assembler keywords/macros, `_start`,
+        generated `__protea*` helpers and linked runtime symbols. Ordinary
+        identifiers keep their source spelling so generated assembly stays
+        readable and stable.
+        """
+        if name not in self.functions:
+            # Native-lowering helpers and runtime symbols keep their names.
+            return name
+        if asm_symbol_needs_escape(name) or name in self.reserved_asm_symbols:
+            return f"__protea_user_{name}"
+        return name
+
     def type_needs_drop(self, typ: Any) -> bool:
         if isinstance(typ, DynamicArrayType):
             return not is_str_type(typ.element)
@@ -13205,6 +18017,21 @@ class Compiler:
         return False
 
     @staticmethod
+    def _body_uses_fma(fn: dict[str, Any]) -> bool:
+        """Whether a function body calls `fma_f64` anywhere."""
+
+        def walk(value: Any) -> bool:
+            if isinstance(value, dict):
+                if value.get("kind") == "call" and value.get("name") in FMA_INTRINSICS:
+                    return True
+                return any(walk(child) for child in value.values())
+            if isinstance(value, (list, tuple)):
+                return any(walk(child) for child in value)
+            return False
+
+        return walk(fn.get("body", []))
+
+    @staticmethod
     def _required_cpu_features(program: dict[str, Any]) -> set[str]:
         required: set[str] = set()
         shift_ops = {"<<", ">>", ">>>"}
@@ -13215,6 +18042,10 @@ class Compiler:
                 kind = value.get("kind")
                 if kind == "call" and value.get("name") in INTRINSICS:
                     required.add(INTRINSICS[value["name"]][2])
+                elif kind == "call" and value.get("name") in ROUNDING_INTRINSICS:
+                    required.add("sse41")
+                elif kind == "call" and value.get("name") in FMA_INTRINSICS:
+                    required.add("fma")
                 elif kind == "call" and value.get("name") in SIMD_INTRINSICS:
                     required.add(SIMD_INTRINSICS[value["name"]]["feature"])
                 elif kind == "call" and value.get("name") in AVX2_COMPARE_INTRINSICS:
@@ -13277,6 +18108,20 @@ class Compiler:
                 ".L_cpu_lzcnt_done:",
             ]
 
+        if "sse41" in self.required_features:
+            lines += [
+                "    cmp r8d, 1",
+                "    jb .L_cpu_no_sse41",
+                "    mov eax, 1",
+                "    cpuid",
+                "    bt ecx, 19",
+                "    setc byte [rel __protea_has_sse41]",
+                "    jmp .L_cpu_sse41_done",
+                ".L_cpu_no_sse41:",
+                "    mov byte [rel __protea_has_sse41], 0",
+                ".L_cpu_sse41_done:",
+            ]
+
         if self.required_features & {"bmi1", "bmi2"}:
             lines += ["    cmp r8d, 7", "    jb .L_cpu_no_bmi", "    mov eax, 7", "    xor ecx, ecx", "    cpuid"]
             if "bmi1" in self.required_features:
@@ -13290,7 +18135,7 @@ class Compiler:
                 lines.append("    mov byte [rel __protea_has_bmi2], 0")
             lines.append(".L_cpu_bmi_done:")
 
-        if self.required_features & {"avx", "avx2"}:
+        if self.required_features & {"avx", "avx2", "fma"}:
             # AVX is usable only when both the CPU and OS support XSAVE state,
             # and XCR0 enables both XMM (bit 1) and YMM (bit 2) state.
             lines += [
@@ -13308,6 +18153,15 @@ class Compiler:
                 "    cmp eax, 6",
                 "    jne .L_cpu_no_avx_state",
             ]
+            if "fma" in self.required_features:
+                # FMA3 is one bit in the same leaf, but CPUID was consumed by
+                # the XGETBV check above, so the leaf is fetched again.
+                lines += [
+                    "    mov eax, 1",
+                    "    cpuid",
+                    "    bt ecx, 12",
+                    "    setc byte [rel __protea_has_fma]",
+                ]
             if "avx" in self.required_features:
                 lines.append("    mov byte [rel __protea_has_avx], 1")
             if "avx2" in self.required_features:
@@ -13325,6 +18179,8 @@ class Compiler:
                     ".L_cpu_avx2_done:",
                 ]
             lines += ["    jmp .L_cpu_avx_done", ".L_cpu_no_avx_state:"]
+            if "fma" in self.required_features:
+                lines.append("    mov byte [rel __protea_has_fma], 0")
             if "avx" in self.required_features:
                 lines.append("    mov byte [rel __protea_has_avx], 0")
             if "avx2" in self.required_features:
@@ -13660,7 +18516,7 @@ class Compiler:
         for name in self.functions:
             if self.inline_standalone_main and name == "main":
                 continue
-            lines.append(f"global {name}")
+            lines.append(f"global {self.symbol_for(name)}")
         for info in self.asm_globals.values():
             if info.get("protea_defined"):
                 lines.append(f"global {info['link_name']}")
@@ -13908,12 +18764,53 @@ class Compiler:
             # called leaf functions otherwise inherit arbitrary padding from
             # the preceding function and can straddle a decode boundary.
             lines.append("align 16")
-            try:
-                compiled_fn = FunctionCompiler(self, fn).compile()
-            except ProteaError as exc:
-                exc.add_location(path=fn.get("path"), line=fn.get("line"), col=fn.get("col"))
-                raise
-            lines.append(compiled_fn)
+            if self.probe_cpu and fn["name"] != "main" and self._body_uses_fma(fn):
+                # Two bodies, one jump. A body that calls `fma_f64` used to probe
+                # per call, which costs more in a Horner chain than the fused
+                # instruction saves; picking the body once here makes each step
+                # a single instruction. Smaller CPUs only ever run the export
+                # label below, so the dispatch is one compare and a jump.
+                symbol = self.symbol_for(fn["name"])
+                portable_name = f"__protea_sse2_{fn['name']}"
+                hardware_name = f"__protea_fma_{fn['name']}"
+                lines += [
+                    f"{symbol}:",
+                    f"    cmp byte [rel {FEATURE_FLAGS['fma']}], 0",
+                    f"    je {portable_name}",
+                    f"    jmp {hardware_name}",
+                    "",
+                ]
+                for variant_name, mode in ((hardware_name, "hardware"), (portable_name, "portable")):
+                    variant = {**fn, "name": variant_name, "body": copy.deepcopy(fn["body"])}
+                    lines.append("align 16")
+                    try:
+                        variant_compiler = FunctionCompiler(self, variant)
+                        variant_compiler.fma_mode = mode
+                        lines.append(variant_compiler.compile())
+                    except ProteaError as exc:
+                        exc.add_location(path=fn.get("path"), line=fn.get("line"), col=fn.get("col"))
+                        raise
+                    lines.append("")
+            else:
+                try:
+                    compiled_fn = FunctionCompiler(self, fn).compile()
+                except ProteaError as exc:
+                    exc.add_location(path=fn.get("path"), line=fn.get("line"), col=fn.get("col"))
+                    raise
+                lines.append(compiled_fn)
+                lines.append("")
+        if self.float64_constants:
+            # Declared after the function bodies so every constant the SSE
+            # lowering asked for is already registered; NASM accepts a second
+            # .rodata block and the linker merges them.
+            lines += ["section .rodata", "align 8"]
+            for bits, label in self.float64_constants.items():
+                lines.append(f"{label}: dq {bits}")
+            lines.append("")
+        if self.float64_vector_constants:
+            lines.append("section .rodata")
+            for bits, label in self.float64_vector_constants.items():
+                lines += ["align 16", f"{label}: dq {bits}, {bits}"]
             lines.append("")
         generated_code = "\n".join(line for line in lines if not line.lstrip().startswith("extern "))
         needs_f16_to_f32 = (
@@ -13939,7 +18836,7 @@ class Compiler:
                 "",
             ]
         lines += ["section .note.GNU-stack noalloc noexec nowrite progbits", ""]
-        assembly = peephole_assembly("\n".join(lines))
+        assembly = eliminate_redundant_xmm_parking(peephole_assembly("\n".join(lines)))
         # Manifests intentionally expose whole modules, but the generated
         # program should declare only the external symbols it really references.
         # This is applied to every compilation (not just static-stdout programs)
@@ -13978,4 +18875,13 @@ class Compiler:
                 )
                 + "\n"
             )
-        return assembly
+        # Folding one pair can expose another: removing a copy makes a later
+        # move dead, and removing a store lets a push/pop pair collapse. Run
+        # the existing rules to a fixed point so every emitted function gets
+        # the second-order wins, not just the first ones a single pass sees.
+        for _ in range(8):
+            optimized = peephole_assembly(assembly)
+            if optimized == assembly:
+                break
+            assembly = optimized
+        return align_function_entries(drop_unused_frames(assembly))
