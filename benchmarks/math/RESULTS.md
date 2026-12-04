@@ -8,7 +8,7 @@ pay for the cold instruction and data caches of every helper it pulls in), and
 the runner keeps the best time per function over five runs and refuses to print
 a table if the two programs computed different checksums.
 
-- Date: 2026-12-03
+- Date: 2026-12-04
 - CPU: Intel Core Ultra 5 125U, Linux x86-64
 - Build: `proteac.py benchmarks/math/benchmark.p -O3`, `cc -O2 benchmark.c -lm`
 - Runs pinned with `taskset -c 0`, 200 000 calls per function.
@@ -29,21 +29,75 @@ languages.
 
 | Function | Protea | C libm | Protea / C |
 | --- | ---: | ---: | ---: |
-| `ln` | 10.06 ns | 3.87 ns | 2.60x |
-| `exp` | 8.83 ns | 2.94 ns | 3.00x |
-| `sqrt` | 1.46 ns | 1.44 ns | 1.01x |
-| `sin` | 7.07 ns | 6.08 ns | 1.16x |
-| `cos` | 7.09 ns | 6.05 ns | 1.17x |
-| `tan` | 7.02 ns | 6.04 ns | 1.16x |
-| `atan` | 6.67 ns | 4.51 ns | 1.48x |
-| `asin` | 8.09 ns | 4.26 ns | 1.90x |
-| `acos` | 9.07 ns | 4.56 ns | 1.99x |
-| `cbrt` | 12.88 ns | 9.67 ns | 1.33x |
-| `floor` | 0.79 ns | 0.99 ns | 0.80x |
-| `pow(x, 2.5)` | 23.48 ns | 10.76 ns | 2.18x |
-| `sinh` | 11.35 ns | 9.58 ns | 1.18x |
-| `cosh` | 11.09 ns | 9.43 ns | 1.18x |
-| `tanh` | 11.15 ns | 12.41 ns | 0.90x |
+| `ln` | 7.02 ns | 3.86 ns | 1.82x |
+| `exp` | 6.34 ns | 2.93 ns | 2.16x |
+| `sqrt` | 1.45 ns | 1.42 ns | 1.02x |
+| `sin` | 6.88 ns | 6.09 ns | 1.13x |
+| `cos` | 6.89 ns | 6.01 ns | 1.15x |
+| `tan` | 5.82 ns | 6.00 ns | 0.97x |
+| `atan` | 5.32 ns | 4.46 ns | 1.19x |
+| `asin` | 7.82 ns | 4.22 ns | 1.85x |
+| `acos` | 7.36 ns | 4.51 ns | 1.63x |
+| `cbrt` | 10.68 ns | 9.71 ns | 1.10x |
+| `floor` | 0.67 ns | 0.95 ns | 0.70x |
+| `pow(x, 2.5)` | 18.43 ns | 10.71 ns | 1.72x |
+| `sinh` | 8.87 ns | 9.53 ns | 0.93x |
+| `cosh` | 8.64 ns | 9.37 ns | 0.92x |
+| `tanh` | 8.85 ns | 12.37 ns | 0.72x |
+
+### After the SSE calling convention
+
+One more codegen change sits on top of these rows but is reported separately:
+the table was taken on a quiet host, and the A/B that measures the
+calling-convention change ran while this machine was under load (load average
+2), so only the paired ratios are comparable. `f32`/`f64` arguments now travel
+in `xmm0`-`xmm7` instead of crossing into a general-purpose register, call
+sites write a pure `f64` tree straight into its argument register, and a
+read-only parameter whose reads all precede the first real call is homed in
+`xmm8`-`xmm15` without a park. Interleaved A/B of two binaries from the same
+compiler (`taskset -c 3`, 24 passes, minimum of 200 000 calls): `ln` -5.4 %,
+`exp` between neutral and -2.3 % depending on the session, `tan` -4.1 %,
+`atan` -3.5 %, `sinh` -6.5 %, `cosh` -7.8 %, `tanh` -5.0 %. `sin`, `cos`, `asin`, `acos`, `sqrt`, `cbrt`, `pow` and `floor`
+stay inside the 1-3 % band the host repeats at, so nothing is claimed for them.
+Generated code: `exp` 70 -> 66 instructions with one callee-saved register
+fewer, `tan` 72 -> 70, `asin` 73 -> 70, `acos` 78 -> 73, and `sqrt` is
+frameless again. The return stays in `rax`: delivering it in `xmm0` pays a
+`movq rax, xmm0` wherever the caller does not immediately feed an XMM tree.
+`benchmarks/gfx_bench` is byte-identical and its render moves 32 230 -> 32 129
+us at the minimum of 11 paired runs.
+
+`tan`, `sinh`, `cosh` and `tanh` are now faster than libm, and `sqrt`, `floor`
+and `cbrt` are within 10%. The last step was a codegen fix, not a new
+algorithm: the mirror of an XMM home no longer has to be written after every
+step that updates the home.
+
+A homed `f64` local keeps its value in `xmm8`-`xmm15` while a region runs and a
+GPR or frame slot mirrors it for the paths that cannot read the register. That
+mirror was rewritten after *each* Horner step, so `exp` spent 12 of its 85
+instructions writing a GPR that nothing read: `movq rbx, xmm11` and
+`movq r12, xmm12`, one per multiply-add, and `ln` spent 12 of 110 the same way.
+Each of those is an XMM-to-GPR move, which only port 5 can execute, so twelve
+of them cost twelve cycles of a call that measures 12-13. The mirror is only
+read by three things -- call parking, the store-back at a region exit and the
+self-tail reload -- and all three write it from the home before reading it, so
+the per-step store was pure overhead. The sync is now deferred: the home is
+marked pending and the mirror is written only when one of those readers comes
+along (a park into a *shared* spill slot keeps it pending, a park straight into
+the mirror satisfies it, and a region exit drops whatever it could not flush
+because the register is about to be recycled). `exp` drops from 85 to 70
+instructions, `ln` from 110 to 98, `tan` from 81 to 72 and `atan` from 83 to 76.
+
+Measured A/B, two binaries built by the same compiler with the change on and
+off and run interleaved (`taskset -c 3`, best of five): `ln` 9.67 -> 6.97 ns
+(1.39x), `exp` 8.36 -> 6.35 (1.32x), `tan` 6.60 -> 5.83 (1.13x), `atan` 5.61 ->
+5.35 (1.05x). The rows that call `exp` or `ln` moved with them without any
+change of their own: `pow` 22.81 -> 18.37 ns (1.24x), `cosh` 10.54 -> 8.67
+(1.22x), `tanh` 10.46 -> 8.82 (1.19x), `sinh` 10.64 -> 9.03 (1.18x); the rest
+stayed inside the 2-3% the machine repeats at, which is what the `sin`/`cos`,
+`asin`/`acos` and `cbrt` columns show. Checksums are identical by construction
+(the runner refuses to print the table otherwise), the graphics benchmark and
+`examples/fractal.p` stay byte-identical, the differential fuzzer finds nothing
+in 60 cases and the suite is green (1198 passed, 2 skipped, 667 subtests).
 
 `sqrt` is level with libm: it lowers to a single `sqrtsd`, while the C compiler
 still has to call `sqrt`. `tanh` is faster because the libm version is
@@ -202,15 +256,35 @@ much smaller) loop overhead is removed.
 
 ## Where the remaining gap is
 
-- `exp` and `ln` (3.1-3.3x) are dominated by per-call prologue and helper
-  traffic rather than by the series: both pay a frame, and their auxiliary
-  helpers are real calls. Inlining them by size is the next step for these two.
+- `exp` and `ln` (2.2x and 1.8x) are now dominated by the call itself: a frame,
+  three callee-saved registers, the ABI moves (`f64` arguments still travel in
+  GPRs), and for `exp` and the hyperbolics a real call to
+  `_scale_by_power_of_two`. Both ways of removing that call were measured and
+  lose. Inlining the helper with `inline fn` pays its two split factors on
+  every call (`exp` 8.87 -> 10.22 ns), and spelling the single-multiply path
+  inline by hand -- keeping the call only in the cold arm, or writing the
+  split arm out too behind an unsigned range compare -- costs more than the
+  call: `exp` goes from 70 to 78 or 103 instructions, `k` needs a frame slot
+  and the frame stays, and the interleaved A/B reads 1 461 140 -> 1 481 210 ns
+  per 200 000 calls +1.4% (`pow` +0.5%, `sinh` +2.9%). Closing this needs the
+  split calling convention from `docs/codegen-audit.md` together with the
+  allocator change that would let the mirrors go away.
 - `floor` no longer has a gap: it is one `roundsd` inlined into the caller,
-  and the remaining 0.79 ns is the loop's own sample, which is why it now reads
-  as 0.80x (below libm, whose call is not eliminated).
-- `pow` (2.4x) splits into a general path (log + exp) and an integer-exponent
+  and the remaining 0.67 ns is the loop's own sample, which is why it reads as
+  0.70x (below libm, whose call is not eliminated).
+- `pow` (1.7x) splits into a general path (log + exp) and an integer-exponent
   path that is already faster than libm (0.75x); the sampled `pow(x, 2.5)`
-  takes the general path.
-- `cbrt`, `atan`, `asin`, `acos` (1.4-2.1x) are algorithmic matches; the gap is
-  the same per-call overhead plus a longer dependency chain than libm's
-  table-driven seeds.
+  takes the general path, and what it inherits now is the cost of the two
+  kernels it calls.
+- `asin`/`acos` (1.9x/1.6x) and `atan`/`cbrt` (1.2x/1.1x) are algorithmic
+  matches whose gap is the per-call overhead plus, for `asin`/`acos`, a longer
+  dependency chain than libm's table-driven seed. Their cost is not the
+  `PI / 2.0` that used to be divided per call: folding that constant away is
+  now done (two `divsd` and 13 instructions fewer in `asin`) and it measures
+  neutral, 0.1% for `asin` and 0.4% for `acos`, because the loop overlaps
+  calls. What is left is `_asin_core` -- five and six Horner steps in
+  parallel, one real division and a call with the GPR ABI -- and the half-angle
+  branch that adds a `sqrt` and a second call.
+- `sin`/`cos` (1.1x) pay for the quadrant reduction and its branch; they were
+  the rows that lost the most when the mirror sync was still per-step, and they
+  are the ones that would gain from the calling convention change.

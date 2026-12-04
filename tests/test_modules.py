@@ -348,6 +348,33 @@ class ProteaModuleImportTests(unittest.TestCase):
         """)
         self.assertIn("mov rax, 123", asm)
 
+    def test_root_module_constant_is_visible_inside_root_functions(self):
+        # The root file is a module too: its functions read the constants it
+        # declares without a namespace, exactly like a function in an imported
+        # source module reads its own. Before this, `pub const X: i64 = 3`
+        # followed by `fn main() { println(X) }` failed with "unknown variable".
+        asm, _imports, _ir = self.compile("""
+            pub const LIMIT: i64 = 42;
+            const SCALE: f64 = 0.5;
+            fn limit() -> i64 { LIMIT }
+            fn main() {
+                let scaled: f64 = SCALE;
+                let value: i64 = limit();
+                std::io::println(value);
+                std::io::println(scaled);
+            }
+        """)
+        self.assertIn("mov rax, 42", asm)
+        self.assertIn("mov rax, 4602678819172646912", asm)
+
+    def test_root_module_constant_cannot_be_borrowed(self):
+        with self.assertRaisesRegex(ProteaError, "is a compile-time value and cannot be borrowed"):
+            self.compile("""
+                const LIMIT: i64 = 7;
+                fn consume(value: &i64) {}
+                fn main() { consume(&LIMIT); }
+            """)
+
     def test_assembly_import_uses_file_stem_as_namespace(self):
         asm_path = self.write("native.asm", """
             default rel

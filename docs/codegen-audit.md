@@ -44,6 +44,12 @@ optimización, son huecos del generador.
 
 ## 1. La convención de llamada manda los `f64` por registros generales
 
+> **Adoptado (medido 2026-12-04, segunda vuelta).** La primera implementación
+> no compensaba porque cada local `f64` vivía en un espejo GPR; con el espejo
+> diferido y los parámetros de solo lectura homados en XMM, sí. Ver «El
+> experimento del punto 1» y «El experimento del punto 1, segunda vuelta» al
+> final de esta sección.
+
 `ARG_REGS` es `rdi, rsi, rdx, rcx, r8, r9` (`protea/codegen.py:328`) y no hay
 registros XMM en la lista, así que un `f64` viaja como sus 64 bits en un GPR.
 Consecuencias visibles en `escape_time`:
@@ -80,7 +86,136 @@ llamadas a funciones `extern "C"` ya existentes (que hoy funcionan porque la
 propia convención coincide en pasar todo por GPR; habría que respetar la ABI
 del destino en los `extern`).
 
+### El experimento del punto 1 (2026-12-04)
+
+Se implementó entero, incluidos los detalles que el párrafo anterior anticipa:
+
+- `_param_slots` devuelve clase e índice por clase, con contadores GPR y SSE
+  independientes (un `&str` sigue ocupando dos slots GPR seguidos).
+- El prólogo mueve el argumento `f32`/`f64` desde `xmmN` a su espejo GPR o a su
+  slot de marco; si el plan de hogares ya lo va a tener en XMM, lo carga
+  directamente (`movq xmm8, xmm0`) y no toca ni el marco ni el espejo. En
+  funciones sin llamadas y con el parámetro de solo lectura eso deja prólogos
+  de dos instrucciones, sin marco (antes eran `movq xmm10, rdi`).
+- La llamada elige destino por clase y coloca cada argumento directamente en su
+  registro cuando los argumentos posteriores no lo pueden pisar; el resto se
+  apila. Los `extern "C"` siguen su propio camino, y los `extern` de ensamblado
+  importado (`use "..." { fn ... }`) conservan la convención GPR para la que
+  están escritos.
+- El retorno viaja en `xmm0` y el llamante lo vuelve a poner en `rax` con un
+  `movq`, que es lo que consumen los árboles `f64` actuales.
+
+El ensamblado sale como se pretendía y la suite completa (1198 tests, 667
+subtests, fuzzer de 60 casos, `make check-examples`) queda verde. Aun así **no
+gana**, y el motivo es estructural: cada local `f64` sigue viviendo en un espejo
+GPR, así que el valor tiene que cruzar de dominio igualmente, sólo que ahora en
+el prólogo del callee (`movq r12, xmm0` en vez de `mov r12, rdi`) y en el
+retorno. Se midió en A/B con los dos binarios construidos y ejecutados
+intercalados (5 pasadas, mínimo). El retorno en `xmm0` todavía era peor —render
+33 223 us, `sqrt` 1,46 → 1,70 ns, `tan` 7,02 → 7,50 ns, por el `movq rax, xmm0`
+que cada llamante paga para volver al árbol `f64`—, así que la tabla es de la
+mejor variante, la que deja el argumento en XMM y el retorno en `RAX`:
+
+| Medición | Antes | Después |
+|---|---:|---:|
+| `gfx_bench` render, mínimo de 5 (conservando espejos) | 32 293 us | 32 629 us |
+| `gfx_bench` render, mínimo de 5 (sin espejo para params de solo lectura) | 32 293 us | 33 082 us |
+| `benchmarks/math` `sin` | 7,07 ns | 8,17 ns |
+| `benchmarks/math` `cos` | 7,09 ns | 8,17 ns |
+| `benchmarks/math` `atan` | 6,67 ns | 5,72 ns |
+| `benchmarks/math` `cbrt` | 12,88 ns | 11,53 ns |
+
+`sin`/`cos` pierden justo lo que cuesta el puente: reenvían su parámetro a
+`_reduced` y a las series, y `movq xmm0, rbx` + `movq rbx, xmm0` sustituye a dos
+`mov reg, reg` que el renombrador elimina a coste cero. Las funciones cuyos
+parámetros se leen muchas veces sí ganan (`atan`, `cbrt`, `acos`, hiperbólicas),
+pero pesan menos en el render. El A/B de `gfx_bench` sale un 1–2,4 % peor, con el
+mismo número de instrucciones (±0,5 %), así que el cambio se revirtió y el
+ensamblador vuelve a coincidir con el de `HEAD`.
+
+**Conclusión para la prioridad:** este punto no se puede cobrar solo. Para que
+pagara, el lowering tendría que dejar de usar el espejo GPR para los locales
+`f64` (el ítem pendiente de `TODO.md`: pinning por región en el asignador) y,
+con la ABI nueva, el parqueo tendría que limitarse a los hogares vivos a través
+de la llamada (punto 2). Con el lowering de entonces, mover los argumentos a XMM
+sólo mueve el puente de sitio.
+
+### El experimento del punto 1, segunda vuelta (2026-12-04)
+
+Esa conclusión envejeció por dos de sus tres condiciones. El espejo GPR de un
+hogar ya no se escribe después de cada paso (el cambio de `pending_home_syncs`
+de la sección anterior), así que el llamante de `benchmarks/math` mantiene el
+acumulador en `xmm8` y la llamada ya no puede convertir el resultado a `rax`
+sin pagar el viaje de vuelta. Y el parámetro `f64` de un núcleo puede quedarse
+en un hogar XMM desde que llega, que es justo lo que el primer intento
+necesitaba y no tenía.
+
+La implementación es la misma clasificación SysV, con cuatro arreglos que son
+los que la hacen pagar:
+
+- **El árbol `f64` se escribe directo en el registro de argumento.** Antes,
+  `exp(x)` con `x` una expresión pura bajaba a `gen_expr` (que deja el valor en
+  `rax` por convención) y de ahí a `xmm0`: `mulsd xmm0, c / movq rax, xmm0 /
+  movq xmm0, rax / call`. Ahora `_emit_split_abi_arguments` reconoce el árbol y
+  llama a `_emit_float64_tree(arg, sse_index)`, que construye el valor en
+  `xmm0` y no lo toca más: `mulsd xmm0, c / call`.
+- **Un argumento posterior hoja o árbol sólo escribe su propio registro.** La
+  guarda anterior era «todos los argumentos posteriores evitan XMM», y un
+  literal `2.5` no la cumple aunque sólo escriba `xmm1`: por eso `pow(x, 2.5)`
+  metía `x` en la pila y lo sacaba (`push rax` / `pop rax` / `movq xmm0, rax`).
+  La condición nueva distingue el literal y el árbol puro, que ocupan su ranura
+  SSE y ninguna por debajo.
+- **Un parámetro de solo lectura se homa en XMM si está muerto antes de la
+  primera llamada real.** El plan de hogares rechazaba cualquier valor de
+  solo lectura en un cuerpo con llamadas porque habría que recargarlo después
+  de cada una. `_reads_precede_first_call` recorre el cuerpo en orden: si todas
+  las lecturas del parámetro están antes de la primera llamada real (las
+  intrínsecas no cuentan), no hay nada que parquear. En `exp` el único uso
+  posterior es el `jmp` de cola a `_scale_by_power_of_two`, así que el
+  parámetro vive en `xmm8`, la función pierde `push rbx`/`pop rbx` y el
+  prólogo pasa a `movq xmm8, xmm0`. En `sqrt` el mismo criterio recupera el
+  cuerpo sin frame que la ABI le había quitado: `movq xmm8, xmm0 / movsd xmm0,
+  [0.0] / maxsd / sqrtsd / movq rax, xmm0`.
+- **Un peephole borra el viaje de vuelta redundante.** `movq R, xmm` seguido de
+  `movq xmm, R` deja el segundo registro con el valor que ya tenía, así que la
+  segunda instrucción sobra siempre (la primera se queda: `R` sí cambia). Sale
+  en cada prólogo que copia el parámetro a su espejo y en cada argumento que
+  pasó por `rax`.
+
+Lo que se deja fuera a propósito: el retorno sigue en `rax`. En `xmm0` fue peor
+en la primera medición y sigue siéndolo siempre que el llamante no alimente un
+árbol XMM (una comparación, un `as i64`, un almacén), porque entonces paga un
+`movq rax, xmm0`. Y un parámetro leído **una sola vez** en un cuerpo sin
+llamadas no se homa: homarlo hace que un helper mínimo toque `xmm8`-`xmm15`, y
+eso es exactamente lo que impide que `eliminate_redundant_xmm_parking` borre el
+parqueo en todos sus llamantes. Ese caso lo cubre el test
+`test_a_call_to_a_function_that_never_touches_xmm8_keeps_the_home`.
+
+Efecto en el texto generado: `exp` 70 → 66 instrucciones y un callee-saved
+menos, `tan` 72 → 70, `asin` 73 → 70, `acos` 78 → 73, `sin`/`cos` una menos, y
+`sqrt` vuelve a no tener frame (7 instrucciones). A/B intercalado de dos
+binarios del mismo compilador (`taskset -c 3`, 24 pasadas, mínimo de 200 000
+llamadas): `ln` 1 586 634 → 1 501 434 ns (−5,4 %), `exp` entre neutro y −2,3 %
+según la sesión, `tan` −4,1 %, `atan` −3,5 %, `sinh` −6,5 %, `cosh` −7,8 %,
+`tanh` −5,0 %. `sin`, `cos`, `asin`, `acos`, `sqrt`, `cbrt`, `pow` y `floor` quedan
+dentro de la banda de 1-3 % que repite la máquina (con carga media 2 durante la
+medida); en una pasada anterior `pow` llegó a +5 % y luego volvió al ruido, así
+que no se afirma nada sobre esas filas. `benchmarks/gfx_bench`: render 32 230 →
+32 129 us de mínimo y 32 293 → 32 207 de mediana (11 pasadas apareadas), con el
+mismo checksum y los mismos md5 de PNG y PPM.
+
+Verificación: suite 1201 + 667 subtests, fuzzer de 60 casos sin discrepancias,
+`make check-examples` limpio y `gfx_bench` byte a byte. Dos tests que fijaban
+la ABI por GPR se actualizaron (`movq xmm10, xmm0` en vez de `rdi`), y hay dos
+tests nuevos: `test_f64_arguments_travel_in_xmm_and_integers_in_gpr` fija la
+llamada mixta y `test_peephole_drops_the_round_trip_back_from_a_gpr_copy` el
+peephole (incluido el caso en que algo se interpone y no debe plegarse).
+
 ## 2. Parqueo completo de los hogares XMM en cada llamada
+
+> **Probado y descartado (medido 2026-12-04).** El liveness por llamada quita
+> instrucciones del camino de escape y no mueve el reloj. Ver «El experimento
+> del punto 2» al final de esta sección.
 
 El generador mantiene locales `f64` en `xmm8`–`xmm14` ("hogares") y, antes de
 cada `call`, los salva **todos** a la pila y los recarga después. En el camino
@@ -112,6 +247,90 @@ pares distintos en sitios distintos. Eso crea dependencias falsas de memoria
 (liveness real), y dar a cada uno un slot estable. Con la ABI del punto 1, los
 argumentos y el retorno ya no necesitan parqueo, y muchos de estos 36
 desaparecen sin más.
+
+### El experimento del punto 2 (2026-12-04)
+
+Se implementó el liveness de verdad, en el IR y no en el texto ensamblado:
+`_block_suffix_read_names` recorre el cuerpo y, para cada bloque que no puede
+caer al siguiente (`_block_terminates`, es decir que su última sentencia es un
+`ret`), calcula de atrás hacia delante los nombres que el resto del bloque
+todavía lee; `gen_stmt` publica ese conjunto mientras genera cada sentencia y
+`call()` parquea únicamente los hogares que aparecen en él. Los bloques
+anidados heredan el conjunto del padre, que es un superconjunto y por tanto
+conservador: nunca deja un valor vivo sin parquear. En `escape_time` la rama de
+escape acaba en `ret` y sus tres llamadas (`sqrt`, `ln`, `ln`) no vuelven a
+tocar `z_real`, `z_imaginary`, `real` ni `imaginary`, así que 10 de las 36
+instrucciones de parqueo desaparecen del camino de escape. La salida no cambia:
+mismo checksum (`790038497614`) y PNG y PPM byte a byte idénticos.
+
+Medido en A/B con los dos binarios construidos y ejecutados intercalados
+(`taskset -c 3`, 9 pasadas, mínimo y mediana de la fase render):
+
+| | Antes | Después |
+|---|---:|---:|
+| `gfx_bench` render, mínimo de 9 | 32 303 us | 32 383 us |
+| `gfx_bench` render, mediana de 9 | 32 381 us | 32 425 us |
+
+No gana: el mínimo sube un 0,25 % y la mediana un 0,14 %, dentro del ruido del
+banco pero del lado equivocado. El motivo es de reparto de trabajo, no del
+pase. El render son 144 000 píxeles y **el 73,1 % escapa**, pero de las
+10 828 556 iteraciones totales el **93,02 % son del bucle interior** de píxeles
+que nunca escapan y nunca llaman a nada. Las llamadas se ejecutan una vez por
+píxel que escapa —unas 105 000 veces— y su parqueo completo son 3,8 M
+instrucciones sobre las ~1 490 M del programa (**0,3 %**). Quitar 10 de esas 36
+no puede verse. Es la misma conclusión que ya estaba medida al borrar el
+parqueo entero en un experimento anterior (608 M ciclos frente a 595 M con
+él), y encaja con el diagnóstico de latencia: el bucle interior corre a ~11,5
+ciclos por iteración sobre una cadena dependiente de 12, así que quitar
+instrucciones que no están en esa cadena no mueve el reloj.
+
+El cambio se revirtió y `protea/codegen.py` vuelve a coincidir con `HEAD`. Lo
+que sí queda demostrado es dónde está el trabajo: el 93 % de las iteraciones
+viven en un bucle sin llamadas, sin parqueo y con el contador ya en registro, y
+lo único que puede acortarlo es la cadena de dependencia (punto 8, FMA
+opt-in, o una reasociación que también cambia el redondeo), no el trabajo
+alrededor de las llamadas.
+
+### El experimento del escalado de `exp` (2026-12-04)
+
+Con el espejo ya diferido, el único coste de `exp` que no es la propia llamada
+en cola era `_scale_by_power_of_two`. Su guarda de rango (`k > 1023 or k <
+-1022`) es fría —el campo de exponente aguanta casi cualquier `k` que produce
+`exp`—, así que la idea era dejar el producto por un solo factor en línea y
+sólo la versión de dos factores en la rama fría. Se probaron las dos formas
+posibles.
+
+1. **Guardar la llamada en la rama fría** (`if k malo { ret
+   _scale_by_power_of_two(result, k); } ret result * 2^k;`). Sale peor por
+   construcción: `result` queda vivo a través de una llamada, así que el
+   parqueo lo baja a la pila y lo recarga (`mov qword [rbp - 64], rax` /
+   `movq xmm14, qword [rbp - 64]`) y la función gana un callee-saved (`r13`).
+   El cuerpo de `exp` pasa de 70 a 78 instrucciones; descartada sin medir.
+2. **Escribir también el camino de dos factores**, para no llamar a nada. Es
+   la que se midió. La guarda `or` bajaba a una cadena de dos comparaciones con
+   sus dos ramas `true`/`false` y un merge —15 instrucciones en el camino
+   caliente—, así que se reescribió como una sola comparación sin signo sobre
+   `(k + 1022) as u64 > 2045`. Aun así `exp` pasa de 70 a 103 instrucciones: la
+   rama fría en línea son 33 instrucciones, `k` necesita su ranura
+   (`[rbp - 72]`) y el frame no desaparece (`push rbp`, `push r13`,
+   `push r14`, `sub rsp, 104`).
+
+A/B intercalado de los dos binarios (`taskset -c 3`, 12 pasadas, mínimo de
+200 000 llamadas por pasada):
+
+| | Antes | Después |
+|---|---:|---:|
+| `exp` | 1 461 140 ns | 1 481 210 ns (+1,4 %) |
+| `pow` | 3 878 279 ns | 3 896 173 ns (+0,5 %) |
+| `sinh` | 1 965 260 ns | 2 021 357 ns (+2,9 %) |
+
+Es la tercera vez que esta llamada se intenta quitar (las otras dos, con
+`inline fn`, están en `TODO.md` y en el `CHANGELOG`, y también perdían) y la
+conclusión es la misma: el tejido de la cola —`lea rsp`, dos `pop`, `leave`,
+`jmp`— es más barato que cualquier cosa que se ponga en su lugar dentro de una
+función que ya tiene el frame por sus propios locales. El escalado se queda
+como llamada. Revertido; el `.s` de `benchmarks/math` vuelve a ser idéntico
+byte a byte al de `HEAD` para `exp`.
 
 ## 3. Las funciones que tocan memoria no se inlinean nunca
 
@@ -292,9 +511,23 @@ también eliminaría los `mov r10, imm64` repetidos.
   registro limpio: dependencia falsa gratuita.
 - **`imul rax, r13` para multiplicar por 2**, con `mov r13, 2` antes, en lugar
   de `shl rax, 1` o `lea rax, [rax*2]`.
-- **Etiquetas vacías consecutivas** (`.L_escape_time_else_1:` seguida de
-  `.L_escape_time_endif_2:`): ruido, sin coste en ejecución, pero engorda el
-  archivo y complica leer el asm.
+- **Etiquetas vacías consecutivas** (`.L_escape_time_else_1:` seguida de `.L_escape_time_endif_2:`): ruido, sin coste en ejecución, pero engorda el archivo y complica leer el asm.
+
+Resuelto: el paso de argumentos ya no pasa por RAX. Un argumento constante
+salía como `mov rax, 3` / `mov rdi, rax`; el peephole de `peephole_assembly`
+lo escribe directo en el registro de la ABI (GPR, inmediato o `qword [...]`)
+cuando `_rax_dead_after` prueba que RAX muere después, con un test para el
+caso y el contraejemplo (RAX vivo después, el par se queda).
+
+Resuelto también en esa línea: la normalización de un valor de 32 bits ya no
+cuesta dos instrucciones. `mov r12, rdi` / `mov r12d, r12d` pasa a
+`mov r12d, edi` (la escritura de 32 bits limpia la mitad alta), con la forma
+inmediata cuando el valor cabe (`mov r13d, 0`), y un self-move de 32 bits
+repetido tras otra escritura del mismo registro (`mov eax, eax` dos veces en
+el retorno de una función que devuelve `u32`) se queda en uno. En el render de
+`gfx_bench`, 6 040 → 5 979 líneas de ensamblado, salida byte-idéntica
+(`997079f...` / `1f5c13c...`). Sin afirmación de tiempo: es una instrucción
+por llamada, por debajo de la resolución de esta máquina.
 
 **Qué falta:** un pase de limpieza final sobre el texto ensamblado que borre
 `mov r, r`, encadene `movzx` redundantes, convierta multiplicaciones por
@@ -317,7 +550,37 @@ En el camino de escape, `real_squared + imaginary_squared` se calcula dos veces
 Un CSE local de una sola sentencia lo eliminaría. No hay pase de CSE más allá
 del plegado de constantes.
 
-## 11. Detalles de calidad ya correctos
+## 11. La aritmética `f64` sobre constantes no se plegaba
+
+`fold_expr` plegaba enteros, `bool`, cadenas y hasta `from_bits_f64` de un
+literal, pero no una operación entre dos `float`. Así, `PI / 2.0` en `asin`
+—`if a >= 1.0 { ... ret PI / 2.0; }` y su rama simétrica— se dividía **en cada
+llamada**: un `movsd` de la constante, `movq` a dos GPR, `movq` de vuelta a
+`xmm` y un `divsd` de 14 ciclos. Y esa rama no es fría: la muestra del banco
+cae en `[-4, 6]`, así que casi la mitad de las llamadas sale por ahí.
+
+El plegado se añadió en `fold_expr` para `+`, `-`, `*` y `/` con tipo `f64`,
+con dos condiciones para no cambiar resultados: sólo `f64` (el `float` de
+Python es binary64 con el mismo redondeo al par más cercano, así que el valor
+plegado es idéntico bit a bit a lo que haría `addsd`/`mulsd`/`divsd`; en `f32`
+habría doble redondeo) y nada de operandos no finitos ni división por cero, que
+se dejan al runtime para que los infinitos y NaN conserven signo y payload. El
+literal de un módulo llega envuelto en un `cast` a su tipo declarado, así que
+el ayudante `_float_literal_value` lo desenvuelve y también acepta el menos
+unario (`-PI / 2.0`).
+
+En `asin` desaparecen los dos `divsd` y la función pasa de 97 a 84
+instrucciones. Medido en A/B intercalado de dos binarios (`taskset -c 3`, 12
+pasadas, mínimo): `asin` 1 755 469 → 1 753 316 ns por 200 000 llamadas (0,1 %),
+`acos` 1 662 894 → 1 656 534 (0,4 %), `atan` y `tan` dentro del 0,1 %. Es
+decir: **neutro en tiempo**, porque el bucle del banco solapa muchas llamadas
+y la división no está en la cadena crítica de ninguna. Se queda igualmente
+porque es estrictamente menos trabajo, es exacto y beneficia a cualquier
+programa con aritmética constante; pero no explica el hueco de `asin`/`acos`
+(1,86x / 1,62x), que está en `_asin_core`: cinco y seis pasos Horner en
+paralelo, un `divsd` y una llamada con ABI por GPR.
+
+## 12. Detalles de calidad ya correctos
 
 Conviene no romperlos al tocar lo anterior:
 
@@ -395,8 +658,8 @@ las 2 copias `movapd` y del `4.0`, que sí son FP.
 
 | # | Cambio | Alcance | Riesgo |
 |---|---|---|---|
-| 1 | Argumentos/retornos `f64`/`f32` en XMM | `codegen.py` (ABI, prólogo, retorno, `extern`) | alto: afecta a todo el código generado y a los `extern` |
-| 2 | Parqueo de hogares sólo si están vivos a través de la llamada | `codegen.py` + `eliminate_redundant_xmm_parking` | medio |
+| 1 | ~~Argumentos `f64`/`f32` en XMM~~ (medido y adoptado en la segunda vuelta; el retorno sigue en RAX; ver arriba) | `codegen.py` (ABI, prólogo, retorno, `extern`) | alto |
+| 2 | ~~Parqueo de hogares sólo si están vivos a través de la llamada~~ (medido y descartado; ver arriba) | `codegen.py` + `eliminate_redundant_xmm_parking` | medio |
 | 3 | Inliner con coste para cuerpos con memoria; `inline` en helpers de `x11` | `optimizer.py`, `lib/std/x11/x11.p` | medio |
 | 4 | Asignación de registros para contadores y parámetros en bucles | `codegen.py` | medio |
 | 5 | `new(n)` + `push` → almacenes directos | `optimizer.py` | medio |
@@ -406,9 +669,18 @@ las 2 copias `movapd` y del `4.0`, que sí son FP.
 | 9 | Carga única de constantes de bucle y pool de bits | `codegen.py` | bajo |
 | 10 | CSE local de subexpresiones repetidas | `optimizer.py` | bajo |
 
-Los puntos 6, 7, 9 y 10 son independientes y de bajo riesgo; el 1 es el que más
-paga y el que más cuidado exige, porque cambia el contrato entre funciones
-generadas y `extern`.
+Los puntos 6, 7, 9 y 10 son independientes y de bajo riesgo. El 1 está
+adoptado en su mitad de argumentos (con el espejo diferido y el hogar XMM para
+parámetros de solo lectura muertos antes de la primera llamada); el retorno
+sigue en `rax` porque no paga. El 2 quita
+instrucciones reales del camino de escape (10 de 36) pero ese camino sólo se
+ejecuta una vez por píxel que escapa, mientras el 93 % de las iteraciones son
+del bucle interior. Con esas dos descartadas, el único cambio de esta lista que
+puede mover el render es el 8 (contracción a FMA o reasociación de la
+recurrencia, ambos opt-in porque cambian el último bit): el bucle corre a ~11,5
+ciclos por vuelta sobre una cadena de 12, y LLVM, que sí fusiona, lo lleva a
+8,8. Los puntos 3, 5, 9 y 10 ahorran trabajo real pero fuera del bucle
+caliente.
 
 ## Apéndice: cómo reproducir los conteos
 

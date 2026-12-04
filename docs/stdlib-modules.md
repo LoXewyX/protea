@@ -510,7 +510,7 @@ const INTERNAL_LIMIT: i64 = 128;
 pub const MAX_CONNECTIONS: i64 = 4096;
 ```
 
-Only `pub const` declarations are visible to importing modules. Private constants remain usable by functions in their defining module. Public constants can be imported through the module namespace (`network::MAX_CONNECTIONS`) or selected imports (`use "network.p"::{MAX_CONNECTIONS as LIMIT};`).
+Only `pub const` declarations are visible to importing modules. Private constants remain usable by functions in their defining module. The root file is a module too: a `pub const` or `const` it declares is readable without a qualifier by the functions in that same file, and `pub` only matters when another file imports it. Public constants can be imported through the module namespace (`network::MAX_CONNECTIONS`) or selected imports (`use "network.p"::{MAX_CONNECTIONS as LIMIT};`).
 
 Constants currently accept literals (including a leading numeric sign) and are substituted at compile time. They are imported by value: they do not create shared storage, cannot be assigned to, and cannot be borrowed directly. A caller that needs a reference can first copy the value into a local variable and borrow that local. Mutable module globals and reference-based shared state are not implemented; use functions to encapsulate state until global storage and synchronization semantics are added.
 

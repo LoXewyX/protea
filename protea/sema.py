@@ -1094,6 +1094,10 @@ class SemanticAnalyzer:
             for declaration in self.program.get(key, []):
                 if declaration.get("_imported_module"):
                     continue
+                # A root constant that module expansion substituted into a body
+                # is gone from the AST but was used by definition.
+                if declaration.get("_referenced"):
+                    continue
                 name = declaration["name"]
                 marked = "unused" in (declaration.get("attributes") or [])
                 if name in referenced:

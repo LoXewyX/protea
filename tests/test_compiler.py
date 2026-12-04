@@ -374,6 +374,99 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("jmp .L_next", optimized)
         self.assertNotIn("mov rax, rax", optimized)
 
+    def test_peephole_drops_the_round_trip_back_from_a_gpr_copy(self):
+        # `movq rax, xmm0` then `movq xmm0, rax` hands the same bits back to a
+        # register that never changed, so the second move goes. The first one
+        # stays because RAX now holds the value.
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mulsd xmm0, qword [rel c]
+    movq rax, xmm0
+    movq xmm0, rax
+    call use
+    ret
+""")
+        self.assertIn("movq rax, xmm0", optimized)
+        self.assertNotIn("movq xmm0, rax", optimized)
+        # The pair only folds when nothing separates the two moves.
+        separated = peephole_assembly("""sample:
+    movq rax, xmm0
+    addsd xmm0, qword [rel c]
+    movq xmm0, rax
+    ret
+""")
+        self.assertIn("movq xmm0, rax", separated)
+
+
+    def test_peephole_writes_a_staged_argument_straight_to_the_argument_register(self):
+        # `mov rax, 3` / `mov rdi, rax` only parks an argument in RAX before
+        # handing it over. With RAX dead afterwards the constant can go
+        # straight to its final register.
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov rax, 3
+    mov rdi, rax
+    call use
+    ret
+""")
+        self.assertIn("mov rdi, 3", optimized)
+        self.assertNotIn("mov rax, 3", optimized)
+        # RAX still feeds the next instruction, so the pair has to stay.
+        kept = peephole_assembly("""sample:
+    mov rax, 3
+    mov rdi, rax
+    add rax, rdi
+    ret
+""")
+        self.assertIn("mov rdi, rax", kept)
+
+    def test_peephole_folds_a_parameter_copy_and_its_32_bit_normalisation(self):
+        # `mov r12, rdi` / `mov r12d, r12d` passes a u32 parameter and clears
+        # the upper half; writing EDI straight into R12D does both.
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov r12, rdi
+    mov r12d, r12d
+    mov r13, 0
+    mov r13d, r13d
+    call use
+    ret
+""")
+        self.assertIn("mov r12d, edi", optimized)
+        self.assertIn("mov r13d, 0", optimized)
+        self.assertNotIn("mov r12d, r12d", optimized)
+        # A different register in the self-move is not the same value, and an
+        # immediate that does not fit 32 bits cannot be written to a dword.
+        kept = peephole_assembly("""sample:
+    mov r12, rdi
+    mov r13d, r13d
+    mov r14, 4602678819172646912
+    mov r14d, r14d
+    call use
+    ret
+""")
+        self.assertIn("mov r13d, r13d", kept)
+        self.assertIn("mov r14d, r14d", kept)
+
+    def test_peephole_drops_a_repeated_32_bit_self_move(self):
+        # Two normalisation layers meet at some returns and emit the same
+        # zero-extending self-move twice; the second one changes nothing.
+        from protea.codegen import peephole_assembly
+        optimized = peephole_assembly("""sample:
+    mov eax, ebx
+    mov eax, eax
+    mov eax, eax
+    ret
+""")
+        self.assertEqual(optimized.count("mov eax, eax"), 0)
+        # The first one is still needed after an instruction that does not
+        # write EAX.
+        kept = peephole_assembly("""sample:
+    call use
+    mov eax, eax
+    ret
+""")
+        self.assertIn("mov eax, eax", kept)
 
     def test_peephole_fuses_tail_backedge_with_the_body_base_case_test(self):
         # A self-tail loop re-enters the body's first test after decrementing
@@ -2179,7 +2272,10 @@ class ProteaCompilerTests(unittest.TestCase):
             }
         """, optimize_level=3)
         self.assertIn("ja .L_main_range_for_end_", asm)
-        self.assertIn("mov r12d, r12d", asm)
+        # The u32 bound is copied into its register with a 32-bit write, which
+        # zero-extends it (the peephole folds `mov r12, rax` + `mov r12d, r12d`
+        # into this one instruction).
+        self.assertIn("mov r12d, eax", asm)
         self.assertNotIn("movsxd rax, dword", asm)
 
     def test_range_endpoint_variables_are_checked_for_initialization(self):
@@ -3346,7 +3442,7 @@ class ProteaCompilerTests(unittest.TestCase):
 
     def test_len_accepts_fixed_and_dynamic_arrays_only(self):
         asm, _imports, _ir = self.compile_text("fn main() { var fixed: i64[3] = [1, 2, 3]; println(len(fixed)); }")
-        self.assertIn("mov rax, 3", asm)
+        self.assertIn("mov rdi, 3", asm)
         with self.assertRaisesRegex(ProteaError, "len expects a fixed-size or dynamic array"):
             self.compile_text("fn main() { len(42); }")
 
@@ -3727,7 +3823,7 @@ class ProteaCompilerTests(unittest.TestCase):
         # loads were dead copies of an uninitialized mirror: only the two
         # parameters are staged into XMM.
         head = body.split("mulsd", 1)[0]
-        self.assertEqual(re.findall(r"movq xmm\d+, (.+)", head), ["rdi", "rsi"])
+        self.assertEqual(re.findall(r"movq xmm\d+, (.+)", head), ["xmm0", "xmm1"])
         # Nothing runs after the epilogue, so no mirror is written back.
         self.assertNotRegex(body.split(".L_chain_ret:", 1)[1], r"movq (?:r\w+|qword \[rbp - \d+\]), xmm")
         # A `defer` body does run after the epilogue and reads the local, so
@@ -3753,8 +3849,8 @@ class ProteaCompilerTests(unittest.TestCase):
         # GPR home and reload it on the next line, because only loop-carried
         # locals had an XMM home. The body now runs entirely in XMM: the only
         # GPR move left is the one that hands the result to RAX.
-        gpr_moves = re.findall(r"\bmovq (?:xmm\d+, r\w+|r\w+, xmm\d+)", body)
-        self.assertEqual(gpr_moves, ["movq xmm10, rdi", "movq rax, xmm8"], body)
+        gpr_moves = re.findall(r"\bmovq (?:xmm\d+, (?:xmm\d+|r\w+)|r\w+, xmm\d+)", body)
+        self.assertEqual(gpr_moves, ["movq xmm10, xmm0", "movq rax, xmm8"], body)
         # The accumulator is updated in place, and the constant of each step is
         # a memory operand, so a Horner step is exactly one instruction.
         self.assertEqual(body.count("mulsd xmm8, xmm9"), 3, body)
@@ -3762,6 +3858,37 @@ class ProteaCompilerTests(unittest.TestCase):
         # No frame is left: the body addresses neither RBP nor RSP.
         self.assertNotIn("rbp", body)
         self.assertNotRegex(body, r"\brsp\b")
+
+    def test_f64_arguments_travel_in_xmm_and_integers_in_gpr(self):
+        asm, _, _ = self.compile_text("""
+            noinline fn mix(x: f64, n: i64) -> f64 {
+                x * 2.0 + (n as f64)
+            }
+            @unused fn caller(rounds: i64) -> f64 {
+                var sum: f64 = 0.0;
+                var i: i64 = 0;
+                while i < rounds {
+                    sum = sum + mix(i as f64 * 1.5, i);
+                    i = i + 1;
+                }
+                sum
+            }
+            fn main() -> i64 { 0 }
+        """, optimize_level=3)
+        caller = asm.split("caller:", 1)[1].split("\nmain:", 1)[0]
+        # The f64 argument is the pure tree `(i as f64) * 1.5`, computed in
+        # XMM0; the i64 argument goes to RDI. Neither crosses through RAX, so
+        # there is no `movq rax, xmm0` / `mov rdi, rax` pair before the call.
+        before_call = caller.split("call mix", 1)[0]
+        self.assertIn("mulsd xmm0, qword [rel __protea_f64_", before_call)
+        self.assertIn("mov rdi, r12", before_call)
+        self.assertNotIn("movq rax, xmm0", before_call)
+        self.assertNotIn("mov rdi, rax", before_call)
+        # The callee reads its f64 parameter from XMM0 (straight into the home
+        # that feeds the multiplication) and its i64 parameter from RDI.
+        mix = asm.split("mix:", 1)[1].split("\ncaller:", 1)[0]
+        self.assertIn("movq xmm8, xmm0", mix)
+        self.assertIn("mov rax, rdi", mix)
 
     def test_f64_home_survives_a_call_through_a_frame_slot(self):
         # Two locals shared one GPR mirror (the allocator reuses registers for

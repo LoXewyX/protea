@@ -1697,6 +1697,11 @@ def expand_protea_modules(
                 operand = node.get("value", {})
                 if operand.get("kind") == "var":
                     borrowed_name = operand.get("name", "")
+                    if borrowed_name in local_root_constants:
+                        raise ProteaError(
+                            f"constant {borrowed_name!r} is a compile-time value and cannot be borrowed; "
+                            "copy it into a local first"
+                        )
                     if borrowed_name in root_constants:
                         raise ProteaError(
                             f"module constant {borrowed_name!r} is imported by value and cannot be borrowed"
@@ -1710,7 +1715,11 @@ def expand_protea_modules(
                     if name in root_qualified:
                         node["name"] = root_qualified[name]
                         name = node["name"]
-                replacement = root_constants.get(name)
+                replacement = local_root_constants.get(name)
+                if replacement is not None:
+                    used_root_constants.add(name)
+                else:
+                    replacement = root_constants.get(name)
                 if replacement is not None:
                     node.clear()
                     node.update(deepcopy(replacement))
@@ -1801,7 +1810,27 @@ def expand_protea_modules(
 
         _rewrite_ast(value, visit)
 
+    # The root file is a module of its own: its functions read its `const`
+    # declarations unqualified, exactly like a function in an imported source
+    # module does. They were never added to `root_constants` (that map only
+    # collected imported values), so `pub const X: i64 = 3; fn main() { X }`
+    # failed with "unknown variable 'X'". Substitute the literal here, before
+    # semantic analysis, so the name never reaches the expression lowering.
+    local_root_constants: dict[str, dict[str, Any]] = {}
+    for constant in program.get("constants", []):
+        if constant.get("_imported_module"):
+            continue
+        literal = deepcopy(constant["value"])
+        literal = {"kind": "cast", "value": literal, "target": constant["type"]}
+        local_root_constants[constant["name"]] = literal
+    used_root_constants: set[str] = set()
+
     rewrite_root(program.get("funcs", []))
+    # The substitution erased the reference from the AST, so the unused check
+    # would otherwise report a constant that the body just used.
+    for declaration in program.get("constants", []):
+        if declaration.get("name") in used_root_constants:
+            declaration["_referenced"] = True
     merge_externs(program.get("externs", []))
     def import_label(record: dict[str, Any]) -> str:
         path = str(record.get("path", ""))

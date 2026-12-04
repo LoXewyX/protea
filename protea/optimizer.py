@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import struct
 import sys
 from copy import deepcopy
@@ -7347,6 +7348,61 @@ def propagate_constants(statements: list[dict[str, Any]]) -> list[dict[str, Any]
     return run_block(statements, {})
 
 
+def _float_literal_value(node: Any) -> float | None:
+    """The value of a float literal, including a negated one.
+
+    Constants are substituted as their literal nodes before folding, so a
+    `const PI: f64` reaches here as `{"kind": "float"}`; the unary arm covers
+    the `-PI / 2.0` spelling of a negative constant.
+    """
+    if not isinstance(node, dict):
+        return None
+    if node.get("kind") == "float":
+        try:
+            return float(node["value"])
+        except (TypeError, ValueError):
+            return None
+    if node.get("kind") == "unary" and node.get("op") in ("+", "-"):
+        inner = _float_literal_value(node.get("value"))
+        if inner is not None:
+            return -inner if node["op"] == "-" else inner
+    # A module constant arrives wrapped in a cast to its declared type
+    # (`const PI: f64` becomes `cast(float 3.14159..., f64)`), so the literal is
+    # one level down.
+    if node.get("kind") == "cast" and node.get("target") in ("f64", "f32", "f16"):
+        return _float_literal_value(node.get("value"))
+    return None
+
+
+def _fold_float_binary(op: str, left: Any, right: Any, type_hint: str) -> dict[str, Any] | None:
+    """Fold an `f64` arithmetic node whose operands are both literals.
+
+    Python's float is IEEE-754 binary64 with the same round-to-nearest-even
+    default, so the folded value is bit-identical to what `addsd`/`mulsd`/
+    `divsd` would produce. Only `f64` is folded: `f32` arithmetic would have to
+    round through a narrower format and double rounding is not equivalent.
+    Non-finite operands and division by zero are left to the runtime so that
+    the infinity and NaN results keep their sign and payload.
+    """
+    if type_hint != "f64" or op not in ("+", "-", "*", "/"):
+        return None
+    a = _float_literal_value(left)
+    b = _float_literal_value(right)
+    if a is None or b is None:
+        return None
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return None
+    if op == "/" and b == 0.0:
+        return None
+    try:
+        value = {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: a / b}[op]()
+    except (ZeroDivisionError, OverflowError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return {"kind": "float", "value": value, "_suffix": "f64", "_type": "f64"}
+
+
 def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
     kind = node["kind"]
     if kind == "range":
@@ -7522,6 +7578,9 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
             return {"kind": "bool", "value": True, "_type": "bool"}
         node["right"] = fold_expr(node["right"])
         right, op = node["right"], node["op"]
+        folded_float = _fold_float_binary(op, node["left"], right, node.get("_type", "i64"))
+        if folded_float is not None:
+            return folded_float
         # Rust fast-path (opt-in via native extension).
         try:
             from .accel import available as _accel_avail

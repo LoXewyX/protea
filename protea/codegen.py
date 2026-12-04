@@ -326,6 +326,7 @@ class _PressureProfile:
 
 class FunctionCompiler:
     ARG_REGS = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+    FLOAT_ARG_REGS = [f"xmm{index}" for index in range(8)]
     ARG_LOW_REGS = ["dil", "sil", "dl", "cl", "r8b", "r9b"]
     ARG_DWORD_REGS = ["edi", "esi", "edx", "ecx", "r8d", "r9d"]
     ARG_WORD_REGS = ["di", "si", "dx", "cx", "r8w", "r9w"]
@@ -462,6 +463,12 @@ class FunctionCompiler:
         self.xmm_home_frames: list[dict[str, str]] = []
         self.body_home_plan: dict[str, str] = {}
         self.xmm_home_spill_top = 0
+        # Locals whose XMM home holds a newer value than their GPR/frame
+        # mirror. The mirror is only read by call parking, the store-back at a
+        # region exit and the self-tail reload, and all three write it from the
+        # home first, so the per-statement sync can wait until something else
+        # might read it (name -> home register).
+        self.pending_home_syncs: dict[str, str] = {}
         self._exclusive_mirror_regs: set[str] = set()
         self.xmm_f64_loops_allowed = self._xmm_f64_loops_allowed(fn["body"])
         # Function-scoped deferred blocks, executed LIFO at the single return
@@ -614,14 +621,16 @@ class FunctionCompiler:
         # before its first use, so those functions must spill parameters
         # through the framed entry path instead of staying frameless.
         incoming_uses_rdx = any(
-            self.ARG_REGS[slot + offset] == "rdx"
-            for _name, typ, slot in self._param_slots()
-            for offset in range(2 if is_str_type(typ) else 1)
+            self.ARG_REGS[index] == "rdx"
+            for _name, typ, kind, index in self._param_slots()
+            if kind == "gp"
+            for _offset in range(2 if is_str_type(typ) else 1)
         )
         incoming_uses_rcx = any(
-            self.ARG_REGS[slot + offset] == "rcx"
-            for _name, typ, slot in self._param_slots()
-            for offset in range(2 if is_str_type(typ) else 1)
+            self.ARG_REGS[index] == "rcx"
+            for _name, typ, kind, index in self._param_slots()
+            if kind == "gp"
+            for _offset in range(2 if is_str_type(typ) else 1)
         )
 
         def body_uses_division(node: Any) -> bool:
@@ -653,31 +662,42 @@ class FunctionCompiler:
         self.frameless = self._can_omit_frame_pointer() and not (
             (incoming_uses_rdx and body_uses_division(fn["body"]))
             or (incoming_uses_rcx and body_uses_variable_shift(fn["body"]))
+            # A floating-point parameter has no GPR home to keep it in: its
+            # value arrives in an XMM register and is stored in a frame slot
+            # unless the allocator gave it a mirror register.
+            or any(
+                kind == "sse" and not self.vars[name].get("reg")
+                for name, _typ, kind, _index in self._param_slots()
+            )
         )
         if self.frameless:
-            for name, _typ, slot in self._param_slots():
+            for name, _typ, kind, index in self._param_slots():
+                if kind != "gp":
+                    continue
                 info = self.vars[name]
                 # Parameters assigned to callee-saved registers must retain
                 # those locations across calls. Only leaf parameters that have
                 # not already been allocated use their incoming ABI registers.
                 # Named-field types are aggregates and stay memory-backed.
                 if not info.get("reg") and not isinstance(info.get("type"), StructType):
-                    info["arg_reg"] = self.ARG_REGS[slot]
+                    info["arg_reg"] = self.ARG_REGS[index]
         # The allocator may keep safe incoming parameters in their original
         # ABI registers even when another local forces a frame. Populate the
         # width-specific aliases in both framed and frameless functions.
-        for name, typ, slot in self._param_slots():
+        for name, typ, kind, index in self._param_slots():
+            if kind != "gp":
+                continue
             info = self.vars[name]
             if not info.get("arg_reg"):
                 continue
             if is_str_type(typ):
-                info["arg_len_reg"] = self.ARG_REGS[slot + 1]
+                info["arg_len_reg"] = self.ARG_REGS[index + 1]
             elif scalar_size(typ) == 1:
-                info["arg_low_reg"] = self.ARG_LOW_REGS[slot]
+                info["arg_low_reg"] = self.ARG_LOW_REGS[index]
             elif scalar_size(typ) == 2:
-                info["arg_word_reg"] = self.ARG_WORD_REGS[slot]
+                info["arg_word_reg"] = self.ARG_WORD_REGS[index]
             elif scalar_size(typ) == 4:
-                info["arg_dword_reg"] = self.ARG_DWORD_REGS[slot]
+                info["arg_dword_reg"] = self.ARG_DWORD_REGS[index]
         self.layout_vars()
 
     def _external_link_name(self, call: dict[str, Any]) -> str:
@@ -2662,17 +2682,20 @@ class FunctionCompiler:
 
         inspect_function(statements)
         occupied_incoming = {
-            self.ARG_REGS[slot + offset]
-            for _name, typ, slot in self._param_slots()
-            for offset in range(2 if is_str_type(typ) else 1)
+            self.ARG_REGS[index]
+            for _name, typ, kind, index in self._param_slots()
+            if kind == "gp"
+            for _offset in range(2 if is_str_type(typ) else 1)
         }
         if not function_has_call:
             safe_incoming = {"rdi", "rsi", "r8", "r9"}
             if not uses_division and not uses_string_values:
                 safe_incoming.add("rdx")
-            for param_name, param_type, slot in self._param_slots():
+            for param_name, param_type, kind, index in self._param_slots():
+                if kind != "gp":
+                    continue
                 info = self.vars[param_name]
-                incoming = self.ARG_REGS[slot]
+                incoming = self.ARG_REGS[index]
                 if (
                     incoming in safe_incoming
                     and (is_numeric(param_type) or param_type == "bool")
@@ -2739,9 +2762,10 @@ class FunctionCompiler:
         ):
             param_slots = self._param_slots()
             incoming_regs = {
-                self.ARG_REGS[slot + offset]
-                for _name, typ, slot in param_slots
-                for offset in range(2 if is_str_type(typ) else 1)
+                self.ARG_REGS[index]
+                for _name, typ, kind, index in param_slots
+                if kind == "gp"
+                for _offset in range(2 if is_str_type(typ) else 1)
             }
             # Prefer caller-saved temporaries first: they need no save/restore
             # traffic in this parameter-only leaf. If the expression is deeper,
@@ -2825,6 +2849,18 @@ class FunctionCompiler:
             # temporaries. Caching one in a preserved register would drop
             # writes and make later reads stale.
             and not self.vars[name].get("external_global")
+            # In a call-free function a read-only f64 parameter arrives in XMM
+            # and the body plan homes it there from the incoming register, so a
+            # GPR mirror would only take the mirror register another f64 local
+            # needs. A function with calls keeps the mirror instead: the plan
+            # refuses to home a read-only value across calls, and the mirror is
+            # then cheaper than reloading the frame slot on every use.
+            and not (
+                not function_has_call
+                and self.vars[name].get("param")
+                and self.vars[name].get("type") == "f64"
+                and name not in written_names
+            )
             and name not in excluded
         ]
         candidates.sort(key=lambda name: (-allocation_scores[name], name))
@@ -2852,7 +2888,7 @@ class FunctionCompiler:
             # variable after the initial count has been copied.
             volatile_local_regs = ["rdi", "rsi", "r8", "r9"]
             incoming_intervals = {reg: [] for reg in volatile_local_regs}
-            for param_name, _param_type, _slot in self._param_slots():
+            for param_name, _param_type, _kind, _index in self._param_slots():
                 incoming_reg = self.vars[param_name].get("arg_reg")
                 if incoming_reg in incoming_intervals:
                     incoming_intervals[incoming_reg].append(intervals.get(param_name, (0, 0)))
@@ -4646,6 +4682,14 @@ class FunctionCompiler:
             self.emit("add rsp, 8")
         for local_name, xmm in homes.items():
             self._emit_xmm_home_restore(local_name, xmm)
+        # A home parked straight into its mirror leaves that mirror current, so
+        # its pending sync is done. One parked into the shared spill slot does
+        # not, and stays pending for whatever reads the mirror next.
+        for local_name, xmm in homes.items():
+            if local_name in self.pending_home_syncs and not self._xmm_home_flush_operand(
+                local_name, xmm
+            ).startswith("["):
+                self.pending_home_syncs.pop(local_name)
 
     @staticmethod
     def _tail_scalar_type(typ: Any) -> bool:
@@ -5566,7 +5610,7 @@ class FunctionCompiler:
         # rejects a size override on the store form.
         return f"[rbp - {self.xmm_home_spill_top - 8 * index}]"
 
-    def _emit_xmm_home_sync(self, info: dict[str, Any]) -> None:
+    def _emit_xmm_home_sync(self, info: dict[str, Any], name: str | None = None) -> None:
         """Copy the mirror of an XMM-homed local into the XMM register.
 
         Generic store paths write the register/frame home; copying afterwards
@@ -5576,6 +5620,23 @@ class FunctionCompiler:
         home = info.get("xmm_reg")
         if home:
             self.emit(f"movq {home}, {self._xmm_home_mirror_operand(info)}")
+            # The mirror was just written, so it no longer lags the home.
+            if name is not None:
+                self.pending_home_syncs.pop(name, None)
+
+    def _defer_home_mirror(self, name: str, info: dict[str, Any]) -> None:
+        """Mark the mirror of a homed local as lagging behind its home."""
+        home = info.get("xmm_reg")
+        if home:
+            self.pending_home_syncs[name] = home
+
+    def _flush_home_mirrors(self) -> None:
+        """Write every pending home back to its mirror."""
+        while self.pending_home_syncs:
+            name, home = self.pending_home_syncs.popitem()
+            info = self.lookup(name)
+            mirror = self._xmm_home_mirror_operand(info)
+            self.emit(f"{'movsd' if mirror.startswith('[') else 'movq'} {mirror}, {home}")
 
     @staticmethod
     def _xmm_f64_loops_allowed(statements: list[dict[str, Any]]) -> bool:
@@ -5678,6 +5739,47 @@ class FunctionCompiler:
 
         walk(body)
         return writes if ok else None
+
+    def _reads_precede_first_call(self, body: list[dict[str, Any]], name: str) -> bool:
+        """Whether every read of `name` happens before the first call site.
+
+        A read-only value that is dead by the time a call runs needs no park at
+        all: the call clobbers the home, but nothing reads it afterwards. This
+        is what lets a `f64` parameter that only feeds the reduction of a
+        kernel (such as `exp`) live in an XMM home across the one call that
+        ends the body. A statement that both calls and mentions the value is
+        rejected, because the argument could be evaluated after the call.
+        """
+        seen_call = False
+
+        def visit(statements_here: list[dict[str, Any]]) -> bool:
+            nonlocal seen_call
+            for statement in statements_here:
+                mentions = self._count_name_uses(statement, name) > 0
+                if seen_call and mentions:
+                    return False
+                # Only a real call can clobber an XMM register; an intrinsic is
+                # a single instruction that reads its operands in place.
+                if self._count_calls_in(statement):
+                    if mentions:
+                        return False
+                    seen_call = True
+                nested: list[dict[str, Any]] = []
+                for key, child in statement.items():
+                    if key == "target":
+                        continue
+                    if isinstance(child, dict):
+                        if self._is_statement_node(child):
+                            nested.append(child)
+                    elif isinstance(child, list):
+                        nested.extend(
+                            item for item in child if isinstance(item, dict) and self._is_statement_node(item)
+                        )
+                if nested and not visit(nested):
+                    return False
+            return True
+
+        return visit(body)
 
     def _xmm_home_first_access_is_write(self, body: list[dict[str, Any]], name: str) -> bool:
         """Whether the body assigns `name` before anything can read it.
@@ -5871,12 +5973,24 @@ class FunctionCompiler:
                 # is not a home the allocator tracks. Read-only parameters are
                 # fine: they are loaded once and never stored back.
                 continue
-            if writes == 0 and loop_has_call:
-                # A read-only value would have to be reloaded after every call,
-                # which costs more than the frame load it replaces.
+            if writes == 0 and loop_has_call and not (
+                # Only the function-wide body plan has the whole statement list
+                # in hand; a loop plan keeps the old conservative rule.
+                require_frame and self._reads_precede_first_call(body, name)
+            ):
+                # A read-only value that outlives a call would have to be
+                # reloaded after it, which costs more than the frame load it
+                # replaces. One that is dead before the first call needs no
+                # park: the call clobbers the home but nothing reads it again.
                 continue
             uses = self._xmm_home_use_score(body, name)
             if uses == 0:
+                continue
+            if writes == 0 and not self._count_calls_in(body) and uses < 2:
+                # Homing a parameter that is read once would make a tiny leaf
+                # touch XMM8-XMM15, and that is what stops every caller from
+                # skipping its park across the call. The copy the home saves is
+                # cheaper than the park it forces on the caller side.
                 continue
             scored.append((uses, name, writes))
         scored.sort(key=lambda item: (-item[0], item[1]))
@@ -6236,7 +6350,9 @@ class FunctionCompiler:
             return reads == 1
         return reads == 0
 
-    def _emit_xmm_home_accumulate(self, info: dict[str, Any], op: str, rhs: dict[str, Any]) -> None:
+    def _emit_xmm_home_accumulate(
+        self, name: str, info: dict[str, Any], op: str, rhs: dict[str, Any]
+    ) -> None:
         """Fold `value = value <op> rhs` into the XMM home of `value`.
 
         Every XMM register is caller-saved, so `call()` parks each live home in
@@ -6255,10 +6371,9 @@ class FunctionCompiler:
             operand = "xmm0"
         mnemonic = {"+": "add", "-": "sub", "*": "mul", "/": "div"}[op]
         self.emit(f"{mnemonic}sd {home}, {operand}")
-        # The XMM copy is authoritative inside the region, but the generic
-        # paths still read the mirror, so bring it up to date once.
-        mirror = self._xmm_home_mirror_operand(info)
-        self.emit(f"{'movsd' if mirror.startswith('[') else 'movq'} {mirror}, {home}")
+        # The XMM copy is authoritative inside the region; the mirror only has
+        # to be current when something other than the home reads it.
+        self._defer_home_mirror(name, info)
 
     def _emit_fma_home_accumulate(
         self, name: str, info: dict[str, Any], node: dict[str, Any]
@@ -6309,10 +6424,9 @@ class FunctionCompiler:
         else:
             self.emit(f"mulsd {home}, {source}")
             self.emit(f"addsd {home}, {addend_operand}")
-        # The XMM copy owns the value inside the region, but the generic paths
-        # read the mirror, so it is brought up to date once per step.
-        mirror = self._xmm_home_mirror_operand(info)
-        self.emit(f"{'movsd' if mirror.startswith('[') else 'movq'} {mirror}, {home}")
+        # The XMM copy owns the value inside the region; the mirror is only
+        # written when something that reads it comes along.
+        self._defer_home_mirror(name, info)
         return True
 
     def _self_accumulation(self, node: dict[str, Any], name: str) -> bool:
@@ -10077,6 +10191,15 @@ class FunctionCompiler:
             )
         if len(args) != len(sig["params"]):
             raise ProteaError(f"function {self.name}: {name} expects {len(sig['params'])} arguments, got {len(args)}")
+        # Protea-compiled functions keep the System V split for floating-point
+        # scalars: `f32`/`f64` travel in XMM0-XMM7 and the other arguments in
+        # the six GPRs, each class numbered independently. `extern "C"` calls
+        # already work this way through their own path below, and imported
+        # assembly keeps the old GPR convention its bodies were written for.
+        protea_callee = indirect or name in self.compiler.functions
+        float_abi = protea_callee and any(
+            self._float_parameter(param_type) for _param_name, param_type in sig["params"]
+        )
         slot_types: list[Any] = []
         for _arg, (_param_name, param_type) in zip(args, sig["params"], strict=False):
             if is_str_type(param_type):
@@ -10084,7 +10207,7 @@ class FunctionCompiler:
                 slot_types.extend(["ptr", "len"])
             else:
                 slot_types.append(param_type)
-        if len(slot_types) > len(self.ARG_REGS):
+        if not float_abi and len(slot_types) > len(self.ARG_REGS):
             raise ProteaError(f"call to {name} uses {len(slot_types)} ABI argument registers; Protea supports six")
 
         for arg, (_param_name, param_type) in zip(args, sig["params"], strict=False):
@@ -10105,7 +10228,7 @@ class FunctionCompiler:
                 raise ProteaError(f"function {self.name}: a value returned by {name} needs frame storage")
             struct_ret_offset = dest_info["offset"]
             slot_types.append("ptr")
-            if len(slot_types) > len(self.ARG_REGS):
+            if not float_abi and len(slot_types) > len(self.ARG_REGS):
                 raise ProteaError(f"call to {name} uses {len(slot_types)} ABI argument registers; Protea supports six")
 
         channel_preloaded = self._spsc_channel_preloaded_for_call(node)
@@ -10148,6 +10271,7 @@ class FunctionCompiler:
                 self_tail_dests = dests
         scalar_args = (
             (indirect or sig.get("abi") != "C")
+            and not float_abi
             and struct_ret_offset is None
             and len(slot_types) == len(args)
             and all(
@@ -10315,6 +10439,12 @@ class FunctionCompiler:
                         self.release_temp(ref)
                     else:
                         self.release_temp(ref, target)
+        elif float_abi:
+            # A Protea callee with floating-point parameters follows the same
+            # split. Each argument goes straight to its class register when the
+            # arguments evaluated after it cannot clobber that register; the
+            # rest are staged on the machine stack.
+            self._emit_split_abi_arguments(name, args, sig, struct_ret_offset)
         elif not indirect and sig.get("abi") == "C":
             # System V AMD64 uses independent GP and SSE argument-register
             # sequences. Stage values first so nested calls cannot clobber
@@ -10376,6 +10506,8 @@ class FunctionCompiler:
                     # Re-entering after the parameter reload skips the body's
                     # XMM home loads, and those variables now hold the new
                     # arguments, so refresh every home from its mirror.
+                    if self.pending_home_syncs:
+                        self._flush_home_mirrors()
                     for local_name, home in self.body_home_plan.items():
                         self.emit(f"movq {home}, {self._xmm_home_mirror_operand(self.vars[local_name])}")
                 self.emit(f"jmp {target_label}")
@@ -10385,6 +10517,8 @@ class FunctionCompiler:
         elif indirect:
             self.pop("r10")
             self.emit("call r10")
+            if self._call_returns_in_xmm(sig, True):
+                self.emit("movd eax, xmm0" if sig["ret"] == "f32" else "movq rax, xmm0")
         else:
             external = self.compiler.externs.get(name)
             link_name = external.get("link_name", name) if external is not None else name
@@ -10501,8 +10635,160 @@ class FunctionCompiler:
                 self._emit_mpmc_recv_inline(name)
             else:
                 self.call(name)
-            if not indirect and sig.get("abi") == "C" and sig.get("ret") in ("f32", "f64"):
+            if self._call_returns_in_xmm(sig, protea_callee):
                 self.emit("movd eax, xmm0" if sig["ret"] == "f32" else "movq rax, xmm0")
+
+    def _emit_split_abi_arguments(
+        self,
+        name: str,
+        args: list[dict[str, Any]],
+        sig: dict[str, Any],
+        struct_ret_offset: int | None,
+    ) -> None:
+        """Place a split-ABI call's arguments in their class registers.
+
+        Integer results go to the GPR sequence and floating-point ones to the
+        XMM sequence. A value can be placed directly when the arguments that
+        follow it leave the destination register alone: integer lowering never
+        touches RDI/RSI/R8/R9 or XMM0-XMM7, and a floating-point leaf never
+        touches the XMM scratch registers. Everything else is pushed and popped
+        at the end, because a larger expression may use either class as scratch.
+        """
+        safe_gp_targets = {"rdi", "rsi", "r8", "r9"}
+        staged: list[tuple[str, str]] = []  # (register, class) in push order
+        gp_index = 0
+        sse_index = 0
+        for index, (arg, (_param_name, param_type)) in enumerate(
+            zip(args, sig["params"], strict=False)
+        ):
+            later = args[index + 1 :]
+            later_params = sig["params"][index + 1 :]
+            later_avoids_xmm = all(self._argument_avoids_xmm(item) for item in later)
+            # A later floating-point argument that is a leaf or a pure tree
+            # writes only its own XMM argument register (or one above it), so
+            # it cannot disturb a destination already filled. Treating those as
+            # XMM-free is what keeps `pow(x, 2.5)` from staging `x` on the
+            # stack just because `2.5` is, technically, a floating literal.
+            later_sse_placed = all(
+                self._argument_avoids_xmm(item)
+                or (
+                    self._float_parameter(later_param)
+                    and (
+                        self._float_argument_is_leaf(item)
+                        or (later_param == "f64" and self._is_float64_tree(item))
+                    )
+                )
+                for item, (_later_name, later_param) in zip(later, later_params, strict=False)
+            )
+            if self._float_parameter(param_type):
+                dest = self.FLOAT_ARG_REGS[sse_index]
+                sse_index += 1
+                if param_type == "f64" and later_sse_placed and self._float_argument_is_leaf(arg):
+                    self._emit_float64_tree_into_home(arg, dest)
+                elif (
+                    later_sse_placed
+                    and param_type == "f64"
+                    and self._is_float64_tree(arg)
+                ):
+                    # A pure f64 tree is computed in XMM registers, so writing
+                    # it straight into the argument register saves the trip
+                    # through RAX and back (`movq rax, xmm0` / `movq xmm0, rax`)
+                    # that the generic expression path pays per call.
+                    self._emit_float64_tree(arg, sse_index - 1)
+                elif later_sse_placed:
+                    # Later arguments leave this register alone, so the value
+                    # can go to its final register now; nothing can clobber it
+                    # afterwards and no stack staging is needed.
+                    self.gen_expr(arg)
+                    move, source = ("movq", "rax") if param_type == "f64" else ("movd", "eax")
+                    self.emit(f"{move} {dest}, {source}")
+                else:
+                    self.gen_expr(arg)
+                    self.push_rax()
+                    staged.append((dest, param_type))
+                continue
+            if is_str_type(param_type):
+                # A `&str` is a pointer and a length, in that push order.
+                self.gen_expr(arg)
+                self.push_rax()
+                staged.append((self.ARG_REGS[gp_index], "ptr"))
+                self.push_reg("rdx")
+                staged.append((self.ARG_REGS[gp_index + 1], "ptr"))
+                gp_index += 2
+                continue
+            target = self.ARG_REGS[gp_index]
+            gp_index += 1
+            if (
+                target in safe_gp_targets
+                and self._call_argument_fastpath_safe(arg)
+                and all(self._call_argument_fastpath_safe(item) for item in later)
+            ):
+                if not self.gen_simple_value_into_register(arg, target):
+                    self.gen_expr(arg)
+                    self.emit(f"mov {target}, rax")
+                continue
+            self.gen_expr(arg)
+            self.push_rax()
+            staged.append((target, "ptr"))
+        if struct_ret_offset is not None:
+            self.emit(f"lea rax, [rbp - {struct_ret_offset}]")
+            self.push_rax()
+            staged.append((self.ARG_REGS[gp_index], "ptr"))
+            gp_index += 1
+        if gp_index > len(self.ARG_REGS) or sse_index > len(self.FLOAT_ARG_REGS):
+            raise ProteaError(f"call to {name} exceeds the System V argument-register capacity")
+        for register, kind in reversed(staged):
+            self.pop("rax")
+            if kind == "f32":
+                self.emit(f"movd {register}, eax")
+            elif kind == "f64":
+                self.emit(f"movq {register}, rax")
+            else:
+                self.emit(f"mov {register}, rax")
+
+    @staticmethod
+    def _argument_avoids_xmm(node: Any) -> bool:
+        """Whether evaluating `node` leaves XMM0-XMM7 untouched.
+
+        Such an argument can be evaluated after a floating-point value has
+        already been placed in an argument register. A call may clobber every
+        XMM register, and any floating-point value uses at least the low ones.
+        """
+        if isinstance(node, dict):
+            if node.get("kind") == "call":
+                return False
+            if node.get("kind") in ("float", "f16", "f32", "f64"):
+                return False
+            if node.get("_coerce_to") is not None and is_float_type(node["_coerce_to"]):
+                return False
+            return all(FunctionCompiler._argument_avoids_xmm(value) for value in node.values())
+        if isinstance(node, (list, tuple)):
+            return all(FunctionCompiler._argument_avoids_xmm(item) for item in node)
+        return True
+
+    @staticmethod
+    def _float_argument_is_leaf(node: dict[str, Any]) -> bool:
+        """Whether an f64 argument can be loaded straight into its XMM slot.
+
+        A leaf is a literal or a plain variable (optionally negated); lowering
+        it into an XMM register reads one place and never uses the XMM0-XMM7
+        scratch that a larger expression would.
+        """
+        kind = node.get("kind")
+        if kind == "float":
+            return True
+        if kind == "unary" and node.get("op") in ("+", "-"):
+            return FunctionCompiler._float_argument_is_leaf(node.get("value", {}))
+        return kind == "var" and node.get("_type") == "f64"
+
+    @staticmethod
+    def _call_returns_in_xmm(sig: dict[str, Any], protea_callee: bool) -> bool:
+        """Whether a call delivers an `f32`/`f64` result in XMM0.
+
+        Protea-compiled functions do, and so do `extern "C"` ones. Imported
+        assembly follows the old convention and returns the bit pattern in RAX.
+        """
+        return sig.get("ret") in ("f32", "f64") and sig.get("abi") == "C"
 
     def gen_expr_binary(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         op = node["op"]
@@ -13427,6 +13713,9 @@ class FunctionCompiler:
         if st.get("defer"):
             # Emitted once at the return label, not at this lexical position.
             return
+        self._gen_stmt(st)
+
+    def _gen_stmt(self, st: dict[str, Any]) -> None:
         k = st["kind"]
         if k == "var":
             self.gen_stmt_var(st)
@@ -13537,6 +13826,7 @@ class FunctionCompiler:
             ):
                 if self._float64_tree_fits_home(init, st["name"]):
                     self._emit_float64_tree_into_home(init, info["xmm_reg"])
+                    self._defer_home_mirror(st["name"], info)
                 else:
                     xmm = self._emit_float64_tree(init, 0)
                     if info.get("xmm_reg"):
@@ -13568,7 +13858,7 @@ class FunctionCompiler:
                         self.emit(f"mov {info['reg']}, rax")
                         self._normalize_register(info["reg"], typ)
                 if typ == "f64":
-                    self._emit_xmm_home_sync(info)
+                    self._emit_xmm_home_sync(info, st["name"])
             else:
                 addr = f"[rbp - {info['offset']}]"
                 if not self.emit_immediate_store(addr, typ, init):
@@ -13698,6 +13988,7 @@ class FunctionCompiler:
                 ):
                     if self._float64_tree_fits_home(st["value"], st["target"]["name"]):
                         self._emit_float64_tree_into_home(st["value"], target_info["xmm_reg"])
+                        self._defer_home_mirror(st["target"]["name"], target_info)
                         return
                     xmm = self._emit_float64_tree(st["value"], 0)
                     if target_info.get("xmm_reg"):
@@ -13715,7 +14006,7 @@ class FunctionCompiler:
                 accumulate_info = self.lookup(st["target"]["name"])
                 if accumulate_info.get("xmm_reg"):
                     self._emit_xmm_home_accumulate(
-                        accumulate_info, st["value"]["op"], st["value"]["right"]
+                        st["target"]["name"], accumulate_info, st["value"]["op"], st["value"]["right"]
                     )
                     return
             if isinstance(target_type, DynamicArrayType) and st["target"].get("kind") == "var":
@@ -13827,7 +14118,7 @@ class FunctionCompiler:
                 self.emit(f"mov {target_reg}, rax")
                 self._normalize_register(target_reg, target_type)
                 if target_type == "f64":
-                    self._emit_xmm_home_sync(self.lookup(target_name))
+                    self._emit_xmm_home_sync(self.lookup(target_name), target_name)
                 return
             static_addr = self.static_lvalue_address(st["target"])
             if static_addr is not None and self.emit_immediate_store(static_addr, target_type, st["value"]):
@@ -13851,7 +14142,7 @@ class FunctionCompiler:
                     else:
                         self.emit(f"mov qword {addr}, rax")
                         if target_type == "f64":
-                            self._emit_xmm_home_sync(info)
+                            self._emit_xmm_home_sync(info, st["target"]["name"])
                     return
             if (
                 op == "="
@@ -13926,7 +14217,7 @@ class FunctionCompiler:
                 compound_op = op[:-1]
                 rhs = st["value"]
                 if target_type == "f64" and info.get("xmm_reg") and compound_op in ("+", "-", "*", "/"):
-                    self._emit_xmm_home_accumulate(info, compound_op, rhs)
+                    self._emit_xmm_home_accumulate(st["target"]["name"], info, compound_op, rhs)
                     return
                 if (
                     target_type == "i64"
@@ -14443,6 +14734,9 @@ class FunctionCompiler:
             info.pop("xmm_reg", None)
             if name in store_back:
                 self.emit(f"movq {self._xmm_home_mirror_operand(info)}, {xmm}")
+            # The loop owns these homes; once it ends the registers are free,
+            # so nothing may still be waiting to write them into a mirror.
+            self.pending_home_syncs.pop(name, None)
 
     def _gen_stmt_while(self, st: dict[str, Any]) -> None:
         # A hoisted packed reduction keeps its lane accumulators live across
@@ -15409,15 +15703,43 @@ class FunctionCompiler:
         else:
             raise ProteaError(f"unsupported compound operator {op}")
 
-    def _param_slots(self) -> list[tuple[str, Any, int]]:
-        slots: list[tuple[str, Any, int]] = []
-        index = 0
+    @staticmethod
+    def _float_parameter(typ: Any) -> bool:
+        """Whether a parameter travels in an XMM register.
+
+        `f16` stays in a GPR: its arithmetic goes through the runtime rather
+        than the XMM lowering, so the bit pattern is the useful value there.
+        """
+        return typ in ("f32", "f64")
+
+    def _param_slots(self) -> list[tuple[str, Any, str, int]]:
+        """Machine location of every declared parameter.
+
+        Returns `(name, type, class, index)` where class is "gp" or "sse".
+        Floating-point scalars follow the System V split: `f32`/`f64` travel in
+        XMM0-XMM7 while every other argument uses the six general-purpose
+        registers, and the two classes are numbered independently. A string
+        occupies two consecutive GPR slots (pointer and length).
+        """
+        slots: list[tuple[str, Any, str, int]] = []
+        gp = 0
+        sse = 0
         for name, typ in self.fn["params"]:
+            if self._float_parameter(typ):
+                if sse >= len(self.FLOAT_ARG_REGS):
+                    raise ProteaError(
+                        f"function {self.name}: parameters require more than eight System V floating-point registers"
+                    )
+                slots.append((name, typ, "sse", sse))
+                sse += 1
+                continue
             count = 2 if is_str_type(typ) else 1
-            if index + count > len(self.ARG_REGS):
-                raise ProteaError(f"function {self.name}: parameters require more than six System V argument registers")
-            slots.append((name, typ, index))
-            index += count
+            if gp + count > len(self.ARG_REGS):
+                raise ProteaError(
+                    f"function {self.name}: parameters require more than six System V general-purpose argument registers"
+                )
+            slots.append((name, typ, "gp", gp))
+            gp += count
         return slots
 
     def _struct_ret_slot(self) -> int | None:
@@ -15431,6 +15753,8 @@ class FunctionCompiler:
             return None
         index = 0
         for _name, typ in self.fn["params"]:
+            if self._float_parameter(typ):
+                continue
             index += 2 if is_str_type(typ) else 1
         if index >= len(self.ARG_REGS):
             raise ProteaError(
@@ -15498,6 +15822,35 @@ class FunctionCompiler:
         self.lines = rewritten
         self.frame_size = new_frame
 
+    def _body_reenters_through_self_tail(self) -> bool:
+        """Whether a `ret self(...)` can jump back to the body entry.
+
+        Only then do the parameter mirrors have to be live when the body is
+        re-entered; otherwise a parameter that lives in an XMM home never needs
+        its frame slot or GPR mirror written at all.
+        """
+        if not self.self_tail_frame_reuse or self.defers:
+            return False
+        found = False
+
+        def walk(value: Any) -> None:
+            nonlocal found
+            if found:
+                return
+            if isinstance(value, dict):
+                if value.get("kind") == "return" and value.get("value") is not None:
+                    if self._tail_call_target(value["value"]) == self.name:
+                        found = True
+                        return
+                for child in value.values():
+                    walk(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    walk(child)
+
+        walk(self.fn["body"])
+        return found
+
     def _defer_saved_registers(self) -> tuple[str, ...]:
         """Result registers a deferred block must preserve, if any.
 
@@ -15519,6 +15872,20 @@ class FunctionCompiler:
 
     def compile(self) -> str:
         self._param_slots()  # Validate ABI register usage before generating code.
+        # Mirror registers shared by two locals cannot hold both values while a
+        # home is live, so the flush sends those to the frame instead. The plan
+        # is computed before the prologue because a homed parameter can move
+        # straight from its incoming XMM register into its home.
+        mirror_owners: dict[str, int] = {}
+        for info in self.vars.values():
+            if info.get("type") == "f64":
+                mirror = self._xmm_home_mirror_operand(info)
+                mirror_owners[mirror] = mirror_owners.get(mirror, 0) + 1
+        self._exclusive_mirror_regs = {mirror for mirror, count in mirror_owners.items() if count == 1}
+        self.body_home_plan, self._body_store_back = self._xmm_f64_loop_plan(
+            {"body": self.fn["body"]}, require_frame=True
+        )
+        self._home_preloaded_params: set[str] = set()
         self.emit(f"{self.asm_name}:")
         if not self.frameless:
             self.emit("push rbp")
@@ -15555,15 +15922,43 @@ class FunctionCompiler:
                 raise ProteaError(f"internal compiler error: named-field return slot for {self.name} is unavailable")
             self.emit(f"mov qword [rbp - {self.struct_ret_offset}], {self.ARG_REGS[sret_slot]}")
 
-        for p_name, p_type, slot in self._param_slots():
+        for p_name, p_type, kind, slot in self._param_slots():
             if self.vars[p_name].get("arg_reg"):
                 continue  # Parameter remains in its incoming ABI register.
+            incoming = self.FLOAT_ARG_REGS[slot] if kind == "sse" else self.ARG_REGS[slot]
+            if kind == "sse":
+                home = self.body_home_plan.get(p_name)
+                if home is not None:
+                    # The home is authoritative for the whole body, so the
+                    # value never has to visit the frame or a mirror register.
+                    # A self-tail loop refreshes the homes from the parameter
+                    # mirrors on re-entry, so those must be live.
+                    if self._body_reenters_through_self_tail() and self.vars[p_name].get("reg"):
+                        self.emit(f"movq {self.vars[p_name]['reg']}, {incoming}")
+                    if self._xmm_home_first_access_is_write(self.fn["body"], p_name):
+                        continue
+                    self.emit(f"movq {home}, {incoming}")
+                    self._home_preloaded_params.add(p_name)
+                    continue
             if self.vars[p_name].get("reg"):
                 param_reg = self.vars[p_name]["reg"]
-                self.emit(f"mov {param_reg}, {self.ARG_REGS[slot]}")
+                if kind == "sse":
+                    # The mirror register holds the bit pattern, like every
+                    # other generic path that reads a floating-point local.
+                    if p_type == "f32":
+                        self.emit(f"movd {self.REG_PARTS[param_reg][2]}, {incoming}")
+                    else:
+                        self.emit(f"movq {param_reg}, {incoming}")
+                    continue
+                self.emit(f"mov {param_reg}, {incoming}")
                 self._normalize_register(param_reg, p_type)
                 continue
             off = self.vars[p_name]["offset"]
+            if kind == "sse":
+                # System V delivers the scalar in an XMM register; the frame
+                # slot is the generic mirror the rest of the lowering reads.
+                self.emit(f"{'movss' if p_type == 'f32' else 'movsd'} [rbp - {off}], {incoming}")
+                continue
             if isinstance(p_type, RangeType):
                 self.emit(f"mov qword [rbp - {off}], {self.ARG_REGS[slot]}")
             elif is_str_type(p_type):
@@ -15643,14 +16038,6 @@ class FunctionCompiler:
             # delivered into the parameter registers by the caller side of the
             # loop. Parameter initialization already ran on the first pass.
             self.emit(f"{self.self_tail_body_label}:")
-        # Mirror registers shared by two locals cannot hold both values while a
-        # home is live, so the flush sends those to the frame instead.
-        mirror_owners: dict[str, int] = {}
-        for info in self.vars.values():
-            if info.get("type") == "f64":
-                mirror = self._xmm_home_mirror_operand(info)
-                mirror_owners[mirror] = mirror_owners.get(mirror, 0) + 1
-        self._exclusive_mirror_regs = {mirror for mirror, count in mirror_owners.items() if count == 1}
         # The same home plan the loops use, applied to the whole body: a `f64`
         # local that only sees plain `=` assignments and reads can live in
         # XMM8-XMM15 for the entire function instead of going back to its GPR
@@ -15658,13 +16045,13 @@ class FunctionCompiler:
         # themselves, and the mirror is rewritten once at the epilogue. A
         # self-tail loop re-enters the body with new parameter values; it jumps
         # back past these loads, so it refreshes the homes itself.
-        body_plan: dict[str, str] = {}
-        body_store_back: set[str] = set()
-        body_plan, body_store_back = self._xmm_f64_loop_plan({"body": self.fn["body"]}, require_frame=True)
-        self.body_home_plan = body_plan
+        body_plan = self.body_home_plan
+        body_store_back = self._body_store_back
         for name, xmm in body_plan.items():
             info = self.vars[name]
             info["xmm_reg"] = xmm
+            if name in self._home_preloaded_params:
+                continue
             # A local assigned before anything reads it has no live mirror to
             # load: the home is written first, so the entry copy is dead code.
             # The mirror still exists for the generic store paths, which sync
@@ -15700,6 +16087,10 @@ class FunctionCompiler:
                 break
             info = self.vars[name]
             self.emit(f"movq {self._xmm_home_mirror_operand(info)}, {body_plan[name]}")
+        # The region is over: its homes are released, so a sync that is still
+        # pending must not survive and later write a recycled register.
+        for name in body_plan:
+            self.pending_home_syncs.pop(name, None)
         # Every ret jumps here, so one inline copy runs on every exit path in
         # LIFO order. No closure, list, or runtime state is involved. Calls in
         # the deferred body would clobber the result registers, so park them
@@ -16501,6 +16892,15 @@ def _rax_dead_after(source: list[str], start: int) -> bool:
     return False
 
 
+def _fits_in_u32(operand: str) -> bool:
+    """True when an assembly immediate is a plain integer that fits 32 bits."""
+    try:
+        value = int(operand, 0)
+    except ValueError:
+        return False
+    return 0 <= value <= 0xFFFFFFFF
+
+
 def fold_dead_copy_xor(text: str) -> str:
     """Fold ``mov rax, rX / xor rax, rY / add rZ, rax`` into two instructions.
 
@@ -16513,6 +16913,27 @@ def fold_dead_copy_xor(text: str) -> str:
     output: list[str] = []
     i = 0
     while i < len(source):
+        # `movq rax, xmm0` followed by `movq xmm0, rax` only re-copies the
+        # value that the second instruction's destination already holds, so the
+        # round trip back to XMM can go. It appears whenever an f64 expression
+        # is canonicalised into RAX and then placed in an XMM argument or home.
+        if i + 1 < len(source):
+            first = _split_assembly(source[i])
+            second = _split_assembly(source[i + 1])
+            if (
+                first is not None
+                and second is not None
+                and first[0] == "movq"
+                and second[0] == "movq"
+                and len(first[1]) == 2
+                and len(second[1]) == 2
+                and first[1][1] == second[1][0]
+                and second[1][1] == first[1][0]
+                and (first[1][0].startswith("xmm") != first[1][1].startswith("xmm"))
+            ):
+                output.append(source[i])
+                i += 2
+                continue
         window = source[i : i + 3]
         if len(window) == 3:
             first = _split_assembly(window[0])
@@ -16707,9 +17128,23 @@ def peephole_assembly(text: str) -> str:
                 # A 32-bit self-move is not redundant in 64-bit mode: writing
                 # EAX/EBX/etc. clears the upper half of the corresponding GPR.
                 # The compiler deliberately uses this for u32/char normalization.
-                if destination == source_operand and destination not in dword_gprs:
-                    i += 1
-                    continue
+                if destination == source_operand:
+                    if destination not in dword_gprs:
+                        i += 1
+                        continue
+                    # ...but it is redundant when the instruction right before
+                    # it already wrote that 32-bit register: that write cleared
+                    # the upper half too. Two normalization layers meeting at a
+                    # return emit the duplicate (`mov eax, eax` twice).
+                    previous = _split_assembly(output[-1]) if output else None
+                    if (
+                        previous is not None
+                        and previous[0] == "mov"
+                        and len(previous[1]) == 2
+                        and previous[1][0] == destination
+                    ):
+                        i += 1
+                        continue
 
         # A result check can separate `mov A, rax` from the reload that follows
         # it. `test`/`cmp` and the conditional branch do not modify RAX, so the
@@ -16788,6 +17223,59 @@ def peephole_assembly(text: str) -> str:
                 destination = source[i + 1].strip()[4:].split(",", 1)[0].strip()
                 indent = line[: len(line) - len(line.lstrip())]
                 output.append(f"{indent}lea {destination}, {address}")
+                i += 2
+                continue
+
+        # A 64-bit copy followed by the 32-bit self-move of the same register
+        # is that copy zero-extended (`mov r12, rdi` / `mov r12d, r12d`, the
+        # normalisation of a `u32`/`i32` parameter after it arrives). Writing
+        # the source's 32-bit name clears the upper half just the same, so the
+        # pair collapses into one instruction.
+        if stripped.lower().startswith("mov ") and i + 1 < len(source):
+            wide = _split_assembly(line)
+            narrow = _split_assembly(source[i + 1])
+            if (
+                wide is not None
+                and narrow is not None
+                and len(wide[1]) == 2
+                and len(narrow[1]) == 2
+                and narrow[0] == "mov"
+                and narrow[1][0] == narrow[1][1]
+                and _GPR_32.get(wide[1][0]) == narrow[1][0]
+                and wide[1][0] not in ("rsp", "rbp")
+                and (wide[1][1] in _GPR_32 or _fits_in_u32(wide[1][1]))
+                and wide[1][1] not in ("rsp", "rbp")
+            ):
+                indent = line[: len(line) - len(line.lstrip())]
+                source_operand = _GPR_32.get(wide[1][1], wide[1][1])
+                output.append(f"{indent}mov {narrow[1][0]}, {source_operand}")
+                i += 2
+                continue
+
+        # `mov rax, SRC` followed by `mov DST, rax` only stages an argument in
+        # RAX. When RAX is dead afterwards, write SRC straight into DST: one
+        # instruction and a few bytes less per constant or register argument.
+        if stripped.lower().startswith("mov rax, ") and i + 1 < len(source):
+            first = _split_assembly(line)
+            second = _split_assembly(source[i + 1])
+            if (
+                first is not None
+                and second is not None
+                and len(first[1]) == 2
+                and len(second[1]) == 2
+                and second[0] == "mov"
+                and second[1][1] == "rax"
+                and second[1][0] in _PEEPHOLE_GPRS
+                and second[1][0] not in ("rax", "rsp", "rbp")
+                and (
+                    first[1][1] in _PEEPHOLE_GPRS
+                    or first[1][1].startswith("qword [")
+                    or re.fullmatch(r"-?(?:0x[0-9a-fA-F]+|\d+)", first[1][1])
+                )
+                and _rax_dead_after(source, i + 2)
+            ):
+                indent = line[: len(line) - len(line.lstrip())]
+                output.append(f"{indent}mov {second[1][0]}, {first[1][1]}")
                 i += 2
                 continue
 

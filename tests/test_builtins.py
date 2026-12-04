@@ -99,7 +99,7 @@ class BuiltinCompileTests(unittest.TestCase):
             dump_ir=True,
         )
         self.assertIn("sqrtsd", assembly)
-        self.assertIn("mov rax, 16", assembly)
+        self.assertIn("mov rdi, 16", assembly)
 
     def _write(self, source: str) -> Path:
         directory = Path(tempfile.mkdtemp(prefix="protea-builtins-"))

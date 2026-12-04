@@ -1,3 +1,4 @@
+import struct
 from copy import deepcopy
 
 from protea.optimizer import (
@@ -6,7 +7,12 @@ from protea.optimizer import (
     _expression_stats,
     _loop_body_exits,
     annotate_loop_exits,
+    fold_expr,
 )
+
+
+def to_bits(value):
+    return struct.unpack("<Q", struct.pack("<d", value))[0]
 
 
 def _bool(value=True):
@@ -343,3 +349,69 @@ def test_affine_state_closed_form_rejects_overflowing_constants():
     assert _affine_state_closed_form((1 << 20) - 1, 0, 2) is None
     assert _affine_state_closed_form(7, 1 << 31, 1) is None
     assert _affine_state_closed_form(1, 0, 0) == (1, 0, 0)
+
+
+def _float(value, suffix="f64"):
+    return {"kind": "float", "value": value, "_suffix": suffix, "_type": suffix}
+
+
+def test_fold_expr_folds_f64_arithmetic_between_literals():
+    node = {
+        "kind": "binary",
+        "op": "/",
+        "left": _float(3.141592653589793),
+        "right": _float(2.0),
+        "_type": "f64",
+    }
+    folded = fold_expr(node)
+    assert folded["kind"] == "float"
+    assert folded["value"] == 1.5707963267948966
+    # Exactly the bit pattern `divsd` would produce, which is what lets the
+    # fold replace a runtime divide.
+    assert to_bits(folded["value"]) == to_bits(3.141592653589793 / 2.0)
+
+
+def test_fold_expr_keeps_the_cases_that_change_meaning_at_runtime():
+    # Division by zero would raise in Python but yields an infinity at runtime.
+    by_zero = {
+        "kind": "binary",
+        "op": "/",
+        "left": _float(1.0),
+        "right": _float(0.0),
+        "_type": "f64",
+    }
+    assert fold_expr(by_zero)["kind"] == "binary"
+    # `f32` arithmetic rounds through a narrower format, so folding it in
+    # binary64 would double-round.
+    narrow = {
+        "kind": "binary",
+        "op": "*",
+        "left": _float(16777217.0, "f32"),
+        "right": _float(16777217.0, "f32"),
+        "_type": "f32",
+    }
+    assert fold_expr(narrow)["kind"] == "binary"
+
+
+def test_fold_expr_sees_through_the_cast_a_module_constant_carries():
+    # `const PI: f64` reaches the optimizer as `cast(float, f64)`.
+    constant = {"kind": "cast", "value": _float(3.141592653589793), "target": "f64"}
+    for op, expected in (("/", 1.5707963267948966), ("*", 6.283185307179586)):
+        node = {
+            "kind": "binary",
+            "op": op,
+            "left": constant,
+            "right": _float(2.0),
+            "_type": "f64",
+        }
+        folded = fold_expr(node)
+        assert folded["kind"] == "float"
+        assert folded["value"] == expected
+    negated = {
+        "kind": "binary",
+        "op": "/",
+        "left": {"kind": "unary", "op": "-", "value": deepcopy(constant)},
+        "right": _float(2.0),
+        "_type": "f64",
+    }
+    assert fold_expr(negated)["value"] == -1.5707963267948966
