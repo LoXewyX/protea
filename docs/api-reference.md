@@ -196,6 +196,8 @@ class Point {
 
 Named-field values can also be passed and returned by value. Protea copies the aggregate into the callee's frame, and a returned value is written into storage owned by the caller, so the callee's frame can be discarded. A `Drop`-managed named-field type is rejected in those positions; pass it by reference instead. `extern` declarations still take and return these types through pointers only.
 
+A field may be a fixed-size array of a scalar or pointer element type, as in `nums: i64[3]` or `nodes: *u8[4]`. The subscript binds before the pointer, so `*u8[4]` is four pointers, like C's `u8 *nodes[4]`. The whole array is initialized with an array literal in the type's literal, `Holder { nums: [1, 2, 3], nodes: [null, null, null, null] }`, and then elements are read and written with `value.nums[index]`; `len(value.nums)` folds to the literal count. Arrays of named-field elements are not supported yet.
+
 Inherent methods can declare type parameters. The caller supplies concrete types explicitly, and the compiler emits one specialized function per distinct argument set:
 
 ```protea
@@ -211,7 +213,23 @@ fn main() {
 }
 ```
 
-Generic methods currently require an explicit return type and are limited to inherent `class Type { ... }` blocks. Generic free functions and generic interface implementations are not supported yet.
+Generic free functions and generic methods are monomorphized once per concrete type argument. Generic free functions may omit `->` (the specialization is `void`), and their type arguments are inferred from the call arguments when every type parameter appears in a parameter type, including through `&T`/`&mut T`, raw pointers, and dynamic-array parameters:
+
+```protea
+fn swap<T>(left: &mut T, right: &mut T) {
+    let temporary: T = *left;
+    *left = *right;
+    *right = temporary;
+}
+
+fn main() {
+    var left: i16 = 1;
+    var right: i16 = 2;
+    swap(&mut left, &mut right);   // inferred: swap<i16>
+}
+```
+
+Generic methods still require an explicit return type and are limited to inherent `class Type { ... }` blocks. Generic interface implementations are not supported yet.
 
 Interface declarations use `iface` with method signatures ending in `;`; `class` introduces method bodies. Only interface implementations use `:`; loop syntax still uses `for`.
 
@@ -396,6 +414,36 @@ Import with `use std::string;`. String builders are owned `i8[]` UTF-8 byte arra
 | `builder.append_error(value)` | `(error) -> bool` |
 | `string::fmt(template, values...)` | Returns an owned `i8[]`; template must be a literal with `{}` or positional `{N}` placeholders |
 
+Text indexing and slicing are Python-style. Because `String` is the `i8[]`
+representation, this applies to `String` values, `&str` views and plain `i8[]`
+buffers; use `u8[]` for numeric bytes. `text[i]` yields a `char` (the code point,
+not the byte), negative indexes count from the end, and an out-of-range index
+yields `'\0'`. `text[start:stop]` returns a new owned `String`, with negative
+bounds counted from the end and out-of-range bounds clamped; only a step of 1
+is supported. Indexing and slicing scan UTF-8, so they are O(n) on non-ASCII
+text and O(1)/O(stop) on an ASCII prefix. Borrowing an element (`&raw text[0]`)
+keeps the underlying `i8` byte and address so byte buffers still work.
+
+```
+use std::io;
+use std::string;
+
+io::println("text"[0]);      // t
+io::println("text"[-1]);     // t
+io::println("text"[1:]);     // ext
+io::println("text"[:-1]);    // tex
+io::println("text"[1:3]);    // ex
+```
+
+A subscript whose base is a string literal and whose bounds are compile-time
+integers is folded by the compiler: `"text"[1:3]` emits the literal `"ex"`,
+`""[:]` emits an empty literal and `"text"[0]` emits a `char`, so none of them
+calls a runtime helper, allocates, scans, or needs `use std::string;`. A slice
+of a runtime string is a new owned `String`; the full-range `s[:]` is one copy
+with no UTF-8 scan. The index is a `char` rather than a one-character `String`
+because the latter allocates: measured at 2 ns per `char` index against 39 ns
+per one-character `String` slice (200 000-2 000 000 iterations, pinned, `-O2`).
+
 Builder capacity grows geometrically. `string::fmt` accepts `&str`, `&i8[]`, `i64`, `u8`, `bool`, `char`, and `error`, with `{{` and `}}` escaping literal braces. Positional placeholders such as `{0}` and `{1}` may reorder or repeat arguments; all supplied arguments must be referenced. Pass `&builder` to format an owned string without moving it. When a format call is passed directly to `io::print` or `io::println`, its pieces are streamed to the existing output buffer without allocating a temporary `i8[]`. The receiver spelling `"name={}".fmt(name)` is equivalent and requires `use std::string;`.
 
 ## 5.2. `std::display`
@@ -518,7 +566,7 @@ fn main() {
 
 Multiple shared borrows may coexist. A mutable borrow is exclusive. The checker rejects mutation, movement, or freeing while conflicting local borrows remain live. Named-field type fields and constant array indices are tracked as separate places; dynamic indices and whole-root accesses remain conservative. Mutable reborrows such as `&mut *parent` suspend the parent loan until the child is no longer used. Local loans expire after their last statically observed use. References created in nested blocks cannot outlive the block. Moving a Drop-managed value through a borrowed reference, partially moving a field, or replacing an owning resource through an indirect place is rejected. The checker supports a conservative subset of borrowing; it is not yet a complete path-sensitive CFG or lifetime proof.
 
-**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; those `Drop`-managed structs stay reference-only when passed or returned, and full Rust-style reborrowing and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees; dereferencing or indexing a raw pointer requires an enclosing `@unsafe` function or an `unsafe { ... }` block. Protea supports a Rust-style `?` operator: `expr?` evaluates `expr` and, if it is non-null, returns it immediately from the enclosing function. On a `(T, error?)` result it yields `T` and propagates the error half, so it works in functions returning `error?`, `error`, or `(T, error?)`. Fixed arrays can be initialized with a repeat literal `[value; count]`, and `let (value, err) = f();` binds both results of a two-result call in one declaration. Numeric literals accept `_` digit separators and optional type suffixes such as `0_u64`; `for _ in values` and `for _ in 0..n` discard the yielded value. A declaration can discard explicitly too: `let _ = expr;` or `let _: Type = expr;` evaluates the initializer, checks an explicit type, and creates no binding. See `examples/concise_features.p`. There is no garbage collector.
+**Implementation limits:** owned/growable strings are not implemented. Structs containing dynamic-array fields are move-only and release those fields automatically; those `Drop`-managed structs stay reference-only when passed or returned, and full Rust-style reborrowing and fully path-sensitive CFG analysis remain unsupported. Explicit lifetime parameters are accepted and checked for declaration and reference-parameter provenance, but they do not replace the conservative CFG analysis. Raw pointers, the low-level `std::arena` API, and imported assembly are outside the safe-reference guarantees; dereferencing or indexing a raw pointer requires an enclosing `@unsafe` function or an `unsafe { ... }` block. Protea supports a Rust-style `?` operator: `expr?` evaluates `expr` and, if it is non-null, returns it immediately from the enclosing function. On a `(T, error?)` result it yields `T` and propagates the error half, so it works in functions returning `error?`, `error`, or `(T, error?)`. Fixed arrays can be initialized with a repeat literal `[value; count]`, and `let (value, err) = f();` binds both results of a two-result call in one declaration. Each binding can be annotated, either as a comma list (`let x, y: i64, u32 = f();`) or as a parenthesised tuple (`let (x, y): (i64, u32) = f();`); the annotation is checked against the call's results and emits exactly the code the inferred form does. Numeric literals accept `_` digit separators and optional type suffixes such as `0_u64`; `for _ in values` and `for _ in 0..n` discard the yielded value. A declaration can discard explicitly too: `let _ = expr;` or `let _: Type = expr;` evaluates the initializer, checks an explicit type, and creates no binding. See `examples/concise_features.p`. There is no garbage collector.
 
 ### `@cfg`
 
@@ -662,7 +710,7 @@ At `-O3`, Protea hoists the read-only dynamic-array methods `len()` and `capacit
 
 ## 6.1. `std::arena`
 
-Import with `use std::arena;` for an explicit Linux x86-64 bump arena. `arena::new` takes its capacity from a shared 64 MiB static pool and serves aligned raw-pointer slices from it until reset or rewind; `arena::free` only marks the slice as no longer in use, because the pool is reclaimed when the process exits.
+Import with `use std::arena;` for an explicit Linux x86-64 bump arena. `arena::new` takes its capacity from a shared 64 MiB static pool and serves aligned raw-pointer slices from it until reset or rewind; `arena::free` returns a slice to the pool when it is the most recent allocation and is a no-op otherwise, because a bump allocator cannot move later live slices. Free in reverse allocation order so a loop can reuse the space.
 
 | Function | Signature | Description |
 |---|---|---|
@@ -674,7 +722,7 @@ Import with `use std::arena;` for an explicit Linux x86-64 bump arena. `arena::n
 | `arena::used(arena)` | `(*u8) -> i64` | Return bytes consumed |
 | `arena::remaining(arena)` | `(*u8) -> i64` | Return bytes still available |
 | `arena::contains(arena, pointer)` | `(*u8, *u8) -> bool` | Check whether a pointer lies in the used region |
-| `arena::free(arena)` | `(*u8) -> void` | Release the mapping |
+| `arena::free(arena)` | `(*u8) -> void` | Release the slice when it is the most recent allocation |
 
 This is a low-level custom allocator, not a safe owner. Individual allocations are raw pointers and do not receive automatic drops; call `arena::free` exactly once, preferably from a `Drop`-managed wrapper. The standard dynamic-array runtime does not select or use an arena automatically.
 
@@ -826,6 +874,8 @@ the language has no sum types or dynamic arrays of structs yet.
 | `json::field_status(document, key)` | `(&str, &str) -> i64`; `0` present, `-1` absent, `-2` invalid object |
 | `json::string_span(text, start, end)` | `(&str, i64, i64) -> String`; decodes a quoted string token |
 | `json::has_key(document, key)` | `(&str, &str) -> bool`; key present in the top-level object |
+| `json::value<T>(document, key)` / `json::at<T>(document, path)` | `T` is `i64`, `f64`, `bool`, or `String`; rewritten at compile time to the matching typed reader, with no run-time cast |
+| `json::push<T>(output, value)` | `T` is `i64`, `u64`, `f32`, `f64`, or `bool`; rewritten to the matching `push_*` writer |
 | `json::string_value(document, key)` | `(&str, &str) -> String`; decoded string, empty when absent or not a string |
 | `json::i64_value(document, key)` | `(&str, &str) -> (i64, error?)`; integer syntax only |
 | `json::f64_value(document, key)` | `(&str, &str) -> (f64, error?)`; integer, fraction, and exponent syntax |
@@ -838,6 +888,18 @@ the language has no sum types or dynamic arrays of structs yet.
 | `json::bool_at(document, path)` | `(&str, &str) -> (bool, error?)`; boolean at a dotted path |
 | `json::raw_at(document, path)` | `(&str, &str) -> String`; raw JSON text at a dotted path |
 | `json::array_length(document, path)` | `(&str, &str) -> (i64, error?)`; number of elements in the array at a path |
+| `json::parse(document)` | `(&str) -> Parsed`; indexes every value once, `ok` is false for an invalid document |
+| `json::valid_handle(parsed)` | `(&Parsed) -> bool`; whether the document indexed |
+| `json::node_count(parsed)` | `(&Parsed) -> i64`; values in the index |
+| `json::has_in(parsed, path)` | `(&Parsed, &str) -> bool`; path resolves |
+| `json::raw_in(parsed, path)` | `(&Parsed, &str) -> String`; raw JSON text at a path |
+| `json::str_in(parsed, path)` | `(&Parsed, &str) -> String`; decoded string at a path |
+| `json::i64_in(parsed, path)` | `(&Parsed, &str) -> (i64, error?)` |
+| `json::u64_in(parsed, path)` | `(&Parsed, &str) -> (u64, error?)` |
+| `json::f64_in(parsed, path)` | `(&Parsed, &str) -> (f64, error?)` |
+| `json::bool_in(parsed, path)` | `(&Parsed, &str) -> (bool, error?)` |
+| `json::len_in(parsed, path)` | `(&Parsed, &str) -> (i64, error?)`; elements of the array or members of the object at a path |
+| `json::release(&mut parsed)` | frees the index; the borrowed document is untouched |
 | `json::escape(text)` | `(&str) -> String`; escape for a JSON string body, without quotes |
 | `json::quote(text)` | `(&str) -> String`; complete quoted JSON string literal |
 
@@ -855,6 +917,36 @@ decode
 are combined into one code point and a lone surrogate becomes U+FFFD. The
 module is implemented in Protea source (`lib/std/json/json.p`) and has no runtime
 dependencies beyond `std::string`.
+
+### Index once, read many
+
+Every accessor above validates the document and walks it from the root, so
+reading six fields of one document scans it six times. `json::parse` builds an
+index in one pass -- one record per value holding its span and the chain of its
+children -- and the `*_in` accessors resolve a dotted path against that index,
+touching the text only to decode the value they return:
+
+```protea
+var doc: Parsed = json::parse(body);        // one pass, validates too
+if !json::valid_handle(&doc) {
+    ret error("bad JSON");
+}
+let (age, age_error) = json::i64_in(&doc, "user.age");
+let name: String = json::str_in(&doc, "user.name");
+let roles: i64 = json::len_in(&doc, "user.roles")?;
+json::release(&mut doc);
+```
+
+`Parsed` is a POD handle (plain pointers into an arena block), the same shape
+`Regex` and `HashSet` use, because a struct with Drop-managed fields cannot be
+passed or returned by value. It borrows the document, so the text must outlive
+the handle, and `release` frees only the index. An invalid document indexes to
+nothing: `valid_handle` is false and every `*_in` answers "missing" rather than
+reading garbage. Paths are the same dotted form as the `*_at` variants, an empty
+path addresses the whole document, and object keys are matched after decoding
+their escapes. On `benchmarks/json` (a 273-byte document, six reads per round)
+the indexed reads are 8.8x faster than the re-parsing accessors (19 ms against
+169 ms for 20 000 rounds) after one 3.1 us index build.
 
 ## 7.4. `std::os`
 
@@ -921,16 +1013,16 @@ dynamic arrays and do not allocate:
 
 | Function | Signature | Description |
 |---|---|---|
-| `mem::swap_i64` / `swap_u64` / `swap_f64` / `swap_bool` | `(&mut T, &mut T) -> void` | Exchange two scalar values |
-| `mem::replace_i64` / `replace_u64` / `replace_f64` | `(&mut T, T) -> T` | Store a new value and return the previous one |
-| `mem::take_i64` / `take_u64` / `take_f64` | `(&mut T) -> T` | Replace with zero and return the previous value |
-| `mem::fill_u8(values, value)` | `(&mut u8[], u8) -> void` | Fill every live element |
-| `mem::copy_u8(destination, source)` | `(&mut u8[], &u8[]) -> bool` | Copy `source` into a destination with enough live length |
+| `mem::swap<T>(left, right)` | `(&mut T, &mut T) -> void` | Exchange two values; `T` is explicit or inferred |
+| `mem::replace<T>(target, value)` | `(&mut T, T) -> T` | Store a new value and return the previous one |
+| `mem::take<T>(target)` | `(&mut T) -> T` | Replace with zero and return the previous value; numeric `T` only |
+| `mem::fill<T>(values, value)` | `(&mut T[], T) -> void` | Fill every live element |
+| `mem::copy<T>(destination, source)` | `(&mut T[], &T[]) -> bool` | Copy `source` into a destination with enough live length |
 | `mem::fill_slice(values, value)` | `(&mut [u8], u8) -> void` | Fill a slice view |
 | `mem::copy_slice(destination, source)` | `(&mut [u8], &[u8]) -> bool` | Copy between views with a destination-length check |
 
-The `u8` helpers derive their count from `len(*values)`, not from a
-caller-supplied pointer/count pair. `copy_u8` returns false instead of writing
+The array helpers derive their count from `len(*values)`, not from a
+caller-supplied pointer/count pair. `copy<T>` returns false instead of writing
 past the destination length.
 
 ## 7.7. `std::buffer`
@@ -955,60 +1047,176 @@ An empty receive buffer returns an error instead of passing a zero length to
 
 ## 7.8. `std::map`
 
-Import with `use std::map;`. A map is a canonical JSON object held in an owned
-`String`; it is not a separate value type. `std::json` reads it directly, and
-map operations address top-level keys literally (dots included), while the
-`*_at` functions use `std::json`'s dotted paths.
+Import with `use std::map;`. A map has its own `Map` type: a binding, a
+parameter or a return value says "map" instead of the very general `String`.
+The text is a canonical JSON object in a buffer the map owns, so `Map::as_str`
+is readable by `std::json` directly, and map operations address top-level keys
+literally (dots included), while the `*_at` functions use `std::json`'s dotted
+paths.
+
+Keys are always text (`&str`). There is no key type parameter and no numeric,
+float, `char`, struct or function key: each key has one unambiguous spelling,
+and `1`, `1.0` and `"1"` are not silently aliases. Convert the value yourself
+with `to_string` (or `map::escape_path_segment` for dotted paths) and pass the
+text.
 
 | Function | Signature / behavior |
 |---|---|
-| `map::new()` | `() -> String`; empty dynamic map |
-| `map::new_static(capacity)` | `(i64) -> String`; pre-sized map for `try_set_*` |
-| `map::from_json(out, text)` | `(&mut String, &str) -> error?`; replace `out` |
+| `map::new()` | `() -> Map`; empty dynamic map |
+| `map::new_static(capacity)` | `(i64) -> Map`; pre-sized map for `try_set_*` |
+| `map::from_literal(text)` | `(&str) -> Map`; owned copy of a literal's text, no validation |
+| `map::from_json(out, text)` | `(&mut Map, &str) -> error?`; replace `out` |
 | `map::is_map(text)` | `(&str) -> bool`; true for a valid JSON object |
-| `map::to_json(map)` | `(&str) -> &str`; the map text itself |
-| `map::len(map)` | `(&str) -> i64`; top-level member count |
-| `map::has(map, key)` / `has_path(map, path)` | `(&str, &str) -> bool` |
-| `map::keys_json(map)` | `(&str) -> String`; JSON array in insertion order |
+| `map::to_json(map)` / `as_str(map)` | `(&Map) -> &str`; the map text itself |
+| `map::free(map)` | `(&mut Map) -> void`; release the arena block |
+| `map::len(map)` | `(&Map) -> i64`; top-level member count |
+| `map::has(map, key)` / `has_path(map, path)` | `(&Map, &str) -> bool` |
+| `map::escape_path_segment(segment)` | `(&str) -> String`; escape `.` and `\\` for a dotted path |
+| `map::keys_json(map)` | `(&Map) -> String`; JSON array in insertion order |
+| `map::at(map, key)` | `(&str, &str) -> &str`; borrowed raw JSON text of a member |
+| `map::at_index(array, index)` | `(&str, i64) -> &str`; borrowed raw JSON element |
 | `map::get_raw` / `get_str` / `get_i64` / `get_f64` / `get_bool` | top-level readers; typed readers return `(T, error?)` |
+| `map::get<T>(map, key)` | generic spelling for `get_i64`, `get_f64`, `get_bool` (`(T, error?)`) and `get_str` (a `String`, empty when absent); `T` is `i64`, `f64`, `bool` or `String` |
 | `map::get_*_at` | dotted-path readers |
-| `map::set_raw(map, key, raw)` | `(&mut String, &str, &str) -> error?`; any valid JSON value |
+| `map::set_raw(map, key, raw)` | `(&mut Map, &str, &str) -> error?`; valid JSON value, duplicate-free at any depth |
 | `map::set<T>` / `set_raw` / `set_null` | generic, raw and null dynamic writers |
 | `map::add_null` / `try_add_null` | idempotent one-scan insert of a `null` member |
-| `map::merge_nulls(target, other)` / `retain_nulls` | hash-indexed set union / intersection, O(n+m) expected |
+| `map::merge_nulls(target, other)` / `retain_nulls` | `(&mut Map, &Map)`; hash-indexed set union / intersection, O(n+m) expected |
 | `map::try_set<T>` / `try_set_raw` / `try_set_null` | fixed-capacity writers; never reallocate |
-| `map::remove(map, key)` / `clear(map)` | delete a member / remove all members |
+| `map::remove(map, key)` / `clear(map)` | `(&mut Map, ...)`; delete a member / remove all members |
 
-New keys append in place; replacements and removals rebuild the object
-compactly and keep insertion order. Every operation is O(n) in the member
-count; this is not a hash table. `parse`
-returns an empty string for invalid input, so use `is_map` when empty and
-invalid must be distinguished, or `from_json` when an error value is wanted.
+A map literal initializes a declaration and needs no function call. It is also
+an expression, so an array literal can hold documents directly and its elements
+read members by key:
+
+```
+var person: Map = {name: "ada", age: 36, developer: true};
+var id: i64 = 7;
+io::println(person["name"]);
+map::free(&mut person);
+```
+
+A map literal is an expression, so it can be passed as an argument
+(`fn count(m: Map) -> i64` and `count({a: 1})`), but it cannot be stored in an
+array: arrays of named-field types are not supported yet, and `Map` is a
+named-field type. Use one binding per map and `set_raw`/`json` for nested
+arrays of objects.
+
+Keys may be identifiers or quoted strings (`{"two words": 1}`). When every
+value is a constant -- a string, integer, fraction, `true`/`false` or `null`,
+optionally negated -- the compiler renders the whole object to one compact JSON
+text and lowers the declaration to `map::from_literal(text)`: one allocation and
+one copy, with none of the per-member validation a `set` call performs. A
+literal that mentions a runtime value falls back to `map::new()` plus one
+`map::set` per member, which is O(n^2) in bytes scanned. Either way the result
+is an ordinary map, and `{}` is the empty map. That fallback needs a statement
+sequence, so a literal used as an expression (`[{id: id}]` or a function
+argument) requires constant values and rejects a runtime value at compile time.
+Nested objects and arrays are written with `set_raw`, not inside a literal.
+
+Maps also support bracket access. `person["name"]` returns the raw JSON text of
+the member as a borrowed `&str` (`"ada"`, `36`, `true`, `[...]`); it allocates
+nothing and slices the existing document. Chaining reads inside nested values:
+`person["items"][0]["id"]` indexes the JSON array and then the object element.
+`m["missing"]` and out-of-range array positions return `""`.
+
+A map-typed binding created by a literal or constructor can also index an array
+directly, as in `map::keys_json(m)[0]` when the text is itself a JSON array.
+Only a `Map`, a map-typed `String`, or an existing JSON view takes that path: an ordinary
+`String` is text, so `s[0]` is its first code point as a `char` (Python-style)
+and `s[a:b]` is a text slice. `at` and `at_index` are the backing functions and
+can be called directly.
+
+Ambiguity and safety. `from_json` rejects duplicate keys in every object, at
+any depth, comparing decoded keys so `"a"` and `"\u0061"` collide; `set_raw`
+applies the same check to object and array values, while scalar values skip it
+so the common `set` path keeps its cost. `from_literal` remains the compiler's
+unchecked entry point: it accepts any text, including duplicate keys or
+malformed JSON, and readers only validate what they need, so
+`from_literal("[\"x\"")` can read `"x"` through `at_index` while `len` reports
+0; use `from_json` for external text.
+
+Dots separate path segments. `\.` reads a literal dot and `\\` a literal
+backslash, so a top-level key `a.b` is `get_i64_at(m, "a\\.b")` while `a.b`
+still addresses the nested member. `map::escape_path_segment` escapes a
+segment built from untrusted text (`a.b` becomes `a\.b`); concatenating raw
+segments can still address nested members, so escape each one.
+
+`m["key"]` returns a borrowed `&str` view and the compiler records it as a
+loan of `m`: `map::set`, `clear`, `free`, or any other mutation of `m` is
+rejected while the view is still used. Once the view's last use has passed,
+the loan ends and mutation is allowed again. The same tracking covers `&str`
+views produced by `s.as_str()`, `s.strip_prefix(...)`, `s.as_ref()` and other
+`&str`-returning calls whose text argument is a local, so freeing or mutating
+that owner is rejected too. The check is compile-time only and adds no runtime
+cost. The remaining known gap is invalid UTF-8: the validator accepts invalid
+byte sequences inside strings, so a `String` built from arbitrary bytes can
+produce JSON that other parsers reject.
+
+New keys append in place. A persistent open-addressing index over the
+top-level members stores each key and value span, so lookup and insertion are
+O(1) expected and a replacement finds its value without scanning. Replacement
+still shifts the text tail (O(n) bytes, not a full rescan or revalidation), and
+the index updates its offsets in O(1) at the front or back (live entries form a
+linked list in text order); a middle edit walks the cheaper live side. Removal
+is lazy: it unlinks the member and zeroes its bytes and separator comma without
+moving the tail. A later read that needs the document (`as_str`, `get_raw`,
+`keys_json`, `json::*`) compacts those holes in one pass into a fresh arena
+block, so outstanding `&str` views stay valid, and marks the index for rebuild.
+Insertion order and the compact spelling are kept. The index is rebuilt from
+the text after `from_json`, and on the first lookup or mutation after
+`from_literal`; any read falls back to the validating linear scan when the
+index is unavailable (escaped keys included), so the JSON-document contract is
+unchanged. Use `std::dict` when you need
+O(1) set/get/remove with string values, or `std::hashmap` for `i64` values,
+and no JSON text.
+
+Values. `map::set`/`try_set` accept any value whose type implements `ToJson`:
+the scalar types, `&str`, and any named-field type with a `pub class T: ToJson`
+implementation (the implementation decides the JSON spelling). A map itself
+implements `ToJson`, so it nests without re-encoding. A function value is
+rejected at compile time ("no method 'to_json_value' for fn(...)"), because a
+function pointer has no JSON representation; keep callbacks in a typed array or
+struct field, not in a JSON map.
+
+Lifetime. A `Map` owns its arena block and has no automatic destructor, so
+release it once with `map::free`; copies of the handle alias the same text and
+must not be freed twice. The compiler's borrow checker still treats a member
+view (`m["key"]`) or `m.as_str()` as a loan of `m`, so freeing or mutating `m`
+while the view is used is a compile error.
+
+`is_map` accepts raw text and is unchanged by the type change. Use it when
+importing external text, and `from_json` when an error value is wanted.
 
 ## 7.9. `std::set`
 
 Import with `use std::set;`. A set is a `std::map` whose members are stored as
 `null` values, so it is a JSON object and `std::json` can inspect it. Members
-keep insertion order; add/has/len are O(n), while union/intersection build a
-temporary hash index of decoded keys and run in O(n+m) expected time.
+keep insertion order; add/has/len are O(1) expected through the map index,
+while union/intersection build a temporary hash index of decoded keys and run
+in O(n+m) expected time (the JSON text still shifts on removal).
 
 | Function | Signature / behavior |
 |---|---|
-| `set::new()` | `() -> String`; empty dynamic set |
-| `set::new_static(capacity)` | `(i64) -> String`; pre-sized set for `try_add` |
-| `set::parse(text)` | `(&str) -> String`; validated copy, empty when invalid |
-| `set::from_json(out, text)` | `(&mut String, &str) -> error?`; replace `out` |
+| `set::new()` | `() -> Set`; empty dynamic set |
+| `set::new_static(capacity)` | `(i64) -> Set`; pre-sized set for `try_add` |
+| `set::parse(text)` | `(&str) -> Set`; validated copy, empty when invalid |
+| `set::from_json(out, text)` | `(&mut Set, &str) -> error?`; replace `out` |
 | `set::is_set(text)` | `(&str) -> bool` |
-| `set::add(target, value)` / `try_add` | `(&mut String, &str) -> error?`; idempotent |
-| `set::has(target, value)` | `(&str, &str) -> bool` |
-| `set::remove(target, value)` | `(&mut String, &str) -> error?`; error when absent |
-| `set::len(target)` | `(&str) -> i64` |
-| `set::values_json(target)` | `(&str) -> String`; JSON array in insertion order |
-| `set::clear(target)` | `(&mut String) -> void` |
-| `set::union(target, other)` | `(&mut String, &str) -> error?`; adds every member of `other` |
-| `set::intersection(target, other)` | `(&mut String, &str) -> error?`; keeps members present in both |
+| `set::add(target, value)` / `try_add` | `(&mut Set, &str) -> error?`; idempotent |
+| `set::has(target, value)` | `(&Set, &str) -> bool` |
+| `set::remove(target, value)` | `(&mut Set, &str) -> error?`; error when absent |
+| `set::len(target)` | `(&Set) -> i64` |
+| `set::values_json(target)` | `(&Set) -> String`; JSON array in insertion order |
+| `set::as_str(target)` | `(&Set) -> &str`; JSON object for `std::json` |
+| `set::clear(target)` | `(&mut Set) -> void` |
+| `set::union(target, other)` | `(&mut Set, &Set) -> error?`; adds every member of `other` |
+| `set::intersection(target, other)` | `(&mut Set, &Set) -> error?`; keeps members present in both |
+| `set::free(target)` | `(&mut Set) -> void`; release the map arena |
 
-Any JSON object is accepted as a set; its values are ignored.
+Members are text (`&str`), the same rule as `std::map`. Any JSON object is
+accepted as a set; its values are ignored. `Set` is a distinct type backed by a
+`Map`, and it owns an arena block, so release it with `set::free`.
 
 
 ## 7.10. `std::regex`
@@ -1017,10 +1225,31 @@ Import with `use std::regex;`. Byte-oriented regular expressions compiled to an
 NFA and matched with epsilon closure. Matching is linear in the input for the
 supported operators; a step limit guards pathological patterns.
 
+`is_match` and `search` compile the pattern on every call. To match the same
+pattern repeatedly, compile it once into a `Regex` handle: `matches` and `find`
+then only simulate the automaton and allocate nothing. The handle owns the
+matcher's scratch space in one arena block, so it must be released with `free`
+and must not be used from two threads at once.
+
 | Function | Signature / behavior |
 |---|---|
-| `regex::is_match(text, pattern)` | `(&str, &str) -> bool`; full-string match |
-| `regex::search(text, pattern)` | `(&str, &str) -> bool`; substring search |
+| `regex::is_match(text, pattern)` | `(&str, &str) -> bool`; full-string match, compiles per call |
+| `regex::search(text, pattern)` | `(&str, &str) -> bool`; unanchored substring search, compiles per call |
+| `regex::empty()` | `() -> Regex`; a handle with no pattern |
+| `regex::compile(target, pattern)` | `(&mut Regex, &str) -> error?`; builds the automaton once |
+| `regex::matches(target, text)` | `(&Regex, &str) -> bool`; full-string match |
+| `regex::find(target, text)` | `(&Regex, &str) -> bool`; unanchored substring search |
+| `regex::free(target)` | `(&mut Regex)`; releases the arena block |
+| `regex::literal(pattern)` | `(&str) -> Regex`; the cached handle behind `/pattern/` |
+
+A `/pattern/` literal is shorthand for `regex::literal("pattern")`: it evaluates
+to a `Regex` handle whose automaton is compiled on first evaluation and reused
+afterwards, so a literal inside a loop parses nothing. The `std::regex` module
+is imported automatically when a literal appears. Only `\/` is unescaped, so
+every other backslash reaches the engine as written; a newline ends the
+literal, and a `/` inside a character class does not close it. A `/` after a
+value is still division, so `total / 2` and `total /= 2` are unchanged. Do not
+`free` a literal handle: the storage belongs to the cache.
 
 Supported syntax: `.`, `*`, `+`, `?`, `|`, `(` `)`, `[` `]`, `^`, `$`, and
 escapes `\d`, `\w`, `\s` plus backslash escapes for metacharacters.
@@ -1060,7 +1289,47 @@ batch of inserts, to avoid rehashing; `new_capacity` takes slots directly.
 Use `std::set` when the JSON object must be the live value, and `std::hashset`
 when membership speed matters; `to_json`/`from_json` convert between them.
 
-## 7.12. `std::unicode`
+## 7.12. `std::hashmap`
+
+Import with `use std::hashmap;`. A `HashMap` is an open-addressing table from
+string keys to `i64` values, the in-memory counterpart of `std::map`. `set`,
+`get`, `has` and `remove` are O(1) expected time and building n members is
+O(n) expected time; keys are packed eight bytes per word into the map's own
+arena, so an insertion never allocates per key. The handle owns raw memory and
+must be released with `free`.
+
+| Function | Signature / behavior |
+|---|---|
+| `hashmap::new()` | `() -> HashMap`; empty map, 8 slots |
+| `hashmap::with_capacity(members)` | `(i64) -> HashMap`; sized for `members` before growth |
+| `hashmap::new_capacity(slots)` | `(i64) -> HashMap`; rounded-up slot count directly |
+| `hashmap::reserve(target, additional)` | `(&mut HashMap, i64) -> void`; room for more members |
+| `hashmap::set(target, key, value)` | `(&mut HashMap, &str, i64) -> error?`; inserts or overwrites |
+| `hashmap::get(target, key)` | `(&HashMap, &str) -> (i64, error?)`; error when absent |
+| `hashmap::get_or(target, key, fallback)` | `(&HashMap, &str, i64) -> i64` |
+| `hashmap::has(target, key)` | `(&HashMap, &str) -> bool` |
+| `hashmap::remove(target, key)` | `(&mut HashMap, &str) -> error?`; error when absent |
+| `hashmap::len(target)` / `capacity(target)` | `(&HashMap) -> i64`; members / slots |
+| `hashmap::clear(target)` | `(&mut HashMap) -> void`; keeps the allocation |
+| `hashmap::free(target)` | `(&mut HashMap) -> void`; release the arena |
+
+Iteration order is the table's slot order, not insertion order, and there is no
+slot iterator yet: read a member back with `get`, or keep the keys yourself.
+`with_capacity`/`reserve` avoid rehashing but do not fault in pages; growth
+rehashes into a fresh block and drops tombstones. `clear` empties the map
+without releasing it, which is the way to reuse one table for the next batch.
+
+The table lives in one block from the shared 64 MB arena pool (`std::arena`),
+whose storage is not reclaimed until the process exits; a map that has to be
+created and destroyed in a loop should call `clear` instead of `free` + `new`,
+and very large tables (hundreds of thousands of members) can exhaust the pool.
+`set` reports `hashmap: out of memory` instead of overrunning the arena.
+
+Use `std::map` when the map itself must be a JSON document readable by
+`std::json`, or when values are arbitrary JSON; use `std::hashmap` when the map
+is an index of numbers, and `std::dict` when the values are strings.
+
+## 7.13. `std::unicode`
 
 Import with `use std::unicode;`. UTF-8 validation and code point helpers, plus
 Unicode normalization (NFC, NFD, NFKC, NFKD) based on the Unicode Character
@@ -1081,6 +1350,46 @@ Database decomposition and combining-class data.
 
 Normalization covers canonical and compatibility decompositions, canonical
 combining-class reordering, and canonical composition.
+
+## 7.14. `std::dict`
+
+Import with `use std::dict;`. A `Dict` is an open-addressing table of string
+keys to string values. Unlike `std::map`, whose live representation is a JSON
+document, a `Dict` stores only the table: keys and values are packed into one
+arena block owned by the dict, so an insertion touches one slot instead of
+rewriting and validating the whole container.
+
+| Function | Signature / behavior |
+|---|---|
+| `dict::new()` | `() -> Dict`; empty map, 8 slots |
+| `dict::with_capacity(members)` | `(i64) -> Dict`; sized for `members` before growth |
+| `dict::new_capacity(slots)` | `(i64) -> Dict`; rounded-up slot count directly |
+| `dict::set(target, key, value)` | `(&mut Dict, &str, &str) -> error?`; inserts or overwrites |
+| `dict::get_into(target, key, output)` | `(&Dict, &str, &mut String) -> error?`; clears `output`, then copies the value into it |
+| `dict::get_or(target, key, fallback)` | `(&Dict, &str, &str) -> String`; owned copy, or `fallback` |
+| `dict::has(target, key)` | `(&Dict, &str) -> bool` |
+| `dict::len(target)` / `capacity(target)` | `(&Dict) -> i64`; members / slots |
+| `dict::remove(target, key)` | `(&mut Dict, &str) -> error?`; error when absent |
+| `dict::clear(target)` / `free(target)` | `(&mut Dict) -> void`; keep the allocation / release the handle |
+| `dict::to_json(target)` | `(&Dict) -> String`; JSON object of strings, in table order |
+
+The table is FNV-1a, linear probing and a 3/4 load factor; growth doubles the
+slots and both byte regions, copying each member once. An update whose value
+fits in the old value's bytes is written in place; a longer one is appended and
+the slot repointed. `remove` marks a tombstone and leaves the bytes behind
+until the next growth, `clear` or `free`, so a map that churns many distinct
+keys should be rebuilt periodically. There is no `from_json` yet: load a
+document with `std::map` or member by member. Iteration is table order, not
+insertion order.
+
+Reads copy the value out because a `(String, error?)` tuple return cannot
+transfer an owned value; `get_into` exists so a loop can reuse one buffer and
+allocate nothing per read. On the workload in `benchmarks/dict/RESULTS.md`
+(1 000 members, `-O2`, pinned) a lookup costs 54 ns here and 38 736 ns through
+`std::map`, whose cost is the document scan and validation; the equivalent C
+table takes 12 ns and `HashMap<String, String>` with the same FNV hash 7 ns, the
+difference being `memcpy`/`memcmp` and a borrowed return. Use `std::map` when
+the map itself must stay a JSON document, and `std::hashmap` for `i64` values.
 
 ## 8. Concurrency APIs
 
@@ -1139,6 +1448,8 @@ Import with `use std::thread::task;`.
 | `task::pool_submit_ptr_batch(pool, task, pointer, count)` | `(*u8, fn(*u8) -> void, *u8, i64) -> bool` | Atomically enqueue `count` copies of the same pointer-argument task; rejects the whole batch if it does not fit |
 | `task::pool_wait(pool)` | `(*u8) -> bool` | Wait until all accepted tasks have completed |
 | `task::pool_free(pool)` | `(*u8) -> bool` | Stop accepting tasks, drain the queue, join workers and free the pool |
+
+Import the owning guard with `use std::thread::task::owned;`. `owned::open(workers, queue_capacity)` returns a `TaskPool` with methods `is_open`, `submit`, `submit_ptr`, `wait` and `free`. `TaskPool` is move-only and runs `pool_free` at scope exit, and `free` clears the handle so the destructor never frees it twice. The raw `task::pool_*` functions stay available for batch submission.
 
 The queue is bounded. Submission returns `false` when it is full or the pool is stopping; callers must apply backpressure or retry. `pool_wait` waits until the outstanding-task count reaches zero; coordinate producers before calling it if you need a batch barrier. `pool_free` drains queued work before joining workers. Do not concurrently destroy a pool while another thread submits to it or waits on it. The requested worker count must fit under the current `runtime::parallelism()` limit; pool workers count against that limit and each uses the existing 1 MiB native thread stack.
 
@@ -1201,6 +1512,8 @@ Import with `use std::channel;`. Channels are bounded, blocking queues of `i64` 
 | `channel::is_closed(channel)` | `(*u8) -> bool` | Whether `close` has been requested; accepted values are still delivered |
 | `channel::close(channel)` | `(*u8) -> void` | Close and wake blocked senders/receivers |
 | `channel::free(channel)` | `(*u8) -> void` | Release channel storage after all users have stopped |
+
+Import the owning guard with `use std::channel::owned;`. `owned::open`, `owned::open_spsc` and `owned::open_mpsc` return a `Channel` with methods `is_open`, `send`, `try_send`, `recv`, `try_recv`, `close` and `free`. The method dispatches on the channel mode, so one type covers the three layouts. `Channel` is move-only and runs `free` at scope exit; an explicit `free` clears the handle, so the destructor never frees it twice. Use the raw `channel::*` functions when the per-operation mode branch matters or for the batch entry points.
 
 Closing a channel does not discard values already queued: receivers can drain them, after which `recv` returns `available == false`. `channel::new` uses the lock-free MPMC layout: producers reserve ring positions with CAS on TAIL and consumers claim them with CAS on HEAD, coordinating through a cache-line-padded per-slot payload/sequence pair; the endpoint locks are entered only to register or wake a sleeping waiter. Physical ring capacity is a power of two and at least two slots, so a one-slot logical channel always has a spare physical slot that a claiming consumer has not recycled. At `-O2`/`-O3` the compiler inlines the uncontended generic send/receive fast path and falls back to the runtime for null, closed, full, empty, or a lost CAS. The specialized MPSC entry points stay in the runtime, where the single consumer releases a slot by publishing HEAD and does not rewrite the per-slot sequence; `channel::recv` on an MPSC handle uses that same single-consumer path. MPSC producers reserve bounded ring positions with CAS and publish per-slot sequence numbers; no global producer lock is held during ordinary publication. A producer preempted between reservation and publication can temporarily stall the single FIFO consumer. MPSC close blocks new reservations and waits for all pre-close reservations to publish before exposing the closed state. Do not free a channel while another thread can still access it.
 
@@ -1358,7 +1671,7 @@ At `-O3`, Protea recognizes a narrow zero-based `i64` loop of the form `state = 
 
 ## 13. Current API boundaries
 
-The following are not part of the 0.12.0 API: using `Range<T>` as a named-field type field or in an `extern` signature; general-purpose generics; dynamic arrays of named-field types, enums, or strings; a dedicated `String` type or automatic UTF-8 validation; closures that capture local variables; allocator injection into language-owned containers; and an M:N async executor. The low-level `std::arena` bump allocator is available, but its raw-pointer allocations are outside automatic ownership and lifetime tracking. Move/drop semantics for arrays and Drop-managed local named-field types, dynamic-array fields inside types, nested lexical-scope cleanup, whole-value moves, field-sensitive direct-place loans, basic reborrowing, explicit lifetime annotations, and last-use borrowing are implemented. Full Rust-style reborrowing and a fully path-sensitive CFG borrow checker are not. The safe-reference checker is intentionally limited and should not be treated as a complete Rust-equivalent memory-safety proof. Raw pointers and imported assembly require particular care.
+The following are not part of the 0.12.0 API: using `Range<T>` as a named-field type field or in an `extern` signature; generic interface implementations and trait constraints on type parameters; dynamic arrays of named-field types, enums, or strings; a dedicated `String` type or automatic UTF-8 validation; closures that capture local variables; allocator injection into language-owned containers; and an M:N async executor. The low-level `std::arena` bump allocator is available, but its raw-pointer allocations are outside automatic ownership and lifetime tracking. Move/drop semantics for arrays and Drop-managed local named-field types, dynamic-array fields inside types, nested lexical-scope cleanup, whole-value moves, field-sensitive direct-place loans, basic reborrowing, explicit lifetime annotations, and last-use borrowing are implemented. Full Rust-style reborrowing and a fully path-sensitive CFG borrow checker are not. The safe-reference checker is intentionally limited and should not be treated as a complete Rust-equivalent memory-safety proof. Raw pointers and imported assembly require particular care.
 
 ### Call optimization
 
@@ -1424,6 +1737,17 @@ floating-point, raw-pointer, and nested `@repr(C)` struct fields. Layout uses
 natural System V field alignment and trailing struct padding. Protea passes
 these structs by pointer only, leaving allocation and lifetime management to
 the caller. C source can be compiled independently with GCC or Clang to GNU Assembly (`.s`) and imported through the native assembly interface; Protea does not translate C source.
+
+A C library that needs the C runtime -- libm, libc itself -- cannot be linked
+by the driver as it stands: the final link is `ld --gc-sections -o out *.o` with
+no `-lm`, `-lc` or `-dynamic-linker`, and there is no flag to add them. The
+import compiles and assembles, and the link then fails with an undefined
+symbol (`undefined reference to \`sin'`). Until such a flag exists, link by hand:
+compile with `proteac --emit-asm` (or reuse `compile_source`), assemble every
+import, and run `ld` yourself with the libraries. `benchmarks/interop_math/`
+does exactly that (`link.py` plus `build.sh`) and measures what the boundary
+costs: 1.6 ns per call, the same as any non-inlined Protea call, with glibc's
+`sin` at 3.9 ns against 4.9 ns for `std::math::sin`.
 
 Rust and C++ use the same export-then-import path. A `no_std` Rust crate built
 with `rustc --crate-type=lib -C panic=abort --emit asm` produces a `.s` that

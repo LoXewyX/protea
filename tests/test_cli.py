@@ -45,6 +45,40 @@ edition = "2025"
             self.assertEqual(result, 0)
 
 
+class ProteaProjectFormatTests(unittest.TestCase):
+    def test_fmt_unquotes_imports_and_uses_implicit_return(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            root = Path(temp) / "fmt-project"
+            self.assertEqual(main(["new", str(root)]), 0)
+            source = root / "src" / "main.p"
+            source.write_text(
+                'use "std::io";\n\nfn value() -> i64 {\n    ret 42;\n}\n',
+                encoding="utf-8",
+            )
+            manifest = root / "Protea.toml"
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8")
+                + '\n[format]\nexplicit-returns = false\n',
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", "--manifest-path", str(manifest)]), 0)
+            self.assertEqual(
+                source.read_text(encoding="utf-8"),
+                "use std::io;\n\nfn value() -> i64 {\n    42\n}\n",
+            )
+
+    def test_fmt_keeps_path_imports_quoted(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            root = Path(temp) / "fmt-project"
+            self.assertEqual(main(["new", str(root)]), 0)
+            source = root / "src" / "main.p"
+            source.write_text('use "./config.p";\n', encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", "--manifest-path", str(root / "Protea.toml")]), 0)
+            self.assertEqual(source.read_text(encoding="utf-8"), 'use "./config.p";\n')
+
+
 class ProteaProjectCliTests(unittest.TestCase):
     def test_new_creates_manifest_and_source(self):
         with tempfile.TemporaryDirectory(prefix="protea-cli-new-") as temp:

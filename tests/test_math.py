@@ -64,6 +64,27 @@ class MathModuleTests(unittest.TestCase):
             )
             return run.stdout.splitlines()
 
+    def test_generic_min_max_clamp_square_cube(self):
+        rows = self.compile_and_run(
+            """
+fn main() {
+    io::println(math::min(3, 5));
+    io::println(math::max<i32>(3, 5));
+    io::println(math::min3(4, 2, 9));
+    io::println(math::max3<i16>(4, 2, 9));
+    io::println(math::clamp(9, 0, 4));
+    io::println(math::clamp<f64>(9.5, 0.0, 4.0));
+    io::println(math::square(4));
+    io::println(math::cube(3));
+    io::println(math::max(1.5, 2.5));
+    io::println(bits(math::max(1.5, 2.5)) == to_bits_f64(2.5));
+}
+"""
+        )
+        self.assertEqual(
+            rows, ["3", "5", "2", "9", "4", "4", "16", "27", "2.5", "true"]
+        )
+
     def test_transcendentals_stay_within_a_few_ulps_of_libm(self):
         rows = self.compile_and_run(
             """
@@ -140,7 +161,7 @@ fn main() {
                 arguments = [argument]
                 expected = [math.log(argument)]
                 labels = ["ln"]
-            for label, value, reference, argument in zip(labels, values, expected, arguments):
+            for label, value, reference, argument in zip(labels, values, expected, arguments, strict=False):
                 error = ulps(to_f64(int(value)), reference)
                 self.assertLessEqual(
                     error, budget[label], f"{label}({argument!r}) is {error:.0f} ulp from libm"
@@ -196,7 +217,7 @@ fn main() {
                 arguments = [argument] * 2
                 expected = [math.asin(argument), math.acos(argument)]
                 labels = ["asin", "acos"]
-            for label, value, reference, item in zip(labels, values, expected, arguments):
+            for label, value, reference, item in zip(labels, values, expected, arguments, strict=False):
                 error = ulps(to_f64(int(value)), reference)
                 self.assertLessEqual(
                     error, budget[label], f"{label}({item!r}) is {error:.0f} ulp from libm"
@@ -319,10 +340,11 @@ fn main() {
             name, sine_bits, cosine_bits = row.split()
             index = counters[name]
             counters[name] += 1
-            if name == "big":
-                argument = index * 12345.678 - 240000.0
-            else:
-                argument = (index - 20) * 1.5707963267948966
+            argument = (
+                index * 12345.678 - 240000.0
+                if name == "big"
+                else (index - 20) * 1.5707963267948966
+            )
             sine = ulps(to_f64(int(sine_bits)), math.sin(argument))
             cosine = ulps(to_f64(int(cosine_bits)), math.cos(argument))
             # The pi/2 split was truncated at the wrong bit, which cost up to 28

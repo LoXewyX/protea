@@ -102,7 +102,7 @@ inline fn match_literal(source: *i8, length: i64, index: i64, literal: &str) -> 
 
 // Index after a JSON string's closing quote; `index` points after the opening
 // quote. Returns -1 for a malformed string.
-fn scan_string(source: *i8, length: i64, index: i64) -> i64 {
+inline fn scan_string(source: *i8, length: i64, index: i64) -> i64 {
     var cursor: i64 = index;
     while cursor < length {
         var byte: i64 = source[cursor] as i64;
@@ -145,7 +145,7 @@ fn scan_string(source: *i8, length: i64, index: i64) -> i64 {
 }
 
 // Index after a JSON number, or -1 when the grammar does not match.
-fn scan_number(source: *i8, length: i64, index: i64) -> i64 {
+inline fn scan_number(source: *i8, length: i64, index: i64) -> i64 {
     var cursor: i64 = index;
     if cursor < length && source[cursor] as i64 == 45 {
         cursor += 1;
@@ -197,10 +197,160 @@ fn scan_number(source: *i8, length: i64, index: i64) -> i64 {
         ret cursor;
 }
 
-fn scan_value(source: *i8, length: i64, index: i64, depth: i64) -> i64 {
-    if depth > MAX_DEPTH {
-        ret -1;
+// Validate one complete JSON value starting at `index`, returning the index
+// after it or -1. Containers are tracked in a bitmask instead of through
+// recursion: bit 0 is the innermost container (1 object, 0 array), each `[` or
+// `{` shifts the mask left. One loop keeps every byte in registers and makes a
+// document cost about one pass, which is what all the readers below pay.
+//
+// State machine (0 value, 1 after a value, 2 key or `}`, 3 key, 4 value or `]`).
+fn scan_value_flat(source: *i8, length: i64, index: i64) -> i64 {
+    var cursor: i64 = index;
+    var depth: i64 = 0;
+    var kinds: i64 = 0;
+    var state: i64 = 0;
+    while true {
+        if state == 0 {
+            cursor = skip_whitespace(source, length, cursor);
+            if cursor >= length {
+                ret -1;
+            }
+            let byte: i64 = source[cursor] as i64;
+            if byte == 34 {
+                cursor = scan_string(source, length, cursor + 1);
+                if cursor < 0 {
+                    ret -1;
+                }
+                state = 1;
+            } else if byte == 123 {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    ret -1;
+                }
+                kinds = (kinds << 1) | 1;
+                cursor += 1;
+                state = 2;
+            } else if byte == 91 {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    ret -1;
+                }
+                kinds = kinds << 1;
+                cursor += 1;
+                state = 4;
+            } else if byte == 116 {
+                if match_literal(source, length, cursor, "true") == false {
+                    ret -1;
+                }
+                cursor += 4;
+                state = 1;
+            } else if byte == 102 {
+                if match_literal(source, length, cursor, "false") == false {
+                    ret -1;
+                }
+                cursor += 5;
+                state = 1;
+            } else if byte == 110 {
+                if match_literal(source, length, cursor, "null") == false {
+                    ret -1;
+                }
+                cursor += 4;
+                state = 1;
+            } else {
+                cursor = scan_number(source, length, cursor);
+                if cursor < 0 {
+                    ret -1;
+                }
+                state = 1;
+            }
+        } else if state == 1 {
+            // The end of a top-level value excludes trailing whitespace, so
+            // the caller sees exactly the value text.
+            if depth == 0 {
+                ret cursor;
+            }
+            cursor = skip_whitespace(source, length, cursor);
+            if cursor >= length {
+                ret -1;
+            }
+            let separator: i64 = source[cursor] as i64;
+            let object_top: bool = (kinds & 1) != 0;
+            if separator == 44 {
+                cursor += 1;
+                if object_top {
+                    state = 3;
+                } else {
+                    state = 0;
+                }
+            } else if separator == 125 {
+                if object_top == false {
+                    ret -1;
+                }
+                depth -= 1;
+                kinds = kinds >> 1;
+                cursor += 1;
+                state = 1;
+            } else if separator == 93 {
+                if object_top {
+                    ret -1;
+                }
+                depth -= 1;
+                kinds = kinds >> 1;
+                cursor += 1;
+                state = 1;
+            } else {
+                ret -1;
+            }
+        } else if state == 2 {
+            cursor = skip_whitespace(source, length, cursor);
+            if cursor >= length {
+                ret -1;
+            }
+            if source[cursor] as i64 == 125 {
+                depth -= 1;
+                kinds = kinds >> 1;
+                cursor += 1;
+                state = 1;
+            } else {
+                state = 3;
+            }
+        } else if state == 3 {
+            if source[cursor] as i64 != 34 {
+                ret -1;
+            }
+            cursor = scan_string(source, length, cursor + 1);
+            if cursor < 0 {
+                ret -1;
+            }
+            cursor = skip_whitespace(source, length, cursor);
+            if cursor >= length || source[cursor] as i64 != 58 {
+                ret -1;
+            }
+            cursor += 1;
+            state = 0;
+        } else {
+            cursor = skip_whitespace(source, length, cursor);
+            if cursor >= length {
+                ret -1;
+            }
+            if source[cursor] as i64 == 93 {
+                depth -= 1;
+                kinds = kinds >> 1;
+                cursor += 1;
+                state = 1;
+            } else {
+                state = 0;
+            }
+        }
     }
+    ret -1;
+}
+
+// Index after the value at `index`, trusting that the document is valid.
+// Used by the path walkers, which run only after `lookup_span` validated the
+// whole document: skipping a value needs no grammar checks, only balanced
+// brackets and string terminators.
+fn skip_value(source: *i8, length: i64, index: i64) -> i64 {
     var cursor: i64 = skip_whitespace(source, length, index);
     if cursor >= length {
         ret -1;
@@ -209,145 +359,51 @@ fn scan_value(source: *i8, length: i64, index: i64, depth: i64) -> i64 {
     if byte == 34 {
         ret scan_string(source, length, cursor + 1);
     }
-    if byte == 123 {
-        ret scan_object(source, length, cursor, depth + 1);
-    }
-    if byte == 91 {
-        ret scan_array(source, length, cursor, depth + 1);
-    }
-    if byte == 116 && match_literal(source, length, cursor, "true") {
-        ret cursor + 4;
-    }
-    if byte == 102 && match_literal(source, length, cursor, "false") {
-        ret cursor + 5;
-    }
-    if byte == 110 && match_literal(source, length, cursor, "null") {
-        ret cursor + 4;
-    }
-    ret scan_number(source, length, cursor);
-}
-
-fn scan_object(source: *i8, length: i64, index: i64, depth: i64) -> i64 {
-    var cursor: i64 = skip_whitespace(source, length, index + 1);
-    if cursor < length && source[cursor] as i64 == 125 {
-        ret cursor + 1;
-    }
-    while cursor < length {
-        if source[cursor] as i64 != 34 {
-            ret -1;
+    if byte == 123 || byte == 91 {
+        var depth: i64 = 0;
+        var in_string: bool = false;
+        while cursor < length {
+            let current: i64 = source[cursor] as i64;
+            if in_string {
+                if current == 92 {
+                    cursor += 2;
+                    skip;
+                }
+                if current == 34 {
+                    in_string = false;
+                }
+            } else if current == 34 {
+                in_string = true;
+            } else if current == 123 || current == 91 {
+                depth += 1;
+            } else if current == 125 || current == 93 {
+                depth -= 1;
+                if depth == 0 {
+                    ret cursor + 1;
+                }
+            }
+            cursor += 1;
         }
-        cursor = scan_string(source, length, cursor + 1);
-        if cursor < 0 {
-            ret -1;
-        }
-        cursor = skip_whitespace(source, length, cursor);
-        if cursor >= length || source[cursor] as i64 != 58 {
-            ret -1;
-        }
-        cursor = scan_value(source, length, cursor + 1, depth);
-        if cursor < 0 {
-            ret -1;
-        }
-        cursor = skip_whitespace(source, length, cursor);
-        if cursor >= length {
-            ret -1;
-        }
-        let separator: i64 = source[cursor] as i64;
-        if separator == 125 {
-            ret cursor + 1;
-        }
-        if separator != 44 {
-            ret -1;
-        }
-        cursor = skip_whitespace(source, length, cursor + 1);
-    }
-    ret -1;
-}
-
-// Validate the rest of an object after a member value, including its closing
-// brace. `index` points at the separator after the value; returns the index
-// after the brace, or -1 when the remainder is malformed.
-fn scan_object_remainder(
-    source: *i8,
-    length: i64,
-    index: i64,
-    depth: i64
-) -> i64 {
-    var cursor: i64 = skip_whitespace(source, length, index);
-    if cursor >= length {
         ret -1;
     }
-    let separator: i64 = source[cursor] as i64;
-    if separator == 125 {
-        ret cursor + 1;
-    }
-    if separator != 44 {
-        ret -1;
-    }
-    cursor = skip_whitespace(source, length, cursor + 1);
     while cursor < length {
-        if source[cursor] as i64 != 34 {
-            ret -1;
+        let scalar_byte: i64 = source[cursor] as i64;
+        if scalar_byte == 44 || scalar_byte == 125 || scalar_byte == 93
+            || scalar_byte == 32 || scalar_byte == 9 || scalar_byte == 10
+            || scalar_byte == 13
+        {
+            ret cursor;
         }
-        cursor = scan_string(source, length, cursor + 1);
-        if cursor < 0 {
-            ret -1;
-        }
-        cursor = skip_whitespace(source, length, cursor);
-        if cursor >= length || source[cursor] as i64 != 58 {
-            ret -1;
-        }
-        cursor = scan_value(source, length, cursor + 1, depth);
-        if cursor < 0 {
-            ret -1;
-        }
-        cursor = skip_whitespace(source, length, cursor);
-        if cursor >= length {
-            ret -1;
-        }
-        let next_separator: i64 = source[cursor] as i64;
-        if next_separator == 125 {
-            ret cursor + 1;
-        }
-        if next_separator != 44 {
-            ret -1;
-        }
-        cursor = skip_whitespace(source, length, cursor + 1);
+        cursor += 1;
     }
-    ret -1;
-}
-
-fn scan_array(source: *i8, length: i64, index: i64, depth: i64) -> i64 {
-    var cursor: i64 = skip_whitespace(source, length, index + 1);
-    if cursor < length && source[cursor] as i64 == 93 {
-        ret cursor + 1;
-    }
-    while cursor < length {
-        cursor = scan_value(source, length, cursor, depth);
-        if cursor < 0 {
-            ret -1;
-        }
-        cursor = skip_whitespace(source, length, cursor);
-        if cursor >= length {
-            ret -1;
-        }
-        let separator: i64 = source[cursor] as i64;
-        if separator == 93 {
-            ret cursor + 1;
-        }
-        if separator != 44 {
-            ret -1;
-        }
-        cursor = skip_whitespace(source, length, cursor + 1);
-    }
-    ret -1;
+    ret cursor;
 }
 
 // True when `text` is exactly one valid JSON value surrounded by whitespace.
 pub fn valid(text: &str) -> bool {
     let source: *i8 = text.as_ptr();
     let length: i64 = text.byte_len();
-    let end: i64 = scan_value(source, length, 0, 0);
+    let end: i64 = scan_value_flat(source, length, 0);
     if end < 0 {
         ret false;
     }
@@ -538,6 +594,54 @@ inline fn span_has_escape(source: *i8, length: i64, start: i64, end: i64) -> boo
 // raw value span to `start`/`end`, -1 when the key is absent, and -2 when the
 // document is malformed. On success the rest of the document is validated, so
 // callers do not need a separate `valid` pass.
+// Validate the rest of an object after a member value, including its closing
+// brace. `index` points at the separator after the value; returns the index
+// after the brace, or -1 when the remainder is malformed.
+fn scan_object_remainder(source: *i8, length: i64, index: i64) -> i64 {
+    var cursor: i64 = skip_whitespace(source, length, index);
+    if cursor >= length {
+        ret -1;
+    }
+    let separator: i64 = source[cursor] as i64;
+    if separator == 125 {
+        ret cursor + 1;
+    }
+    if separator != 44 {
+        ret -1;
+    }
+    cursor = skip_whitespace(source, length, cursor + 1);
+    while cursor < length {
+        if source[cursor] as i64 != 34 {
+            ret -1;
+        }
+        cursor = scan_string(source, length, cursor + 1);
+        if cursor < 0 {
+            ret -1;
+        }
+        cursor = skip_whitespace(source, length, cursor);
+        if cursor >= length || source[cursor] as i64 != 58 {
+            ret -1;
+        }
+        cursor = scan_value_flat(source, length, cursor + 1);
+        if cursor < 0 {
+            ret -1;
+        }
+        cursor = skip_whitespace(source, length, cursor);
+        if cursor >= length {
+            ret -1;
+        }
+        let next_separator: i64 = source[cursor] as i64;
+        if next_separator == 125 {
+            ret cursor + 1;
+        }
+        if next_separator != 44 {
+            ret -1;
+        }
+        cursor = skip_whitespace(source, length, cursor + 1);
+    }
+    ret -1;
+}
+
 fn field_span(
     source: *i8,
     length: i64,
@@ -572,25 +676,40 @@ fn field_span(
         }
         cursor = skip_whitespace(source, length, cursor + 1);
         let value_start: i64 = cursor;
-        let value_end: i64 = scan_value(source, length, cursor, 1);
+        let value_end: i64 = scan_value_flat(source, length, cursor);
         if value_end < 0 {
             ret -2;
         }
 
         var key_matches: bool = false;
         let raw_key_length: i64 = key_end - 1 - key_start;
+        var escaped_key: bool = false;
         if raw_key_length == key_length {
             key_matches = true;
             var key_offset: i64 = 0;
             while key_offset < key_length {
-                if source[key_start + key_offset] != key[key_offset] {
-                    key_matches = false;
-                    key_offset = key_length;
-                } else {
-                    key_offset += 1;
+                let key_byte: i8 = source[key_start + key_offset];
+                if key_byte as i64 == 92 {
+                    escaped_key = true;
                 }
+                if key_byte != key[key_offset] {
+                    key_matches = false;
+                    break;
+                }
+                key_offset += 1;
             }
-        } else if span_has_escape(source, length, key_start, key_end - 1) {
+            if key_matches == false {
+                escaped_key = span_has_escape(
+                    source, length, key_start, key_end - 1
+                );
+            }
+        } else {
+            escaped_key = span_has_escape(source, length, key_start, key_end - 1);
+        }
+        // A key containing escapes never matches on its raw spelling: compare
+        // the decoded key so `{"\u0061": 1}` is reachable as `a` and not as the
+        // six-character text `\u0061`.
+        if escaped_key {
             let decoded_key: String = decode_string(
                 source, length, key_start, key_end - 1
             );
@@ -598,7 +717,7 @@ fn field_span(
         }
         if key_matches {
             let remainder_end: i64 = scan_object_remainder(
-                source, length, value_end, 1
+                source, length, value_end
             );
             if remainder_end < 0 {
                 ret -2;
@@ -632,12 +751,15 @@ fn field_span(
 
 // Locate a member of the object starting at `object_start`. Returns the value
 // start index and writes its end to `end_pointer`, or -1 when the key is absent
-// and -2 for malformed input.
+// and -2 for malformed input. Values are skipped with `skip_value`, so callers
+// must have validated the whole document first (`path_span` runs after
+// `lookup_span`).
 fn object_member(
     source: *i8,
     length: i64,
     object_start: i64,
-    key: &str,
+    key_pointer: *i8,
+    key_length: i64,
     end_pointer: *i64
 ) -> i64 {
     var cursor: i64 = skip_whitespace(source, length, object_start + 1);
@@ -659,24 +781,45 @@ fn object_member(
         }
         cursor = skip_whitespace(source, length, cursor + 1);
         let member_value_start: i64 = cursor;
-        let member_value_end: i64 = scan_value(source, length, cursor, 0);
+        let member_value_end: i64 = skip_value(source, length, cursor);
         if member_value_end < 0 {
             ret -2;
         }
 
         var member_matches: bool = false;
         let raw_member_length: i64 = member_key_end - 1 - member_key_start;
-        if raw_member_length == key.byte_len() {
-            member_matches = span_equals(
-                source, length, member_key_start, member_key_end - 1, key
+        var escaped_member: bool = false;
+        if raw_member_length == key_length {
+            member_matches = true;
+            var key_offset: i64 = 0;
+            while key_offset < key_length {
+                let key_byte: i8 = source[member_key_start + key_offset];
+                if key_byte as i64 == 92 {
+                    escaped_member = true;
+                }
+                if key_byte != key_pointer[key_offset] {
+                    member_matches = false;
+                    break;
+                }
+                key_offset += 1;
+            }
+            if member_matches == false {
+                escaped_member = span_has_escape(
+                    source, length, member_key_start, member_key_end - 1
+                );
+            }
+        } else {
+            escaped_member = span_has_escape(
+                source, length, member_key_start, member_key_end - 1
             );
-        } else if span_has_escape(
-            source, length, member_key_start, member_key_end - 1
-        ) {
+        }
+        if escaped_member {
             let member_key: String = decode_string(
                 source, length, member_key_start, member_key_end - 1
             );
-            member_matches = member_key.as_str() == key;
+            member_matches = bytes_equal(
+                member_key.as_str(), key_pointer, key_length
+            );
         }
         if member_matches {
             *end_pointer = member_value_end;
@@ -701,7 +844,8 @@ fn object_member(
 
 // Locate element `index` of the array starting at `array_start`. Returns the
 // element start index and writes its end to `end_pointer`, or -1 when the index
-// is out of range and -2 for malformed input.
+// is out of range and -2 for malformed input. Like `object_member`, it assumes
+// the document has already been validated.
 fn array_element(
     source: *i8,
     length: i64,
@@ -716,7 +860,7 @@ fn array_element(
     var position: i64 = 0;
     while cursor < length {
         let element_start: i64 = cursor;
-        let element_end: i64 = scan_value(source, length, cursor, 0);
+        let element_end: i64 = skip_value(source, length, cursor);
         if element_end < 0 {
             ret -2;
         }
@@ -741,9 +885,63 @@ fn array_element(
     ret -2;
 }
 
+// Escape one path segment so a dot or backslash inside a key is read
+// literally. `a.b` becomes `a\.b`; `a\b` becomes `a\\b`.
+pub fn escape_path_segment(segment: &str) -> String {
+    let source: *i8 = segment.as_ptr();
+    let length: i64 = segment.byte_len();
+    var output: String = string::new(length + 4);
+    var cursor: i64 = 0;
+    while cursor < length {
+        let byte: i8 = source[cursor];
+        if byte as i64 == 92 || byte as i64 == 46 {
+            output.push(92 as i8);
+        }
+        output.push(byte);
+        cursor += 1;
+    }
+    ret output;
+}
+
+fn path_segment_escaped(
+    path_source: *i8, start: i64, end: i64
+) -> bool {
+    var cursor: i64 = start;
+    while cursor < end {
+        if path_source[cursor] as i64 == 92 {
+            ret true;
+        }
+        cursor += 1;
+    }
+    ret false;
+}
+
+// Decode `\.` and `\\` in a path segment. Other backslashes are kept as-is.
+fn unescape_path_segment(path: &str, start: i64, end: i64) -> String {
+    let source: *i8 = path.as_ptr();
+    var output: String = string::new(end - start);
+    var cursor: i64 = start;
+    while cursor < end {
+        let byte: i64 = source[cursor] as i64;
+        if byte == 92 && cursor + 1 < end {
+            let next: i64 = source[cursor + 1] as i64;
+            if next == 46 || next == 92 {
+                output.push(next as i8);
+                cursor += 2;
+                skip;
+            }
+        }
+        output.push(byte as i8);
+        cursor += 1;
+    }
+    ret output;
+}
+
 // Resolve a dot-separated path such as `user.name` or `items.0`. Numeric
-// segments index arrays; other segments index object members. Returns the value
-// start index and writes its end to `end_pointer`, or a negative error.
+// segments index arrays; other segments index object members. `\.` and `\\`
+// read a literal dot or backslash in a key, so keys containing dots are
+// reachable without ambiguity. Returns the value start index and writes its end
+// to `end_pointer`, or a negative error.
 fn path_span(
     source: *i8,
     length: i64,
@@ -762,18 +960,22 @@ fn path_span(
     var segment_start: i64 = 0;
     while segment_start <= path_length {
         var segment_end: i64 = segment_start;
-        while segment_end < path_length
-            && path_source[segment_end] as i64 != 46
-        {
+        while segment_end < path_length {
+            let segment_byte: i64 = path_source[segment_end] as i64;
+            if segment_byte == 92 && segment_end + 1 < path_length {
+                segment_end += 2;
+                skip;
+            }
+            if segment_byte == 46 {
+                break;
+            }
             segment_end += 1;
         }
         if segment_end == segment_start {
             ret -1;
         }
 
-        let segment_owner: String = copy_span(
-            path_source, path_length, segment_start, segment_end
-        );
+        let segment_length: i64 = segment_end - segment_start;
         let container: i64 = skip_whitespace(source, length, current_start);
         if container >= length {
             ret -2;
@@ -782,21 +984,41 @@ fn path_span(
         var next_start: i64 = -1;
         var next_end: i64 = 0;
         if container_byte == 123 {
-            next_start = object_member(
-                source, length, container, segment_owner.as_str(), &raw next_end
-            );
+            if path_segment_escaped(path_source, segment_start, segment_end) {
+                let decoded: String = unescape_path_segment(
+                    path, segment_start, segment_end
+                );
+                next_start = object_member(
+                    source,
+                    length,
+                    container,
+                    decoded.as_ptr(),
+                    decoded.byte_len(),
+                    &raw next_end
+                );
+                decoded.free();
+            } else {
+                next_start = object_member(
+                    source,
+                    length,
+                    container,
+                    &raw path_source[segment_start],
+                    segment_length,
+                    &raw next_end
+                );
+            }
         } else if container_byte == 91 {
             var index_value: i64 = 0;
             var index_digits: i64 = 0;
             var index_cursor: i64 = 0;
             var index_valid: bool = true;
-            while index_cursor < segment_owner.byte_len() {
+            while index_cursor < segment_length {
                 let index_digit: i64 = digit_value(
                     path_source[segment_start + index_cursor] as i64
                 );
                 if index_digit < 0 || index_value > 100000000 {
                     index_valid = false;
-                    index_cursor = segment_owner.byte_len();
+                    index_cursor = segment_length;
                 } else {
                     index_value = index_value * 10 + index_digit;
                     index_digits += 1;
@@ -846,6 +1068,20 @@ pub fn field_status(document: &str, key: &str) -> i64 {
         key.byte_len(),
         &raw value_start,
         &raw value_end
+    );
+}
+
+// Locate a top-level field's value in one validating pass: writes its start and
+// end indexes and returns 0 when present, -1 when absent and -2 when the
+// document is not a valid JSON object.
+pub fn field_bounds(document: &str, key: &str, start: *i64, end: *i64) -> i64 {
+    ret field_span(
+        document.as_ptr(),
+        document.byte_len(),
+        key.as_ptr(),
+        key.byte_len(),
+        start,
+        end
     );
 }
 
@@ -1291,7 +1527,7 @@ pub fn array_length(document: &str, path: &str) -> (i64, error?) {
     }
     var count: i64 = 0;
     while cursor < length {
-        let element_end: i64 = scan_value(source, length, cursor, 0);
+        let element_end: i64 = scan_value_flat(source, length, cursor);
         if element_end < 0 {
             ret 0, error("json: invalid document");
         }
@@ -1571,7 +1807,7 @@ pub fn set(document: &str, path: &str, value: &str) -> String {
         }
         if root_ws < length && source[root_ws] as i64 == 123 {
             parent_start = root_ws;
-            parent_end = scan_value(source, length, parent_start, 0);
+            parent_end = scan_value_flat(source, length, parent_start);
             have_parent = parent_end > 0;
         }
     } else {
@@ -1728,4 +1964,453 @@ pub fn rm(document: &str, path: &str) -> String {
         idx += 1;
     }
     ret out;
+}
+// ---------------------------------------------------------------------------
+// Parse once, read many
+// ---------------------------------------------------------------------------
+//
+// Every `*_at` accessor above validates the whole document and walks it again
+// from the root, so reading six fields of one document scans it six times.
+// `parse` builds an index of every value -- its span and, for a container, the
+// chain of its children -- in one pass, and `*_in` resolves a path against that
+// index without touching the text except to decode the value it returns.
+//
+//   let doc: Parsed = json::parse(body);        // one pass, validates too
+//   let age = json::i64_in(&doc, "user.age");
+//   json::release(&mut doc);                    // frees the index
+//
+// `Parsed` is a POD handle (plain pointers into an arena block), the same shape
+// `Regex` and `HashSet` use, because a struct with Drop-managed fields cannot
+// be returned or passed by value. It borrows the document: the text must
+// outlive the handle, and `release` frees only the index.
+
+use std::arena;
+
+// Words per value record: key start, key end, value start, value end, first
+// child, next sibling, child count. Children hang off a sibling chain rather
+// than a range so that the index can be built in one depth-first pass: a
+// grandchild is appended between two siblings.
+const NODE_WORDS: i64 = 7;
+
+const FIELD_KEY_START: i64 = 0;
+const FIELD_KEY_END: i64 = 1;
+const FIELD_VALUE_START: i64 = 2;
+const FIELD_VALUE_END: i64 = 3;
+const FIELD_FIRST_CHILD: i64 = 4;
+const FIELD_NEXT_SIBLING: i64 = 5;
+const FIELD_CHILD_COUNT: i64 = 6;
+
+// Growable record table. It only lives inside `parse`.
+type Records {
+    words: i64[],
+}
+
+pub type Parsed {
+    text: *i8,
+    length: i64,
+    nodes: *i64,
+    count: i64,
+    root: i64,
+    ok: bool,
+    arena: *u8,
+}
+
+// A handle with no index. `parse` fills one in.
+pub fn empty_document() -> Parsed {
+    ret Parsed {
+        text: null,
+        length: 0,
+        nodes: null,
+        count: 0,
+        root: -1,
+        ok: false,
+        arena: null,
+    };
+}
+
+inline fn record_get(parsed: &Parsed, node: i64, field: i64) -> i64 {
+    ret parsed.nodes[node * NODE_WORDS + field];
+}
+
+inline fn record_get_records(records: &Records, node: i64, field: i64) -> i64 {
+    ret records.words[node * NODE_WORDS + field];
+}
+
+inline fn records_set(records: &mut Records, node: i64, field: i64, value: i64) {
+    records.words[node * NODE_WORDS + field] = value;
+}
+
+fn record_new(records: &mut Records, key_start: i64, key_end: i64, value_start: i64) -> i64 {
+    let node: i64 = records.words.len() / NODE_WORDS;
+    records.words.push(key_start);
+    records.words.push(key_end);
+    records.words.push(value_start);
+    records.words.push(0);
+    records.words.push(-1);
+    records.words.push(-1);
+    records.words.push(0);
+    ret node;
+}
+
+// Fill `node` from the value that starts at its value_start and return that
+// value's end, or a negative index when the document is malformed. Children are
+// created as they are found and linked through their sibling field.
+fn fill_record(
+    records: &mut Records,
+    source: *i8,
+    length: i64,
+    node: i64,
+    depth: i64
+) -> i64 {
+    if depth > MAX_DEPTH {
+        ret -1;
+    }
+    var cursor: i64 = skip_whitespace(source, length, record_get_records(records, node, FIELD_VALUE_START));
+    if cursor >= length {
+        ret -1;
+    }
+    let byte: i64 = byte_at(source, length, cursor);
+    records_set(records, node, FIELD_VALUE_START, cursor);
+    if byte == 123 || byte == 91 {
+        let close: i64 = if byte == 123 { 125 } else { 93 };
+        var first: i64 = -1;
+        var previous: i64 = -1;
+        var count: i64 = 0;
+        cursor = skip_whitespace(source, length, cursor + 1);
+        if cursor >= length {
+            ret -1;
+        }
+        if byte_at(source, length, cursor) == close {
+            cursor += 1;
+        } else {
+            while true {
+                var key_start: i64 = -1;
+                var key_end: i64 = -1;
+                if byte == 123 {
+                    if byte_at(source, length, cursor) != 34 {
+                        ret -1;
+                    }
+                    key_start = cursor + 1;
+                    let after_key: i64 = scan_string(source, length, key_start);
+                    if after_key < 0 {
+                        ret -1;
+                    }
+                    key_end = after_key - 1;
+                    cursor = skip_whitespace(source, length, after_key);
+                    if cursor >= length || byte_at(source, length, cursor) != 58 {
+                        ret -1;
+                    }
+                    cursor = skip_whitespace(source, length, cursor + 1);
+                }
+                let child: i64 = record_new(records, key_start, key_end, cursor);
+                if first < 0 {
+                    first = child;
+                } else {
+                    records_set(records, previous, FIELD_NEXT_SIBLING, child);
+                }
+                previous = child;
+                let child_end: i64 = fill_record(records, source, length, child, depth + 1);
+                if child_end < 0 {
+                    ret -1;
+                }
+                count += 1;
+                cursor = skip_whitespace(source, length, child_end);
+                if cursor >= length {
+                    ret -1;
+                }
+                let separator: i64 = byte_at(source, length, cursor);
+                cursor += 1;
+                if separator == close {
+                    break;
+                }
+                if separator != 44 {
+                    ret -1;
+                }
+                cursor = skip_whitespace(source, length, cursor);
+            }
+        }
+        records_set(records, node, FIELD_FIRST_CHILD, first);
+        records_set(records, node, FIELD_CHILD_COUNT, count);
+        records_set(records, node, FIELD_VALUE_END, cursor);
+        ret cursor;
+    }
+    let end: i64 = scan_value_flat(source, length, cursor);
+    if end < 0 {
+        ret -1;
+    }
+    records_set(records, node, FIELD_VALUE_END, end);
+    ret end;
+}
+
+@unsafe
+fn store_records(arena_pointer: *u8, source: &i64[], count: i64) -> *i64 {
+    let block: *u8 = arena::alloc(arena_pointer, count * 8, 8);
+    if block == null {
+        ret null;
+    }
+    let words: *i64 = block as *i64;
+    var i: i64 = 0;
+    while i < count {
+        words[i] = (*source)[i];
+        i += 1;
+    }
+    ret words;
+}
+
+// Index `document` once. An invalid document returns a handle with `ok` false
+// and no index, so `*_in` answers "missing" instead of reading garbage.
+pub fn parse(document: &str) -> Parsed {
+    let source: *i8 = document.as_ptr();
+    let length: i64 = document.byte_len();
+    var parsed: Parsed = empty_document();
+    parsed.text = source;
+    parsed.length = length;
+    if length == 0 {
+        ret parsed;
+    }
+    var records: Records = Records { words: array::new<i64>(64) };
+    let root: i64 = record_new(&mut records, -1, -1, 0);
+    let end: i64 = fill_record(&mut records, source, length, root, 0);
+    if end < 0 || skip_whitespace(source, length, end) != length {
+        ret parsed;
+    }
+    let count: i64 = records.words.len();
+    let arena_pointer: *u8 = arena::new(count * 8 + 64);
+    if arena_pointer == null {
+        ret parsed;
+    }
+    let nodes: *i64 = store_records(arena_pointer, &records.words, count);
+    if nodes == null {
+        arena::free(arena_pointer);
+        ret parsed;
+    }
+    parsed.nodes = nodes;
+    parsed.count = count / NODE_WORDS;
+    parsed.root = root;
+    parsed.ok = true;
+    parsed.arena = arena_pointer;
+    ret parsed;
+}
+
+// Release the index. The borrowed document is untouched.
+pub fn release(parsed: &mut Parsed) {
+    if parsed.arena != null {
+        arena::free(parsed.arena);
+    }
+    (*parsed).nodes = null;
+    (*parsed).count = 0;
+    (*parsed).root = -1;
+    (*parsed).ok = false;
+    (*parsed).arena = null;
+}
+
+// True when `document` was indexed successfully.
+pub fn valid_handle(parsed: &Parsed) -> bool {
+    ret parsed.ok;
+}
+
+fn child_for_key(parsed: &Parsed, parent: i64, key: &str) -> i64 {
+    var child: i64 = record_get(parsed, parent, FIELD_FIRST_CHILD);
+    while child >= 0 {
+        let key_start: i64 = record_get(parsed, child, FIELD_KEY_START);
+        if key_start >= 0 {
+            let key_end: i64 = record_get(parsed, child, FIELD_KEY_END);
+            if key_end - key_start == key.byte_len() {
+                if span_equals(parsed.text, parsed.length, key_start, key_end, key) {
+                    ret child;
+                }
+            } else if span_has_escape(parsed.text, parsed.length, key_start, key_end) {
+                let decoded: String = decode_string(parsed.text, parsed.length, key_start, key_end);
+                if decoded.as_str() == key {
+                    ret child;
+                }
+            }
+        }
+        child = record_get(parsed, child, FIELD_NEXT_SIBLING);
+    }
+    ret -1;
+}
+
+fn child_for_index(parsed: &Parsed, parent: i64, index: i64) -> i64 {
+    var child: i64 = record_get(parsed, parent, FIELD_FIRST_CHILD);
+    var position: i64 = 0;
+    while child >= 0 {
+        if position == index {
+            ret child;
+        }
+        child = record_get(parsed, child, FIELD_NEXT_SIBLING);
+        position += 1;
+    }
+    ret -1;
+}
+
+// Resolve a dot-separated path against the index. Returns the record of the
+// value, or -1 when the document is invalid or the path is absent.
+pub fn node_at(parsed: &Parsed, path: &str) -> i64 {
+    if !parsed.ok {
+        ret -1;
+    }
+    var current: i64 = parsed.root;
+    let path_length: i64 = path.byte_len();
+    let path_source: *i8 = path.as_ptr();
+    if path_length == 0 {
+        ret current;
+    }
+    var segment_start: i64 = 0;
+    while segment_start <= path_length {
+        var segment_end: i64 = segment_start;
+        while segment_end < path_length && path_source[segment_end] as i64 != 46 {
+            segment_end += 1;
+        }
+        if segment_end == segment_start {
+            ret -1;
+        }
+        let container: i64 = record_get(parsed, current, FIELD_VALUE_START);
+        let byte: i64 = byte_at(parsed.text, parsed.length, container);
+        if byte == 123 {
+            let segment: String = copy_span(path_source, path_length, segment_start, segment_end);
+            current = child_for_key(parsed, current, segment.as_str());
+        } else if byte == 91 {
+            var index_value: i64 = 0;
+            var digits: i64 = 0;
+            var cursor: i64 = segment_start;
+            var valid_index: bool = true;
+            while cursor < segment_end {
+                let digit: i64 = digit_value(path_source[cursor] as i64);
+                if digit < 0 || index_value > 100000000 {
+                    valid_index = false;
+                    cursor = segment_end;
+                } else {
+                    index_value = index_value * 10 + digit;
+                    digits += 1;
+                    cursor += 1;
+                }
+            }
+            if !valid_index || digits == 0 {
+                ret -1;
+            }
+            current = child_for_index(parsed, current, index_value);
+        } else {
+            ret -1;
+        }
+        if current < 0 {
+            ret -1;
+        }
+        if segment_end >= path_length {
+            ret current;
+        }
+        segment_start = segment_end + 1;
+    }
+    ret current;
+}
+
+// True when `path` resolves inside an indexed document.
+pub fn has_in(parsed: &Parsed, path: &str) -> bool {
+    ret node_at(parsed, path) >= 0;
+}
+
+// Raw JSON text at `path`, or an empty string when absent or invalid.
+pub fn raw_in(parsed: &Parsed, path: &str) -> String {
+    let node: i64 = node_at(parsed, path);
+    if node < 0 {
+        ret string::new(0);
+    }
+    ret copy_span(
+        parsed.text,
+        parsed.length,
+        record_get(parsed, node, FIELD_VALUE_START),
+        record_get(parsed, node, FIELD_VALUE_END)
+    );
+}
+
+// Decoded string at `path`, or an empty string when absent or not a string.
+pub fn str_in(parsed: &Parsed, path: &str) -> String {
+    let node: i64 = node_at(parsed, path);
+    if node < 0 {
+        ret string::new(0);
+    }
+    let start: i64 = record_get(parsed, node, FIELD_VALUE_START);
+    let end: i64 = record_get(parsed, node, FIELD_VALUE_END);
+    if end - start < 2 || byte_at(parsed.text, parsed.length, start) != 34 {
+        ret string::new(0);
+    }
+    ret decode_string(parsed.text, parsed.length, start + 1, end - 1);
+}
+
+// Integer at `path`; reports a missing path or a value outside the i64 range.
+pub fn i64_in(parsed: &Parsed, path: &str) -> (i64, error?) {
+    let node: i64 = node_at(parsed, path);
+    if node < 0 {
+        ret 0, error("json: missing path");
+    }
+    ret parse_i64(
+        parsed.text,
+        parsed.length,
+        record_get(parsed, node, FIELD_VALUE_START),
+        record_get(parsed, node, FIELD_VALUE_END)
+    );
+}
+
+// Unsigned integer at `path`.
+pub fn u64_in(parsed: &Parsed, path: &str) -> (u64, error?) {
+    let node: i64 = node_at(parsed, path);
+    if node < 0 {
+        ret 0_u64, error("json: missing path");
+    }
+    ret parse_u64(
+        parsed.text,
+        parsed.length,
+        record_get(parsed, node, FIELD_VALUE_START),
+        record_get(parsed, node, FIELD_VALUE_END)
+    );
+}
+
+// Float at `path`.
+pub fn f64_in(parsed: &Parsed, path: &str) -> (f64, error?) {
+    let node: i64 = node_at(parsed, path);
+    if node < 0 {
+        ret 0.0, error("json: missing path");
+    }
+    ret parse_f64(
+        parsed.text,
+        parsed.length,
+        record_get(parsed, node, FIELD_VALUE_START),
+        record_get(parsed, node, FIELD_VALUE_END)
+    );
+}
+
+// Boolean at `path`.
+pub fn bool_in(parsed: &Parsed, path: &str) -> (bool, error?) {
+    let node: i64 = node_at(parsed, path);
+    if node < 0 {
+        ret false, error("json: missing path");
+    }
+    let start: i64 = record_get(parsed, node, FIELD_VALUE_START);
+    let end: i64 = record_get(parsed, node, FIELD_VALUE_END);
+    if end - start == 4 && match_literal(parsed.text, parsed.length, start, "true") {
+        ret true, null;
+    }
+    if end - start == 5 && match_literal(parsed.text, parsed.length, start, "false") {
+        ret false, null;
+    }
+    ret false, error("json: expected a boolean");
+}
+
+// Number of elements (array) or members (object) at `path`.
+pub fn len_in(parsed: &Parsed, path: &str) -> (i64, error?) {
+    let node: i64 = node_at(parsed, path);
+    if node < 0 {
+        ret 0, error("json: missing path");
+    }
+    let container: i64 = record_get(parsed, node, FIELD_VALUE_START);
+    let byte: i64 = byte_at(parsed.text, parsed.length, container);
+    if byte != 91 && byte != 123 {
+        ret 0, error("json: not a container");
+    }
+    ret record_get(parsed, node, FIELD_CHILD_COUNT), null;
+}
+
+// Number of values in the index, for diagnostics and tests.
+pub fn node_count(parsed: &Parsed) -> i64 {
+    ret parsed.count;
 }

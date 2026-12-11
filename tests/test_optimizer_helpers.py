@@ -7,6 +7,7 @@ from protea.optimizer import (
     _expression_stats,
     _loop_body_exits,
     annotate_loop_exits,
+    fold_adjacent_literal_appends,
     fold_expr,
 )
 
@@ -351,6 +352,47 @@ def test_affine_state_closed_form_rejects_overflowing_constants():
     assert _affine_state_closed_form(1, 0, 0) == (1, 0, 0)
 
 
+def _enum_variant(name, value):
+    return {"kind": "var", "name": name, "_enum_value": value, "_type": "Axis"}
+
+
+def test_fold_expr_folds_comparisons_between_enum_variants():
+    left = _enum_variant("Axis::Horizontal", 0)
+    for op, expected in (
+        ("==", True),
+        ("!=", False),
+        ("<", False),
+        ("<=", True),
+        (">", False),
+        (">=", True),
+    ):
+        node = {
+            "kind": "binary",
+            "op": op,
+            "left": deepcopy(left),
+            "right": _enum_variant("Axis::Horizontal", 0),
+            "_type": "bool",
+        }
+        assert fold_expr(node) == {"kind": "bool", "value": expected, "_type": "bool"}
+    different = {
+        "kind": "binary",
+        "op": "==",
+        "left": deepcopy(left),
+        "right": _enum_variant("Axis::Vertical", 1),
+        "_type": "bool",
+    }
+    assert fold_expr(different) == {"kind": "bool", "value": False, "_type": "bool"}
+    # A runtime enum value has no `_enum_value`, so the comparison stays.
+    runtime = {
+        "kind": "binary",
+        "op": "==",
+        "left": {"kind": "var", "name": "axis", "_type": "Axis"},
+        "right": _enum_variant("Axis::Horizontal", 0),
+        "_type": "bool",
+    }
+    assert fold_expr(runtime)["kind"] == "binary"
+
+
 def _float(value, suffix="f64"):
     return {"kind": "float", "value": value, "_suffix": suffix, "_type": suffix}
 
@@ -415,3 +457,82 @@ def test_fold_expr_sees_through_the_cast_a_module_constant_carries():
         "_type": "f64",
     }
     assert fold_expr(negated)["value"] == -1.5707963267948966
+
+
+def _append_str_statement(receiver, text):
+    return {
+        "kind": "expr",
+        "value": {
+            "kind": "call",
+            "name": "__protea_mod_std__string__impl__i8____append_str",
+            "args": [deepcopy(receiver), {"kind": "string", "value": text, "_type": "&str"}],
+            "_method": True,
+            "_method_name": "append_str",
+            "_native_lowering": "string_append",
+            "_type": "bool",
+        },
+    }
+
+
+def _append_i64_statement(receiver, value):
+    return {
+        "kind": "expr",
+        "value": {
+            "kind": "call",
+            "name": "__protea_mod_std__string__impl__i8____append_i64",
+            "args": [deepcopy(receiver), {"kind": "int", "value": value, "_type": "i64"}],
+            "_method": True,
+            "_method_name": "append_i64",
+            "_type": "bool",
+        },
+    }
+
+
+def _out_receiver(column=5):
+    return {"kind": "unary", "op": "*", "value": {"kind": "var", "name": "out", "_col": column}, "_type": "i8[]"}
+
+
+def test_fold_adjacent_literal_appends_joins_a_run():
+    body = [
+        _append_str_statement(_out_receiver(5), "Hello, "),
+        _append_str_statement(_out_receiver(9), "world"),
+        _append_str_statement(_out_receiver(13), "!"),
+    ]
+    assert fold_adjacent_literal_appends(body) == 2
+    assert len(body) == 1
+    assert body[0]["value"]["args"][1]["value"] == "Hello, world!"
+
+
+def test_fold_adjacent_literal_appends_stops_at_a_runtime_value():
+    body = [
+        _append_str_statement(_out_receiver(), "a"),
+        _append_i64_statement(_out_receiver(), 7),
+        _append_str_statement(_out_receiver(), "b"),
+        _append_str_statement(_out_receiver(21), "c"),
+    ]
+    assert fold_adjacent_literal_appends(body) == 1
+    assert [statement["value"]["_method_name"] for statement in body] == [
+        "append_str",
+        "append_i64",
+        "append_str",
+    ]
+    assert body[2]["value"]["args"][1]["value"] == "bc"
+
+
+def test_fold_adjacent_literal_appends_keeps_different_receivers_apart():
+    other = {"kind": "unary", "op": "*", "value": {"kind": "var", "name": "log"}, "_type": "i8[]"}
+    body = [
+        _append_str_statement(_out_receiver(), "a"),
+        _append_str_statement(other, "b"),
+    ]
+    assert fold_adjacent_literal_appends(body) == 0
+    assert len(body) == 2
+
+
+def test_fold_adjacent_literal_appends_does_not_touch_a_used_result():
+    used = _append_str_statement(_out_receiver(), "a")
+    used["kind"] = "let"
+    used["name"] = "ok"
+    body = [used, _append_str_statement(_out_receiver(), "b")]
+    assert fold_adjacent_literal_appends(body) == 0
+    assert len(body) == 2

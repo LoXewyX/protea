@@ -11,23 +11,29 @@
 //   - `CreateWindow` with the root visual, `CreateGC`, `MapWindow`;
 //   - `InternAtom`, `ChangeProperty` for the title and WM_DELETE_WINDOW;
 //   - `PutImage` of a 24/32-bit BGRX buffer;
-//   - the event loop subset Expose, KeyPress (Escape), ClientMessage close
-//     requests and DestroyNotify.
+//   - keyboard, mouse, motion, enter/leave and Expose events through
+//     `next_event`, plus the older `wait_event` summary loop;
+//   - the keycode to keysym table through `load_keymap`.
 //
 //   use std::gfx;
 //   use std::x11;
 //
-//   var window: x11::Window = x11::open(640, 400, "hello");
+//   var window: x11::Window = x11::empty_window();
+//   x11::open(&mut window, 640, 400, "hello");
+//   var keymap: x11::Keymap = x11::load_keymap(&window);
 //   var canvas: Canvas = gfx::new(640, 400);
 //   // ... draw ...
 //   x11::put_image(&window, canvas.width, canvas.height, canvas.pixels);
 //   while true {
-//       let event: i64 = x11::wait_event(&window, 16);
-//       if event == x11::EVENT_CLOSE { break; }
-//       if event == x11::EVENT_REPAINT {
-//           x11::put_image(&window, canvas.width, canvas.height, canvas.pixels);
+//       var event: x11::Event = x11::next_event(&window, 16);
+//       if event.kind == x11::EVENT_CLOSE { break; }
+//       if event.kind == x11::EVENT_KEY_DOWN {
+//           let sym: i64 = x11::key_symbol(&keymap, event.keycode);
+//           // `sym` is an X11 keysym: 'w' is 119, arrows are 0xff51..0xff54.
 //       }
+//       x11::put_image(&window, canvas.width, canvas.height, canvas.pixels);
 //   }
+//   x11::free_keymap(&mut keymap);
 //   x11::close(&mut window);
 //
 // Pixel data is sent in the server's ZPixmap format: one 32-bit word per
@@ -39,6 +45,7 @@
 // graphics stack stays dependency free; for a full toolkit the same protocol
 // surface is what Xlib exposes.
 
+use std::arena;
 use std::array;
 use std::buffer;
 use std::io;
@@ -46,10 +53,30 @@ use std::net;
 use std::os;
 use std::string;
 
-// Event codes returned by `wait_event`.
+// PutImage uploads through one static buffer instead of a fresh dynamic array
+// per band; presenting frames must not grow the bump pool.
+use "x11_fast.asm" {
+    fn x11_put_image_bands(
+        socket: i64,
+        window_id: i64,
+        gc: i64,
+        depth: i64,
+        params: *i64,
+        pixels: *u32
+    ) -> i64;
+}
+
+// Event kinds returned by `wait_event` and `next_event`.
 pub const EVENT_NONE: i64 = 0;
 pub const EVENT_CLOSE: i64 = 1;
 pub const EVENT_REPAINT: i64 = 2;
+pub const EVENT_KEY_DOWN: i64 = 3;
+pub const EVENT_KEY_UP: i64 = 4;
+pub const EVENT_MOUSE_DOWN: i64 = 5;
+pub const EVENT_MOUSE_UP: i64 = 6;
+pub const EVENT_MOUSE_MOVE: i64 = 7;
+pub const EVENT_ENTER: i64 = 8;
+pub const EVENT_LEAVE: i64 = 9;
 
 // X11 request opcodes.
 const OP_CREATE_WINDOW: i64 = 1;
@@ -61,11 +88,26 @@ const OP_CREATE_GC: i64 = 55;
 const OP_FREE_GC: i64 = 60;
 const OP_PUT_IMAGE: i64 = 72;
 
-// Event codes.
+// Event codes on the wire.
 const EVENT_KEY_PRESS: i64 = 2;
+const EVENT_KEY_RELEASE: i64 = 3;
+const EVENT_BUTTON_PRESS: i64 = 4;
+const EVENT_BUTTON_RELEASE: i64 = 5;
+const EVENT_MOTION_NOTIFY: i64 = 6;
+const EVENT_ENTER_NOTIFY: i64 = 7;
+const EVENT_LEAVE_NOTIFY: i64 = 8;
 const EVENT_EXPOSE: i64 = 12;
 const EVENT_DESTROY_NOTIFY: i64 = 17;
 const EVENT_CLIENT_MESSAGE: i64 = 33;
+
+// Opcodes and reply constants used by the keyboard mapping request.
+const OP_GET_KEYBOARD_MAPPING: i64 = 101;
+
+// Event mask selected on the window: key and button press/release, pointer
+// motion, enter/leave, expose and structure changes. Without CwEventMask the
+// server would only deliver Expose and ClientMessage.
+const WINDOW_EVENT_MASK: i64 = 163967;
+const CW_EVENT_MASK: i64 = 2048;
 
 // Predefined atoms and property types.
 const ATOM_STRING: i64 = 31;
@@ -92,7 +134,34 @@ pub type Window {
     pub next_id: i64,
     pub wm_protocols: i64,
     pub wm_delete: i64,
+    pub min_keycode: i64,
+    pub max_keycode: i64,
     pub open: bool,
+}
+
+// One decoded X11 input event. `kinds` use the EVENT_* constants above.
+// `x`/`y` are window-relative pixel coordinates (0,0 is the top-left corner)
+// and are only meaningful for pointer events. `state` is the X11 modifier and
+// button mask. `keysym` is filled by `key_symbol`, not by `next_event`.
+pub type Event {
+    pub kind: i64,
+    pub keycode: i64,
+    pub keysym: i64,
+    pub button: i64,
+    pub x: i64,
+    pub y: i64,
+    pub state: i64,
+    pub pressed: bool,
+}
+
+// Keycode -> keysym translation table, loaded once with `load_keymap`.
+// `per_keycode` is normally 2 (unshifted and shifted) or 4.
+pub type Keymap {
+    pub keysyms: *u32,
+    pub arena: *u8,
+    pub min_keycode: i64,
+    pub max_keycode: i64,
+    pub per_keycode: i64,
 }
 
 // A closed window value, used as the zero state before `open` succeeds.
@@ -111,7 +180,34 @@ pub fn empty_window() -> Window {
         next_id: 0,
         wm_protocols: 0,
         wm_delete: 0,
+        min_keycode: 0,
+        max_keycode: 0,
         open: false,
+    };
+}
+
+// A zeroed event, used as the return value on a timeout.
+pub fn empty_event() -> Event {
+    ret Event {
+        kind: EVENT_NONE,
+        keycode: 0,
+        keysym: 0,
+        button: 0,
+        x: 0,
+        y: 0,
+        state: 0,
+        pressed: false,
+    };
+}
+
+// A keymap that holds no table; `key_symbol` returns 0 for it.
+pub fn empty_keymap() -> Keymap {
+    ret Keymap {
+        keysyms: null,
+        arena: null,
+        min_keycode: 0,
+        max_keycode: 0,
+        per_keycode: 0,
     };
 }
 
@@ -213,14 +309,14 @@ fn read_exact(socket: i64, base: *u8, count: i64) -> error? {
 // --- Authentication ---------------------------------------------------------
 
 @unsafe
-fn region_equals(data: &i8[], start: i64, length: i64, text: &str) -> bool {
+fn region_equals(data: *i8, start: i64, length: i64, text: &str) -> bool {
     if length != text.byte_len() {
         ret false;
     }
     let other: *u8 = text.as_ptr() as *u8;
     var index: i64 = 0;
     while index < length {
-        let left: u8 = (*data)[start + index] as u8;
+        let left: u8 = data[start + index] as u8;
         if left != other[index] {
             ret false;
         }
@@ -230,8 +326,8 @@ fn region_equals(data: &i8[], start: i64, length: i64, text: &str) -> bool {
 }
 
 @unsafe
-fn be16(data: &i8[], index: i64) -> i64 {
-    ret (((((*data)[index] as u8) as i64) << 8)) | (((*data)[index + 1] as u8) as i64);
+fn be16(data: *i8, index: i64) -> i64 {
+    ret (((data[index] as u8) as i64) << 8) | ((data[index + 1] as u8) as i64);
 }
 
 // Copy the MIT-MAGIC-COOKIE-1 data for `display_number` from an Xauthority
@@ -243,9 +339,14 @@ fn read_cookie(path: &str, display_number: &str, cookie: &mut u8[]) -> i64 {
     if total <= 0 {
         ret 0;
     }
+    // `i8[]` supports Python-style text indexing, which decodes UTF-8 and
+    // rewrites invalid sequences as U+FFFD. An Xauthority file is raw bytes,
+    // so read through a pointer: a cookie byte such as 0xF6 would otherwise
+    // come back as 0xFD and the server would reject the connection.
+    let base: *i8 = &raw data[0];
     var offset: i64 = 0;
     while offset + 2 <= total {
-        let family: i64 = be16(&data, offset);
+        let family: i64 = be16(base, offset);
         offset += 2;
         var fields: i64 = 0;
         var address_start: i64 = 0;
@@ -260,7 +361,7 @@ fn read_cookie(path: &str, display_number: &str, cookie: &mut u8[]) -> i64 {
                 offset = total;
                 break;
             }
-            let field_length: i64 = be16(&data, offset);
+            let field_length: i64 = be16(base, offset);
             let field_start: i64 = offset + 2;
             if field_length < 0 || field_start + field_length > total {
                 offset = total;
@@ -287,14 +388,14 @@ fn read_cookie(path: &str, display_number: &str, cookie: &mut u8[]) -> i64 {
         if family != 256 && family != 65535 {
             skip;
         }
-        let name_matches: bool = region_equals(&data, name_start, name_length, "MIT-MAGIC-COOKIE-1");
-        let number_matches: bool = region_equals(&data, number_start, number_length, display_number);
+        let name_matches: bool = region_equals(base, name_start, name_length, "MIT-MAGIC-COOKIE-1");
+        let number_matches: bool = region_equals(base, number_start, number_length, display_number);
         if !name_matches || !number_matches || value_length <= 0 || value_length > 64 {
             skip;
         }
         var index: i64 = 0;
         while index < value_length {
-            cookie.push(data[value_start + index] as u8);
+            cookie.push(base[value_start + index] as u8);
             index += 1;
         }
         ret value_length;
@@ -414,6 +515,8 @@ fn setup(socket: i64, cookie: &u8[], state: &mut Window) -> error? {
         ret error("x11: the root visual is not 32 bits per pixel");
     }
     state.depth = root_depth;
+    state.min_keycode = byte_at(base, 26);
+    state.max_keycode = byte_at(base, 27);
     ret null;
 }
 
@@ -429,7 +532,7 @@ fn create_window(window: &mut Window, x: i64, y: i64, title: &str) -> error? {
     var request: u8[] = array::new<u8>(40);
     push_byte(&mut request, OP_CREATE_WINDOW as u8);
     push_byte(&mut request, 0); // CopyFromParent depth
-    push_u16(&mut request, 9);
+    push_u16(&mut request, 10);
     push_u32(&mut request, window.id);
     push_u32(&mut request, window.root);
     push_u16(&mut request, x);
@@ -439,8 +542,9 @@ fn create_window(window: &mut Window, x: i64, y: i64, title: &str) -> error? {
     push_u16(&mut request, 0); // border width
     push_u16(&mut request, 1); // InputOutput
     push_u32(&mut request, 0); // CopyFromParent visual
-    push_u32(&mut request, 2); // value mask: background pixel
+    push_u32(&mut request, 2 | CW_EVENT_MASK); // background pixel + event mask
     push_u32(&mut request, 0); // black background
+    push_u32(&mut request, WINDOW_EVENT_MASK);
     var failure: error? = send_request(window.socket, &request);
     request.free();
     if failure != null {
@@ -666,56 +770,28 @@ pub fn put_image(window: &Window, width: i64, height: i64, pixels: *u32) -> (i64
         ret 0, error("x11: null pixel buffer");
     }
     // One request can hold at most 65535 words (24 bytes of header plus four
-    // bytes per pixel), so upload in horizontal bands. A single 480x300 image
-    // already exceeds the 16-bit request length and would otherwise truncate.
+    // bytes per pixel); the assembly helper splits the image into bands.
     let max_pixels: i64 = 65529; // 65535 words minus the six header words
     if width > max_pixels {
         ret 0, error("x11: image row is wider than one PutImage request");
     }
-    var band_height: i64 = max_pixels / width;
-    if band_height < 1 {
-        band_height = 1;
-    }
-    if band_height > height {
-        band_height = height;
-    }
 
+    var params: i64[2] = [0; 2];
+    params[0] = width;
+    params[1] = height;
     var written: i64 = 0;
-    var top: i64 = 0;
-    while top < height {
-        var rows: i64 = height - top;
-        if rows > band_height {
-            rows = band_height;
-        }
-        var request: u8[] = array::new<u8>(24 + width * rows * 4);
-        push_byte(&mut request, OP_PUT_IMAGE as u8);
-        push_byte(&mut request, 2); // ZPixmap
-        push_u16(&mut request, 6 + width * rows);
-        push_u32(&mut request, window.id);
-        push_u32(&mut request, window.gc);
-        push_u16(&mut request, width);
-        push_u16(&mut request, rows);
-        push_u16(&mut request, 0);
-        push_u16(&mut request, top);
-        push_byte(&mut request, 0); // left pad
-        push_byte(&mut request, window.depth as u8);
-        push_u16(&mut request, 0);
-
-        // A 0x00RRGGBB word is already B, G, R, 0 in little-endian memory, so
-        // append the band's pixels in one bulk copy instead of four byte pushes
-        // per pixel.
-        array::append_bytes_u8(
-            request,
-            (&raw pixels[top * width]) as *u8,
-            width * rows * 4
+    unsafe {
+        written = x11_fast::x11_put_image_bands(
+            window.socket,
+            window.id,
+            window.gc,
+            window.depth,
+            &raw params[0],
+            pixels
         );
-        var failure: error? = send_request(window.socket, &request);
-        written += request.len();
-        request.free();
-        if failure != null {
-            ret 0, failure;
-        }
-        top += rows;
+    }
+    if written < 0 {
+        ret 0, error("x11: image upload failed");
     }
     ret written, null;
 }
@@ -727,28 +803,26 @@ pub fn wait_event(window: &Window, timeout_ms: i64) -> (i64, error?) {
     if !window.open || window.socket < 0 {
         ret EVENT_CLOSE, null;
     }
-    var descriptors: i64[] = array::new<i64>(1);
-    descriptors.push(window.socket);
-    var ready: u8[] = array::new<u8>(1);
-    ready.push(0);
+    // Fixed one-element arrays: polling happens once per frame, so this path
+    // must not allocate from the bump-backed dynamic-array heap.
+    var descriptors: i64[1] = [0; 1];
+    descriptors[0] = window.socket;
+    var ready: u8[1] = [0; 1];
     var count: i64 = 0;
     var failure: error? = null;
-    count, failure = buffer::poll_fds(&mut descriptors, &mut ready, timeout_ms);
-    descriptors.free();
+    unsafe {
+        count, failure = net::poll_fds(&raw descriptors[0], 1, timeout_ms, &raw ready[0]);
+    }
     if failure != null {
-        ready.free();
         ret EVENT_NONE, failure;
     }
     if count <= 0 {
-        ready.free();
         ret EVENT_NONE, null;
     }
-    ready.free();
 
-    var event: u8[] = zeros(32);
+    var event: u8[32] = [0; 32];
     failure = read_exact(window.socket, &raw event[0], 32);
     if failure != null {
-        event.free();
         ret EVENT_CLOSE, failure;
     }
     let event_base: *u8 = &raw event[0];
@@ -769,8 +843,180 @@ pub fn wait_event(window: &Window, timeout_ms: i64) -> (i64, error?) {
             result = EVENT_CLOSE;
         }
     }
-    event.free();
     ret result, null;
+}
+
+// Wait up to `timeout_ms` for the next input, repaint or close event. Returns
+// an event with `kind == EVENT_NONE` on timeout. Unlike `wait_event`, key and
+// pointer events are reported instead of being folded into a summary, and
+// Escape does not close the window: the caller decides what Escape means.
+// A negative timeout waits indefinitely.
+pub fn next_event(window: &Window, timeout_ms: i64, event: &mut Event) -> error? {
+    event.kind = EVENT_NONE;
+    event.keycode = 0;
+    event.keysym = 0;
+    event.button = 0;
+    event.x = 0;
+    event.y = 0;
+    event.state = 0;
+    event.pressed = false;
+    if !window.open || window.socket < 0 {
+        event.kind = EVENT_CLOSE;
+        ret null;
+    }
+    var descriptors: i64[1] = [0; 1];
+    descriptors[0] = window.socket;
+    var ready: u8[1] = [0; 1];
+    var count: i64 = 0;
+    var failure: error? = null;
+    unsafe {
+        count, failure = net::poll_fds(&raw descriptors[0], 1, timeout_ms, &raw ready[0]);
+    }
+    if failure != null {
+        ret failure;
+    }
+    if count <= 0 {
+        ret null;
+    }
+
+    var raw: u8[32] = [0; 32];
+    failure = read_exact(window.socket, &raw raw[0], 32);
+    if failure != null {
+        event.kind = EVENT_CLOSE;
+        ret failure;
+    }
+    let base: *u8 = &raw raw[0];
+    let code: i64 = byte_at(base, 0);
+    if code == EVENT_KEY_PRESS {
+        event.kind = EVENT_KEY_DOWN;
+        event.keycode = byte_at(base, 1);
+        event.pressed = true;
+    } else if code == EVENT_KEY_RELEASE {
+        event.kind = EVENT_KEY_UP;
+        event.keycode = byte_at(base, 1);
+    } else if code == EVENT_BUTTON_PRESS {
+        event.kind = EVENT_MOUSE_DOWN;
+        event.button = byte_at(base, 1);
+        event.pressed = true;
+    } else if code == EVENT_BUTTON_RELEASE {
+        event.kind = EVENT_MOUSE_UP;
+        event.button = byte_at(base, 1);
+    } else if code == EVENT_MOTION_NOTIFY {
+        event.kind = EVENT_MOUSE_MOVE;
+    } else if code == EVENT_ENTER_NOTIFY {
+        event.kind = EVENT_ENTER;
+    } else if code == EVENT_LEAVE_NOTIFY {
+        event.kind = EVENT_LEAVE;
+    } else if code == EVENT_EXPOSE {
+        event.kind = EVENT_REPAINT;
+    } else if code == EVENT_DESTROY_NOTIFY {
+        event.kind = EVENT_CLOSE;
+    } else if code == EVENT_CLIENT_MESSAGE {
+        let message_type: i64 = u32_at(base, 8);
+        let message: i64 = u32_at(base, 12);
+        if window.wm_protocols != 0 && message_type == window.wm_protocols && message == window.wm_delete {
+            event.kind = EVENT_CLOSE;
+        }
+    }
+    // All pointer events carry event-x/event-y at bytes 24/26 and the modifier
+    // and button state at byte 28. Expose leaves them at zero, which is fine.
+    if event.kind == EVENT_MOUSE_DOWN || event.kind == EVENT_MOUSE_UP
+        || event.kind == EVENT_MOUSE_MOVE || event.kind == EVENT_ENTER
+        || event.kind == EVENT_LEAVE {
+        event.x = u16_at(base, 24);
+        event.y = u16_at(base, 26);
+        event.state = u16_at(base, 28);
+    }
+    ret null;
+}
+
+// Fetch the server's keycode to keysym table. The table is owned by the
+// returned Keymap and must be released with `free_keymap`. On failure the
+// result is empty and `key_symbol` returns 0.
+pub fn load_keymap(window: &Window) -> Keymap {
+    var keymap: Keymap = empty_keymap();
+    if !window.open || window.socket < 0 || window.max_keycode < window.min_keycode {
+        ret keymap;
+    }
+    let count: i64 = window.max_keycode - window.min_keycode + 1;
+    var request: u8[] = array::new<u8>(8);
+    push_byte(&mut request, OP_GET_KEYBOARD_MAPPING as u8);
+    push_byte(&mut request, 0);
+    push_u16(&mut request, 2);
+    push_byte(&mut request, window.min_keycode as u8);
+    push_byte(&mut request, count as u8);
+    push_byte(&mut request, 0);
+    push_byte(&mut request, 0);
+    var failure: error? = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        ret keymap;
+    }
+
+    var header: u8[] = zeros(32);
+    failure = read_exact(window.socket, &raw header[0], 32);
+    if failure != null {
+        header.free();
+        ret keymap;
+    }
+    let base: *u8 = &raw header[0];
+    let per_keycode: i64 = byte_at(base, 1);
+    let keymap_bytes: i64 = u32_at(base, 4) * 4;
+    header.free();
+    if per_keycode < 1 || keymap_bytes < per_keycode * count * 4 {
+        ret keymap;
+    }
+    let arena_pointer: *u8 = arena::new(keymap_bytes + 32);
+    if arena_pointer == null {
+        ret keymap;
+    }
+    let table: *u8 = arena::alloc(arena_pointer, keymap_bytes, 4);
+    if table == null {
+        arena::free(arena_pointer);
+        ret keymap;
+    }
+    failure = read_exact(window.socket, table, keymap_bytes);
+    if failure != null {
+        arena::free(arena_pointer);
+        ret keymap;
+    }
+    keymap.keysyms = table as *u32;
+    keymap.arena = arena_pointer;
+    keymap.min_keycode = window.min_keycode;
+    keymap.max_keycode = window.max_keycode;
+    keymap.per_keycode = per_keycode;
+    ret keymap;
+}
+
+// Translate a keycode into its first (unshifted) X11 keysym. Returns 0 when
+// the keymap has no entry for that keycode.
+pub fn key_symbol(keymap: &Keymap, keycode: i64) -> i64 {
+    if keymap.keysyms == null || keymap.per_keycode <= 0 {
+        ret 0;
+    }
+    if keycode < keymap.min_keycode || keycode > keymap.max_keycode {
+        ret 0;
+    }
+    let offset: i64 = (keycode - keymap.min_keycode) * keymap.per_keycode;
+    var column: i64 = 0;
+    while column < keymap.per_keycode {
+        let symbol: i64 = keymap.keysyms[offset + column] as i64;
+        if symbol != 0 {
+            ret symbol;
+        }
+        column += 1;
+    }
+    ret 0;
+}
+
+// Release the keymap table. Calling this twice is safe.
+pub fn free_keymap(keymap: &mut Keymap) {
+    if keymap.arena != null {
+        arena::free(keymap.arena);
+    }
+    keymap.arena = null;
+    keymap.keysyms = null;
+    keymap.per_keycode = 0;
 }
 
 // Destroy the window, free its GC, and close the display socket. Calling this

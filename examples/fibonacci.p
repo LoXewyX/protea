@@ -1,4 +1,5 @@
 use std::io;
+
 fn fib(pos: i64) -> i64 {
     var a: i64 = 0;
     var b: i64 = 1;

@@ -25,6 +25,8 @@ Convenciones:
       símbolos para que `gdb` muestre funciones y líneas.
 - [x] `panic(mensaje)` con ubicación (archivo:línea) (2026-11-24).
       Backtrace mínimo sigue pendiente.
+- [x] Devolver un valor con `Drop` desde una función e inicializar un local
+      con el resultado de una llamada (2026-12-10).
 - [ ] Códigos de diagnóstico estables (`E0001`, ...): infraestructura `code`
       añadida a `ProteaError`; falta asignar códigos y warnings.
 - [x] Formato de diagnóstico documentado en `docs/diagnostics.md` (texto y JSON) (2026-11-24).
@@ -42,8 +44,10 @@ Convenciones:
       `new_static` + `try_add` (2026-11-20).
 - [ ] `String` nominal con validación UTF-8 en la frontera (cierra SA-8).
 - [ ] Arrays dinámicos de structs, enums y strings.
-- [ ] Genéricos de propósito general: funciones libres, implementaciones de
-      interfaces y restricciones (`T: Trait`).
+- [x] Genéricos de propósito general: funciones libres con inferencia a través
+      de referencias, punteros y arrays, y especializaciones `void` (2026-12-10).
+- [ ] Genéricos de propósito general: implementaciones de interfaces y
+      restricciones (`T: Trait`).
 - [ ] Iteradores y adaptadores básicos (`map`, `filter`, `fold`, `take`).
 - [ ] `Range<T>` como campo de tipo y en firmas `extern`.
 - [ ] `error` con mensajes dinámicos (formateados en runtime).
@@ -90,8 +94,11 @@ Convenciones:
 ## P1 — Seguridad y semántica
 
 - [ ] Cerrar SA-4: handles move-only con `Drop` para `net`, `task`, `channel`
-      y `arena` (sin doble close ni use-after-free). `std::thread::threads::Thread`
-      ya cubre los handles de hilo; los spawns crudos siguen devolviendo `*u8`.
+      y `arena` (sin doble close ni use-after-free). Hechos: `Thread`
+      (`std::thread::threads`), `Channel` (`std::channel::owned`) y `TaskPool`
+      (`std::thread::task::owned`) (2026-12-10). Los constructores ya pueden
+      devolver el tipo con `Drop`; faltan `net` (descriptores `i64`), `arena`
+      y retirar o marcar `@unsafe` las funciones crudas equivalentes.
 - [ ] Cerrar SA-8: `String` nominal y validación UTF-8.
 - [ ] Borrow checker path-sensitive, NLL completo y reborrowing.
 - [ ] Cierre ordenado en `process::exit` o API explícita que ejecute `Drop`.
@@ -198,6 +205,8 @@ Convenciones:
 
 - [x] (Hecho 2026-12-04) Una `const` declarada en el fichero raíz ya es visible para las funciones de ese mismo fichero. `pub const x: i64 = 3; fn main() { std::io::println(x); }` fallaba con `E0301: unknown variable 'x'` porque la expansión de módulos llenaba `root_constants` sólo con lo importado y nunca registraba las declaraciones del raíz: la constante sólo podía usarse desde otro fichero. Ahora `protea/modules.py` sustituye también las del raíz (literal + `as` al tipo declarado) antes del análisis semántico, marca la declaración `_referenced` para que el chequeo de "nunca usado" no la vea desaparecer del AST, y rechaza prestarla con un mensaje propio ("is a compile-time value and cannot be borrowed"). Tests: `test_root_module_constant_is_visible_inside_root_functions`, `test_root_module_constant_cannot_be_borrowed`. Sigue sin funcionar en inicializadores de globales, igual que con constantes importadas (limitación aparte).
 - [x] (Hecho 2026-12-04) Un argumento ya no pasa por RAX: `mov rax, 3` / `mov rdi, rax` se pliega a `mov rdi, 3` cuando `_rax_dead_after` prueba que RAX muere después (GPR, inmediato o `qword [...]`). Dos instrucciones menos en el `main` del ejemplo reportado; sólo coste/bytes, sin afirmación de tiempo. Test: `test_peephole_writes_a_staged_argument_straight_to_the_argument_register`. En el mismo pase, la normalización de 32 bits deja de costar dos instrucciones (`mov r12, rdi` + `mov r12d, r12d` → `mov r12d, edi`, también con inmediato que quepa) y el self-move de 32 bits duplicado en retornos de `u32` se queda en uno: el ensamblado de `gfx_bench` baja de 6 040 a 5 979 líneas con PNG/PPM idénticos. Tests: `test_peephole_folds_a_parameter_copy_and_its_32_bit_normalisation`, `test_peephole_drops_a_repeated_32_bit_self_move`.
+
+- [x] (Hecho 2026-12-04) La comparación `f64` ya no carga su hoja derecha en `xmm1`: `ucomisd` acepta m64 o XMM y cada hoja tiene uno (pool `.rodata` para el literal, `xmm8`-`xmm15` para el local homado, slot del marco en su defecto). Las tres rutas (rama de `if`/`while`, materialización con `setcc`, cadena de dos operandos) comparten `_emit_float64_comparison`; en `escape_time` desaparece un `movsd` por iteración y el render de `gfx_bench` pierde 15 instrucciones con PNG/PPM idénticos. Medido: render neutro (±0,2 % en A/B de 21 pasadas por orden; `present` tiene un artefacto de orden del 11 % y no cuenta), y en `benchmarks/math` `sin` −0,50 % en dos sesiones, `pow` −1,4/−1,6 %, `cbrt` −0,6 %, el resto dentro de la banda. Se mantiene por ser estrictamente menos trabajo. Test: `test_f64_comparisons_keep_the_right_leaf_as_a_source_operand`. El punto 3 de la auditoría (inliner con cuerpos de memoria) queda pendiente: exige inlinar sentencias, no una expresión.
 
 ## P3 — Calidad y mantenibilidad del codegen
 

@@ -45,11 +45,74 @@ def tokenize(source: str) -> list[Token]:
             message = (
                 "unterminated raw string"
                 if error_kind == 1
+                else "unterminated regex literal"
+                if error_kind == 2
                 else f"unexpected character near {snippet!r}"
             )
             raise ProteaError(message, line=line, col=col)
         return [Token(kind, value, line, col) for kind, value, line, col in parts]
     return _tokenize_python(source)
+
+
+# A `/` starts a regex literal unless the previous token can end an expression;
+# after `x`, `)`, a number or a string it is division. Keywords that introduce
+# an expression keep the literal reading, so `ret /x/;` and `let r = /x/;` work.
+_REGEX_START_KEYWORDS = frozenset(
+    {
+        "ret",
+        "return",
+        "let",
+        "var",
+        "if",
+        "else",
+        "while",
+        "for",
+        "in",
+        "match",
+        "case",
+        "skip",
+        "break",
+        "and",
+        "or",
+        "not",
+        "await",
+    }
+)
+
+
+def _regex_can_start(tokens: list[Token], source: str, pos: int) -> bool:
+    if pos + 1 < len(source) and source[pos + 1] in "/=":
+        return False
+    if not tokens:
+        return True
+    last = tokens[-1]
+    if last.kind in ("NUMBER", "FLOAT", "STRING", "BYTES", "CHAR", "REGEX"):
+        return False
+    if last.kind == "ID":
+        return last.value in _REGEX_START_KEYWORDS
+    return last.value not in (")", "]", "}")
+
+
+def _scan_regex(source: str, pos: int, line: int, col: int) -> int:
+    """Return the index just past the closing `/`, or raise for an open literal."""
+    i = pos + 1
+    in_class = False
+    while i < len(source):
+        ch = source[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "\n":
+            break
+        if in_class:
+            if ch == "]":
+                in_class = False
+        elif ch == "[":
+            in_class = True
+        elif ch == "/":
+            return i + 1
+        i += 1
+    raise ProteaError("unterminated regex literal", line=line, col=col)
 
 
 def _tokenize_python(source: str) -> list[Token]:
@@ -97,6 +160,12 @@ def _tokenize_python(source: str) -> list[Token]:
                         col += 1
                 pos = end
                 continue
+        if source[pos] == "/" and _regex_can_start(out, source, pos):
+            end = _scan_regex(source, pos, line, col)
+            out.append(Token("REGEX", source[pos:end], line, col))
+            col += end - pos
+            pos = end
+            continue
         match = _TOKEN_RE.match(source, pos)
         if not match:
             snippet = source[pos:pos + 20].split("\n", 1)[0]

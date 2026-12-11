@@ -1,0 +1,8 @@
+module:
+  name: "std::channel::owned"
+  description: "Move-only owning Channel with Drop over std::channel handles."
+
+dependencies:
+- "std::channel"
+
+source: owned.p

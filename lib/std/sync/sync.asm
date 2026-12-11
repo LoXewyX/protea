@@ -213,32 +213,33 @@ protea_mutex_new:
 protea_mutex_lock:
     test rdi, rdi
     jz .mutex_lock_done
-.mutex_lock_retry:
+    ; One word holds both fields: bit 0 = locked, bits 1..31 = parked waiters.
     xor eax, eax
     mov ecx, 1
     lock cmpxchg dword [rdi], ecx
-    je .mutex_lock_acquired
-    ; slow path: upgrade to 2 if needed
-    cmp eax, 2
-    je .mutex_lock_wait
-    mov eax, 1
-    mov ecx, 2
-    lock cmpxchg dword [rdi], ecx
-    jne .mutex_lock_retry
+    je .mutex_lock_done            ; uncontended and no queue: fast path
 .mutex_lock_wait:
+    ; Contended path: claim the lock in the contended state (2) instead of 1.
+    ; A waiter woken by an unlock used to reacquire with 1, which lost the
+    ; "still contended" bit, so the next unlock skipped the wake for the threads
+    ; still parked on 2 and they slept forever. Taking it with 2 keeps the chain
+    ; alive; the requested state is already 2 when the exchange parks.
     mov eax, dword [rdi]
     cmp eax, 2
-    jne .mutex_lock_retry
+    je .mutex_lock_park            ; already marked contended: do not dirty the line again
+    mov eax, 2
+    xchg eax, dword [rdi]
+    test eax, eax
+    jz .mutex_lock_done            ; the lock was free: acquired in state 2
+.mutex_lock_park:
     mov esi, FUTEX_WAIT
     mov edx, 2                     ; expected value: locked with waiters
-
     xor r10d, r10d
     xor r8d, r8d
     xor r9d, r9d
     mov eax, SYS_FUTEX
     syscall
-    jmp .mutex_lock_retry
-.mutex_lock_acquired:
+    jmp .mutex_lock_wait
 .mutex_lock_done:
     ret
 
@@ -539,6 +540,14 @@ protea_rwlock_read_lock:
     jne .rw_rl_retry
     ret
 .rw_rl_wait:
+    ; [rdi + 4] counts parked threads so an unlock can skip the futex wake
+    ; syscall when nobody is waiting. Register before re-reading the state: a
+    ; writer that releases in between either clears the block before this read
+    ; (so this thread does not park) or observes the registration and wakes.
+    lock inc dword [rdi + 4]
+    mov eax, dword [rdi]
+    cmp eax, 0
+    jge .rw_rl_unregister
     mov edx, eax
     mov esi, FUTEX_WAIT
     xor r10d, r10d
@@ -546,6 +555,8 @@ protea_rwlock_read_lock:
     xor r9d, r9d
     mov eax, SYS_FUTEX
     syscall
+.rw_rl_unregister:
+    lock dec dword [rdi + 4]
     jmp .rw_rl_retry
 .rw_rl_done:
     ret
@@ -573,6 +584,8 @@ protea_rwlock_read_unlock:
     lock xadd dword [rdi], eax
     cmp eax, 1
     jne .rw_ru_done
+    cmp dword [rdi + 4], 0       ; only the last reader releases the writer
+    je .rw_ru_done
     mov esi, FUTEX_WAKE
     mov edx, FUTEX_WAKE_ALL
     mov eax, SYS_FUTEX
@@ -592,6 +605,10 @@ protea_rwlock_write_lock:
     jne .rw_wl_retry
     ret
 .rw_wl_wait:
+    lock inc dword [rdi + 4]
+    mov eax, dword [rdi]
+    test eax, eax
+    jz .rw_wl_unregister
     mov edx, eax
     mov esi, FUTEX_WAIT
     xor r10d, r10d
@@ -599,6 +616,8 @@ protea_rwlock_write_lock:
     xor r9d, r9d
     mov eax, SYS_FUTEX
     syscall
+.rw_wl_unregister:
+    lock dec dword [rdi + 4]
     jmp .rw_wl_retry
 .rw_wl_done:
     ret
@@ -621,6 +640,8 @@ protea_rwlock_write_unlock:
     jz .rw_wu_done
     xor eax, eax
     xchg dword [rdi], eax
+    cmp dword [rdi + 4], 0
+    je .rw_wu_done
     mov esi, FUTEX_WAKE
     mov edx, FUTEX_WAKE_ALL
     mov eax, SYS_FUTEX
@@ -821,8 +842,26 @@ protea_cond_wait:
     ; unlock mutex
     mov rdi, r13
     call protea_mutex_unlock
-    ; wait
+    ; A hand-off signal usually lands within a few hundred nanoseconds (the
+    ; signaller only has to take the mutex we just released), while parking and
+    ; waking costs microseconds. Spin briefly on the sequence before paying for
+    ; the kernel.
+    mov ecx, 128
+.cond_wait_spin:
     mov edx, dword [rsp]
+    cmp edx, dword [r12]
+    jne .cond_wait_relock
+    pause
+    dec ecx
+    jnz .cond_wait_spin
+    ; [cond + 4] counts parked waiters so a signal can skip the futex wake when
+    ; none is registered. Register before re-reading the sequence: a signal that
+    ; bumps it in between either becomes visible here (so this thread does not
+    ; park) or observes the registration and wakes us.
+    lock inc dword [r12 + 4]
+    mov edx, dword [rsp]
+    cmp edx, dword [r12]
+    jne .cond_wait_woken
     mov rdi, r12
     mov esi, FUTEX_WAIT
     xor r10d, r10d
@@ -830,6 +869,9 @@ protea_cond_wait:
     xor r9d, r9d
     mov eax, SYS_FUTEX
     syscall
+.cond_wait_woken:
+    lock dec dword [r12 + 4]
+.cond_wait_relock:
     add rsp, 8
     ; relock mutex
     mov rdi, r13
@@ -843,6 +885,8 @@ protea_cond_signal:
     test rdi, rdi
     jz .cond_sig_done
     lock inc dword [rdi]
+    cmp dword [rdi + 4], 0
+    je .cond_sig_done
     mov esi, FUTEX_WAKE
     mov edx, 1
     mov eax, SYS_FUTEX
@@ -854,6 +898,8 @@ protea_cond_broadcast:
     test rdi, rdi
     jz .cond_bc_done
     lock inc dword [rdi]
+    cmp dword [rdi + 4], 0
+    je .cond_bc_done
     mov esi, FUTEX_WAKE
     mov edx, FUTEX_WAKE_ALL
     mov eax, SYS_FUTEX

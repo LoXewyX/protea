@@ -171,7 +171,7 @@ class AdversarialCodegenTests(unittest.TestCase):
             fn main() -> error? {
                 io::println(path::normalize("/a/./b/../c//").as_str());
                 io::println(path::normalize("/a/b").as_str());
-                var m: String = map::new();
+                var m: Map = map::new();
                 map::set(&mut m, "a", 1);
                 map::clear(&mut m);
                 io::println(m.as_str());
@@ -430,7 +430,7 @@ fn main() {
             minus = i - 3
             expected.append(int(seven < minus))
             expected.append(int(seven < minus and minus < 10))
-            expected.append(int(seven < 30 and 30 < minus))
+            expected.append(int(seven < 30 and minus > 30))
         self.check(source, expected)
 
     def test_a_literal_match_without_a_spare_register_still_selects_each_arm(self):

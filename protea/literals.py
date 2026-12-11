@@ -127,3 +127,13 @@ def char_literal_value(raw: str) -> str:
     if native is not None:
         return native
     return _python_char_literal_value(raw)
+
+
+def regex_literal_value(raw: str) -> str:
+    """Decode a REGEX token (`/pattern/`) to the pattern text.
+
+    Only `\\/` is unescaped: every other backslash belongs to the engine's
+    syntax and must reach it unchanged.
+    """
+    body = raw[1:-1] if raw.startswith("/") and raw.endswith("/") else raw
+    return body.replace("\\/", "/")

@@ -741,20 +741,20 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
     var spec_line_start: i64 = 0;
     while spec_line_start < spec_length && route_count < MAX_ROUTES {
         var spec_line_end: i64 = spec_line_start;
-        while spec_line_end < spec_length && spec[spec_line_end] != 10 {
+        while spec_line_end < spec_length && spec[spec_line_end] != '\n' {
             spec_line_end += 1;
         }
         var spec_content_end: i64 = spec_line_end;
-        if spec_content_end > spec_line_start && spec[spec_content_end - 1] == 13 {
+        if spec_content_end > spec_line_start && spec[spec_content_end - 1] == '\r' {
             spec_content_end -= 1;
         }
 
         var spec_usable: bool = spec_content_end > spec_line_start
-            && spec[spec_line_start] != 35;
+            && spec[spec_line_start] != '#';
 
         if spec_usable {
             var spec_method_end: i64 = spec_line_start;
-            while spec_method_end < spec_content_end && spec[spec_method_end] != 32 {
+            while spec_method_end < spec_content_end && spec[spec_method_end] != ' ' {
                 spec_method_end += 1;
             }
             var spec_path_start: i64 = spec_method_end + 1;
@@ -763,7 +763,7 @@ fn serve_routes_raw(port: i64, routes: &str) -> (i64, error?) {
 
             if spec_path_usable {
                 var spec_path_end: i64 = spec_path_start;
-                while spec_path_end < spec_content_end && spec[spec_path_end] != 32 {
+                while spec_path_end < spec_content_end && spec[spec_path_end] != ' ' {
                     spec_path_end += 1;
                 }
                 var spec_body_usable: bool = spec_path_end > spec_path_start;

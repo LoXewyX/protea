@@ -237,6 +237,45 @@ arena_contains:
     ret
 
 ; RDI=arena. NULL is accepted as a no-op.
+;
+; The static heap is a bump allocator, so a block can be returned only when it
+; is the most recent allocation: the block's end must still equal the bump
+; pointer. Freeing the top block rewinds the pointer; freeing anything below it
+; is a no-op, because later live allocations cannot be moved. Callers that want
+; their blocks reused free them in reverse allocation order.
 arena_free:
-    ; The arena's static slice is reclaimed only when the process exits.
+    test rdi, rdi
+    jz .free_done
+    lea rax, [rel arena_static_heap]
+    mov rcx, rdi
+    sub rcx, rax                 ; offset of the handle in the heap
+    cmp rcx, ARENA_STATIC_HEAP_SIZE
+    jae .free_done
+    mov r8, [rdi + 8]            ; capacity
+    add r8, ARENA_HEADER_SIZE
+    jc .free_done
+    add r8, 15
+    jc .free_done
+    and r8, -16                  ; rounded size, as arena_static_alloc did
+    mov r9, ARENA_STATIC_HEAP_SIZE
+    sub r9, rcx
+    cmp r8, r9
+    ja .free_done
+.free_spin:
+    mov eax, 1
+    xchg eax, [rel arena_static_lock]
+    test eax, eax
+    jz .free_locked
+    pause
+    jmp .free_spin
+.free_locked:
+    mov rdx, [rel arena_static_used]
+    mov rax, rcx
+    add rax, r8
+    cmp rax, rdx
+    jne .free_unlock
+    mov [rel arena_static_used], rcx
+.free_unlock:
+    mov dword [rel arena_static_lock], 0
+.free_done:
     ret

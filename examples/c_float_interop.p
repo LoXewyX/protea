@@ -4,5 +4,6 @@ use "c_float.s" {
 
 @unsafe
 fn main() {
-    @unused let result: f64 = c_float::c_scale(1.5, 2.0);
+    let result: f64 = c_float::c_scale(1.5, 2.0);
+    std::io::println(result);
 }

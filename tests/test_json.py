@@ -174,6 +174,51 @@ class NativeJsonTests(unittest.TestCase):
             "true\n",
         )
 
+    def test_generic_value_and_at_readers(self):
+        output = self.compile_and_run("""
+            use std::io;
+            use std::json;
+            use std::string;
+
+            fn main() -> error? {
+                let document: &str = "{\\"n\\":42,\\"x\\":1.5,\\"ok\\":true,\\"name\\":\\"ada\\",\\"nested\\":{\\"n\\":7}}";
+
+                var number: i64;
+                var number_error: error?;
+                number, number_error = json::value<i64>(document, "n");
+                if number_error != null { ret number_error; }
+                io::println(number);
+
+                var score: f64;
+                var score_error: error?;
+                score, score_error = json::value<f64>(document, "x");
+                if score_error != null { ret score_error; }
+                io::println(score == 1.5);
+
+                var active: bool;
+                var active_error: error?;
+                active, active_error = json::value<bool>(document, "ok");
+                if active_error != null { ret active_error; }
+                io::println(active);
+
+                let name: String = json::value<String>(document, "name");
+                io::println(name.as_str());
+
+                var nested: i64;
+                var nested_error: error?;
+                nested, nested_error = json::at<i64>(document, "nested.n");
+                if nested_error != null { ret nested_error; }
+                io::println(nested);
+
+                var writer: String = string::new(0);
+                json::push<i64>(&mut writer, 42);
+                json::push<bool>(&mut writer, true);
+                json::push<f64>(&mut writer, 1.5);
+                io::println(writer.as_str());
+            }
+        """)
+        self.assertEqual(output, "42\ntrue\ntrue\nada\n7\n42true1.5\n")
+
     def test_nested_paths_validation_and_integer_overflow(self):
         output = self.compile_and_run("""
             use std::io;
@@ -388,3 +433,105 @@ class NativeJsonTests(unittest.TestCase):
         self.assertEqual(
             output, "false\nfalse\ntrue\ntrue\ntrue\nfalse\nfalse\n"
         )
+
+
+class ParsedDocumentTests(unittest.TestCase):
+    """`json::parse` indexes a document once and `*_in` reads it back."""
+
+    compile_and_run = NativeJsonTests.compile_and_run
+
+    def test_indexed_reads_match_the_reparse_accessors(self):
+        output = self.compile_and_run("""
+            use std::io;
+            use std::json;
+            use std::string;
+
+            fn main() -> error? {
+                let document: &str = "{\\"name\\":\\"Ada\\",\\"a\\\\u00e9\\":5,\\"tags\\":[\\"x\\",2,true],\\"user\\":{\\"roles\\":[\\"admin\\",\\"dev\\"]},\\"stats\\":{\\"values\\":[10,20,30]},\\"flag\\":false}";
+
+                var doc: Parsed = json::parse(document);
+                io::println(json::valid_handle(&doc));
+                io::println(json::node_count(&doc));
+
+                io::println(json::str_in(&doc, "name") == json::string_value(document, "name"));
+                io::println(json::str_in(&doc, "name").as_str());
+
+                var age: i64;
+                var age_error: error?;
+                age, age_error = json::i64_in(&doc, "a\\\\u00e9");
+                io::println(age);
+                io::println(age_error == null);
+
+                io::println(json::has_in(&doc, "tags.1"));
+                io::println(json::raw_in(&doc, "tags.1"));
+                io::println(json::raw_in(&doc, "tags.2"));
+                io::println(json::str_in(&doc, "user.roles.1").as_str());
+                io::println(json::raw_in(&doc, "stats.values.2"));
+
+                var count: i64;
+                var count_error: error?;
+                count, count_error = json::len_in(&doc, "tags");
+                io::println(count);
+                let (tags_at, tags_at_error) = json::array_length(document, "tags");
+                io::println(count == tags_at);
+
+                var flag: bool;
+                var flag_error: error?;
+                flag, flag_error = json::bool_in(&doc, "flag");
+                io::println(flag);
+                io::println(flag_error == null);
+
+                io::println(json::has_in(&doc, "tags.9"));
+                io::println(json::has_in(&doc, "user.missing"));
+
+                json::release(&mut doc);
+                io::println(json::valid_handle(&doc));
+                io::println(json::has_in(&doc, "name"));
+            }
+        """)
+        self.assertEqual(
+            output,
+            "true\n"
+            "17\n"
+            "true\n"
+            "Ada\n"
+            "5\n"
+            "true\n"
+            "true\n"
+            "2\n"
+            "true\n"
+            "dev\n"
+            "30\n"
+            "3\n"
+            "true\n"
+            "false\n"
+            "true\n"
+            "false\n"
+            "false\n"
+            "false\n"
+            "false\n",
+        )
+
+    def test_an_invalid_document_indexes_to_nothing(self):
+        output = self.compile_and_run("""
+            use std::io;
+            use std::json;
+
+            fn main() {
+                let broken: &str = "{\\"a\\":1,\\"b\\":}";
+                var doc: Parsed = json::parse(broken);
+                io::println(json::valid_handle(&doc));
+                io::println(json::node_count(&doc));
+                io::println(json::has_in(&doc, "a"));
+                io::println(json::raw_in(&doc, "a").byte_len());
+
+                let trailing: &str = "{\\"a\\":1} x";
+                var second: Parsed = json::parse(trailing);
+                io::println(json::valid_handle(&second));
+
+                let empty: &str = "";
+                var third: Parsed = json::parse(empty);
+                io::println(json::valid_handle(&third));
+            }
+        """)
+        self.assertEqual(output, "false\n0\nfalse\n0\nfalse\nfalse\n")

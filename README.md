@@ -126,7 +126,7 @@ A Protea source module exports `pub fn` functions, `pub type` structs and `type`
 
 Quoted `.asm`, `.s`, and `.S` imports declare external Assembly functions and scalar globals; quoted `.p` imports expose another Protea module's public functions, types, enums, interfaces, constants, and globals. Import syntax, ABI rules, and the C-to-Assembly workflow are described in [Process termination and Assembly interoperability](#process-termination-and-assembly-interoperability). Assembly and source paths resolve relative to the importing file first, then the project directory. Selected functions use path-first braces: `use std::io::{println, print as write};` or `use "math.p"::{count_digits as count};`. A trailing `*` imports every public name from the module without a namespace: `use std::io::*;` or `use "math.p"::*;`. Groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. An import whose public names are never referenced is a compile error; write `@unused` on the import to keep it intentionally (for example for a side-effect-only module). A short unquoted source import such as `use math;` resolves `math.p` relative to the importing file (then the project root). `mod math;` is the Rust-style declaration form and also accepts `math/mod.p`; inline `mod math { ... }` bodies are not supported yet. If two imported modules would use the same namespace, assign distinct aliases.
 
-Quoted source imports normally use `.p`; an extensionless quoted import is accepted when a `[paths]` alias resolves it. The retired `.protea` suffix is rejected.
+Quoted source imports normally use `.p`; an extensionless quoted import resolves like the unquoted form (`use name;`): next to the importer or in the project root, then in the library root. `use "./name.p"` is explicitly file-relative, and `use <package>::name;` reaches a module in the project's source directory. The retired `.protea` suffix is rejected.
 
 
 
@@ -194,6 +194,21 @@ the C runtime or libc. For a standalone C program, use `gcc -O3 helper.c -o help
 The old global `print` and `println` built-ins have been removed. Import `std::io` and call `io::print(...)`, `io::println(...)`, or `io::eprintln(error)`. `io::printf` accepts a string-literal template with `{}` and positional `{N}` placeholders, escaped `{{`/`}}`, and writes the formatted values without appending a newline. Formatting is selected from each argument's static type using formatter declarations in `io.pmod.yaml`; `i8[]` values are written as raw UTF-8 bytes, while other supported arrays are formatted as lists. Output is accumulated in a shared 4 KiB buffer and flushed automatically before process exit or when full. When a program consists only of compile-time-known stdout displays, Protea instead folds the formatted bytes into `.rodata`, coalesces consecutive `print`/`println` calls, and emits a direct Linux `write` syscall without linking the I/O runtime; a trivial `main` is lowered directly into `_start`. String literals retain the `&str` pointer-plus-UTF-8-byte-length representation elsewhere and are not promoted to heap-owned `String` values.
 
 `io::write(data: &[u8])`, `io::write_all(data: &[u8])`, `io::write_i64`, `io::write_char`, `io::write_newline`, and `io::flush` expose fallible operations returning `(bytes_written, error?)`; both write functions accept a `b"..."` literal or any other `&[u8]` view. `io::read_line()`, `io::read_to_end()`, and `io::read_to_string()` return owned byte arrays, and `io::eprint` mirrors `io::print` on stderr. `io::read_exact(buffer, count)` fills a byte buffer exactly or reports an unexpected end of file, and `io::copy()` streams standard input to standard output until EOF, returning the byte count. `io::read_line()` (also `io::input()`) returns one owned line without its trailing newline; `io::read_all()` reads the remaining standard input. Both return owned `i8[]` byte arrays. `io::read_file(path)` reads a whole file into an owned byte array and returns `null` on failure. `io::write_file(path, text)` creates or truncates a file, and `io::append_file(path, text)` creates or appends; both return `(bytes_written, error?)`. `io::write_file_bytes(path, pointer, count)` writes a raw byte slice, so a builder can be saved without making a second copy. File paths may contain at most 4095 bytes and cannot contain NUL. Call `io::flush()` when output must reach the file descriptor before continuing or when you need to handle a write error explicitly. `io::eprintln(error)` flushes pending stdout output before writing the error to stderr. `io::print`/`io::println` are convenience formatting functions and do not return I/O errors.
+
+### `std::x11`, audio and the 2D game engine
+
+`std::x11` is a dependency-free X11 client. Besides windows and `PutImage`, it
+reports input one event at a time with `x11::next_event` (key press/release,
+mouse buttons, pointer motion, Enter/Leave) and turns keycodes into X11 keysyms
+with `x11::load_keymap`/`x11::key_symbol`. `std::io` exposes raw ALSA PCM output
+(`audio_open`, `audio_write`, `audio_close`), implemented in assembly without
+libc or libasound. `lib/game` builds a small non-std 2D engine on top of both:
+window and 60 Hz loop, action-based input, scene fades, drawing primitives, a
+bitmap font, hover/button helpers and synthesized sound effects. A project
+imports it through a path alias (`"game" = ["../lib/game/game.p"]`) and
+`use game;`; `examples/orb_drift` is a complete game project and
+`lib/game/templates/game.p` a starter. See the [X11 and game-engine
+section](docs/stdlib-modules.md#x11-windows) of the module guide.
 
 ### `std::string`
 
@@ -328,39 +343,65 @@ is limited to 64 levels. See `examples/json.p`.
 
 ### `std::map`
 
-Import with `use std::map;`. A map is a canonical JSON object held in an owned
-`String`, so `std::json` can read it directly: `json::has_key`,
+Import with `use std::map;`. A map has its own `Map` type, so a binding, a
+parameter or a return value says "map" instead of the general `String`. The
+JSON object lives in a buffer the map owns, and `Map::as_str` (or
+`map::as_str`) is readable by `std::json` directly: `json::has_key`,
 `json::raw_value`, `json::i64_value`, `json::has_path`, and the `*_at`
-accessors all work on the same text. `map::new()` creates a dynamic map whose
-`set_*` functions grow the buffer as needed; `map::new_static(capacity)`
-reserves a fixed capacity, and the `try_set_*` functions never reallocate it,
-reporting an error when the new document would not fit. `map::set_raw` stores
-any valid JSON value, so nested objects and arrays are supported, while
-`map::get_*_at` reads them with dotted paths. `map::set<T>`, `set_raw`,
-`set<T>`, `set_raw`, and `set_null` insert typed values; `map::add_null` and
-`try_add_null` insert a null member idempotently in one scan. `map::get_*` return
-the same typed views as `std::json`. `map::len`, `map::has`, `map::has_path`,
-`map::keys_json` (a JSON array in insertion order), `map::remove`, and
-`map::clear` complete the surface. New keys append in place, while replacements
-and removals rebuild the object compactly and keep insertion order; every
-operation is O(n) in the member count, and keys may contain dots because map
-operations address top-level keys literally. See
-`examples/map.p`.
+accessors all work on the same text. A declaration can start from a literal,
+`var person: Map = {name: "ada", age: 36};`, where all-constant values are
+rendered to one JSON text at compile time and copied once; a literal with
+runtime values falls back to one `set` per member. `map::new()` creates a
+dynamic map whose `set_*` functions grow the buffer as needed;
+`map::new_static(capacity)` reserves a fixed capacity, and the `try_set_*`
+functions never reallocate it, reporting an error when the new document would
+not fit. `map::set_raw` stores any valid JSON value, so nested objects and
+arrays are supported, while `map::get_*_at` reads them with dotted paths.
+`map::set<T>` accepts scalars, `&str`, a `Map` (embedded without re-encoding),
+and any named-field type with a `pub class T: ToJson` implementation; a function
+value is rejected at compile time because it has no JSON spelling.
+`map::add_null` and `try_add_null` insert a null member idempotently in one
+scan. `map::get_*` return the same typed views as `std::json`, and
+`map::get<T>` names the typed reader directly (`get<i64>`, `get<f64>`,
+`get<bool>`, `get<String>`); the compiler lowers it to the matching `get_*`
+call, so no generic body or per-call parsing rule is involved. `map::len`,
+`map::has`, `map::has_path`, `map::keys_json` (a JSON array in insertion
+order), `map::remove`, and `map::clear` complete the surface. A `Map` owns one
+arena block and must be released with `map::free`; copies of the handle alias
+the same text. New keys append in place and a replacement shifts the text around the old
+value, so it does not re-serialize the object and insertion order is kept. A
+removal is lazy: it unlinks the member and zeroes its bytes instead of moving
+the tail. The next read that needs the text compacts the holes, so the output
+is still the compact JSON spelling. A persistent hash index over the top-level
+members makes lookup and insertion O(1) expected; a replacement still moves the
+text tail (O(n) bytes) but no longer rescans or revalidates the document, and
+the index follows the shifted offsets.
+Keys may contain dots because map operations address top-level keys literally. Keys are text only (`&str`): numeric, float, char,
+struct and function keys are not accepted, so `1`, `1.0` and `"1"` cannot name
+the same member. A `*_at` path writes a literal dot as `\.` and a literal
+backslash as `\\`, and `map::escape_path_segment` escapes a segment built
+from untrusted text; `from_json` and object/array values passed to `set_raw`
+reject duplicate keys at any depth. Use `std::dict` for a general
+string-to-string map with O(1) operations, or `std::hashmap` for O(1) `i64`
+values, when the JSON document does not have to be the live representation.
+See `examples/map.p`.
 
 ### `std::set`
 
-Import with `use std::set;`. A set is a `std::map` whose members are stored as
-`null` values, so the text is a JSON object such as
-`{"a":null,"b":null}` that `std::json` can inspect with `has_key`.
-`set::new()` and `set::new_static(capacity)` mirror the map constructors, and
-`set::add`/`try_add`, `set::has`, `set::remove`, `set::len`, `set::clear`, and
-`set::values_json` (a JSON array in insertion order) operate on it.
-`set::union(target, other)` adds every member of `other`, and
-`set::intersection(target, other)` keeps only members present in both; both
-build a temporary hash index of decoded keys and run in O(n+m) expected time.
-`set::parse`, `set::from_json`, and `set::is_set` accept any JSON object,
-ignoring its values. Adding an existing member is a no-op; removing an absent
-member reports an error. See `examples/set.p`.
+Import with `use std::set;`. A `Set` is its own type backed by a `std::map`
+whose members are stored as `null` values, so the text is a JSON object such as
+`{"a":null,"b":null}` that `std::json` can inspect with `has_key` through
+`Set::as_str`. `set::new()` and `set::new_static(capacity)` mirror the map
+constructors, and `set::add`/`try_add`, `set::has`, `set::remove`, `set::len`,
+`set::clear`, `set::as_str`, and `set::values_json` (a JSON array in insertion
+order) operate on it. `set::union(target, other)` adds every member of `other`,
+and `set::intersection(target, other)` keeps only members present in both; both
+take `&Set` and build a temporary hash index of decoded keys, running in O(n+m)
+expected time. `set::parse`, `set::from_json`, and `set::is_set` accept any JSON
+object, ignoring its values. Members are text (`&str`), the same key rule as
+`std::map`. Adding an existing member is a no-op; removing an absent member
+reports an error. A set owns an arena block, so release it with `set::free`.
+See `examples/set.p`.
 
 ### `std::hashset`
 
@@ -380,6 +421,79 @@ on demand, and `from_json`/`parse` accept any JSON object, so a hash set can
 still cross the `std::json` boundary. Iteration follows table order, not
 insertion order. A hash set owns raw memory and must be released with
 `hashset::free`. See `examples/hashset.p`.
+
+### `std::hashmap`
+
+Import with `use std::hashmap;`. A `HashMap` is an open-addressing table of
+string keys to `i64` values, the in-memory counterpart of `std::map`: `set`,
+`get`, `has`, and `remove` are O(1) expected time and building n members is
+O(n) expected time, with keys packed into the map's own arena so an insertion
+never allocates per key. It is the fast container when the map does not need to
+be a JSON document; use `std::map` when the JSON object must be the live value
+or when values are arbitrary JSON.
+
+`hashmap::new()`, `hashmap::with_capacity(members)`, and
+`hashmap::new_capacity(slots)` create a map; `with_capacity` sizes it for a
+member count and `hashmap::reserve(target, additional)` grows an existing map
+without rehashing. `hashmap::set`, `get`, `get_or`, `has`, `remove`, `len`,
+`capacity`, and `clear` operate on the handle; `set` overwrites an existing key
+and `remove` reports an error when the key is absent. Iteration follows table
+order, not insertion order. A hash map owns raw memory and must be released
+with `hashmap::free`; `clear` empties it without releasing the table. See
+`examples/hashmap.p`.
+
+### `std::btree`
+
+Import with `use std::btree;`. A `BTree` is an ordered string-to-`i64` map: an
+order-8 B-tree whose keys stay sorted, so `set`, `get`, `get_or`, `has` and
+`remove` take O(log n) comparisons. Keys are copied into arena-backed 64 KiB
+chunks; a full chunk links to the next one, so growing the tree never copies
+existing nodes. Removal marks a slot deleted and a later `set` of the same key
+revives it, keeping removal O(log n). Use it when the map needs key order or a
+logarithmic worst case; use `std::hashmap` for O(1) expected lookups and
+`std::map` when the map itself must be a JSON document.
+
+`btree::new()` creates an empty tree; `btree::set`, `get`, `get_or`, `has`,
+`remove`, `len`, `clear` and `free` operate on the handle. A tree owns raw
+memory and must be released with `btree::free`.
+
+Iteration is in key order. `btree::first(&tree)` returns a `Cursor` positioned
+at the smallest live key, and `btree::advance(&tree, &mut cursor)` moves it to
+the next one; `cursor.valid` turns false past the largest key:
+
+```protea
+var cursor: Cursor = btree::first(&tree);
+while cursor.valid {
+    io::println(cursor.key, " ", cursor.value);
+    btree::advance(&tree, &mut cursor);
+}
+```
+
+`cursor.key` is a view of the tree's arena, so it is valid until the tree is
+cleared or freed. Each step costs O(log n) comparisons and allocates nothing;
+the walk skips tombstones left by `remove`. `benchmarks/map` measures the tree
+against `std::hashmap`, `std::map`, C and Rust.
+
+### `std::dict`
+
+Import with `use std::dict;`. A `Dict` is an open-addressing table of string
+keys to string values: `set`, `get_into`, `get_or`, `has`, and `remove` are O(1)
+expected time, and building n members is O(n) expected time, with keys and
+values copied into an arena the dict owns. It is the general map for data
+structures; `std::map` keeps a JSON document as the live value, so every
+operation there validates and copies the text. On the same workload at 1 000
+members a lookup costs 54 ns here against 38 736 ns through `std::map`; see
+`benchmarks/dict/RESULTS.md`.
+
+`dict::new()`, `dict::with_capacity(members)`, and `dict::new_capacity(slots)`
+create a map. `dict::set` overwrites an existing key, `dict::remove` reports an
+error when the key is absent, and `dict::len`, `has`, `clear`, and `free`
+complete the surface. `dict::get_into(target, key, &mut buffer)` copies the
+value into a caller buffer with no allocation per read, and `dict::get_or`
+returns an owned copy or a fallback. `dict::to_json` builds a JSON object of
+strings on demand, so the result can cross the `std::json` boundary; there is no
+`from_json` yet. Iteration follows table order, not insertion order. A dict owns
+raw memory and must be released with `dict::free`. See `examples/dict.p`.
 
 ### `std::slab`
 
@@ -576,6 +690,15 @@ python -m pytest tests -q           # parallel by default through pytest-xdist
 # serial fallback: python -m unittest discover -s tests -v  (or: make test-unittest)
 ```
 
+Optional static checks (development only, the compiler has no runtime
+dependencies):
+
+```bash
+python -m pip install mypy
+python -m mypy                       # nine core modules, configured in pyproject.toml
+ruff check protea tests
+```
+
 ## Compiler architecture
 
 The former single-file compiler has been split into small modules:
@@ -592,7 +715,25 @@ protea/
   ir.py                typed Protea IR (PIR) and IR printer
   optimizer.py          folding, propagation, strength reduction, dead-code and dead-store elimination
   registers.py          temporary-register pressure and spill planning
-  codegen.py           x86-64 NASM backend, loop-local registers, stack-frame layout, SIMD dispatch
+  codegen/              x86-64 NASM backend, one module per lowering area
+    __init__.py         public API: Compiler, FunctionCompiler, peephole pipeline
+    common.py          shared constants, display helpers, error tracing
+    assembly.py         line-level peephole pipeline and register liveness
+    compiler.py         program layout, .rodata, _start, externs
+    function.py         FunctionCompiler assembled from the mixins below
+    support.py          frame, registers, lookups, value plumbing
+    allocation.py       live intervals and register assignment
+    pressure.py         spilling pressure, operand choice and branch planning
+    xmm.py              f64 homes, XMM trees, casts and float operations
+    calls.py            call lowering, arguments and return placement
+    statements.py       statement, block and multi-value lowering
+    loops.py            while/for/for-in lowering and counted-loop forms
+    expressions.py      expression lowering, addressing and comparisons
+    aggregates.py       arrays, structs, pools, strings and formatting
+    intrinsic_ops.py    built-in, intrinsic and SIMD lowering
+    vector.py           vectorized reductions and affine loop updates
+    concurrency.py      SPSC/MPMC and slab lowerings
+    cleanup.py          Drop, ownership and resource cleanup
   driver.py             compilation pipeline, module imports, assembler/linker
   modules.py            Protea/assembly module loading and namespace resolution
   errors.py             compiler diagnostics
@@ -602,6 +743,7 @@ lib/std/array/array.asm Width-aware scalar dynamic-array runtime
 lib/std/time/time.asm   Linux x86-64 wall-clock and monotonic time functions
 lib/std/fs/fs.p         Filesystem helpers (Protea source over fs_native)
 lib/std/map/map.p       JSON-object maps with dynamic and fixed-capacity modes
+lib/std/btree/btree.p   Ordered string-to-i64 B-trees with arena-backed nodes
 lib/std/set/set.p       JSON-object sets over std::map
 lib/std/net/net.asm     Linux x86-64 TCP socket and poll runtime
 lib/std/http/http.p     HTTP/1.1 server helpers (Protea source module)
@@ -719,9 +861,9 @@ class Point {
 
 Rust-style spellings cover these declarations: `@derive(PartialEq, Eq)` on a named-field type generates a field-wise `eq` method, `@derive(Json)` generates `to_json(&self) -> String` and `from_json(&mut self, text: &str) -> error?` (see [Standard library](docs/stdlib-modules.md#data-modules)), `<Form as UsernameWidget>::get(&form)` and `Form::get(&form)` call a trait method by its declared name instead of through a receiver, and `@test` functions are compiled only with `--cfg test` (see [Conditional compilation](#conditional-compilation)). Explicit lifetimes such as `&'static str` are accepted on parameters and returns. `Clone`, `Debug`, and `Default` are not derivable because the compiler has no derive expansion for them (`io::print`/`io::println` already format named-field values with field labels), and `Box<dyn Trait>` is unavailable (there is no heap `Box`, generic type parameters, or vtable); use `iface` and `trait` static dispatch instead. Conversions follow the same model: implement a `from` method on a scalar target and a receiver-typed `into` method, as in `examples/rust_syntax.p`.
 
-Methods can declare type parameters with `fn name<T>(...)`; callers provide them explicitly with `value.name<i64>(...)`. Each distinct set of type arguments is monomorphized into a concrete function. Generic methods currently require an explicit return type and are limited to inherent method blocks (`class Type { ... }`); generic free functions and generic interface implementations are not supported yet.
+Methods and free functions can declare type parameters with `fn name<T>(...)`; each distinct set of type arguments is monomorphized into a concrete function. A generic method is called with explicit arguments, `value.name<i64>(...)`, while a generic free function may infer them from its arguments (`swap(&mut left, &mut right)`) or take them explicitly (`swap<i16>(&mut left, &mut right)`). Inference follows references, raw pointers, and dynamic-array parameters, and a generic function that omits `->` specializes to `void`. Generic methods currently require an explicit return type and are limited to inherent method blocks (`class Type { ... }`); generic interface implementations and trait constraints (`T: Trait`) are not supported yet.
 
-Named-field types can be declared as local values, initialized with `Point { x: 1, y: 2 }`, and accessed or mutated through fields. Values of these types can be passed to and returned from Protea functions by value, which copies the aggregate into the callee frame (or into caller-provided storage for a return); `extern` C functions still take and return them through pointers, because the C ABI has no portable aggregate convention here. Types that need `Drop` remain reference-only by value. Dynamic-array fields are supported as move-only owned fields and are released recursively with their containing value; fixed-size array fields and recursive by-value fields are not supported. Printing a named-field value uses field labels (`Point { x: 1, y: 2 }`), and a `&str` field is initialized from any string slice. Enums currently have unit variants only (no tuple or record payloads); matching an enum must cover all variants or include an unguarded wildcard/binding arm.
+Named-field types can be declared as local values, initialized with `Point { x: 1, y: 2 }`, and accessed or mutated through fields. Values of these types can be passed to and returned from Protea functions by value, which copies the aggregate into the callee frame (or into caller-provided storage for a return); `extern` C functions still take and return them through pointers, because the C ABI has no portable aggregate convention here. Types that need `Drop` remain reference-only by value. Dynamic-array fields are supported as move-only owned fields and are released recursively with their containing value; fixed-size array fields of scalar or pointer element types (`i64[3]`, `*u8[4]`) are supported and are initialized with an array literal inside the type's literal (`Holder { nodes: [null, null, null, null] }`), while recursive by-value fields are not supported. Printing a named-field value uses field labels (`Point { x: 1, y: 2 }`), and a `&str` field is initialized from any string slice. Enums currently have unit variants only (no tuple or record payloads); matching an enum must cover all variants or include an unguarded wildcard/binding arm.
 
 Function values have an explicit `fn(ParamTypes...) -> ReturnType` type. Top-level functions can be used as values, and lambdas use `|name: Type| -> ReturnType { ... }` (or `|| -> ReturnType { ... }` for zero parameters). Lambdas are currently captureless: references to outer local variables are rejected. Function values use indirect calls and are not closures.
 
@@ -894,7 +1036,7 @@ io::println([[7, 8], [9, 10]] as i64[2][2]);
 
 The current ABI does not pass fixed arrays by value as function parameters or return them; use a reference or a dynamic array when a function boundary is required. Dynamic arrays remain one-dimensional and use scalar element types.
 
-Constant out-of-range indices are compile-time errors. Dynamic indices into fixed-size arrays get a run-time bounds check; a failed check exits the process with status 101. Raw-pointer indexing has no length information, so it cannot be bounds-checked, but it does receive a null check and exits with status 102 if the pointer is null. Safe references point to one element and cannot be used for pointer arithmetic or indexing.
+Constant out-of-range indices are compile-time errors. Dynamic indices into fixed-size arrays get a run-time bounds check; a failed check exits the process with status 101. When the index is the counter of an enclosing counted loop whose bound is a literal no larger than the array (`for i in 0..N` or `while i < N` with a straight-line body and a positive constant step, `i += 7` included), the check is hoisted out of the loop, and a negative starting index is still trapped by one guard before it. A `while` reduction over a local or dynamic `i64` array with a literal bound is additionally lowered as an SSE2 sum (eight `paddq` accumulators, scalar tail, same post-state and negative-start trap); a dynamic array pays one length check first. A strided accumulation (`i += 7`) is emitted as a pointer walk with the accumulator in a register. Raw-pointer indexing has no length information, so it cannot be bounds-checked, but it does receive a null check and exits with status 102 if the pointer is null. Safe references point to one element and cannot be used for pointer arithmetic or indexing.
 
 Dynamic arrays are supported for scalar element types (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f16`/`f32`/`f64`, `bool`, `char`, and `error`) through the Linux x86-64 `lib/std/array/array.asm` runtime, which the compiler links automatically when `std::array` is imported. A dynamic array is written `T[]` (for example, `i64[]` or `f32[]`); it is a handle to a 32-byte header containing length, capacity, data pointer, and element width. The header address stays stable when the data mapping grows; both header and data live in a static pool. Element storage uses the scalar's native width (1, 2, 4, or 8 bytes), and capacity grows automatically on `push` and `insert`. Struct, enum, and string-slice elements are not supported by this runtime yet.
 
@@ -1009,7 +1151,7 @@ These checks prevent null dereferences, **not every invalid-pointer bug**. A `*T
 
 ### Arenas and custom allocation
 
-`std::arena` provides an explicit Linux x86-64 bump arena for workloads that need custom allocation policy. `arena::new(capacity)` reserves its capacity (plus a 32-byte header) from a shared 64 MiB static pool, `arena::alloc(arena, size, alignment)` returns aligned raw storage, and `arena::mark`/`arena::rewind` support stack-like temporary regions. `arena::reset`, `arena::used`, `arena::remaining`, and `arena::contains` provide lifecycle and diagnostic operations; `arena::free` only marks the end of use, because the static slice is reclaimed when the process exits. Allocation fails with `null` when the size, alignment, or remaining capacity is invalid, and `arena::new` fails once the pool is exhausted.
+`std::arena` provides an explicit Linux x86-64 bump arena for workloads that need custom allocation policy. `arena::new(capacity)` reserves its capacity (plus a 32-byte header) from a shared 64 MiB static pool, `arena::alloc(arena, size, alignment)` returns aligned raw storage, and `arena::mark`/`arena::rewind` support stack-like temporary regions. `arena::reset`, `arena::used`, `arena::remaining`, and `arena::contains` provide lifecycle and diagnostic operations; `arena::free` returns the slice to the static pool when it is the most recent allocation, and is a no-op otherwise (a bump allocator cannot move later live slices). Free slices in reverse allocation order to let a loop reuse the same space; anything still below a live allocation is reclaimed when the process exits. Allocation fails with `null` when the size, alignment, or remaining capacity is invalid, and `arena::new` fails once the pool is exhausted.
 
 The arena is intentionally outside safe ownership tracking: allocations are raw pointers, are not dynamic-array owners, and do not receive automatic per-allocation drops. Free the arena exactly once, preferably from a `Drop`-managed wrapper whose destructor calls `arena::free`. This is the supported low-level custom allocator hook; it does not replace the standard dynamic-array runtime or let arrays select a user allocator.
 
@@ -1290,7 +1432,7 @@ Protea's internal function ABI uses up to six general-purpose argument-register 
 
 ## Current limitations
 
-Protea is an experimental learning compiler. It has no general allocator injection into language-owned containers, garbage collector, globals, general-purpose generics, or debugger. The low-level `std::arena` module provides explicit bump arenas, but its raw-pointer allocations remain outside automatic ownership and lifetime tracking. Dynamic arrays and Drop-managed named-field types, including types with dynamic-array fields, have move-only local ownership with deterministic cleanup at function and nested lexical-scope exits. Named-field type parameters and return values are passed by value unless the type needs `Drop`, in which case they stay reference-only; the owning `String` name is currently an alias for `i8[]`, not a distinct nominal type, and Rust-style `&String`-to-`&str` coercion is not implemented. The borrow checker supports direct shared/exclusive local borrows, basic reborrowing, explicit lifetime annotations, last-use-based loan expiry, and disjoint direct places for named-field type fields and constant indices, but it is not a complete path-sensitive CFG/lifetime analysis and does not implement full Rust-style reborrowing. Enum variants are fieldless; lambda functions cannot capture local variables. Namespaces are provided by imported modules rather than arbitrary inline namespace declarations. The standard array constructor remains in the canonical `array::` module path, while normal array operations use the `Array` interface methods. Its assembly runtime provides dynamic arrays for scalar integer, unsigned, floating-point, boolean, character, and error elements; the immutable borrowed `&str[]` command-line argument slice is not an owner. Raw pointers and imported assembly remain unsafe escape hatches. Concurrency currently uses bounded 1:1 Linux OS threads, not an M:N goroutine scheduler. Imported assembly is trusted and can violate Protea's safe-reference assumptions. Integer division by zero and signed division overflow use a controlled arithmetic trap. Range values can be accepted as Protea function parameters but cannot yet be returned by value, stored in named-field types, or used in `extern` function signatures. The backend uses a conservative live-interval allocator to reuse up to five ABI-preserved registers for frequently reused scalar numeric and boolean parameters/locals when estimated expression pressure permits; non-overlapping straight-line lifetimes may share a register, while values referenced inside loops are conservatively live for the whole loop. It is not a full CFG-aware graph-coloring or SSA allocator. Address-taken values and compiler-generated match bindings remain stack-backed. Fixed-array range indices/items and short-lived CSE values can be prioritized. Simple scalar comparisons use direct branches, and register-local arithmetic updates can be emitted in place. At `-O2` and above, basic-block common-subexpression elimination reuses repeated pure scalar expressions, including `f32` and `f64`, across straight-line statements with input-version tracking; control-flow joins, address-taken inputs, memory reads, pointer operations, short-circuit boundaries, side effects, and potentially trapping operations are excluded. The optimizer automatically inlines very small pure scalar leaf functions, including helpers from imported Protea modules, to a fixed point. Rust-style `@inline`/`@inline(always)` and `inline fn` allow larger bounded bodies; `@noinline`, `@inline(never)`, and `noinline fn` keep selected calls intact. At `-O3`, loop-invariant code motion hoists safe scalar expressions from loop bodies when all inputs are unchanged and non-address-taken; trapping and memory-dependent expressions are excluded. A separate guarded affine-recurrence pass recognizes a narrow counted-loop form (`state = state * A + C`, with a zero-based incrementing counter) and evaluates the repeated transform with binary exponentiation modulo 2^64. Eligible loops therefore take O(log n) recurrence steps instead of O(n); nonpositive trip counts preserve the original zero-iteration behavior. The pass declines counters that are read after the loop and any recurrence whose state, counter, or bound has its address taken; loops outside the proven pattern are unchanged. For commutative `i64` expressions, the backend can also evaluate a pure RHS first and consume a register/stack-local LHS directly, avoiding temporary-register copies introduced by the generic expression path. Remaining `R12`-`R15` registers serve as expression temporaries with stack spills; safe call-free scalar leaves can also use otherwise-free `R8`/`R9`, while call-containing and scratch-heavy functions keep the conservative preserved-register pool. The compiler also emits width-aware integer arithmetic, SSE scalar floating-point operations, direct `LEA` address arithmetic for register-local integer offsets, immediate arithmetic, power-of-two multiply/divide/remainder sequences, magic-multiplier division and remainder for other nontrivial `i64` constant divisors, and exponentiation-by-squaring for runtime integer powers. Simple scalar function-call arguments are placed directly into safe System V argument registers; nested calls, complex expressions, strings, and potentially clobbered argument slots retain conservative stack staging. A global/SSA register allocator is not implemented. Safe-reference analysis is intentionally limited and should not be treated as a complete Rust-equivalent safety proof.
+Protea is an experimental learning compiler. It has no general allocator injection into language-owned containers, garbage collector, globals, generic interface implementations, trait constraints on type parameters, or debugger. The low-level `std::arena` module provides explicit bump arenas, but its raw-pointer allocations remain outside automatic ownership and lifetime tracking. Dynamic arrays and Drop-managed named-field types, including types with dynamic-array fields, have move-only local ownership with deterministic cleanup at function and nested lexical-scope exits. Named-field type parameters and return values are passed by value unless the type needs `Drop`, in which case they stay reference-only; the owning `String` name is currently an alias for `i8[]`, not a distinct nominal type, and Rust-style `&String`-to-`&str` coercion is not implemented. The borrow checker supports direct shared/exclusive local borrows, basic reborrowing, explicit lifetime annotations, last-use-based loan expiry, and disjoint direct places for named-field type fields and constant indices, but it is not a complete path-sensitive CFG/lifetime analysis and does not implement full Rust-style reborrowing. Enum variants are fieldless; lambda functions cannot capture local variables. Namespaces are provided by imported modules rather than arbitrary inline namespace declarations. The standard array constructor remains in the canonical `array::` module path, while normal array operations use the `Array` interface methods. Its assembly runtime provides dynamic arrays for scalar integer, unsigned, floating-point, boolean, character, and error elements; the immutable borrowed `&str[]` command-line argument slice is not an owner. Raw pointers and imported assembly remain unsafe escape hatches. Concurrency currently uses bounded 1:1 Linux OS threads, not an M:N goroutine scheduler. Imported assembly is trusted and can violate Protea's safe-reference assumptions. Integer division by zero and signed division overflow use a controlled arithmetic trap. Range values can be accepted as Protea function parameters but cannot yet be returned by value, stored in named-field types, or used in `extern` function signatures. The backend uses a conservative live-interval allocator to reuse up to five ABI-preserved registers for frequently reused scalar numeric and boolean parameters/locals when estimated expression pressure permits; non-overlapping straight-line lifetimes may share a register, while values referenced inside loops are conservatively live for the whole loop. It is not a full CFG-aware graph-coloring or SSA allocator. Address-taken values and compiler-generated match bindings remain stack-backed. Fixed-array range indices/items and short-lived CSE values can be prioritized. Simple scalar comparisons use direct branches, and register-local arithmetic updates can be emitted in place. At `-O2` and above, basic-block common-subexpression elimination reuses repeated pure scalar expressions, including `f32` and `f64`, across straight-line statements with input-version tracking; control-flow joins, address-taken inputs, memory reads, pointer operations, short-circuit boundaries, side effects, and potentially trapping operations are excluded. The optimizer automatically inlines very small pure scalar leaf functions, including helpers from imported Protea modules, to a fixed point. Rust-style `@inline`/`@inline(always)` and `inline fn` allow larger bounded bodies; `@noinline`, `@inline(never)`, and `noinline fn` keep selected calls intact. At `-O3`, loop-invariant code motion hoists safe scalar expressions from loop bodies when all inputs are unchanged and non-address-taken; trapping and memory-dependent expressions are excluded. A separate guarded affine-recurrence pass recognizes a narrow counted-loop form (`state = state * A + C`, with a zero-based incrementing counter) and evaluates the repeated transform with binary exponentiation modulo 2^64. Eligible loops therefore take O(log n) recurrence steps instead of O(n); nonpositive trip counts preserve the original zero-iteration behavior. The pass declines counters that are read after the loop and any recurrence whose state, counter, or bound has its address taken; loops outside the proven pattern are unchanged. For commutative `i64` expressions, the backend can also evaluate a pure RHS first and consume a register/stack-local LHS directly, avoiding temporary-register copies introduced by the generic expression path. Remaining `R12`-`R15` registers serve as expression temporaries with stack spills; safe call-free scalar leaves can also use otherwise-free `R8`/`R9`, while call-containing and scratch-heavy functions keep the conservative preserved-register pool. The compiler also emits width-aware integer arithmetic, SSE scalar floating-point operations, direct `LEA` address arithmetic for register-local integer offsets, immediate arithmetic, power-of-two multiply/divide/remainder sequences, magic-multiplier division and remainder for other nontrivial `i64` constant divisors, and exponentiation-by-squaring for runtime integer powers. Simple scalar function-call arguments are placed directly into safe System V argument registers; nested calls, complex expressions, strings, and potentially clobbered argument slots retain conservative stack staging. A global/SSA register allocator is not implemented. Safe-reference analysis is intentionally limited and should not be treated as a complete Rust-equivalent safety proof.
 
 ## Benchmarks
 

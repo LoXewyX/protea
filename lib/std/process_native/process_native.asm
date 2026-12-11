@@ -113,7 +113,9 @@ process_exec:
     lea rdx, [rel empty_env]
     mov eax, 59
     syscall
-    ; return errno-ish (rax negative) if failed
+    ; execve only returns on failure, and by then RSP points into the argv
+    ; block. Restore the frame from RBP before popping the saved registers.
+    lea rsp, [rbp - 24]
     pop r14
     pop r13
     pop r12
@@ -127,7 +129,8 @@ process_wait:
     sub rsp, 16
     mov rsi, rsp       ; status ptr
     xor rdx, rdx       ; options 0
-    mov eax, 61        ; SYS_waitpid
+    xor r10, r10       ; rusage 0
+    mov eax, 61        ; SYS_wait4
     syscall
     cmp rax, 0
     jl .wait_error
@@ -163,4 +166,4 @@ process_kill:
 process_exit:
     mov eax, 60        ; SYS_exit
     syscall
-    ret
+    ud2                 ; SYS_exit never returns

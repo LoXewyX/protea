@@ -32,7 +32,7 @@ pub class {{type}} {
         var number_{{index}}: {{number_type}};
         number_{{index}}, field_error = std::json::{{reader}}(text, "{{name}}");
         if field_error != null { ret field_error; }
-        self.{{name}} = number_{{index}}{{read_cast}};
+        self.{{name}} = number_{{index}} {{read_cast}};
 {{/is_number}}{{#is_nested}}
         let nested_{{index}}: String = std::json::raw_at(text, "{{name}}");
         field_error = self.{{name}}.from_json(nested_{{index}}.as_str());

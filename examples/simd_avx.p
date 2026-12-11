@@ -1,4 +1,5 @@
 use std::io;
+
 fn main() {
     var left: i64[4] = [1, 2, 3, 4];
     var right: i64[4] = [10, 20, 30, 40];

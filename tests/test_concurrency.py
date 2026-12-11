@@ -829,7 +829,13 @@ class StandardConcurrencyTests(unittest.TestCase):
         # The thread runtime caps concurrent children at the affinity-mask size,
         # and these workloads run four spawns at a time, so they need a
         # four-CPU mask; two CPUs would drop spawns and hang waitgroup-fan-in.
-        for name in ("threads", "async-spawn", "waitgroup-fan-in"):
+        for name in (
+            "threads",
+            "async-spawn",
+            "waitgroup-fan-in",
+            "sync-mutex-contention",
+            "sync-rwlock-readers",
+        ):
             self.assertEqual(workloads[name]["pin"], "0,1,2,3")
             self.assertEqual(
                 resolve_pin(namespace(pin="auto"), workloads[name]), "0,1,2,3"
@@ -3366,11 +3372,10 @@ class StandardConcurrencyTests(unittest.TestCase):
 
     def test_thread_fn_keyword_reports_actionable_error(self):
         for prefix in ("", "pub "):
-            with self.subTest(prefix=prefix):
-                with self.assertRaisesRegex(
-                    ProteaError, r"thread fn.*@thread_entry"
-                ):
-                    self.compile_text(f"""
+            with self.subTest(prefix=prefix), self.assertRaisesRegex(
+                ProteaError, r"thread fn.*@thread_entry"
+            ):
+                self.compile_text(f"""
                         {prefix}thread fn worker(value: i64) {{ }}
                         fn main() {{ }}
                     """)
@@ -3385,14 +3390,18 @@ class StandardConcurrencyTests(unittest.TestCase):
                 fn main() { }
             """)
 
-    def test_async_fn_is_rejected_everywhere(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"`async fn` is not supported.*@thread_entry"
-        ):
-            self.compile_text("""
-                async fn add(value: i64) -> i64 { ret value + 1; }
-                fn main() { }
-            """)
+    def test_async_fn_is_only_supported_as_a_free_function(self):
+        # A free `async fn` now lowers to a state-machine task; the surface that
+        # still has no task entry (methods and interface declarations) is
+        # rejected with the same diagnostic code.
+        assembly, _imports, _ir = self.compile_text("""
+            async fn add(value: i64) -> i64 { ret value + 1; }
+            fn main() {
+                var value: i64 = add(1).await;
+                if value == 2 { }
+            }
+        """)
+        self.assertIn("add__poll", assembly)
         for kind, source in {
             "method": """
                 type Foo { x: i64 }
@@ -3408,11 +3417,10 @@ class StandardConcurrencyTests(unittest.TestCase):
                 fn main() { }
             """,
         }.items():
-            with self.subTest(kind=kind):
-                with self.assertRaisesRegex(
-                    ProteaError, r"`async fn` is not supported"
-                ):
-                    self.compile_text(source)
+            with self.subTest(kind=kind), self.assertRaisesRegex(
+                ProteaError, r"only supported as a free function"
+            ):
+                self.compile_text(source)
 
     def test_await_lowers_to_join_in_a_non_async_function(self):
         assembly, _imports, _ir = self.compile_text("""
@@ -3499,4 +3507,704 @@ class StandardConcurrencyTests(unittest.TestCase):
         self.assertIn('"benchmark_channel_mpsc.rs"', entry)
         self.assertIn('"benchmark_channel_mpsc_generic.p"', entry)
         self.assertIn('169_998_300_000', entry)
+
+
+
+class AsyncAwaitTests(unittest.TestCase):
+    def compile_text(self, source: str):
+        with tempfile.TemporaryDirectory(prefix="protea-async-") as temp:
+            path = Path(temp) / "main.p"
+            path.write_text(source, encoding="utf-8")
+            return compile_source(path, optimize_level=2)
+
+    def test_async_await_lowers_to_state_machine_frames(self):
+        assembly, imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn parked(x: i64) -> i64 {
+                var resumed: i64 = std::sm::yield_now(x).await;
+                ret resumed + 1;
+            }
+
+            fn main() {
+                var value: i64 = parked(41).await;
+                io::println(value);
+            }
+        """)
+        # A handle that lives and dies inside one expression never reaches the
+        # arena: its frame goes on the stack of the call.
+        self.assertIn("call protea_sm_await_local", assembly)
+        self.assertIn("call protea_sm_poll", assembly)
+        self.assertIn("call protea_sm_free", assembly)
+        self.assertNotIn("call protea_sm_start", assembly)
+        self.assertIn("sm.asm", {path.name for path in imports})
+        # No task stack: the frame is the task.
+        self.assertNotIn("protea_coro_run", assembly)
+
+    def test_awaiting_a_function_that_cannot_suspend_is_a_plain_call(self):
+        # `add` has no suspension point, so awaiting it is not a task at all:
+        # the lowering emits an ordinary function and calls it.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn add(x: i64) -> i64 { ret x + 1; }
+
+            fn main() {
+                var value: i64 = add(41).await;
+                io::println(value);
+            }
+        """)
+        self.assertIn("global add__call", assembly)
+        self.assertNotIn("protea_sm_await_local", assembly)
+        self.assertNotIn("protea_sm_start", assembly)
+        self.assertNotIn("protea_sm_await", assembly)
+
+    def test_a_function_that_only_awaits_non_suspending_functions_is_inlined_too(self):
+        # The fixed point reaches through composition: `outer` cannot suspend
+        # either, so awaiting it is a call and its own awaits are calls.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 2; }
+
+            async fn outer(x: i64) -> i64 {
+                var first: i64 = leaf(x).await;
+                ret first + leaf(first).await;
+            }
+
+            fn main() { io::println(outer(3).await); }
+        """)
+        self.assertIn("global leaf__call", assembly)
+        self.assertIn("global outer__call", assembly)
+        self.assertNotIn("protea_sm_await_local", assembly)
+        self.assertNotIn("protea_sm_start", assembly)
+
+    def test_a_handle_born_and_awaited_in_a_loop_takes_one_frame(self):
+        # `var t = f(x); t.await;` inside a loop frees the frame by the end of
+        # the body, so the pool is touched once for the whole loop instead of
+        # twice per iteration.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 3; }
+
+            fn main() {
+                var sum: i64 = 0;
+                var i: i64 = 0;
+                while i < 10 {
+                    var task: *u8 = leaf(i);
+                    sum += task.await;
+                    i += 1;
+                }
+                io::println(sum);
+            }
+        """)
+        self.assertIn("call protea_sm_reset", assembly)
+        self.assertIn("call protea_sm_run_recycled", assembly)
+        self.assertEqual(assembly.count("call protea_sm_start"), 1)
+        self.assertEqual(assembly.count("call protea_sm_free"), 1)
+
+    def test_a_handle_declared_before_the_loop_is_recycled_too(self):
+        # The frame is only alive inside the iteration, so the declaration
+        # before the loop can be the one frame the loop re-initializes.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 3; }
+
+            fn main() {
+                var task: *u8 = leaf(0);
+                var sum: i64 = 0;
+                var i: i64 = 0;
+                while i < 10 {
+                    task = leaf(i);
+                    sum += task.await;
+                    i += 1;
+                }
+                io::println(sum);
+            }
+        """)
+        self.assertIn("call protea_sm_reset", assembly)
+        self.assertIn("call protea_sm_run_recycled", assembly)
+        self.assertEqual(assembly.count("call protea_sm_start"), 1)
+        self.assertEqual(assembly.count("call protea_sm_free"), 1)
+
+    def test_an_inferred_handle_declaration_is_recycled_too(self):
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 3; }
+
+            fn main() {
+                var task = leaf(0);
+                var sum: i64 = 0;
+                var i: i64 = 0;
+                while i < 5 { task = leaf(i); sum += task.await; i += 1; }
+                io::println(sum);
+            }
+        """)
+        self.assertIn("call protea_sm_run_recycled", assembly)
+
+    def test_a_handle_read_after_the_loop_is_not_recycled(self):
+        # The last iteration's task is still alive when the loop ends, so the
+        # frame cannot be released after the loop: pooled path.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 3; }
+
+            fn main() {
+                var task: *u8 = leaf(0);
+                var i: i64 = 0;
+                while i < 3 { task = leaf(i); i += 1; }
+                io::println(task.await);
+            }
+        """)
+        self.assertNotIn("call protea_sm_run_recycled", assembly)
+
+    def test_a_recycled_hoisted_loop_keeps_its_values_and_releases_the_frame(self):
+        run = self._build_and_run("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 3; }
+
+            fn pass() -> i64 {
+                var task: *u8 = leaf(0);
+                var sum: i64 = 0;
+                var i: i64 = 0;
+                while i < 10 {
+                    task = leaf(i);
+                    sum += task.await;
+                    i += 1;
+                }
+                ret sum;
+            }
+
+            fn main() {
+                var total: i64 = 0;
+                var i: i64 = 0;
+                while i < 70000 { total += pass(); i += 1; }
+                io::println(total);
+            }
+        """)
+        # 135 per call, 70 000 calls: a leaked frame would exhaust the arena.
+        self.assertEqual(run.stdout, "9450000\n")
+
+    def test_a_handle_that_escapes_the_loop_is_not_recycled(self):
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 3; }
+
+            fn main() {
+                var kept: *u8 = leaf(0);
+                var i: i64 = 0;
+                while i < 4 {
+                    var task: *u8 = leaf(i);
+                    kept = task;
+                    i += 1;
+                }
+                io::println(kept.await);
+            }
+        """)
+        self.assertNotIn("call protea_sm_run_recycled", assembly)
+        self.assertIn("call protea_sm_await", assembly)
+
+    def test_a_loop_with_an_early_return_is_not_recycled(self):
+        # Recycling hoists the release past the loop, so a `ret` in the body
+        # would leak the frame: that shape keeps the pooled path.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 3; }
+
+            fn first(x: i64) -> i64 {
+                var i: i64 = 0;
+                while i < 10 {
+                    var task: *u8 = leaf(i);
+                    if i == x { ret task.await; }
+                    i += 1;
+                }
+                ret 0;
+            }
+
+            fn main() { io::println(first(3)); }
+        """)
+        self.assertNotIn("call protea_sm_run_recycled", assembly)
+
+    def test_a_recycled_loop_releases_its_frame_for_every_call(self):
+        # 70 000 calls to a function with a recycled loop: a leaked frame per
+        # call would exhaust the 65 536-frame arena and abort.
+        run = self._build_and_run("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 3; }
+
+            fn once() -> i64 {
+                var sum: i64 = 0;
+                var i: i64 = 0;
+                while i < 3 {
+                    var task: *u8 = leaf(i);
+                    sum += task.await;
+                    i += 1;
+                }
+                ret sum;
+            }
+
+            fn main() {
+                var total: i64 = 0;
+                var i: i64 = 0;
+                while i < 70000 { total += once(); i += 1; }
+                io::println(total);
+            }
+        """)
+        self.assertEqual(run.stdout, "630000\n")
+
+    def test_a_recycled_loop_with_break_releases_its_frame(self):
+        run = self._build_and_run("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { ret x * 3; }
+
+            fn main() {
+                var sum: i64 = 0;
+                var i: i64 = 0;
+                while i < 10 {
+                    var task: *u8 = leaf(i);
+                    sum += task.await;
+                    if i == 4 { break; }
+                    i += 1;
+                }
+                io::println(sum);
+            }
+        """)
+        self.assertEqual(run.stdout, "30\n")
+
+    def test_awaiting_a_stored_handle_still_uses_the_frame_pool(self):
+        # The handle outlives the call that created it, so its frame cannot be
+        # on the stack: this path keeps the arena and its `free`.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn add(x: i64) -> i64 { x + 1 }
+
+            fn main() {
+                var task: *u8 = add(41);
+                var value: i64 = task.await;
+                io::println(value);
+            }
+        """)
+        self.assertIn("call protea_sm_start", assembly)
+        self.assertIn("call protea_sm_await", assembly)
+        self.assertNotIn("protea_sm_await_local", assembly)
+
+    def test_awaiting_a_child_from_an_async_fn_keeps_the_child_frame_on_the_stack(self):
+        # Inside a poll function both forms exist side by side: awaiting an
+        # async call takes the stack path, awaiting a handle from the runtime
+        # (which may be resumed later) keeps the pooled one.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn leaf(x: i64) -> i64 { x * 2 }
+
+            async fn outer(x: i64) -> i64 {
+                var first: i64 = leaf(x).await;
+                var parked: i64 = std::sm::yield_now(first).await;
+                ret first + parked;
+            }
+
+            fn main() { io::println(outer(3).await); }
+        """)
+        self.assertIn("call protea_sm_await_local", assembly)
+        self.assertIn("call protea_sm_poll", assembly)
+        self.assertIn("call protea_sm_free", assembly)
+
+    def test_a_tail_await_reuses_the_caller_frame(self):
+        # `ret f(x).await` has nothing left to do after the child returns, so the
+        # frame is re-armed as the callee's (return code 2) instead of parking.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn delegate(n: i64) -> i64 {
+                if n == 0 { ret 7; }
+                ret delegate(n - 1).await;
+            }
+
+            fn main() { io::println(delegate(1000).await); }
+        """)
+        self.assertIn("call protea_sm_tail", assembly)
+        self.assertIn("mov rax, 2", assembly)
+        # Nothing is parked on from inside the poll: the frame itself continues.
+        self.assertEqual(assembly.count("call protea_sm_await_local"), 1)
+
+    def test_a_tail_await_chain_does_not_grow_the_stack(self):
+        # One frame for the whole chain: 200 000 levels, far past the ~46 000
+        # that a frame-per-level chain can nest before the process stack runs
+        # out.
+        run = self._build_and_run("""
+            use std::io;
+
+            async fn delegate(n: i64) -> i64 {
+                if n == 0 { ret 7; }
+                ret delegate(n - 1).await;
+            }
+
+            fn main() { io::println(delegate(200000).await); }
+        """)
+        self.assertEqual(run.stdout, "7\n")
+
+    def test_a_tail_await_with_an_adjustment_is_fused_too(self):
+        # `ret f(x).await + 1` can defer the `+ 1` into the frame, so the whole
+        # chain still runs in one frame: 200 000 levels, past the ~46 000 that a
+        # frame-per-level chain can nest.
+        run = self._build_and_run("""
+            use std::io;
+
+            async fn chain(n: i64) -> i64 {
+                if n == 0 { ret 0; }
+                ret chain(n - 1).await + 1;
+            }
+
+            fn main() { io::println(chain(200000).await); }
+        """)
+        self.assertEqual(run.stdout, "200000\n")
+
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn chain(n: i64) -> i64 {
+                if n == 0 { ret 0; }
+                ret chain(n - 1).await + 1;
+            }
+
+            fn main() { io::println(chain(100).await); }
+        """)
+        self.assertIn("call protea_sm_tail", assembly)
+        self.assertIn("mov rax, 2", assembly)
+
+    def test_adjustments_accumulate_in_the_right_order(self):
+        # `(r + 2) + 1 - 3` and `100 + (r + 2)` both come out of one frame.
+        run = self._build_and_run("""
+            use std::io;
+
+            async fn bottom(x: i64) -> i64 { ret x; }
+            async fn add_two(n: i64) -> i64 { ret bottom(n).await + 2; }
+            async fn add_one(n: i64) -> i64 { ret add_two(n).await + 1; }
+            async fn subtract(n: i64) -> i64 { ret add_one(n).await - 3; }
+            async fn prefix(n: i64) -> i64 { ret 100 + add_two(n).await; }
+
+            fn main() {
+                io::println(subtract(10).await);
+                io::println(prefix(10).await);
+            }
+        """)
+        self.assertEqual(run.stdout, "10\n112\n")
+
+    def test_a_multiplicative_tail_await_keeps_the_caller_frame(self):
+        # A product cannot be deferred into an additive accumulator (`r * 2`
+        # then `* 3` is not `r * 6` in general once subtraction is involved), so
+        # this shape parks and pays one frame per level.
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn chain(n: i64) -> i64 {
+                if n == 0 { ret 1; }
+                ret chain(n - 1).await * 2;
+            }
+
+            fn main() { io::println(chain(10).await); }
+        """)
+        self.assertIn("call protea_sm_await_local", assembly)
+        self.assertNotIn("call protea_sm_tail", assembly)
+
+    def test_an_await_in_the_middle_of_a_body_keeps_the_caller_frame(self):
+        assembly, _imports, _ir = self.compile_text("""
+            use std::io;
+
+            async fn inner(n: i64) -> i64 {
+                var resumed: i64 = std::sm::yield_now(n).await;
+                ret resumed;
+            }
+
+            async fn wrap(n: i64) -> i64 {
+                var value: i64 = inner(n).await;
+                ret value * 2;
+            }
+
+            fn main() { io::println(wrap(21).await); }
+        """)
+        self.assertIn("call protea_sm_await_local", assembly)
+        self.assertNotIn("call protea_sm_tail", assembly)
+
+    def test_async_await_falls_back_to_coroutines_for_unsupported_frames(self):
+        # A `String` local cannot live in an i64 frame slot, so the whole
+        # program takes the stackful lowering instead of miscompiling.
+        assembly, imports, _ir = self.compile_text("""
+            use std::io;
+            use std::string;
+
+            async fn owned(x: i64) -> i64 {
+                var text: String = string::from_str("hello");
+                var a: i64 = owned_leaf(x).await;
+                ret a + text.len();
+            }
+
+            async fn owned_leaf(x: i64) -> i64 { x * 2 }
+
+            fn main() { io::println(owned(1).await); }
+        """)
+        self.assertIn("call protea_coro_spawn", assembly)
+        self.assertIn("coro.asm", {path.name for path in imports})
+        self.assertNotIn("call protea_sm_start", assembly)
+
+    def test_async_await_keeps_locals_across_suspension(self):
+        run = self._build_and_run("""
+            use std::io;
+
+            async fn add(x: i64) -> i64 { x + 1 }
+
+            async fn chain(x: i64) -> i64 {
+                var a: i64 = add(x).await;
+                var b: i64 = add(a).await;
+                ret a + b;
+            }
+
+            async fn looped(x: i64) -> i64 {
+                var total: i64 = 0;
+                var i: i64 = 0;
+                while i < 5 {
+                    if i % 2 == 0 {
+                        total += add(i).await;
+                    } else {
+                        total += add(i * 10).await;
+                    }
+                    i += 1;
+                }
+                ret total;
+            }
+
+            async fn fact(n: i64) -> i64 {
+                if n <= 1 { ret 1; }
+                var sub: i64 = fact(n - 1).await;
+                ret n * sub;
+            }
+
+            fn main() {
+                var pending: *u8 = add(41);
+                io::println(chain(10).await);
+                io::println(looped(0).await);
+                io::println(fact(10).await);
+                io::println(pending.await);
+            }
+        """)
+        self.assertEqual(run.stdout, "23\n51\n3628800\n42\n")
+
+    def test_coroutine_frames_are_reused_and_nest(self):
+        run = self._build_and_run("""
+            use std::io;
+
+            async fn bump(x: i64) -> i64 { x + 1 }
+
+            async fn depth(n: i64) -> i64 {
+                if n == 0 { ret 0; }
+                ret depth(n - 1).await + 1;
+            }
+
+            fn main() {
+                var sum: i64 = 0;
+                var i: i64 = 0;
+                while i < 200000 {
+                    sum += bump(i).await;
+                    i += 1;
+                }
+                io::println(sum);
+                io::println(depth(500).await);
+            }
+        """)
+        self.assertEqual(run.stdout, "20000100000\n500\n")
+
+    def test_async_fn_signature_restrictions_are_reported(self):
+        with self.assertRaises(ProteaError) as caught:
+            self.compile_text("""
+                async fn bad(a: i64, b: i64) -> i64 { a + b }
+
+                fn main() {
+                    var value: i64 = bad(1, 2).await;
+                    if value == 3 { }
+                }
+            """)
+        self.assertIn("exactly one i64 parameter", str(caught.exception))
+
+        with self.assertRaises(ProteaError) as caught:
+            self.compile_text("""
+                async fn bad(x: i64) { }
+
+                fn main() { bad(1).await; }
+            """)
+        self.assertIn("must declare `-> i64`", str(caught.exception))
+
+    def _build_and_run(self, body: str, *, expect_ok: bool = True):
+        # A unique directory per call keeps concurrent test workers from
+        # racing on one generated file.
+        with tempfile.TemporaryDirectory(prefix="protea-async-exploit-") as temp:
+            source = Path(temp) / "exploit.p"
+            source.write_text(body, encoding="utf-8")
+            executable = Path(temp) / "exploit"
+            build = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run(
+                [str(executable)], check=False, capture_output=True, text=True,
+                timeout=60,
+            )
+            if expect_ok:
+                self.assertEqual(run.returncode, 0, run.stderr)
+            return run
+
+    def test_task_frames_stay_correct_when_threads_share_the_pool(self):
+        # Four OS threads allocate and return task frames at once. The pool used
+        # to hand the same frame to two of them as soon as it drained to its last
+        # entry, because a null link still carried a generation number.
+        run = self._build_and_run("""
+            use std::channel;
+            use std::io;
+            use std::thread;
+
+            async fn leaf(x: i64) -> i64 { x * 2 }
+
+            @thread_entry
+            fn worker(queue: *u8) {
+                var total: i64 = 0;
+                var i: i64 = 0;
+                while i < 20000 {
+                    total += leaf(i).await;
+                    i += 1;
+                }
+                channel::send(queue, total);
+            }
+
+            fn main() {
+                var queue: *u8 = channel::new(8);
+                var w1: *u8 = thread::spawn_ptr(worker, queue);
+                var w2: *u8 = thread::spawn_ptr(worker, queue);
+                var w3: *u8 = thread::spawn_ptr(worker, queue);
+                var w4: *u8 = thread::spawn_ptr(worker, queue);
+                var total: i64 = 0;
+                var got: i64 = 0;
+                var value: i64;
+                var ok: bool;
+                while got < 4 {
+                    value, ok = channel::recv(queue);
+                    if not ok { ret; }
+                    total += value;
+                    got += 1;
+                }
+                if w1 != null { thread::join(w1); }
+                if w2 != null { thread::join(w2); }
+                if w3 != null { thread::join(w3); }
+                if w4 != null { thread::join(w4); }
+                io::println(total);
+                channel::free(queue);
+            }
+        """)
+        self.assertEqual(run.stdout, "1599920000\n")
+        self.assertEqual(run.stderr, "")
+
+    def test_async_await_survives_owned_locals_loops_breaks_and_recursion(self):
+        run = self._build_and_run("""
+            use std::io;
+            use std::array;
+            use std::string;
+
+            async fn leaf(x: i64) -> i64 { x * 2 }
+
+            async fn owned(x: i64) -> i64 {
+                var text: String = string::from_str("hello");
+                var a: i64 = leaf(x).await;
+                ret a + text.len();
+            }
+
+            async fn nested_loops(x: i64) -> i64 {
+                var total: i64 = 0;
+                var i: i64 = 0;
+                while i < 10 {
+                    var j: i64 = 0;
+                    while j < 10 {
+                        if j % 3 == 0 { total += leaf(i + j).await; }
+                        j += 1;
+                    }
+                    i += 1;
+                }
+                ret total;
+            }
+
+            async fn with_breaks(x: i64) -> i64 {
+                var total: i64 = 0;
+                var i: i64 = 0;
+                while i < 100 {
+                    i += 1;
+                    if i % 2 == 0 { skip; }
+                    if i > 20 { break; }
+                    total += leaf(i).await;
+                }
+                ret total;
+            }
+
+            async fn heap_across_await(x: i64) -> i64 {
+                var buffer: i64[] = array::new<i64>(512);
+                var i: i64 = 0;
+                while i < 512 { buffer.push(i); i += 1; }
+                var r: i64 = leaf(x).await;
+                var sum: i64 = 0;
+                i = 0;
+                while i < 512 { sum += buffer[i]; i += 1; }
+                buffer.free();
+                ret r + sum;
+            }
+
+            async fn chain_to(n: i64) -> i64 {
+                if n == 0 { ret 0; }
+                ret chain_to(n - 1).await + 1;
+            }
+
+            fn main() {
+                io::println(owned(7).await);
+                io::println(nested_loops(1).await);
+                io::println(with_breaks(0).await);
+                io::println(heap_across_await(5).await);
+                io::println(chain_to(1000).await);
+                var handles: i64[] = array::new<i64>(100);
+                var i: i64 = 0;
+                while i < 100 { handles.push(leaf(i) as i64); i += 1; }
+                var sum: i64 = 0;
+                i = 99;
+                while i >= 0 { sum += ((handles[i] as *u8)).await; i -= 1; }
+                io::println(sum);
+                handles.free();
+            }
+        """)
+        self.assertEqual(run.stdout, "19\n720\n200\n130826\n1000\n9900\n")
+
+    def test_task_frame_exhaustion_aborts_instead_of_returning_zero(self):
+        # 65536 live frames is the arena limit. Past it the runtime must not
+        # hand back a default value: `run` returning 0 used to turn a deep chain
+        # into a silently shorter one.
+        run = self._build_and_run("""
+            use std::array;
+            use std::io;
+
+            async fn hold(x: i64) -> i64 { x }
+
+            fn main() {
+                var handles: i64[] = array::new<i64>(70000);
+                var i: i64 = 0;
+                while i < 70000 { handles.push(hold(i) as i64); i += 1; }
+                io::println(handles.len());
+            }
+        """, expect_ok=False)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("task frame arena exhausted", run.stderr)
+        self.assertEqual(run.stdout, "")
 

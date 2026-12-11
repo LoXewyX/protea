@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
+import os
 import re
 import shutil
 import subprocess
@@ -33,6 +36,9 @@ class Project:
     paths: tuple[PathAlias, ...]
     profiles: dict[str, dict[str, Any]]
     warnings: dict[str, str]
+    remove_semicolons: bool
+    fmt_explicit_returns: bool
+    fmt_explicit_null: bool
 
     @classmethod
     def load(cls, manifest: Path) -> Project:
@@ -107,6 +113,25 @@ class Project:
                 )
             warnings[code] = str(level)
 
+        format_table = data.get("format", {})
+        if not isinstance(format_table, dict):
+            raise ProteaError("[format] must be a TOML table")
+        use_semicolons = True
+        if format_table.get("use-semicolons") is False:
+            use_semicolons = False
+        if format_table.get("semicolons") is False:
+            use_semicolons = False
+        if format_table.get("remove-semicolons") is True:
+            use_semicolons = False
+        remove_semicolons = not use_semicolons
+
+        explicit_returns = format_table.get("explicit-returns", True)
+        if not isinstance(explicit_returns, bool):
+            raise ProteaError("[format].explicit-returns must be a boolean")
+        explicit_null = format_table.get("explicit-null", False)
+        if not isinstance(explicit_null, bool):
+            raise ProteaError("[format].explicit-null must be a boolean")
+
         if not source.is_file():
             raise ProteaError(f"project source not found: {source}")
         return cls(
@@ -119,6 +144,9 @@ class Project:
             paths=paths,
             profiles=profiles,
             warnings=warnings,
+            remove_semicolons=remove_semicolons,
+            fmt_explicit_returns=explicit_returns,
+            fmt_explicit_null=explicit_null,
         )
 
     def output_path(self, profile: str) -> Path:
@@ -166,13 +194,17 @@ def _compiler_args(
 ) -> list[str]:
     profile, optimization, cpu = _profile_settings(project, args)
     command = [str(project.source), f"-O{optimization}", "--cpu", cpu]
-    if project.std_path is not None:
-        command.extend(["--std-path", str(project.std_path)])
-    if project.paths:
-        command.extend(["--project-root", str(project.root)])
-        for alias in project.paths:
-            for target in alias.targets:
-                command.extend(["--path-alias", f"{alias.pattern}={target}"])
+    # A project without build.std-path still uses the compiler's bundled
+    # library. Pass it explicitly because --project-root below changes the
+    # compiler's default from <bundled>/lib to <project>/lib.
+    std_path = project.std_path or (Path(__file__).resolve().parents[1] / "lib")
+    command.extend(["--std-path", str(std_path)])
+    # The compiler needs the project root even without path aliases: it reads
+    # Protea.toml there to resolve package-prefixed imports.
+    command.extend(["--project-root", str(project.root)])
+    for alias in project.paths:
+        for target in alias.targets:
+            command.extend(["--path-alias", f"{alias.pattern}={target}"])
     command.extend(["--color", args.color, "--diagnostics", args.diagnostics])
     if getattr(args, "deny_warnings", False):
         command.append("--deny-warnings")
@@ -191,9 +223,95 @@ def _compiler_args(
     return command
 
 
+def _build_inputs(project: Project) -> list[tuple[str, int, int]]:
+    """Stat every file that can change the generated program.
+
+    Content hashing would be more precise, but a project with the whole std
+    library is a few hundred files and both mtime and size change on every
+    edit, so a stat stamp is enough and avoids reading everything twice.
+    """
+    suffixes = (".p", ".asm")
+    roots = [project.root, project.std_path or (Path(__file__).resolve().parents[1] / "lib")]
+    entries: list[tuple[str, int, int]] = []
+    for root in roots:
+        if not root.exists():
+            continue
+        for directory, subdirs, files in os.walk(root):
+            subdirs[:] = [name for name in subdirs if name not in {".git", "target", "node_modules"}]
+            for name in files:
+                if not (name.endswith(suffixes) or name.endswith(".pmod.yaml") or name == MANIFEST_NAME):
+                    continue
+                path = Path(directory) / name
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                entries.append((str(path.resolve()), stat.st_mtime_ns, stat.st_size))
+    entries.sort()
+    return entries
+
+
+def _build_key(
+    project: Project,
+    args: argparse.Namespace,
+    *,
+    check: bool,
+    test_mode: bool,
+    test_filter: str,
+) -> str:
+    package = Path(__file__).resolve().parent
+    compiler_files = sorted(
+        (str(path), path.stat().st_mtime_ns, path.stat().st_size)
+        for path in package.rglob("*.py")
+        if "__pycache__" not in path.parts
+    )
+    payload = {
+        "files": _build_inputs(project),
+        "compiler": compiler_files,
+        "args": _compiler_args(project, args, check=check, test_mode=test_mode, test_filter=test_filter),
+        "version": __version__,
+        "check": check,
+        "test": test_mode,
+        "filter": test_filter,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _cache_path(project: Project, args: argparse.Namespace, *, check: bool) -> Path:
+    profile, _optimization, _cpu = _profile_settings(project, args)
+    kind = "check" if check else "build"
+    return project.target_dir / f".protea-{kind}-{profile}.json"
+
+
+def _up_to_date(cache: Path, key: str, output: Path | None) -> bool:
+    if output is not None and not output.exists():
+        return False
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return data.get("key") == key
+
+
+def _record_build(cache: Path, key: str) -> None:
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps({"key": key}), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _build(project: Project, args: argparse.Namespace, *, check: bool, test_mode: bool = False, test_filter: str = "") -> int:
     profile, _optimization, _cpu = _profile_settings(project, args)
+    output = None if check else project.output_path(profile)
+    cache = _cache_path(project, args, check=check)
+    key = _build_key(project, args, check=check, test_mode=test_mode, test_filter=test_filter)
+    if not getattr(args, "force", False) and _up_to_date(cache, key, output):
+        print(f"{profile} {'check' if check else 'build'} is up to date", flush=True)
+        return 0
     result = compiler_main(_compiler_args(project, args, check=check, test_mode=test_mode, test_filter=test_filter))
+    if result == 0:
+        _record_build(cache, key)
     if result == 0 and not check:
         print(f"Finished {profile} build for {project.name}", flush=True)
         if getattr(args, "profile", False):
@@ -282,6 +400,120 @@ def _generate_docs(project: Project) -> str:
     return "\n".join(output) + "\n"
 
 
+def _normalize_spacing(line: str) -> str:
+    """Collapse runs of whitespace and trim spaces around delimiters."""
+    result: list[str] = []
+    i = 0
+    n = len(line)
+    in_string = False
+    escape = False
+    in_comment = False
+    while i < n:
+        ch = line[i]
+        if in_comment:
+            result.append(ch)
+            i += 1
+            continue
+        if in_string:
+            result.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            result.append(ch)
+            i += 1
+            continue
+        if ch == '/' and i + 1 < n and line[i + 1] == '/':
+            in_comment = True
+            result.append(ch)
+            i += 1
+            continue
+        if ch.isspace():
+            j = i
+            while j < n and line[j].isspace():
+                j += 1
+            prev = ""
+            for c in reversed(result):
+                if not c.isspace():
+                    prev = c
+                    break
+            nxt = line[j] if j < n else ""
+            # Drop the whole run when it sits next to a delimiter or comma,
+            # but keep a single space inside braces: `{ x }`.
+            if prev in "([" or nxt in ")],;":
+                i = j
+                continue
+            if result and not result[-1].isspace():
+                result.append(" ")
+            i = j
+            continue
+        if ch == "{":
+            result.append(ch)
+            if i + 1 < n and line[i + 1] not in " \t" and line[i + 1] != "}":
+                result.append(" ")
+            i += 1
+            continue
+        if ch == "}":
+            if result and not result[-1].isspace() and result[-1] != "{":
+                result.append(" ")
+            result.append(ch)
+            i += 1
+            continue
+        result.append(ch)
+        i += 1
+    return "".join(result).rstrip()
+
+
+def _normalize_generics(line: str) -> str:
+    """Tighten generic type arguments such as `array::new < f64 > (`."""
+    def _repl(match: re.Match[str]) -> str:
+        return f"{match.group(1)}<{match.group(2).strip()}> (".replace(" (", "(")
+
+    return re.sub(
+        r"([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*<\s*([^<>]+?)\s*>\s*\(",
+        _repl,
+        line,
+    )
+
+
+def _count_parens(line: str) -> int:
+    """Count net parenthesis/bracket depth change, ignoring strings/comments."""
+    depth = 0
+    in_string = False
+    escape = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == '/' and i + 1 < n and line[i + 1] == '/':
+            break
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        i += 1
+    return depth
+
+
 def _count_protea_braces(line: str) -> int:
     """Count net brace depth change in a line, ignoring // comments and strings."""
     depth = 0
@@ -314,10 +546,457 @@ def _count_protea_braces(line: str) -> int:
     return depth
 
 
-def _format_protea_source(text: str) -> str:
+_FMT_THRESHOLD = 100
+
+_USE_QUOTED = re.compile(r'^(\s*use\s+)"([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)"(;?)(.*)$')
+_SINGLE_BRACE_IMPORT = re.compile(r"(\w+(?:::\w+)*)::\{\s*([^{},*]+?)\s*\}")
+
+
+def _space_operators(line: str) -> str:
+    """Insert single spaces around binary operators when they are missing."""
+    result: list[str] = []
+    i = 0
+    n = len(line)
+    in_string = False
+    escape = False
+    in_comment = False
+    no_space = {"::", "->", "=>", "..", "..=", "?."}
+    space_ops = {
+        "+", "-", "*", "/", "%", "=", "==", "!=", "<=", ">=", "<", ">",
+        "&&", "||", "+=", "-=", "*=", "/=", "%=",
+    }
+    while i < n:
+        ch = line[i]
+        if in_comment:
+            result.append(ch)
+            i += 1
+            continue
+        if in_string:
+            result.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            result.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            in_comment = True
+            result.append(ch)
+            i += 1
+            continue
+        # Try the longest operator first.
+        op = None
+        for length in (3, 2, 1):
+            candidate = line[i : i + length]
+            if candidate in no_space or candidate in space_ops:
+                op = candidate
+                break
+        if op is not None:
+            left_char = ""
+            for c in reversed(result):
+                if not c.isspace():
+                    left_char = c
+                    break
+            right_idx = i + len(op)
+            while right_idx < n and line[right_idx].isspace():
+                right_idx += 1
+            right_char = line[right_idx] if right_idx < n else ""
+            is_left = left_char.isalnum() or left_char in "_)]}"
+            is_right = right_char.isalnum() or right_char in "_("
+            if op in space_ops and is_left and is_right:
+                if result and not result[-1].isspace():
+                    result.append(" ")
+                result.append(op)
+                result.append(" ")
+                i += len(op)
+                while i < n and line[i].isspace():
+                    i += 1
+                continue
+            result.append(op)
+            i += len(op)
+            continue
+        result.append(ch)
+        i += 1
+    return "".join(result)
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    in_string = False
+    escape = False
+    current: list[str] = []
+    for ch in text:
+        if in_string:
+            current.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            current.append(ch)
+            continue
+        if ch in "([{":
+            depth += 1
+            current.append(ch)
+            continue
+        if ch in ")]}":
+            depth = max(0, depth - 1)
+            current.append(ch)
+            continue
+        if ch == "," and depth <= 1:
+            current.append(ch)
+            parts.append("".join(current).strip())
+            current = []
+            continue
+        current.append(ch)
+    if current:
+        tail = "".join(current).strip()
+        if tail:
+            parts.append(tail)
+    return parts if len(parts) > 1 else [text.strip()]
+
+
+def _wrap_long_line(text: str, indent: int) -> list[str]:
+    base = "    " * indent
+    if len(base + text) <= _FMT_THRESHOLD:
+        return [base + text]
+    parts = _split_top_level_commas(text)
+    if len(parts) <= 1:
+        return [base + text]
+    result: list[str] = []
+    result.extend(_wrap_long_line(parts[0], indent))
+    for part in parts[1:]:
+        result.extend(_wrap_long_line(part, indent + 1))
+    return result
+
+
+def _depths(text: str) -> tuple[int, int]:
+    """Return (paren/bracket depth, brace depth) ignoring strings/comments."""
+    paren = 0
+    brace = 0
+    in_string = False
+    escape = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == '/' and i + 1 < n and text[i + 1] == '/':
+            break
+        if ch in "([{":
+            if ch == '{':
+                brace += 1
+            else:
+                paren += 1
+        elif ch in ")]}":
+            if ch == '}':
+                brace = max(0, brace - 1)
+            else:
+                paren = max(0, paren - 1)
+        i += 1
+    return paren, brace
+
+
+def _join_parenthesized_lines(text: str) -> str:
+    """Join lines that are inside an unclosed parenthesis/brace.
+
+    Redundant blank lines are collapsed and multi-line calls are collapsed to a
+    single logical line so the rest of the formatter can normalize them (and
+    re-split them when they are too long).
+    """
+    lines = text.splitlines()
+    out: list[str] = []
+    parts: list[str] = []
+
+    def flush() -> None:
+        nonlocal parts
+        if parts:
+            out.append(" ".join(parts))
+            parts = []
+
+    for raw in lines:
+        stripped = raw.strip()
+        if not stripped:
+            if parts:
+                paren, _ = _depths(" ".join(parts))
+                if paren > 0:
+                    continue
+                flush()
+            if not out or out[-1] != "":
+                out.append("")
+            continue
+        if parts:
+            prev_paren, _ = _depths(" ".join(parts))
+            if prev_paren == 0:
+                flush()
+        parts.append(stripped)
+        paren, _ = _depths(" ".join(parts))
+        if paren == 0:
+            flush()
+    flush()
+    return "\n".join(out)
+
+
+def _split_statements(text: str) -> str:
+    """Put each semicolon-terminated statement on its own line."""
+    out: list[str] = []
+    for raw in text.splitlines():
+        if not raw.strip():
+            out.append("")
+            continue
+        current: list[str] = []
+        paren = 0
+        in_string = False
+        escape = False
+        in_comment = False
+        i = 0
+        n = len(raw)
+        while i < n:
+            ch = raw[i]
+            if in_comment:
+                current.append(ch)
+                i += 1
+                continue
+            if in_string:
+                current.append(ch)
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                i += 1
+                continue
+            if ch == '"':
+                in_string = True
+                current.append(ch)
+                i += 1
+                continue
+            if ch == '/' and i + 1 < n and raw[i + 1] == '/':
+                in_comment = True
+                current.append(ch)
+                i += 1
+                continue
+            if ch == '(' or ch == '[':
+                paren += 1
+                current.append(ch)
+                i += 1
+                continue
+            if ch == ')' or ch == ']':
+                paren = max(0, paren - 1)
+                current.append(ch)
+                i += 1
+                continue
+            if ch == ';' and paren == 0:
+                current.append(ch)
+                segment = "".join(current).strip()
+                if segment:
+                    out.append(segment)
+                current = []
+                i += 1
+                continue
+            current.append(ch)
+            i += 1
+        segment = "".join(current).strip()
+        if segment:
+            out.append(segment)
+    return "\n".join(out)
+
+
+def _remove_semicolons(
+    text: str, explicit_null: bool = False, preserve_final: bool = True
+) -> str:
+    """Remove semicolons from every statement.
+
+    By default the final statement keeps its semicolon (statement form). When
+    ``explicit_null`` is set, the final semicolon is dropped and a ``null`` is
+    appended instead. Control-flow blocks keep their (absent) semicolon.
+    """
+    lines = text.splitlines()
+    out: list[str] = []
+    keep_semicolon: set[int] = set()
+    depth = 0
+    in_function = False
+
+    def last_code_index(items: list[str]) -> int:
+        index = len(items) - 1
+        while index >= 0:
+            s = items[index].strip()
+            if not s or s.startswith("//"):
+                index -= 1
+                continue
+            break
+        return index
+
+    for raw in lines:
+        stripped = raw.strip()
+        if in_function and stripped == "}" and depth == 1:
+            index = last_code_index(out)
+            # Skip a trailing `null` so the preceding statement is treated as final.
+            if index >= 0 and out[index].strip() == "null":
+                j = index - 1
+                while j >= 0:
+                    s = out[j].strip()
+                    if not s or s.startswith("//"):
+                        j -= 1
+                        continue
+                    break
+                if j >= 0:
+                    index = j
+            if index >= 0:
+                original_last = out[index]
+                match = re.search(r";([ \t]*(?://.*)?)$", original_last)
+                had_semicolon = match is not None
+                last = original_last.strip()
+                is_ret = last.startswith("ret ") or last in ("ret;", "ret")
+                is_block = last.endswith("}") or last.startswith(
+                    ("if ", "while ", "for ", "match ")
+                )
+                if (
+                    explicit_null
+                    and had_semicolon
+                    and not is_ret
+                    and last != "null"
+                    and not is_block
+                ):
+                    if match:
+                        out[index] = original_last[: match.start()] + match.group(1)
+                    out.append("    null")
+                elif had_semicolon and preserve_final:
+                    keep_semicolon.add(index)
+        out.append(raw)
+        if not in_function and re.search(r"\bfn\b", stripped) and "{" in stripped:
+            in_function = True
+        for ch in stripped.split("//", 1)[0]:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        if in_function and depth == 0:
+            in_function = False
+    out = [
+        line if i in keep_semicolon else re.sub(r";([ \t]*(?://.*)?)$", r"\1", line)
+        for i, line in enumerate(out)
+    ]
+    return "\n".join(out)
+
+
+def _ensure_semicolons(text: str, keep_final_semicolon: bool = False) -> str:
+    """Add semicolons to every statement except a function's final one."""
+    lines = text.splitlines()
+    # Precompute indices that are the last code line before a function close.
+    final_indices: set[int] = set()
+    if_final_indices: set[int] = set()
+    depth = 0
+    in_function = False
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        if in_function and stripped == "}" and depth == 1:
+            j = i - 1
+            while j >= 0:
+                s = lines[j].strip()
+                if not s or s.startswith("//"):
+                    j -= 1
+                    continue
+                break
+            if j >= 0:
+                final_indices.add(j)
+                if lines[j].strip().startswith("if "):
+                    if_final_indices.add(j)
+        if not in_function and re.search(r"\bfn\b", stripped) and "{" in stripped:
+            in_function = True
+        code = stripped.split("//", 1)[0]
+        for ch in code:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        if in_function and depth == 0:
+            in_function = False
+
+    out: list[str] = []
+    depth = 0
+    paren = 0
+    in_function = False
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        if in_function and stripped == "}" and depth == 1:
+            # Final statement is preserved as-is (no added/stripped semicolon).
+            pass
+        code = stripped.split("//", 1)[0]
+        line_paren_delta = code.count("(") - code.count(")") + code.count("[") - code.count("]")
+        paren_after = paren + line_paren_delta
+        if (
+            i in final_indices
+            or paren != 0
+            or paren_after != 0
+            or not stripped
+            or stripped.startswith("//")
+            or re.search(r"[;{}]$", stripped)
+        ):
+            out.append(raw)
+        else:
+            match = re.search(r"(\s*(?://.*)?)$", raw)
+            if match:
+                raw = raw[: match.start()] + ";" + match.group(1)
+            out.append(raw)
+        if not in_function and re.search(r"\bfn\b", stripped) and "{" in stripped:
+            in_function = True
+        for ch in code:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+        paren = max(0, paren_after)
+        if in_function and depth == 0:
+            in_function = False
+    return "\n".join(out)
+
+
+def _format_protea_source(
+    text: str,
+    remove_semicolons: bool = False,
+    explicit_returns: bool = True,
+    explicit_null: bool = False,
+) -> str:
+    text = _split_statements(text)
+    text = (
+        _remove_semicolons(
+            text,
+            explicit_null=explicit_null,
+        )
+        if remove_semicolons
+        else _ensure_semicolons(text, keep_final_semicolon=explicit_returns)
+    )
+    text = _join_parenthesized_lines(text)
     lines = text.splitlines()
     out: list[str] = []
     indent = 0
+    paren = 0
     for raw in lines:
         stripped = raw.strip()
         if not stripped:
@@ -331,9 +1010,108 @@ def _format_protea_source(text: str) -> str:
             while i < len(stripped) and stripped[i].isspace():
                 i += 1
         indent = max(0, indent - leading_close)
-        out.append("    " * indent + stripped)
-        indent = max(0, indent + _count_protea_braces(stripped))
+        leading_paren_close = 0
+        j = i
+        while j < len(stripped) and stripped[j] in ")]":
+            leading_paren_close += 1
+            j += 1
+            while j < len(stripped) and stripped[j].isspace():
+                j += 1
+        paren = max(0, paren - leading_paren_close)
+        base_level = indent + paren
+        formatted = stripped
+        formatted = _SINGLE_BRACE_IMPORT.sub(r"\1::\2", formatted)
+        formatted = _USE_QUOTED.sub(r"\1\2\3\4", formatted)
+        formatted = _space_operators(formatted)
+        formatted = _normalize_spacing(formatted)
+        formatted = _normalize_generics(formatted)
+        for wrapped in _wrap_long_line(formatted, base_level):
+            out.append(wrapped)
+        # The leading `}` / closing paren characters already reduced the depth;
+        # only count the rest of the line.
+        indent = max(0, indent + _count_protea_braces(formatted[i:]))
+        paren = max(0, paren + _count_parens(formatted[j:]))
+    if explicit_returns:
+        out = _explicit_function_returns(out, remove_semicolons=remove_semicolons)
+    else:
+        out = _implicit_function_returns(out)
     return "\n".join(out).rstrip("\n") + "\n"
+
+
+def _implicit_function_returns(lines: list[str]) -> list[str]:
+    """Convert a function's final ``ret`` into an implicit return.
+
+    A trailing ``null`` is removed entirely.
+    """
+    working = list(lines)
+    to_delete: set[int] = set()
+    depth = 0
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped == "}" and depth == 1:
+            previous = index - 1
+            while previous >= 0:
+                s = lines[previous].strip()
+                if not s or s.startswith("//"):
+                    previous -= 1
+                    continue
+                break
+            if previous >= 0:
+                candidate = lines[previous].strip()
+                had_semicolon = candidate.endswith(";")
+                core = candidate[:-1].strip() if had_semicolon else candidate
+                is_ret = core.startswith("ret ") and len(core) > 4
+                is_null = core == "null"
+                if is_ret:
+                    indent = lines[previous][: len(lines[previous]) - len(lines[previous].lstrip())]
+                    working[previous] = indent + core[4:].strip()
+                if is_null:
+                    to_delete.add(previous)
+                    for blank in range(previous + 1, index):
+                        if not lines[blank].strip():
+                            to_delete.add(blank)
+        depth = max(0, depth + _count_protea_braces(stripped))
+    return [line for i, line in enumerate(working) if i not in to_delete]
+
+
+def _explicit_function_returns(lines: list[str], remove_semicolons: bool = False) -> list[str]:
+    """Rewrite a function's final statement as an explicit ``ret``.
+
+    A bare trailing expression becomes ``ret <expr>`` and a void final
+    statement becomes ``null`` (no-semi mode) or ``ret null;`` (semi mode).
+    """
+    working = list(lines)
+    depth = 0
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped == "}" and depth == 1:
+            previous = index - 1
+            while previous >= 0:
+                s = lines[previous].strip()
+                if not s or s.startswith("//"):
+                    previous -= 1
+                    continue
+                break
+            if previous >= 0:
+                candidate = lines[previous].strip()
+                had_semi = candidate.endswith(";")
+                core = candidate[:-1].strip() if had_semi else candidate
+                if core.startswith("ret ") or (core.endswith("}") and not core.startswith("if ")):
+                    pass
+                elif had_semi and not core.startswith("if "):
+                    indent = lines[previous][: len(lines[previous]) - len(lines[previous].lstrip())]
+                    if remove_semicolons:
+                        working[previous] = lines[previous] + "\n" + indent + "ret null"
+                    else:
+                        working[previous] = lines[previous] + "\n" + indent + "ret null;"
+                else:
+                    indent = lines[previous][: len(lines[previous]) - len(lines[previous].lstrip())]
+                    if remove_semicolons:
+                        working[previous] = indent + "ret " + core
+                    else:
+                        working[previous] = indent + "ret " + core + ";"
+        depth = max(0, depth + _count_protea_braces(stripped))
+    return working
 
 
 def _add_build_options(parser: argparse.ArgumentParser) -> None:
@@ -378,6 +1156,7 @@ def _add_build_options(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="treat compilation warnings as errors",
     )
+    parser.add_argument("--force", action="store_true", help="rebuild even when inputs have not changed")
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -473,17 +1252,38 @@ def main(argv: list[str] | None = None) -> int:
                 print("lint: ok")
             return result
         if args.command == "fmt":
-            source = project.source
-            original = source.read_text(encoding="utf-8")
-            normalized = _format_protea_source(original)
+            sources = sorted(project.source.parent.rglob("*.p"))
+            if not sources:
+                sources = [project.source]
             if getattr(args, "check", False):
-                if normalized != original:
-                    print(f"fmt: {source} needs formatting")
-                    return 1
-                print(f"fmt: {source} is formatted")
+                for source in sources:
+                    original = source.read_text(encoding="utf-8")
+                    normalized = _format_protea_source(
+                        original,
+                        remove_semicolons=project.remove_semicolons,
+                        explicit_returns=project.fmt_explicit_returns,
+                        explicit_null=project.fmt_explicit_null,
+                    )
+                    if normalized != original:
+                        print(f"fmt: {source} needs formatting")
+                        return 1
+                print(f"fmt: {len(sources)} file(s) are formatted")
                 return 0
-            source.write_text(normalized, encoding="utf-8")
-            print(f"formatted {source}")
+            changed = 0
+            for source in sources:
+                original = source.read_text(encoding="utf-8")
+                normalized = _format_protea_source(
+                    original,
+                    remove_semicolons=project.remove_semicolons,
+                    explicit_returns=project.fmt_explicit_returns,
+                    explicit_null=project.fmt_explicit_null,
+                )
+                if normalized != original:
+                    source.write_text(normalized, encoding="utf-8")
+                    changed += 1
+                    print(f"formatted {source}")
+            if changed == 0:
+                print(f"fmt: {len(sources)} file(s) already formatted")
             return 0
         if args.command == "check":
             return _build(project, args, check=True)

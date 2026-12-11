@@ -72,7 +72,6 @@ protea_thread_active:      dq 0
 protea_runtime_max_threads: dq 0
 protea_thread_static_mask: dq (1 << THREAD_STATIC_COUNT) - 1
 protea_thread_scope_mask:  dq (1 << THREAD_SCOPE_COUNT) - 1
-protea_thread_static_lock: dd 0
 protea_thread_scope_lock:  dd 0
 protea_task_pool_used:     dq 0
 protea_task_pool_lock:     dd 0
@@ -453,7 +452,6 @@ protea_thread_spin_loop:
 protea_thread_sleep_ms:
     test rdi, rdi
     js .sleep_fail
-    push r12
     sub rsp, 16
     mov rax, rdi
     xor edx, edx
@@ -470,7 +468,6 @@ protea_thread_sleep_ms:
     setns al
     movzx eax, al
     add rsp, 16
-    pop r12
     ret
 .sleep_fail:
     xor eax, eax

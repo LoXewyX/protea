@@ -14,7 +14,6 @@ __protea_false_text: db "false"
 __protea_nan_text: db "NaN"
 __protea_inf_text: db "inf"
 __protea_neginf_text: db "-inf"
-replacement_char: db 0xEF, 0xBF, 0xBD
 array_open: db '['
 array_close: db ']'
 array_separator: db ',', ' '
@@ -71,13 +70,21 @@ __protea_io_print_u64:
     sub rsp, 64
     lea rsi, [rbp - 1]
     mov rax, rdi
-    mov r9d, 10
+    ; Divide by ten with the reciprocal constant instead of `div`: one 64-bit
+    ; divide is 20-40 cycles per digit and dominated the conversion. `mul` plus
+    ; the shift is the exact unsigned quotient for every 64-bit input.
+    mov r9, 0xCCCCCCCCCCCCCCCD
 .print_u64_convert:
-    xor edx, edx
-    div r9
-    add dl, '0'
-    mov byte [rsi], dl
+    mov r10, rax
+    mul r9
+    shr rdx, 3
+    lea rcx, [rdx + rdx * 4]
+    add rcx, rcx
+    sub r10, rcx
+    add r10b, '0'
+    mov byte [rsi], r10b
     dec rsi
+    mov rax, rdx
     test rax, rax
     jnz .print_u64_convert
     lea rdi, [rsi + 1]
@@ -485,13 +492,19 @@ io_write_i64:
     mov r8b, 1
     neg rax                       ; unsigned magnitude, including INT64_MIN
 .write_i64_digits:
-    mov r9d, 10
+    ; Same reciprocal-division conversion as __protea_io_print_u64.
+    mov r9, 0xCCCCCCCCCCCCCCCD
 .write_i64_convert:
-    xor edx, edx
-    div r9
-    add dl, '0'
-    mov byte [rsi], dl
+    mov r10, rax
+    mul r9
+    shr rdx, 3
+    lea rcx, [rdx + rdx * 4]
+    add rcx, rcx
+    sub r10, rcx
+    add r10b, '0'
+    mov byte [rsi], r10b
     dec rsi
+    mov rax, rdx
     test rax, rax
     jnz .write_i64_convert
     test r8b, r8b

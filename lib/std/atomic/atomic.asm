@@ -54,8 +54,6 @@ atomic_swap_i64:
     xchg qword [rdi], rax
     ret
 
-section .note.GNU-stack noalloc noexec nowrite progbits
-
 ; Byte-sized atomics (u8 and bool) for Linux x86-64.
 
 global atomic_load_u8
@@ -114,3 +112,5 @@ atomic_compare_exchange_bool:
     jmp atomic_compare_exchange_u8
 atomic_swap_bool:
     jmp atomic_swap_u8
+
+section .note.GNU-stack noalloc noexec nowrite progbits

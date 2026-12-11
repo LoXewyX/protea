@@ -452,6 +452,27 @@ class BuiltinCompileTests(unittest.TestCase):
             )
 
 
+    def test_array_field_requires_an_array_literal(self):
+        with self.assertRaisesRegex(
+            ProteaError, "array field 'nodes' must be initialized with an array literal"
+        ):
+            compile_source(
+                self._write(
+                    """
+                    type Holder {
+                        nodes: *u8[4],
+                    }
+
+                    fn main() {
+                        var holder: Holder = Holder { nodes: [null, null, null, null] };
+                        holder = Holder { nodes: holder.nodes };
+                    }
+                    """
+                ),
+                optimize_level=2,
+            )
+
+
 @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
 class NativeBuiltinTests(unittest.TestCase):
     def compile_and_run(
@@ -482,6 +503,37 @@ class NativeBuiltinTests(unittest.TestCase):
                 check=check,
                 timeout=10,
             )
+
+    def test_pointer_array_fields_store_and_index(self):
+        result = self.compile_and_run("""
+            use std::io;
+
+            type Holder {
+                count: i64,
+                nodes: *u8[4],
+                nums: i64[3],
+            }
+
+            fn main() {
+                var holder: Holder = Holder {
+                    count: 3,
+                    nodes: [null, null, null, null],
+                    nums: [1, 2, 3],
+                };
+                holder.nodes[1] = 4096 as *u8;
+                holder.nodes[2] = holder.nodes[1];
+                holder.nodes[3] = null;
+                io::println(holder.count, " ", holder.nodes[0] == null, " ", holder.nodes[2] != null);
+                io::println(len(holder.nums), " ", holder.nums[0] + holder.nums[2]);
+                var index: i64 = 0;
+                while index < 3 {
+                    holder.nums[index] = index * 10;
+                    index += 1;
+                }
+                io::println(holder.nums[0], " ", holder.nums[1], " ", holder.nums[2]);
+            }
+        """)
+        self.assertEqual(result.stdout, "3 true true\n3 4\n0 10 20\n")
 
     def test_pipeline_operators_apply_functions_and_methods(self):
         result = self.compile_and_run("""
@@ -759,6 +811,7 @@ class NativeBuiltinTests(unittest.TestCase):
             """
             use std::array;
             use std::io;
+            use std::string;
 
             fn check_i64() {
                 var values: i64[] = array::new<i64>(0);
@@ -782,7 +835,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 var values: i8[] = array::new<i8>(0);
                 values.push(5); values.push(-3); values.push(9); values.push(0); values.push(-8);
                 values.sort();
-                io::println("i8:", values[0], values[4]);
+                io::println("i8:", values[0] as i8, values[4] as i8);
                 values.free();
             }
 
@@ -1057,11 +1110,16 @@ class NativeBuiltinTests(unittest.TestCase):
             fn main() -> error? {
                 var left: i64 = 11;
                 var right: i64 = 22;
-                mem::swap_i64(&mut left, &mut right);
+                mem::swap<i64>(&mut left, &mut right);
                 io::println(left);
                 io::println(right);
-                io::println(mem::replace_i64(&mut left, 99));
-                io::println(mem::take_i64(&mut left));
+                io::println(mem::replace(&mut left, 99));
+                io::println(mem::take(&mut left));
+                var small_left: i16 = 1;
+                var small_right: i16 = 2;
+                mem::swap(&mut small_left, &mut small_right);
+                io::println(small_left);
+                io::println(small_right);
 
                 var source: u8[] = array::new<u8>(3);
                 source.push(1);
@@ -1071,8 +1129,8 @@ class NativeBuiltinTests(unittest.TestCase):
                 destination.push(0);
                 destination.push(0);
                 destination.push(0);
-                io::println(mem::copy_u8(&mut destination, &source));
-                mem::fill_u8(&mut destination, 7);
+                io::println(mem::copy(&mut destination, &source));
+                mem::fill(&mut destination, 7);
                 io::println(destination[0]);
                 io::println(destination[2]);
 
@@ -1089,7 +1147,7 @@ class NativeBuiltinTests(unittest.TestCase):
         )
         self.assertEqual(
             result.stdout.splitlines(),
-            ["22", "11", "22", "99", "true", "7", "7", "3"],
+            ["22", "11", "22", "99", "2", "1", "true", "7", "7", "3"],
         )
 
     def test_atomic_module(self):
@@ -1393,6 +1451,7 @@ class NativeBuiltinTests(unittest.TestCase):
             use std::channel;
             use std::io;
             use std::net;
+            use std::string;
 
             @unused
             fn send_batch(queue: *u8, values: &[i64]) -> i64 {
@@ -1418,8 +1477,8 @@ class NativeBuiltinTests(unittest.TestCase):
                 var source: u8[3] = [65, 66, 67];
                 var destination: i8[] = array::new<i8>(0);
                 io::println(array::append_slice(destination, &source));
-                io::println(destination[0]);
-                io::println(destination[2]);
+                io::println(destination[0] as i8);
+                io::println(destination[2] as i8);
 
                 var written: i64;
                 var write_error: error?;
@@ -1653,6 +1712,166 @@ class NativeBuiltinTests(unittest.TestCase):
             result.stdout.splitlines(),
             ["11", "11", "11", "11", "10", "0", "127", "3"],
         )
+
+    def test_literal_bound_while_sum_is_vectorized_and_correct(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn main() {
+                var values: i64[40];
+                var i: i64 = 0;
+                while i < 40 {
+                    values[i] = i + 1;
+                    i += 1;
+                }
+
+                var j: i64 = 0;
+                var total: i64 = 0;
+                while j < 40 {
+                    total += values[j];
+                    j += 1;
+                }
+
+                var k: i64 = 3;
+                var partial: i64 = 0;
+                while k < 16 {
+                    partial += values[k];
+                    k += 1;
+                }
+                io::println(total, " ", j, " ", partial, " ", k)
+            }
+            """
+        )
+        # 1..40 sums to 820; values[3..16] sums to 130.
+        self.assertEqual(result.stdout.strip(), "820 40 130 16")
+
+    def test_dynamic_array_while_sum_is_vectorized_and_correct(self):
+        result = self.compile_and_run(
+            """
+            use std::array;
+            use std::io;
+
+            fn main() {
+                var values: i64[] = array::new<i64>(40);
+                var i: i64 = 0;
+                while i < 40 {
+                    values.push(i + 1);
+                    i += 1;
+                }
+
+                var j: i64 = 0;
+                var total: i64 = 0;
+                while j < 40 {
+                    total += values[j];
+                    j += 1;
+                }
+
+                var k: i64 = 3;
+                var partial: i64 = 0;
+                while k < 16 {
+                    partial += values[k];
+                    k += 1;
+                }
+                io::println(total, " ", j, " ", partial, " ", k)
+                values.free()
+            }
+            """
+        )
+        self.assertEqual(result.stdout.strip(), "820 40 130 16")
+
+    def test_dynamic_array_while_sum_traps_when_the_array_is_short(self):
+        result = self.compile_and_run(
+            """
+            use std::array;
+            use std::io;
+
+            fn main() {
+                var values: i64[] = array::new<i64>(8);
+                var i: i64 = 0;
+                while i < 8 {
+                    values.push(i + 1);
+                    i += 1;
+                }
+                var j: i64 = 0;
+                var total: i64 = 0;
+                while j < 16 {
+                    total += values[j];
+                    j += 1;
+                }
+                io::println(total)
+                values.free()
+            }
+            """,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 101)
+
+    def test_strided_while_sum_reads_every_kth_element(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn main() {
+                var values: i64[16] = [1, 2, 3, 4, 5, 6, 7, 8,
+                                       9, 10, 11, 12, 13, 14, 15, 16];
+                var j: i64 = 3;
+                var total: i64 = 0;
+                while j < 16 {
+                    total += values[j];
+                    j += 7;
+                }
+                io::println(total, " ", j)
+            }
+            """
+        )
+        # values[3] + values[10] = 4 + 11; the counter stops at 17.
+        self.assertEqual(result.stdout.strip(), "15 17")
+
+    def test_strided_while_sum_traps_on_a_negative_start(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn main() {
+                var values: i64[16];
+                var j: i64 = -1;
+                var total: i64 = 0;
+                while j < 16 {
+                    total += values[j];
+                    j += 7;
+                }
+                io::println(total)
+            }
+            """,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 101)
+
+    def test_vectorized_while_sum_traps_on_a_negative_start(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+
+            fn main() {
+                var values: i64[40];
+                var i: i64 = 0;
+                while i < 40 {
+                    values[i] = i + 1;
+                    i += 1;
+                }
+                var j: i64 = -1;
+                var total: i64 = 0;
+                while j < 40 {
+                    total += values[j];
+                    j += 1;
+                }
+                io::println(total)
+            }
+            """,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 101)
 
     def test_unreachable_exits_with_status_105(self):
         result = self.compile_and_run(

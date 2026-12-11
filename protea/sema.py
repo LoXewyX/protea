@@ -85,6 +85,54 @@ def _unsupported_range_return_position(typ: Any) -> bool:
     return not isinstance(typ, RangeType) and _has_unsupported_range_return(typ)
 
 
+def _infer_generic_arguments(
+    param_types: list[Any], arg_types: list[Any], type_params: list[str]
+) -> dict[str, Any]:
+    """Bind type parameters from the shape of each call argument.
+
+    A parameter that is exactly a type parameter binds directly; a reference,
+    raw pointer, or dynamic-array parameter binds the type parameter nested in
+    it (`&mut T` from `&mut value`, `T[]` from an array element).  Only the
+    first binding for a parameter is kept, so conflicting arguments surface as
+    a type error at the concrete call instead of silently picking one.
+    """
+
+    bindings: dict[str, Any] = {}
+
+    def match(declared: Any, actual: Any) -> None:
+        if isinstance(declared, str):
+            if declared in type_params:
+                bindings.setdefault(declared, actual)
+                return
+            for prefix in ("&mut ", "&", "*"):
+                if declared.startswith(prefix):
+                    if isinstance(actual, str) and actual.startswith(prefix):
+                        match(declared[len(prefix):], actual[len(prefix):])
+                    return
+            if declared.endswith("[]"):
+                inner = declared[:-2]
+                if isinstance(actual, DynamicArrayType):
+                    match(inner, actual.element)
+                elif isinstance(actual, str) and actual.endswith("[]"):
+                    match(inner, actual[:-2])
+            return
+        if isinstance(declared, (ArrayType, DynamicArrayType, SliceType, RangeType)):
+            if isinstance(actual, type(declared)):
+                match(declared.element, actual.element)
+            return
+        if isinstance(declared, MultiReturnType) and isinstance(
+            actual, MultiReturnType
+        ) and len(declared.items) == len(actual.items):
+            for declared_item, actual_item in zip(
+                declared.items, actual.items, strict=False
+            ):
+                match(declared_item, actual_item)
+
+    for declared, actual in zip(param_types, arg_types, strict=False):
+        match(declared, actual)
+    return bindings
+
+
 def _explicit_lifetimes(typ: Any) -> set[str]:
     """Collect source-level lifetime annotations without changing runtime types."""
     lifetime = getattr(typ, "lifetime", None)
@@ -452,17 +500,20 @@ class SemanticAnalyzer:
         if isinstance(typ, str):
             if typ in substitutions:
                 return substitutions[typ]
+            # Recurse into reference/pointer prefixes and dynamic-array suffixes:
+            # a parameter type such as `&mut T[]` must substitute the `T` inside
+            # both wrappers, not only when the whole spelling is the parameter.
             for prefix in ("&mut ", "&", "*"):
                 if typ.startswith(prefix):
-                    inner = typ[len(prefix):]
-                    replacement = substitutions.get(inner)
-                    if replacement is not None:
-                        return prefix + type_name(replacement)
-                    return typ
+                    inner = self._substitute_generic_type(
+                        typ[len(prefix):], substitutions
+                    )
+                    inner_name = inner if isinstance(inner, str) else type_name(inner)
+                    return prefix + inner_name
             if typ.endswith("[]"):
-                replacement = substitutions.get(typ[:-2])
-                if replacement is not None:
-                    return type_name(replacement) + "[]"
+                inner = self._substitute_generic_type(typ[:-2], substitutions)
+                inner_name = inner if isinstance(inner, str) else type_name(inner)
+                return inner_name + "[]"
             return typ
         if isinstance(typ, ArrayType):
             return ArrayType(
@@ -470,7 +521,8 @@ class SemanticAnalyzer:
             )
         if isinstance(typ, DynamicArrayType):
             return DynamicArrayType(
-                self._substitute_generic_type(typ.element, substitutions)
+                self._substitute_generic_type(typ.element, substitutions),
+                typ.growth,
             )
         if isinstance(typ, SliceType):
             return SliceType(
@@ -538,9 +590,15 @@ class SemanticAnalyzer:
         if existing is not None:
             return existing
         if template["ret"] == "infer":
-            raise ProteaError(
-                f"generic method {method_name!r} must declare an explicit return type"
-            )
+            if template.get("explicit_ret"):
+                raise ProteaError(
+                    f"generic method {method_name!r} must declare an explicit return type"
+                )
+            # No `->` at all means the function returns nothing; without an
+            # explicit return type there is nothing to substitute, so the
+            # specialization is void rather than a rejected inferred type.
+            template = deepcopy(template)
+            template["ret"] = "void"
         substitutions = dict(zip(params, resolved_args, strict=False))
         fn = deepcopy(template)
         self._generic_counter += 1
@@ -597,9 +655,15 @@ class SemanticAnalyzer:
         if existing is not None:
             return existing
         if template["ret"] == "infer":
-            raise ProteaError(
-                f"generic function {func_name!r} must declare an explicit return type"
-            )
+            if template.get("explicit_ret"):
+                raise ProteaError(
+                    f"generic function {func_name!r} must declare an explicit return type"
+                )
+            # A generic function with no `->` returns nothing. Its body is not
+            # inferred before specialization, so treat the missing annotation
+            # as `void` instead of rejecting every void generic helper.
+            template = deepcopy(template)
+            template["ret"] = "void"
         substitutions = dict(zip(params, resolved_args, strict=False))
         fn = deepcopy(template)
         self._generic_counter += 1
@@ -702,18 +766,11 @@ class SemanticAnalyzer:
                     )
                 if isinstance(field_type, str) and field_type in raw_structs:
                     field_type = build(field_type)
-                if isinstance(field_type, ArrayType):
-                    raise ProteaError(
-                        f"type {name}: fixed-size array fields are not supported yet"
-                    )
                 if isinstance(field_type, RangeType):
                     raise ProteaError(
                         f"type {name}: Range<T> fields are not supported yet"
                     )
-                alignment = (
-                    8 if isinstance(field_type, StructType) else scalar_size(field_type)
-                )
-                alignment = min(alignment, 8)
+                alignment = min(type_align(field_type), 8)
                 size = type_size(field_type)
                 if declaration.get("repr_c"):
                     c_field_ok = (
@@ -1437,7 +1494,22 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: destructuring declaration has {len(names)} names but the call returns {len(value_type.items)} values"
                         )
-                    for name, typ in zip(names, value_type.items, strict=False):
+                    declared = st.get("types")
+                    if declared is not None and len(declared) != len(names):
+                        raise ProteaError(
+                            f"function {self.name}: declaration annotates {len(declared)} type(s) for {len(names)} names"
+                        )
+                    for index, (name, typ) in enumerate(
+                        zip(names, value_type.items, strict=False)
+                    ):
+                        if declared is not None:
+                            wanted = self.owner._resolve_type(declared[index])
+                            if type_name(wanted) != type_name(typ):
+                                raise ProteaError(
+                                    f"function {self.name}: {name!r} is declared {type_name(wanted)} "
+                                    f"but the call returns {type_name(typ)} for it"
+                                )
+                            typ = wanted
                         if (
                             isinstance(
                                 typ,
@@ -1898,6 +1970,43 @@ class FunctionSemantics:
             raise ProteaError(
                 f"function {self.name}: array::new does not support element "
                 f"type {suffix}"
+            )
+        node["name"] = f"{node['name']}_{suffix}"
+        node["type_args"] = None
+
+    def _is_map_get_name(self, name: str) -> bool:
+        if name in ("map::get", "std::map::get") or name.endswith("::map::get"):
+            return True
+        # Mangled module form; `hashmap` also contains "map" and is not this.
+        return name.endswith("__get") and "map" in name and "hashmap" not in name
+
+    _MAP_GET_SUFFIXES = {
+        "i64": "i64",
+        "f64": "f64",
+        "bool": "bool",
+        "String": "str",
+    }
+
+    def _rewrite_map_get(self, node: dict[str, Any]) -> None:
+        """Lower `map::get<T>(map, key)` to the concrete typed getter.
+
+        The return types differ (`(i64, error?)`, `(f64, error?)`, ...), so a
+        plain `get` cannot be overloaded on the result type. The generic
+        spelling names `T` explicitly and picks the existing function; like
+        `array::new<T>`, no per-type body is generated.
+        """
+        type_args = node.get("type_args") or []
+        if len(type_args) != 1:
+            raise ProteaError(
+                f"function {self.name}: map::get requires exactly one type "
+                f"argument, e.g. map::get<i64>(&map, key)"
+            )
+        raw = type_args[0]
+        suffix = self._MAP_GET_SUFFIXES.get(raw) if isinstance(raw, str) else None
+        if suffix is None:
+            raise ProteaError(
+                f"function {self.name}: map::get supports i64, f64, bool and "
+                f"String, not {raw}"
             )
         node["name"] = f"{node['name']}_{suffix}"
         node["type_args"] = None
@@ -2640,46 +2749,183 @@ class FunctionSemantics:
                     node["_type"] = typ
         elif kind == "slice_expr":
             base_type = self.expr_type(node["base"])
-            if not isinstance(base_type, (ArrayType, DynamicArrayType, SliceType)):
-                raise ProteaError(
-                    f"function {self.name}: slicing requires an array or slice, got {type_name(base_type)}"
-                )
-            element = base_type.element
-            if not isinstance(element, str) or not (
-                is_numeric(element) or element in ("bool", "char", "error")
-            ):
-                raise ProteaError(
-                    f"function {self.name}: slice element type {type_name(element)} is not a supported scalar"
-                )
-            for part in ("start", "stop"):
-                if node.get(part) is not None:
-                    part_type = self.expr_type(node[part])
-                    if part_type != "i64":
+            if self._is_text_type(base_type):
+                # Text slices follow Python: negative bounds count from the
+                # end, out-of-range bounds clamp, and the result is a new owned
+                # String. The runtime walks UTF-8 code points, not bytes.
+                step = 1
+                if node.get("step") is not None:
+                    step_type = self.expr_type(node["step"])
+                    if step_type != "i64":
                         raise ProteaError(
-                            f"function {self.name}: slice {part} must be i64, got {type_name(part_type)}"
+                            f"function {self.name}: slice step must be i64, got {type_name(step_type)}"
                         )
-            step = 1
-            if node.get("step") is not None:
-                step_type = self.expr_type(node["step"])
-                if step_type != "i64":
+                    constant_step = _const_int(node["step"])
+                    if constant_step is None:
+                        raise ProteaError(
+                            f"function {self.name}: slice step must be a compile-time integer"
+                        )
+                    step = constant_step
+                if step != 1:
                     raise ProteaError(
-                        f"function {self.name}: slice step must be i64, got {type_name(step_type)}"
+                        f"function {self.name}: string slices support only a step of 1"
                     )
-                constant_step = _const_int(node["step"])
-                if constant_step is None:
+                for part in ("start", "stop"):
+                    if node.get(part) is not None:
+                        part_type = self.expr_type(node[part])
+                        if part_type != "i64":
+                            raise ProteaError(
+                                f"function {self.name}: slice {part} must be i64, got {type_name(part_type)}"
+                            )
+                base = node["base"]
+                start_node = node.get("start")
+                stop_node = node.get("stop")
+                literal = (
+                    base["value"] if base.get("kind") == "string" else None
+                )
+                start_constant = (
+                    0 if start_node is None else _const_int(start_node)
+                )
+                stop_constant = (
+                    len(literal)
+                    if literal is not None and stop_node is None
+                    else (None if stop_node is None else _const_int(stop_node))
+                )
+                if (
+                    literal is not None
+                    and start_constant is not None
+                    and stop_constant is not None
+                ):
+                    # `"text"[1:3]` and `""[:]` are compile-time text: no call,
+                    # no allocation and no UTF-8 scan at run time.
+                    node.clear()
+                    node.update(
+                        {
+                            "kind": "string",
+                            "value": literal[start_constant:stop_constant],
+                        }
+                    )
+                else:
+                    self._require_string_helper("slice_text")
+                    self.check_expected(base_type, "&str", "text slice", base)
+                    start = start_node
+                    stop = stop_node
+                    if start is None:
+                        start = {"kind": "int", "value": 0, "_type": "i64"}
+                    if stop is None:
+                        stop = {
+                            "kind": "int",
+                            "value": 9223372036854775807,
+                            "_type": "i64",
+                        }
+                    node.clear()
+                    node.update(
+                        {
+                            "kind": "call",
+                            "name": "__protea_mod_std__string__slice_text",
+                            "args": [base, start, stop],
+                        }
+                    )
+                # A folded literal is `&str`; a runtime slice is an owned
+                # String. Keeping String here would make codegen treat the
+                # literal's bytes as an array handle and crash.
+                typ = (
+                    "&str"
+                    if node.get("kind") == "string"
+                    else DynamicArrayType("i8")
+                )
+            else:
+                base_type = self.expr_type(node["base"])
+                if not isinstance(base_type, (ArrayType, DynamicArrayType, SliceType)):
                     raise ProteaError(
-                        f"function {self.name}: slice step must be a compile-time integer"
+                        f"function {self.name}: slicing requires an array or slice, got {type_name(base_type)}"
                     )
-                step = constant_step
-            if step == 0:
-                raise ProteaError(f"function {self.name}: slice step cannot be zero")
-            base_step = base_type.step if isinstance(base_type, SliceType) else 1
-            node["_slice_step"] = step
-            node["_slice_base_step"] = base_step
-            typ = SliceType(element, False, base_step * step)
+                element = base_type.element
+                if not isinstance(element, str) or not (
+                    is_numeric(element) or element in ("bool", "char", "error")
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: slice element type {type_name(element)} is not a supported scalar"
+                    )
+                for part in ("start", "stop"):
+                    if node.get(part) is not None:
+                        part_type = self.expr_type(node[part])
+                        if part_type != "i64":
+                            raise ProteaError(
+                                f"function {self.name}: slice {part} must be i64, got {type_name(part_type)}"
+                            )
+                step = 1
+                if node.get("step") is not None:
+                    step_type = self.expr_type(node["step"])
+                    if step_type != "i64":
+                        raise ProteaError(
+                            f"function {self.name}: slice step must be i64, got {type_name(step_type)}"
+                        )
+                    constant_step = _const_int(node["step"])
+                    if constant_step is None:
+                        raise ProteaError(
+                            f"function {self.name}: slice step must be a compile-time integer"
+                        )
+                    step = constant_step
+                if step == 0:
+                    raise ProteaError(f"function {self.name}: slice step cannot be zero")
+                base_step = base_type.step if isinstance(base_type, SliceType) else 1
+                node["_slice_step"] = step
+                node["_slice_base_step"] = base_step
+                typ = SliceType(element, False, base_step * step)
         elif kind == "index":
             base_type = self.expr_type(node["base"])
-            if isinstance(base_type, (ArrayType, DynamicArrayType)):
+            idx_type = self.expr_type(node["index"])
+            json_call = self._json_index_call(node, base_type, idx_type)
+            if json_call is not None:
+                # `m["key"]` and `m["items"][0]` return a borrowed raw JSON
+                # view: map::at/at_index slice the existing text, so the
+                # operation allocates nothing.
+                node.clear()
+                node.update(json_call)
+                typ = "&str"
+            elif self._is_text_type(base_type) and not node.get("_byte_index"):
+                # Python-style text index: `text[i]` is a `char`, negative
+                # indexes count from the end, and out-of-range yields '\0'.
+                if idx_type != "i64":
+                    raise ProteaError(
+                        f"function {self.name}: text index must be i64, got {type_name(idx_type)}"
+                    )
+                base_node = node["base"]
+                index_node = node["index"]
+                literal = (
+                    base_node["value"]
+                    if base_node.get("kind") == "string"
+                    else None
+                )
+                constant_index = _const_int(index_node)
+                if literal is not None and constant_index is not None:
+                    # A literal subscript is a compile-time char. This also
+                    # keeps `"text"[0]` free of a runtime call and of the
+                    # `use std::string;` requirement.
+                    position = constant_index
+                    if position < 0:
+                        position += len(literal)
+                    code = 0
+                    if 0 <= position < len(literal):
+                        code = ord(literal[position])
+                    node.clear()
+                    node.update({"kind": "char", "value": code})
+                else:
+                    self._require_string_helper("char_at")
+                    self.check_expected(
+                        base_type, "&str", "text index", base_node
+                    )
+                    node.clear()
+                    node.update(
+                        {
+                            "kind": "call",
+                            "name": "__protea_mod_std__string__char_at",
+                            "args": [base_node, index_node],
+                        }
+                    )
+                typ = "char"
+            elif isinstance(base_type, (ArrayType, DynamicArrayType)):
                 typ = base_type.element
                 if isinstance(base_type, DynamicArrayType):
                     node["_dynamic_array"] = True
@@ -2700,12 +2946,13 @@ class FunctionSemantics:
                 raise ProteaError(
                     f"function {self.name}: indexing requires an array or raw pointer, got {type_name(base_type)}"
                 )
-            idx_type = self.expr_type(node["index"])
-            if idx_type != "i64":
+            if json_call is not None:
+                pass
+            elif idx_type != "i64":
                 raise ProteaError(
                     f"function {self.name}: array index must be i64, got {type_name(idx_type)}"
                 )
-            if isinstance(base_type, ArrayType):
+            if json_call is None and isinstance(base_type, ArrayType):
                 constant_index = _const_int(node["index"])
                 if (
                     constant_index is not None
@@ -2716,10 +2963,27 @@ class FunctionSemantics:
                     )
         elif kind == "unary":
             op = node["op"]
+            if op in ("&", "&mut", "&raw"):
+                place = node["value"]
+                if isinstance(place, dict) and place.get("kind") == "index":
+                    # A borrow needs an address, so keep text indexing on the
+                    # underlying i8 element: `&raw s[0]` stays a `*i8` pointer
+                    # into the buffer instead of lowering to `char_at`.
+                    place["_byte_index"] = True
             inner = self.expr_type(node["value"])
             if op in ("&", "&mut", "&raw"):
                 place = node["value"]
-                if not self.is_lvalue(place):
+                # Borrowing a named-field call result is allowed: codegen
+                # materializes the aggregate into a hidden frame slot, so the
+                # reference is valid for the enclosing expression. This is
+                # what lets `/pattern/` be passed directly to a `&Regex`
+                # parameter instead of requiring a named local.
+                aggregate_call_place = (
+                    op == "&"
+                    and place.get("kind") == "call"
+                    and isinstance(inner, StructType)
+                )
+                if not self.is_lvalue(place) and not aggregate_call_place:
                     raise ProteaError(
                         f"function {self.name}: {op} requires an assignable variable or array element"
                     )
@@ -3243,13 +3507,11 @@ class FunctionSemantics:
                         type_params = template.get("type_params") or []
                         inferred: dict[str, Any] = {}
                         if len(node["args"]) == len(template.get("params", [])):
-                            for (_pname, ptype), arg in zip(
-                                template["params"], node["args"], strict=False
-                            ):
-                                if isinstance(ptype, str) and ptype in type_params:
-                                    at = self.expr_type(arg)
-                                    if ptype not in inferred:
-                                        inferred[ptype] = at
+                            inferred = _infer_generic_arguments(
+                                [ptype for _pname, ptype in template["params"]],
+                                [self.expr_type(arg) for arg in node["args"]],
+                                type_params,
+                            )
                         if len(inferred) == len(type_params) and type_params:
                             type_args = [inferred[tp] for tp in type_params]
                     if type_args:
@@ -3266,6 +3528,8 @@ class FunctionSemantics:
                         )
                 elif type_args and self._is_array_new_name(node["name"]):
                     self._rewrite_array_new(node)
+                elif type_args and self._is_map_get_name(node["name"]):
+                    self._rewrite_map_get(node)
                 elif type_args:
                     raise ProteaError(
                         f"function {self.name}: {node['name']!r} is not a generic function"
@@ -3276,6 +3540,11 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: array::new requires explicit "
                             f"type arguments, e.g. array::new<i64>(capacity)"
+                        )
+                    if self._is_map_get_name(node["name"]):
+                        raise ProteaError(
+                            f"function {self.name}: map::get requires explicit "
+                            f"type arguments, e.g. map::get<i64>(&map, key)"
                         )
                     element = str(node["name"]).removeprefix("array::new_")
                     if node["name"].startswith("array::new_") and element in self.owner.struct_types:
@@ -3322,8 +3591,23 @@ class FunctionSemantics:
                             f"{type_name(sig['ret'])}"
                         ),
                     )
-                for arg, (_param_name, param_type) in zip(node["args"], sig["params"], strict=False):
+                for index, (arg, (_param_name, param_type)) in enumerate(
+                    zip(node["args"], sig["params"], strict=False)
+                ):
                     got = self.expr_type(arg)
+                    # A `/pattern/` literal is a Regex value. Borrow it when
+                    # the parameter wants &Regex so it can be passed directly
+                    # instead of requiring a named local just to take `&`.
+                    if (
+                        arg.get("_regex_literal")
+                        and is_ref_type(param_type)
+                        and not is_mut_ref_type(param_type)
+                        and isinstance(got, StructType)
+                        and got.name == "Regex"
+                    ):
+                        arg = {"kind": "unary", "op": "&", "value": arg}
+                        node["args"][index] = arg
+                        got = self.expr_type(arg)
                     self.check_expected(
                         got, param_type, f"argument to {node['name']}", arg
                     )
@@ -4035,6 +4319,144 @@ class FunctionSemantics:
             node["kind"] == "unary" and node["op"] == "*"
         )
 
+    @staticmethod
+    def _is_map_initializer(node: dict[str, Any]) -> bool:
+        """Whether a call constructs JSON map text."""
+        if node.get("kind") != "call":
+            return False
+        name = str(node.get("name", ""))
+        if "map" not in name:
+            return False
+        leaf = name.rsplit("::", 1)[-1]
+        if "__" in leaf:
+            leaf = leaf.rsplit("__", 1)[-1]
+        return leaf in (
+            "new",
+            "new_static",
+            "from_literal",
+            "keys_json",
+        )
+
+    def _mark_import_used(self, path: str) -> None:
+        """Keep an import that sema reached only through synthesized code."""
+        unused = self.owner.program.get("_unused_imports")
+        if unused:
+            self.owner.program["_unused_imports"] = [
+                item for item in unused if item.get("path") != path
+            ]
+
+    def _require_map_index_helper(self, leaf: str) -> None:
+        name = f"__protea_mod_std__map__{leaf}"
+        if not self.owner.signature(name):
+            raise ProteaError(
+                f"function {self.name}: map indexing requires `use std::map;`"
+            )
+        self._mark_import_used("std::map")
+
+    @staticmethod
+    def _is_text_type(typ: Any) -> bool:
+        """Whether a value is text for Python-style indexing and slicing.
+
+        `String` is `i8[]` in the backend, so byte buffers spelled `i8[]` get
+        the same treatment; `u8[]` remains the numeric byte buffer.
+        """
+        return typ == "&str" or (
+            isinstance(typ, DynamicArrayType) and typ.element == "i8"
+        )
+
+    def _require_string_helper(self, leaf: str) -> None:
+        name = f"__protea_mod_std__string__{leaf}"
+        if not self.owner.signature(name):
+            raise ProteaError(
+                f"function {self.name}: text indexing requires `use std::string;`"
+            )
+        self._mark_import_used("std::string")
+
+    def _json_index_call(
+        self, node: dict[str, Any], base_type: Any, index_type: Any
+    ) -> dict[str, Any] | None:
+        """Lower `text[key]` to a borrowed JSON view when it is a map access.
+
+                A String/`&str` indexed by a string is a JSON member lookup. An integer
+        index is a JSON array element only for a map-typed binding or a value
+        already produced by one of these views; otherwise a String is text and
+        indexes by code point (Python-style) down in the index branch.
+        """
+        base = node["base"]
+        if isinstance(base_type, StructType) and base_type.name == "Map":
+            # `Map` is its own type: an object index is the `at` method, which
+            # borrows the map and returns a `&str` view into its text.
+            key_is_text = index_type == "&str" or (
+                isinstance(index_type, DynamicArrayType)
+                and index_type.element == "i8"
+            )
+            if not key_is_text:
+                return None
+            owner = None
+            if base.get("kind") == "var":
+                owner = base["name"]
+            elif base.get("kind") == "call":
+                owner = base.get("_view_owner")
+            lowered = {
+                "kind": "method_call",
+                "method": "at",
+                "receiver": base,
+                "args": [node["index"]],
+            }
+            if self.expr_type(lowered) != "&str":
+                return None
+            lowered["_json_view"] = True
+            if owner is not None:
+                lowered["_view_owner"] = owner
+            return lowered
+        base_is_string = isinstance(base_type, DynamicArrayType) and base_type.element == "i8"
+        base_is_view = base_type == "&str"
+        if not (base_is_string or base_is_view):
+            return None
+        key_is_string = index_type == "&str" or (
+            isinstance(index_type, DynamicArrayType) and index_type.element == "i8"
+        )
+        view_owner = None
+        if base.get("kind") == "var":
+            view_owner = base["name"]
+        elif base.get("kind") == "call":
+            view_owner = base.get("_view_owner")
+        if key_is_string:
+            self._require_map_index_helper("at")
+            self.check_expected(base_type, "&str", "map index", base)
+            self.check_expected(index_type, "&str", "map index key", node["index"])
+            lowered = {
+                "kind": "call",
+                "name": "__protea_mod_std__map__at",
+                "args": [base, node["index"]],
+                "_json_view": True,
+            }
+            if view_owner is not None:
+                lowered["_view_owner"] = view_owner
+            return lowered
+        if index_type != "i64":
+            return None
+        if base_is_view:
+            if not base.get("_json_view"):
+                return None
+        elif base_is_string and not base.get("_json_view"):
+            if base.get("kind") != "var":
+                return None
+            info = self.symbols.get(base.get("name"), {})
+            if not info.get("json_map"):
+                return None
+        self._require_map_index_helper("at_index")
+        self.check_expected(base_type, "&str", "map array index", base)
+        lowered = {
+            "kind": "call",
+            "name": "__protea_mod_std__map__at_index",
+            "args": [base, node["index"]],
+            "_json_view": True,
+        }
+        if view_owner is not None:
+            lowered["_view_owner"] = view_owner
+        return lowered
+
     def _check_stmt_types(self, st: dict[str, Any]) -> None:
         try:
             self._check_stmt_types_impl(st)
@@ -4142,6 +4564,48 @@ class FunctionSemantics:
                 self.check_expected(
                     self.expr_type(init), typ, f"initializer for {st['name']}", init
                 )
+            if (
+                typ == "&str"
+                and init is not None
+                and init.get("kind") == "call"
+                and "_view_owner" not in init
+            ):
+                # A `&str`-returning call borrows one of its text arguments
+                # (`s.as_str()`, `s.strip_prefix(...)`, an identity helper).
+                # Remember the owner so `_borrow_check` can reject mutating it
+                # while the view is used. Map views already carry the field.
+                def text_argument_owner(value: Any) -> str | None:
+                    if not isinstance(value, dict):
+                        return None
+                    kind = value.get("kind")
+                    if kind == "unary" and value.get("op") in ("&", "&mut"):
+                        return text_argument_owner(value.get("value"))
+                    if kind == "var":
+                        if self._is_text_type(self.expr_type(value)):
+                            return value["name"]
+                        return None
+                    if kind == "call":
+                        for argument in value.get("args", []):
+                            owner = text_argument_owner(argument)
+                            if owner is not None:
+                                return owner
+                    return None
+
+                for argument in init.get("args", []):
+                    owner = text_argument_owner(argument)
+                    if owner is not None:
+                        init["_view_owner"] = owner
+                        break
+            if (
+                isinstance(typ, DynamicArrayType)
+                and typ.element == "i8"
+                and init is not None
+                and self._is_map_initializer(init)
+            ):
+                # A map literal/constructor produces JSON text. Remember that
+                # so `m[0]` can mean a JSON array element instead of the i8
+                # byte that a plain String index yields.
+                self.symbols[st["name"]]["json_map"] = True
             # A reference with a 'static lifetime is not tied to a borrow of a
             # local place: it may name a string/byte literal or another value
             # whose storage lives for the whole program.  Such references can
@@ -4174,6 +4638,14 @@ class FunctionSemantics:
                 )
             st["_type"] = got
         elif kind == "assign":
+            if (
+                isinstance(st["target"], dict)
+                and st["target"].get("kind") == "index"
+            ):
+                # Assignment writes an element, so keep the underlying i8 byte
+                # element (a Python string is immutable and cannot be indexed
+                # for assignment, but byte buffers still can).
+                st["target"]["_byte_index"] = True
             target_type = self.expr_type(st["target"])
             op = st.get("op", "=")
             if (
@@ -4358,6 +4830,7 @@ class FunctionSemantics:
                     self._check_reference_escape(value)
             else:
                 got = self.expr_type(st["value"])
+                is_discarded_void_tail = False
                 if self.name == "main" and self.fn["ret"] == "void":
                     if isinstance(got, MultiReturnType):
                         raise ProteaError(
@@ -4371,12 +4844,14 @@ class FunctionSemantics:
                             f"function {self.name}: implicit ret requires {type_name(self.fn['ret'])}, got {type_name(got)}; use `ret value, err;`"
                         )
                 else:
-                    self.check_expected(
-                        got,
-                        self.fn["ret"],
-                        f"implicit return from {self.name}",
-                        st["value"],
-                    )
+                    is_discarded_void_tail = type_name(got) == "void" and type_name(self.fn["ret"]) in ("void", "error?")
+                    if not is_discarded_void_tail:
+                        self.check_expected(
+                            got,
+                            self.fn["ret"],
+                            f"implicit return from {self.name}",
+                            st["value"],
+                        )
                 if not (self.name == "main" and self.fn["ret"] == "void"):
                     self._check_reference_escape(st["value"])
         elif kind == "ret":
@@ -5411,6 +5886,26 @@ class FunctionSemantics:
             str, tuple[int, str, bool, str | None, tuple[str, tuple[tuple[str, str], ...]]]
         ] = {}
         for idx, st in enumerate(flat):
+            if (
+                st["kind"] == "var"
+                and st["type"] == "&str"
+                and st.get("init") is not None
+            ):
+                # `&str` is not a general reference type, but a view is still a
+                # loan of the text it points into: mutating or freeing that
+                # owner while the view is live would leave it stale. Track it
+                # with no runtime cost.
+                init = st["init"]
+                owner = init.get("_view_owner") if init.get("kind") == "call" else None
+                if owner is None and init.get("kind") == "var":
+                    source_name = init["name"]
+                    if source_name in decls:
+                        owner = decls[source_name][1]
+                    elif self._is_text_type(self.lookup(source_name)["type"]):
+                        owner = source_name
+                if owner is not None:
+                    decls[st["name"]] = (idx, owner, False, None, (owner, ()))
+                    continue
             if st["kind"] == "var" and is_ref_type(st["type"]):
                 init = st["init"]
                 if init.get("kind") == "call" and init.get("_pool_op") in (

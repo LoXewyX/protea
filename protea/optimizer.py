@@ -8,6 +8,7 @@ from typing import Any
 
 from .intrinsics import FLOAT_INTRINSICS, FMA_INTRINSICS, ROUNDING_INTRINSICS
 from .ir import IRProgram
+from .registers import arm_value_cost, is_pure_scalar_expression, prefers_jump_table
 from .typesys import (
     FLOAT_TYPES,
     INTEGER_TYPES,
@@ -21,6 +22,9 @@ from .typesys import (
     is_unsigned_integer,
     scalar_size,
 )
+
+# Set while the pure-Python fallback runs so the native bridge cannot recurse.
+_accel_disabled = False
 
 MASK64 = (1 << 64) - 1
 
@@ -221,7 +225,11 @@ def mark_vectorizable_array_maps(statements: list[dict[str, Any]]) -> int:
             shift_bits = 31 if element in ("i32", "u32") else 63
             value = store.get("value", {})
 
-            def parse_chain(node: dict[str, Any]) -> tuple[str, list[dict[str, Any]]] | None:
+            def parse_chain(
+                node: dict[str, Any],
+                counter: str = counter,
+                shift_bits: int = shift_bits,
+            ) -> tuple[str, list[dict[str, Any]]] | None:
                 if node.get("kind") == "index":
                     if node.get("index", {}).get("name") != counter:
                         return None
@@ -685,11 +693,11 @@ def mark_vectorizable_i64_pointer_sums(statements: list[dict[str, Any]], params:
     if (
         index_decl.get("kind") != "var"
         or index_decl.get("type") != "i64"
-        or index_decl.get("init", {}).get("kind") != "int"
+        or (index_decl.get("init") or {}).get("kind") != "int"
         or index_decl["init"].get("value") != 0
         or total_decl.get("kind") != "var"
         or total_decl.get("type") != "i64"
-        or total_decl.get("init", {}).get("kind") != "int"
+        or (total_decl.get("init") or {}).get("kind") != "int"
         or total_decl["init"].get("value") != 0
         or loop.get("kind") != "while"
         or result.get("kind") not in ("ret", "tail")
@@ -1130,8 +1138,8 @@ def unroll_periodic_bit_branch_by_mask(
                     and counter_name != bound_name
                     and counter_info is not None
                     and counter_info.get("type") == "i64"
-                    and counter_info.get("init", {}).get("kind") == "int"
-                    and counter_info.get("init", {}).get("value") == 0
+                    and (counter_info.get("init") or {}).get("kind") == "int"
+                    and (counter_info.get("init") or {}).get("value") == 0
                     and counter_name not in written_before
                     and (bound_info := visible.get(bound_name)) is not None
                     and (bound_info.get("type") == "i64" or param_types.get(bound_name) == "i64")
@@ -1308,8 +1316,8 @@ def unroll_simple_counted_while_by2(
                     init_is_zero = (
                         counter_info is not None
                         and counter_info.get("type") == "i64"
-                        and counter_info.get("init", {}).get("kind") == "int"
-                        and counter_info.get("init", {}).get("value") == 0
+                        and (counter_info.get("init") or {}).get("kind") == "int"
+                        and (counter_info.get("init") or {}).get("value") == 0
                     )
                     bound_is_i64 = (bound_info is not None and bound_info.get("type") == "i64") or (
                         bound_name in param_types and param_types[bound_name] == "i64"
@@ -2223,8 +2231,8 @@ def strength_reduce_induction_affine_expressions(
                 init_is_zero = (
                     counter_info is not None
                     and counter_info.get("type") == "i64"
-                    and counter_info.get("init", {}).get("kind") == "int"
-                    and counter_info.get("init", {}).get("value") == 0
+                    and (counter_info.get("init") or {}).get("kind") == "int"
+                    and (counter_info.get("init") or {}).get("value") == 0
                 )
                 straight_line = all(child.get("kind") in ("assign", "expr", "var") for child in body[:-1])
                 safe_writes = all(
@@ -2257,6 +2265,7 @@ def strength_reduce_induction_affine_expressions(
                         node: Any,
                         counter_name: str | None = counter_name,
                         candidates: list[tuple[int, tuple[Any, ...], dict[str, Any]]] = candidates,
+                        mutated: set[str] = mutated,
                     ) -> None:
                         if isinstance(node, dict):
                             matched = _match_induction_scaled_expression(node, counter_name)
@@ -3361,7 +3370,7 @@ def optimize_self_tail_call_to_loop(program: IRProgram) -> int:
         # keeps one result in RAX instead of spilling it to a stack temporary
         # when an N-argument call needs all N callee-saved registers live.
         last_index = len(fn.params) - 1
-        for index, ((name, typ), arg) in enumerate(zip(fn.params, call["args"])):
+        for index, ((name, typ), arg) in enumerate(zip(fn.params, call["args"], strict=False)):
             if index == last_index:
                 assignments.append(
                     {
@@ -3564,7 +3573,7 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
                     candidate_info = visible.get(candidate_name) if candidate_name else None
                     zero_start = (
                         candidate_info is not None
-                        and candidate_info.get("init", {}).get("kind") == "int"
+                        and (candidate_info.get("init") or {}).get("kind") == "int"
                         and candidate_info["init"].get("value") == 0
                     )
                     if descending_flow is not None and not zero_start:
@@ -3586,7 +3595,7 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
                         and ind_name not in at
                         and (
                             descending
-                            or info.get("init", {}).get("kind") == "int"
+                            or (info.get("init") or {}).get("kind") == "int"
                             and info["init"].get("value") == 0
                         )
                     ):
@@ -4306,6 +4315,72 @@ def annotate_loop_exits(statements: list[dict[str, Any]]) -> int:
     return marked
 
 
+def _literal_append_statement(st: Any) -> tuple[Any, dict[str, Any]] | None:
+    """The receiver and text node of a discarded `append_str("literal")`."""
+    if not isinstance(st, dict) or st.get("kind") != "expr":
+        return None
+    call = st.get("value")
+    if not isinstance(call, dict) or call.get("kind") != "call":
+        return None
+    if call.get("_method_name") != "append_str":
+        return None
+    args = call.get("args") or []
+    if len(args) != 2:
+        return None
+    text = args[1]
+    if not isinstance(text, dict) or text.get("kind") != "string":
+        return None
+    return args[0], text
+
+
+def _same_receiver(left: Any, right: Any) -> bool:
+    def strip(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {key: strip(value) for key, value in node.items() if not key.startswith("_")}
+        if isinstance(node, (list, tuple)):
+            return [strip(value) for value in node]
+        return node
+
+    return strip(left) == strip(right)
+
+
+def fold_adjacent_literal_appends(statements: list[dict[str, Any]]) -> int:
+    """Append a run of literal `append_str` calls as a single string.
+
+    `out.append_str("a"); out.append_str("b")` ran the whole append path twice
+    and carried two `.rodata` blobs; the same bytes go in with one call, one
+    capacity check and one copy. Only statements whose result is discarded and
+    whose text is a literal are merged, and only when both calls name the same
+    receiver expression, so an `append_str` writing somewhere else in between
+    still separates the runs.
+    """
+    merged = 0
+    out: list[dict[str, Any]] = []
+    for st in statements:
+        kind = st.get("kind")
+        if kind == "if":
+            merged += fold_adjacent_literal_appends(st.get("yes") or [])
+            merged += fold_adjacent_literal_appends(st.get("no") or [])
+        elif kind in ("while", "for_in"):
+            merged += fold_adjacent_literal_appends(st.get("body") or [])
+        elif kind == "for":
+            merged += fold_adjacent_literal_appends(st.get("init") or [])
+            merged += fold_adjacent_literal_appends(st.get("body") or [])
+            merged += fold_adjacent_literal_appends(st.get("post") or [])
+        elif kind == "block":
+            merged += fold_adjacent_literal_appends(st.get("body") or [])
+        current = _literal_append_statement(st)
+        if current is not None and out:
+            previous = _literal_append_statement(out[-1])
+            if previous is not None and _same_receiver(previous[0], current[0]):
+                previous[1]["value"] = previous[1]["value"] + current[1]["value"]
+                merged += 1
+                continue
+        out.append(st)
+    statements[:] = out
+    return merged
+
+
 def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     """Run progressively stronger, semantics-preserving optimization passes."""
     if level <= 0:
@@ -4343,6 +4418,8 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     immutable_scalar_inlines = 0
     pure_scalar_leaf_names = _pure_scalar_leaf_names(program)
     protected_functions = 0
+    literal_appends_folded = 0
+    literal_dispatches_folded = 0
     for fn in program.functions:
         if _uses_external_global(fn.body):
             protected_functions += 1
@@ -4377,6 +4454,13 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
             fn.body = eliminate_dead_loop_accumulators(fn.body)
             fn.body = eliminate_dead_stores(fn.body)
             fn.body = optimize_block(fn.body)
+        immutable_literal_substitutions += substitute_immutable_scalar_literals(
+            fn.body, only_immediates=level < 3, subscripts_only=level < 3
+        )
+        fn.body, folded_dispatches = fold_literal_dispatch_chains(fn.body)
+        literal_dispatches_folded += folded_dispatches
+        literal_dispatches_folded += _fold_if_expr_dispatch(fn.body)
+        fn.body = optimize_block(fn.body)
         if level >= 3:
             # Iterate to a small fixed point: propagating a constant can expose
             # a constant branch, which in turn exposes more dead stores.
@@ -4389,8 +4473,6 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
                 fn.body = optimize_block(fn.body)
                 if _structural_repr(fn.body) == before:
                     break
-            immutable_literal_substitutions += substitute_immutable_scalar_literals(fn.body)
-            fn.body = optimize_block(fn.body)
             immutable_scalar_inlines += inline_single_use_immutable_scalars(fn.body)
             fn.body = optimize_block(fn.body)
             fn.body, affine_exponentiations = exponentiate_affine_recurrences(fn.body)
@@ -4452,7 +4534,12 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
                 fn.body, fn.params, pure_scalar_leaf_names
             )
             unswitched_guards += unswitched
+        literal_appends_folded += fold_adjacent_literal_appends(fn.body)
     program.passes.extend(["constant-folding", "control-flow-simplification", "dead-code-elimination"])
+    if literal_appends_folded:
+        program.passes.append("literal-append-run-folding")
+    if literal_dispatches_folded:
+        program.passes.append("literal-dispatch-chain-folding")
     if protected_functions:
         program.passes.append("external-global-functions-preserved")
     if level >= 2:
@@ -4675,8 +4762,8 @@ def unroll_constant_trip_loops(
                         and 1 <= trip <= max_trip
                         and counter_info is not None
                         and counter_info.get("type") == "i64"
-                        and counter_info.get("init", {}).get("kind") == "int"
-                        and counter_info.get("init", {}).get("value") == 0
+                        and (counter_info.get("init") or {}).get("kind") == "int"
+                        and (counter_info.get("init") or {}).get("value") == 0
                         and canonical_increment
                         and counter_name not in address_taken
                         and counter_name not in _mutated_names(body[:-1])
@@ -5508,6 +5595,492 @@ def _all_declared_names(statements: list[dict[str, Any]]) -> set[str]:
     return names
 
 
+_DISPATCH_LITERAL_KINDS = frozenset({"int", "bool", "char"})
+_DISPATCH_SCRUTINEE_TYPES = frozenset(
+    {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"}
+)
+_DISPATCH_RESULT_TYPES = _DISPATCH_SCRUTINEE_TYPES | {"char", "bool"}
+_DISPATCH_MIN_ARMS = 4
+
+
+def _dispatch_literal_value(expression: Any) -> int | None:
+    """The integer value of a literal expression, or None if it is not one."""
+    if not isinstance(expression, dict):
+        return None
+    if expression.get("kind") in _DISPATCH_LITERAL_KINDS:
+        return int(expression["value"])
+    inner = expression.get("value")
+    if (
+        expression.get("kind") == "unary"
+        and expression.get("op") == "-"
+        and isinstance(inner, dict)
+        and inner.get("kind") == "int"
+    ):
+        return -int(inner["value"])
+    return None
+
+
+def _value_type(expression: Any) -> Any:
+    return expression.get("_type") if isinstance(expression, dict) else None
+
+
+def _dispatch_arm_value(expression: Any, guard: dict[str, Any] | None) -> bool:
+    """Whether an arm body may replace the chain's result.
+
+    A literal always may. A computed body may only when the chain has no guard:
+    a uniform guard is hoisted out of the `match` as `guard ? table[x] :
+    default`, which duplicates the default expression, and that is free only for
+    a literal. The matching arm still evaluates its body exactly once either
+    way, so the fold does not change when side effects happen.
+    """
+    if _dispatch_literal_value(expression) is not None:
+        return True
+    return guard is None and isinstance(expression, dict)
+
+
+def _dispatch_pattern_kind(expression: Any) -> str:
+    kind = expression.get("kind") if isinstance(expression, dict) else None
+    return kind if kind in ("bool", "char") else "int"
+
+
+def _parse_equality(expression: Any) -> tuple[str, int, dict[str, Any]] | None:
+    """Parse `<var> == <literal>` (either operand order) into its three parts."""
+    if not isinstance(expression, dict) or expression.get("kind") != "binary":
+        return None
+    if expression.get("op") != "==":
+        return None
+    left, right = expression.get("left"), expression.get("right")
+    value = _dispatch_literal_value(right)
+    if left is not None and left.get("kind") == "var" and value is not None:
+        scrutinee = left
+    else:
+        value = _dispatch_literal_value(left)
+        if right is None or right.get("kind") != "var" or value is None:
+            return None
+        scrutinee = right
+    if scrutinee.get("_type") not in _DISPATCH_SCRUTINEE_TYPES:
+        return None
+    return scrutinee["name"], value, scrutinee
+
+
+def _dispatch_scrutinee(
+    statement: dict[str, Any],
+) -> tuple[str, int, dict[str, Any], dict[str, Any] | None] | None:
+    """Parse `if <var> == <literal>` (optionally `&& <guard>`) into its parts.
+
+    Returns (name, pattern value, var node, guard expression or None). A guard
+    is only usable when every arm of the chain carries the same one: the chain
+    then answers `guard ? table[value] : default`, so the table still applies
+    and one test of the guard selects the fallback.
+    """
+    if statement.get("kind") not in ("if", "if_expr"):
+        return None
+    cond = statement.get("cond") or {}
+    guard = None
+    if cond.get("kind") == "binary" and cond.get("op") == "&&":
+        left, right = cond.get("left"), cond.get("right")
+        if _parse_equality(left) is not None:
+            cond, guard = left, right
+        elif _parse_equality(right) is not None:
+            cond, guard = right, left
+        else:
+            return None
+    parsed = _parse_equality(cond)
+    if parsed is None:
+        return None
+    name, value, scrutinee = parsed
+    return name, value, scrutinee, guard
+
+
+def _single_dispatch_body(
+    block: list[dict[str, Any]],
+) -> tuple[str, dict[str, Any] | None, dict[str, Any]] | None:
+    """A lone `ret <expr>`, or a lone `name = <expr>`, as (shape, target, value)."""
+    if len(block) != 1:
+        return None
+    body = block[0]
+    if body.get("kind") == "ret" and body.get("values") is None:
+        return "ret", None, body["value"]
+    if body.get("kind") == "assign" and body.get("op", "=") == "=":
+        target = body.get("target")
+        if isinstance(target, dict) and target.get("kind") == "var":
+            return "assign", target, body["value"]
+    return None
+
+
+def _dispatch_ret_body(statement: dict[str, Any]) -> dict[str, Any] | None:
+    """The returned expression of a lone `ret <expr>` then-branch."""
+    body = _single_dispatch_body(statement.get("yes") or [])
+    if body is None or body[0] != "ret":
+        return None
+    return body[2]
+
+
+def _dispatch_match(
+    scrutinee_expr: dict[str, Any],
+    arms: list[tuple[int, dict[str, Any]]],
+    default_expr: dict[str, Any],
+    result_type: Any,
+) -> dict[str, Any]:
+    match_arms = [
+        {
+            "patterns": [{"pattern_kind": _dispatch_pattern_kind(value), "value": key}],
+            "value": value,
+            "guard": None,
+            "_binding": None,
+        }
+        for key, value in arms
+    ]
+    match_arms.append(
+        {
+            "patterns": [{"pattern_kind": "wildcard"}],
+            "value": default_expr,
+            "guard": None,
+            "_binding": None,
+        }
+    )
+    return {
+        "kind": "match",
+        "value": scrutinee_expr,
+        "arms": match_arms,
+        "_type": result_type,
+    }
+
+
+def _dispatch_wrap_guard(
+    match: dict[str, Any],
+    guard: dict[str, Any] | None,
+    default_expr: dict[str, Any],
+    result_type: Any,
+) -> dict[str, Any]:
+    """Select between the table's answer and the chain's fallback with one test."""
+    if guard is None:
+        return match
+    return {
+        "kind": "if_expr",
+        "cond": guard,
+        "yes": [{"kind": "tail", "value": match, "values": None}],
+        "no": [{"kind": "tail", "value": deepcopy(default_expr), "values": None}],
+        "_type": result_type,
+    }
+
+
+def _literal_dispatch_run(
+    statements: list[dict[str, Any]], start: int
+) -> tuple[int, dict[str, Any]] | None:
+    """Fold a flat run of early returns: `if x == c { ret v; } ... ret d;`."""
+    head = statements[start]
+    if head.get("kind") != "if":
+        return None
+    scrutinee = _dispatch_scrutinee(head)
+    if scrutinee is None or head.get("no"):
+        return None
+    name, _key, scrutinee_expr, guard = scrutinee
+    if guard is not None and not is_pure_scalar_expression(guard):
+        return None
+    arms: list[tuple[int, dict[str, Any]]] = []
+    seen: set[int] = set()
+    cursor = start
+    while cursor < len(statements):
+        statement = statements[cursor]
+        value = _dispatch_ret_body(statement) if statement.get("kind") == "if" else None
+        arm_scrutinee = (
+            _dispatch_scrutinee(statement) if statement.get("kind") == "if" else None
+        )
+        if (
+            statement.get("no")
+            or value is None
+            or arm_scrutinee is None
+            or arm_scrutinee[0] != name
+            or _structural_repr(arm_scrutinee[3]) != _structural_repr(guard)
+            or arm_scrutinee[1] in seen
+            or not _dispatch_arm_value(value, guard)
+            or _value_type(value) not in _DISPATCH_RESULT_TYPES
+        ):
+            break
+        seen.add(arm_scrutinee[1])
+        arms.append((arm_scrutinee[1], value))
+        cursor += 1
+    if len(arms) < _DISPATCH_MIN_ARMS:
+        return None
+    if cursor >= len(statements):
+        return None
+    trailing = statements[cursor]
+    if trailing.get("kind") != "ret" or trailing.get("values") is not None:
+        return None
+    if not _dispatch_arm_value(trailing.get("value"), guard):
+        return None
+    result_type = _value_type(arms[0][1])
+    types = {_value_type(value) for _key, value in arms}
+    types.add(_value_type(trailing["value"]))
+    if result_type not in _DISPATCH_RESULT_TYPES or types != {result_type}:
+        return None
+    match = _dispatch_wrap_guard(
+        _dispatch_match(scrutinee_expr, arms, trailing["value"], result_type),
+        guard,
+        trailing["value"],
+        result_type,
+    )
+    replacement = {
+        "kind": "ret",
+        "value": match,
+        "values": None,
+        "_line": head.get("_line"),
+        "_col": head.get("_col"),
+        "_path": head.get("_path"),
+    }
+    return cursor - start + 1, replacement
+
+
+def _nested_literal_dispatch(statement: dict[str, Any]) -> dict[str, Any] | None:
+    """Fold `if x == c { ret v } else if ... else { ret d }` (or all-assign).
+
+    This is the statement spelling of an if/else-if chain. Every arm must yield
+    its result through a lone `ret`, or assign it to the same local; the body may
+    be any expression when the chain has no guard (with one, the default has to
+    be a literal because the hoisted guard duplicates it). An assignment chain
+    whose destination is the scrutinee is rejected because the following guards
+    would read the value a previous arm wrote.
+    """
+    if statement.get("kind") != "if":
+        return None
+    arms: list[tuple[int, dict[str, Any]]] = []
+    seen: set[int] = set()
+    current = statement
+    name: str | None = None
+    scrutinee_expr: dict[str, Any] | None = None
+    shape: str | None = None
+    target: dict[str, Any] | None = None
+    default_body: tuple[str, dict[str, Any] | None, dict[str, Any]] | None = None
+    while True:
+        scrutinee = _dispatch_scrutinee(current)
+        body = _single_dispatch_body(current.get("yes") or [])
+        if scrutinee is None or body is None:
+            return None
+        if name is None:
+            name, scrutinee_expr, shape, target = scrutinee[0], scrutinee[2], body[0], body[1]
+            guard = scrutinee[3]
+            if guard is not None and not is_pure_scalar_expression(guard):
+                return None
+            if shape == "assign" and target is not None and target.get("name") == name:
+                return None
+        elif (
+            scrutinee[0] != name
+            or _structural_repr(scrutinee[3]) != _structural_repr(guard)
+            or body[0] != shape
+            or (
+                shape == "assign"
+                and (
+                    body[1] is None
+                    or target is None
+                    or body[1].get("name") != target.get("name")
+                )
+            )
+        ):
+            return None
+        value = body[2]
+        if (
+            scrutinee[1] in seen
+            or not _dispatch_arm_value(value, guard)
+            or _value_type(value) not in _DISPATCH_RESULT_TYPES
+        ):
+            return None
+        seen.add(scrutinee[1])
+        arms.append((scrutinee[1], value))
+        no = current.get("no") or []
+        if len(no) != 1:
+            return None
+        if no[0].get("kind") == "if":
+            current = no[0]
+            continue
+        default_body = _single_dispatch_body(no)
+        break
+    if len(arms) < _DISPATCH_MIN_ARMS or scrutinee_expr is None or default_body is None:
+        return None
+    if default_body[0] != shape:
+        return None
+    if shape == "assign" and (
+        default_body[1] is None
+        or target is None
+        or default_body[1].get("name") != target.get("name")
+    ):
+        return None
+    default_value = default_body[2]
+    if not _dispatch_arm_value(default_value, guard):
+        return None
+    result_type = _value_type(arms[0][1])
+    types = {_value_type(value) for _key, value in arms}
+    types.add(_value_type(default_value))
+    if result_type not in _DISPATCH_RESULT_TYPES or types != {result_type}:
+        return None
+    match = _dispatch_wrap_guard(
+        _dispatch_match(scrutinee_expr, arms, default_value, result_type),
+        guard,
+        default_value,
+        result_type,
+    )
+    if shape == "ret":
+        return {
+            "kind": "ret",
+            "value": match,
+            "values": None,
+            "_line": statement.get("_line"),
+            "_col": statement.get("_col"),
+            "_path": statement.get("_path"),
+        }
+    return {
+        "kind": "assign",
+        "target": target,
+        "value": match,
+        "op": "=",
+        "_line": statement.get("_line"),
+        "_col": statement.get("_col"),
+        "_path": statement.get("_path"),
+    }
+
+
+def fold_literal_dispatch_chains(statements: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Collapse literal compare chains into one branchless `match`.
+
+    Two statement shapes are recognized, both of which gcc and LLVM turn into
+    the `switch` table:
+
+        if x == 0 { ret 11; }          if x == 0 { y = 11; }
+        if x == 1 { ret 23; }          else if x == 1 { y = 23; }
+        ...                            else { y = 97; }
+        ret 97;
+
+    Every guard must compare the same integer variable to a distinct literal and
+    every result must share one integer type. A result may be a literal or, when
+    no guard is carried, any expression: the folded `match` then lets codegen
+    pick between the value table, a jump table and the `cmov` chain by arm cost,
+    which is what gcc and LLVM do with a `switch` of computed arms. Anything
+    else -- a different scrutinee, a non-integer result, a missing default -- is
+    left alone, as are runs shorter than four arms.
+    """
+    result: list[dict[str, Any]] = []
+    folded = 0
+    index = 0
+    while index < len(statements):
+        statement = statements[index]
+        nested = _nested_literal_dispatch(statement) if statement.get("kind") == "if" else None
+        if nested is not None:
+            result.append(nested)
+            folded += 1
+            index += 1
+            continue
+        run = _literal_dispatch_run(statements, index)
+        if run is not None:
+            consumed, replacement = run
+            result.append(replacement)
+            folded += 1
+            index += consumed
+            continue
+        for key in ("body", "yes", "no"):
+            block = statement.get(key)
+            if isinstance(block, list) and block:
+                statement[key], inner = fold_literal_dispatch_chains(block)
+                folded += inner
+        result.append(statement)
+        index += 1
+    return result, folded
+
+
+def _if_expr_dispatch_match(node: dict[str, Any]) -> dict[str, Any] | None:
+    """Turn an `if/else if/else` expression dispatch into the same `match`.
+
+    A computed arm is only folded when the resulting `match` can take the jump
+    table: an if/else *expression* is already lowered branchlessly by codegen, so
+    turning a cheap chain into a `match` would only add the scrutinee temporary
+    to the register pressure. Statement chains have no such lowering, so they
+    fold computed arms unconditionally.
+    """
+    arms: list[tuple[int, dict[str, Any]]] = []
+    seen: set[int] = set()
+    scrutinee_expr: dict[str, Any] | None = None
+    name: str | None = None
+    guard: dict[str, Any] | None = None
+    current = node
+    while True:
+        if current.get("kind") != "if_expr":
+            return None
+        yes = current.get("yes") or []
+        no = current.get("no") or []
+        if (
+            len(yes) != 1
+            or len(no) != 1
+            or yes[0].get("kind") != "tail"
+            or no[0].get("kind") != "tail"
+            or yes[0].get("values") is not None
+            or no[0].get("values") is not None
+        ):
+            return None
+        scrutinee = _dispatch_scrutinee(current)
+        if scrutinee is None:
+            return None
+        arm_name, key, arm_scrutinee, arm_guard = scrutinee
+        if name is None:
+            name, scrutinee_expr, guard = arm_name, arm_scrutinee, arm_guard
+            if guard is not None and not is_pure_scalar_expression(guard):
+                return None
+        elif arm_name != name or _structural_repr(arm_guard) != _structural_repr(guard):
+            return None
+        value = yes[0]["value"]
+        if (
+            key in seen
+            or not _dispatch_arm_value(value, guard)
+            or _value_type(value) not in _DISPATCH_RESULT_TYPES
+        ):
+            return None
+        seen.add(key)
+        arms.append((key, value))
+        tail = no[0]["value"]
+        if isinstance(tail, dict) and tail.get("kind") == "if_expr":
+            current = tail
+            continue
+        if not _dispatch_arm_value(tail, guard):
+            return None
+        break
+    if len(arms) < _DISPATCH_MIN_ARMS or scrutinee_expr is None:
+        return None
+    result_type = _value_type(node)
+    if result_type not in _DISPATCH_RESULT_TYPES:
+        return None
+    types = {_value_type(value) for _key, value in arms}
+    types.add(_value_type(tail))
+    if types != {result_type}:
+        return None
+    values = [value for _key, value in arms] + [tail]
+    if any(_dispatch_literal_value(value) is None for value in values) and not prefers_jump_table(
+        [arm_value_cost(value) for value in values]
+    ):
+        return None
+    return _dispatch_wrap_guard(
+        _dispatch_match(scrutinee_expr, arms, tail, result_type),
+        guard,
+        tail,
+        result_type,
+    )
+
+
+def _fold_if_expr_dispatch(node: Any) -> int:
+    """Replace every all-literal `if/else if` expression in the tree, in place."""
+    folded = 0
+    if isinstance(node, dict):
+        if node.get("kind") == "if_expr":
+            match = _if_expr_dispatch_match(node)
+            if match is not None:
+                node.clear()
+                node.update(match)
+                return 1
+        for child in node.values():
+            folded += _fold_if_expr_dispatch(child)
+    elif isinstance(node, list):
+        for child in node:
+            folded += _fold_if_expr_dispatch(child)
+    return folded
+
+
 def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
     global _NON_NEGATIVE_VARS, _PARITY_VARS
     saved_global = _NON_NEGATIVE_VARS
@@ -5867,6 +6440,13 @@ def _constant_int_value(node: Any) -> int | None:
         value = _constant_int_value(node.get("value"))
         if value is not None:
             return value if node["op"] == "+" else -value
+    return None
+
+
+def _enum_variant_int(node: Any) -> int | None:
+    """Integer value of a resolved fieldless enum variant used as a value."""
+    if isinstance(node, dict) and node.get("kind") == "var" and "_enum_value" in node:
+        return int(node["_enum_value"])
     return None
 
 
@@ -6763,7 +7343,11 @@ def common_subexpression_elimination(
     return process_block(statements), eliminated
 
 
-def substitute_immutable_scalar_literals(statements: list[dict[str, Any]]) -> int:
+def substitute_immutable_scalar_literals(
+    statements: list[dict[str, Any]],
+    only_immediates: bool = False,
+    subscripts_only: bool = False,
+) -> int:
     """Replace reads of immutable literal scalars with the literal value.
 
     ``propagate_constants`` stops its environment at every loop boundary, so an
@@ -6772,6 +7356,21 @@ def substitute_immutable_scalar_literals(statements: list[dict[str, Any]]) -> in
     frees that register for loop-carried values. Only immutable declarations
     with an int/bool/char initializer are considered; address-taken values and
     mutable bindings are left untouched.
+
+    With ``only_immediates`` the substitution is restricted to integers the
+    backend can encode in an instruction (signed 32 bits). Below O3 the dead
+    store that declares the binding is not removed, so replacing a wider
+    constant with a ``mov`` of a 64-bit immediate would trade one load for one
+    load plus a register, and measurably grow the output (for example the
+    ``u64`` limit in the JSON parser).
+
+    With ``subscripts_only`` the literals are folded only inside the index of a
+    subscript, and nowhere else. That is enough to turn
+    ``lut[(shade + offset) & (steps - 1)]`` into ``... & 4095``, which lets the
+    bounds check drop the four-instruction sign fixup, and it keeps O1's
+    contract: no whole expression is folded to a constant and no branch test
+    becomes constant, so the code generated for control flow and for register
+    pressure stays exactly as before.
     """
     address_taken = _address_taken(statements)
     literals: dict[str, dict[str, Any]] = {}
@@ -6789,7 +7388,12 @@ def substitute_immutable_scalar_literals(statements: list[dict[str, Any]]) -> in
                     and isinstance(init, dict)
                     and init.get("kind") in ("int", "bool", "char")
                 ):
-                    literals[name] = deepcopy(init)
+                    encodable = True
+                    if only_immediates and init.get("kind") == "int":
+                        value = init.get("value", 0)
+                        encodable = -(2**31) <= value < 2**31
+                    if encodable:
+                        literals[name] = deepcopy(init)
             if kind == "if":
                 collect(st.get("yes", []))
                 collect(st.get("no", []))
@@ -6822,6 +7426,27 @@ def substitute_immutable_scalar_literals(statements: list[dict[str, Any]]) -> in
             return tuple(replace_expr(item) for item in node)
         return node
 
+    def replace_inside_subscripts(node: Any) -> Any:
+        # Only the index of a subscript is rewritten; every other expression is
+        # left alone, so the surrounding computation keeps its shape.
+        if isinstance(node, dict):
+            if node.get("kind") == "index":
+                rewritten = dict(node)
+                rewritten["base"] = replace_inside_subscripts(node.get("base"))
+                rewritten["index"] = replace_expr(node.get("index"))
+                return rewritten
+            return {
+                key: replace_inside_subscripts(value) if key != "_type" else value
+                for key, value in node.items()
+            }
+        if isinstance(node, list):
+            return [replace_inside_subscripts(item) for item in node]
+        if isinstance(node, tuple):
+            return tuple(replace_inside_subscripts(item) for item in node)
+        return node
+
+    rewrite = replace_inside_subscripts if subscripts_only else replace_expr
+
     def replace_target(node: Any) -> None:
         # A variable l-value must stay an l-value; only its index expressions
         # are ordinary r-values eligible for substitution.
@@ -6838,32 +7463,32 @@ def substitute_immutable_scalar_literals(statements: list[dict[str, Any]]) -> in
             kind = st.get("kind")
             if kind == "var":
                 if st.get("init") is not None:
-                    st["init"] = replace_expr(st["init"])
+                    st["init"] = rewrite(st["init"])
             elif kind == "assign":
-                st["value"] = replace_expr(st["value"])
+                st["value"] = rewrite(st["value"])
                 replace_target(st.get("target"))
             elif kind == "assign_multi":
-                st["value"] = replace_expr(st["value"])
+                st["value"] = rewrite(st["value"])
                 for target in st.get("targets", []):
                     replace_target(target)
             elif kind in ("expr", "ret", "tail"):
                 if st.get("values") is not None:
-                    st["values"] = [replace_expr(value) for value in st["values"]]
+                    st["values"] = [rewrite(value) for value in st["values"]]
                 elif st.get("value") is not None:
-                    st["value"] = replace_expr(st["value"])
+                    st["value"] = rewrite(st["value"])
             elif kind == "if":
-                st["cond"] = replace_expr(st["cond"])
+                st["cond"] = rewrite(st["cond"])
                 walk(st.get("yes", []))
                 walk(st.get("no", []))
             elif kind in ("while", "for", "for_in", "block"):
                 if kind == "while":
-                    st["cond"] = replace_expr(st["cond"])
+                    st["cond"] = rewrite(st["cond"])
                 elif kind == "for":
                     walk(st.get("init", []))
-                    st["cond"] = replace_expr(st["cond"])
+                    st["cond"] = rewrite(st["cond"])
                     walk(st.get("post", []))
                 elif kind == "for_in":
-                    st["iterable"] = replace_expr(st["iterable"])
+                    st["iterable"] = rewrite(st["iterable"])
                 walk(st.get("body", []))
             elif kind == "block":
                 walk(st.get("body", []))
@@ -7839,6 +8464,19 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                         "right": other_side,
                         "_type": "bool",
                     }
+        if op in ("==", "!=", "<", "<=", ">", ">="):
+            enum_left = _enum_variant_int(left)
+            enum_right = _enum_variant_int(right)
+            if enum_left is not None and enum_right is not None:
+                value = {
+                    "==": enum_left == enum_right,
+                    "!=": enum_left != enum_right,
+                    "<": enum_left < enum_right,
+                    "<=": enum_left <= enum_right,
+                    ">": enum_left > enum_right,
+                    ">=": enum_left >= enum_right,
+                }[op]
+                return {"kind": "bool", "value": value, "_type": "bool"}
         if left["kind"] == right["kind"] == "int":
             a, b = left["value"], right["value"]
             if op == "+":

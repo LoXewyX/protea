@@ -29,7 +29,7 @@ only runs at scope exit.
 | ID | Surface | Impact | Status |
 |---|---|---|---|
 | SA-3 | Public pointer + length APIs (`array`, `net`, `io`, `channel`) | Out-of-bounds read or write when the caller supplies a length larger than the real object | **Mitigated**: first-class `&[T]`/`&mut [T]` views and slice-taking wrappers exist; raw pointer + length manifest functions are marked `unsafe` and require a `@unsafe` caller |
-| SA-4 | Raw file descriptors and handles (`net`, `thread`, `task`, `channel`, `arena`) | Double close/free, use-after-close, use-after-free | **Partially mitigated**: `std::thread::threads::Thread` is a move-only `Drop` guard; `net`, `task`, `channel`, and `arena` still expose raw handles |
+| SA-4 | Raw file descriptors and handles (`net`, `thread`, `task`, `channel`, `arena`) | Double close/free, use-after-close, use-after-free | **Partially mitigated**: `std::thread::threads::Thread`, `std::channel::owned::Channel`, and `std::thread::task::owned::TaskPool` are move-only `Drop` guards; `net` and `arena` still expose raw handles |
 | SA-5 | Manual pointer scans in `std::json` | A missed bound check would read past the input | Open; keep bounds checks and add differential fuzzing |
 | SA-6 | `@uninit` HTTP buffers | Unwritten bytes are uninitialized; reading them would expose stack data | Mitigated by reviewed bounds and stdlib trust; fuzz malformed requests |
 | SA-7 | `std::process::exit` / `std::os::exit` | Skips `Drop`, buffered I/O flush, and exit hooks | Documented; return an error instead when cleanup matters |
@@ -170,10 +170,13 @@ pub fn recv_into(connection: i64, buffer: &mut u8[]) -> (i64, error?) {
 
 `std::thread::threads` now exports `Thread`, a move-only `Drop` guard around a
 raw thread handle: binding a handle to a `Thread` local joins it at scope exit,
-and `Thread.join()` can join early. The remaining handles are move-only in
-practice but not in the type system: `std::net` exposes `i64` file descriptors,
-while `std::thread::task`, `std::channel`, and `std::arena` expose opaque `*u8`
-handles.
+and `Thread.join()` can join early. `std::channel::owned` exports `Channel` and
+`std::thread::task::owned` exports `TaskPool` with the same contract: the
+constructor returns the owning value, `free` clears the handle so the
+destructor becomes a no-op, and the type cannot be copied, so the channel ring
+or worker pool is released exactly once. The remaining handles are move-only in
+practice but not in the type system: `std::net` exposes `i64` file descriptors
+and `std::arena` exposes an opaque `*u8`.
 
 ```protea
 let listener, listen_error = net::listen(8080);

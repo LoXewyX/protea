@@ -9,6 +9,10 @@ extension with ``cd rust/protea_accel && cargo build --release`` and copy
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from pathlib import Path
+from typing import Any
+
 try:  # pragma: no cover - depends on optional native build
     import protea_accel as _native
 except Exception:  # pragma: no cover
@@ -19,13 +23,13 @@ def available() -> bool:
     return _native is not None
 
 
-def parallel_sum(values):
+def parallel_sum(values: Iterable[int]) -> int:
     if _native is not None:
         return _native.parallel_sum(list(values))
     return sum(values)
 
 
-def parallel_sum_f64(values):
+def parallel_sum_f64(values: Iterable[float]) -> float:
     if _native is not None:
         return _native.parallel_sum_f64(list(values))
     return sum(values)
@@ -53,13 +57,13 @@ def fnv1a_64(text: str) -> int:
     return h
 
 
-def parallel_map_add(values, delta):
+def parallel_map_add(values: Iterable[int], delta: int) -> list[int]:
     if _native is not None:
         return _native.parallel_map_add(list(values), delta)
     return [v + delta for v in values]
 
 
-def parse_integer(text: str):
+def parse_integer(text: str) -> int | None:
     if _native is not None:
         return _native.parse_integer(text)
     try:
@@ -68,7 +72,7 @@ def parse_integer(text: str):
         return None
 
 
-def split_lines(text: str):
+def split_lines(text: str) -> list[str]:
     if _native is not None:
         return _native.split_lines(text)
     return text.splitlines()
@@ -84,14 +88,14 @@ def is_identifier(text: str) -> bool:
     return all(c.isalnum() or c == "_" for c in text[1:])
 
 
-def find_substring(text: str, needle: str):
+def find_substring(text: str, needle: str) -> int | None:
     if _native is not None:
         return _native.find_substring(text, needle)
     idx = text.find(needle)
     return None if idx < 0 else idx
 
 
-def lex_tokens(source: str):
+def lex_tokens(source: str) -> tuple[list[tuple[str, str, int, int]], tuple[int, str, int, int] | None] | None:
     """Tokenize ``source`` with the native lexer.
 
     Returns ``(tokens, error)`` where ``tokens`` is a list of
@@ -99,7 +103,7 @@ def lex_tokens(source: str):
     ``(error_kind, snippet, line, col)``. Returns ``None`` when the native
     extension is unavailable, so callers fall back to the Python tokenizer.
     Error kinds: 0 is an unexpected character (``snippet`` is the text near
-    it), 1 is an unterminated raw string.
+    it), 1 is an unterminated raw string, and 2 is an unterminated regex.
     """
     if _native is None:
         return None
@@ -109,7 +113,7 @@ def lex_tokens(source: str):
         return None
 
 
-def decode_number(kind: str, text: str):
+def decode_number(kind: str, text: str) -> tuple[str, Any, str | None] | None:
     """Decode a NUMBER/FLOAT token: ``(node_kind, value, suffix)`` or ``None``.
 
     ``None`` means the literal form is not handled natively and the caller
@@ -123,7 +127,7 @@ def decode_number(kind: str, text: str):
         return None
 
 
-def parse_integer_digits(digits: str):
+def parse_integer_digits(digits: str) -> int | None:
     """Parse an integer literal's digits like ``int(digits, 0)``, or ``None``."""
     if _native is None:
         return None
@@ -133,7 +137,7 @@ def parse_integer_digits(digits: str):
         return None
 
 
-def decode_string_literal(raw: str):
+def decode_string_literal(raw: str) -> str | None:
     """Decode a string literal, or ``None`` when Python must handle the form."""
     if _native is None:
         return None
@@ -143,7 +147,7 @@ def decode_string_literal(raw: str):
         return None
 
 
-def decode_bytes_literal(raw: str):
+def decode_bytes_literal(raw: str) -> bytes | None:
     """Decode a bytes literal, or ``None`` when Python must handle the form."""
     if _native is None:
         return None
@@ -153,7 +157,7 @@ def decode_bytes_literal(raw: str):
         return None
 
 
-def decode_char_literal(raw: str):
+def decode_char_literal(raw: str) -> str | None:
     """Decode a char literal, or ``None`` when Python must handle the form."""
     if _native is None:
         return None
@@ -163,7 +167,7 @@ def decode_char_literal(raw: str):
         return None
 
 
-def constant_int_value(node):
+def constant_int_value(node: Any) -> int | None:
     if _native is not None:
         try:
             result = _native.constant_int_value(node)
@@ -187,7 +191,7 @@ def constant_int_value(node):
     return None
 
 
-def pure_expr(node):
+def pure_expr(node: Any) -> bool | None:
     if _native is not None:
         try:
             return bool(_native.pure_expr(node))
@@ -196,7 +200,7 @@ def pure_expr(node):
     return None  # fallback handled by optimizer
 
 
-def expr_parity(node, parity):
+def expr_parity(node: Any, parity: dict[str, int]) -> int | None:
     if _native is not None:
         try:
             return _native.expr_parity(node, list(parity.items()))
@@ -207,7 +211,7 @@ def expr_parity(node, parity):
     return None
 
 
-def expr_names(node):
+def expr_names(node: Any) -> set[str]:
     if _native is not None:
         try:
             return set(_native.expr_names(node))
@@ -229,7 +233,7 @@ def expr_names(node):
     return names
 
 
-def address_taken(statements):
+def address_taken(statements: Any) -> set[str]:
     if _native is not None:
         try:
             return set(_native.address_taken(statements))
@@ -238,7 +242,7 @@ def address_taken(statements):
     # pure-python fallback
     result = set()
 
-    def walk(value):
+    def walk(value: Any) -> None:
         if isinstance(value, dict):
             if value.get("kind") == "unary" and value.get("op") in ("&", "&mut", "&raw"):
                 target = value.get("value", {})
@@ -256,7 +260,7 @@ def address_taken(statements):
     return result
 
 
-def replace_constants(node, constants):
+def replace_constants(node: Any, constants: dict[str, Any]) -> Any:
     if _native is not None:
         try:
             return _native.replace_constants(node, constants)
@@ -287,7 +291,7 @@ def replace_constants(node, constants):
     return copied
 
 
-def is_literal(node):
+def is_literal(node: Any) -> bool:
     if _native is not None:
         try:
             return bool(_native.is_literal(node))
@@ -305,7 +309,7 @@ def is_literal(node):
     return False
 
 
-def is_non_negative_expr(node, non_negative):
+def is_non_negative_expr(node: Any, non_negative: set[str]) -> bool:
     if _native is not None:
         try:
             return bool(_native.is_non_negative_expr(node, list(non_negative)))
@@ -337,7 +341,7 @@ def is_non_negative_expr(node, non_negative):
     return False
 
 
-def try_fold_binary(op, left, right, type_hint):
+def try_fold_binary(op: str, left: Any, right: Any, type_hint: str) -> dict[str, Any] | None:
     if _native is not None:
         try:
             result = _native.try_fold_binary(op, left, right, type_hint)
@@ -393,7 +397,7 @@ def try_fold_binary(op, left, right, type_hint):
     return None
 
 
-def try_fold_unary(op, inner, type_hint):
+def try_fold_unary(op: str, inner: Any, type_hint: str) -> dict[str, Any] | None:
     if _native is not None:
         try:
             result = _native.try_fold_unary(op, inner, type_hint)
@@ -423,9 +427,9 @@ def try_fold_unary(op, inner, type_hint):
     return None
 
 
-def scan_nasm_file(path: str, directive: str):
+def scan_nasm_file(path: str | Path, directive: str) -> list[str]:
     if _native is not None:
-        return _native.scan_nasm_file(path, directive)
+        return _native.scan_nasm_file(str(path), directive)
     # pure-python fallback
     out = []
     try:
@@ -450,13 +454,13 @@ def scan_nasm_file(path: str, directive: str):
     return out
 
 
-def scan_nasm_files(paths, directive: str):
+def scan_nasm_files(paths: Iterable[str | Path], directive: str) -> list[list[str]]:
     if _native is not None:
-        return _native.scan_nasm_files(list(paths), directive)
+        return _native.scan_nasm_files([str(p) for p in paths], directive)
     return [scan_nasm_file(str(p), directive) for p in paths]
 
 
-def eliminate_dead_stores(statements, live_out=None):
+def eliminate_dead_stores(statements: Any, live_out: set[str] | None = None) -> Any:
     if _native is not None:
         try:
             lo = None if live_out is None else list(live_out)
@@ -475,7 +479,7 @@ def eliminate_dead_stores(statements, live_out=None):
         _opt._accel_disabled = _prev
 
 
-def propagate_constants(statements):
+def propagate_constants(statements: Any) -> Any:
     if _native is not None:
         try:
             return _native.propagate_constants(statements)
@@ -491,7 +495,7 @@ def propagate_constants(statements):
         _opt._accel_disabled = _prev
 
 
-def eliminate_dead_loop_accumulators(statements):
+def eliminate_dead_loop_accumulators(statements: Any) -> Any:
     if _native is not None:
         try:
             return _native.eliminate_dead_loop_accumulators(statements)

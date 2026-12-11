@@ -27,6 +27,13 @@ pub fn next_i64(state: &mut u64) -> i64 {
     ret splitmix64(state) as i64;
 }
 
+// Return the next value cast to the requested integer type. The type argument
+// is explicit because it does not appear in the parameters: `random::next<u32>`.
+@unsafe
+pub fn next<T>(state: &mut u64) -> T {
+    ret splitmix64(state) as T;
+}
+
 // Return a value in [0, bound). `bound` must be positive.
 @unsafe
 pub fn next_range(state: &mut u64, bound: i64) -> i64 {

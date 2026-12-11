@@ -64,6 +64,42 @@ class NativeRandomTests(unittest.TestCase):
             ],
         )
 
+    def test_generic_next_matches_the_typed_helpers(self):
+        with tempfile.TemporaryDirectory(prefix="protea-random-") as temp:
+            directory = Path(temp)
+            executable = self.build(
+                """
+                use std::random;
+                use std::io;
+
+                fn main() {
+                    var unsigned_state: u64 = 12345;
+                    var generic_unsigned_state: u64 = 12345;
+                    io::println(
+                        random::next_u64(&mut unsigned_state)
+                            == random::next<u64>(&mut generic_unsigned_state)
+                    );
+
+                    var signed_state: u64 = 999;
+                    var generic_signed_state: u64 = 999;
+                    io::println(
+                        random::next_i64(&mut signed_state)
+                            == random::next<i64>(&mut generic_signed_state)
+                    );
+                }
+                """,
+                directory,
+            )
+            result = subprocess.run(
+                [str(executable)],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=120,
+            )
+        self.assertEqual(result.stdout.splitlines(), ["true", "true"])
+
     def test_next_range_stays_in_bounds(self):
         with tempfile.TemporaryDirectory(prefix="protea-random-") as temp:
             directory = Path(temp)

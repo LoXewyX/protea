@@ -14,20 +14,20 @@ derives:
       - kind: int
         tags: [number]
         types:
-          i8: {number_type: i64, read_cast: " as i8"}
-          i16: {number_type: i64, read_cast: " as i16"}
-          i32: {number_type: i64, read_cast: " as i32"}
+          i8: {number_type: i64, read_cast: "as i8"}
+          i16: {number_type: i64, read_cast: "as i16"}
+          i32: {number_type: i64, read_cast: "as i32"}
           i64: {number_type: i64}
-          u8: {number_type: u64, read_cast: " as u8"}
-          u16: {number_type: u64, read_cast: " as u16"}
-          u32: {number_type: u64, read_cast: " as u32"}
+          u8: {number_type: u64, read_cast: "as u8"}
+          u16: {number_type: u64, read_cast: "as u16"}
+          u32: {number_type: u64, read_cast: "as u32"}
           u64: {number_type: u64}
         writer: push_{number_type}
         reader: "{number_type}_at"
       - kind: float
         tags: [number]
         types:
-          f32: {read_cast: " as f32"}
+          f32: {read_cast: "as f32"}
           f64: {}
         number_type: f64
         writer: push_{type}

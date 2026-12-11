@@ -12,3 +12,24 @@ src = ["protea"]
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 ignore = ["E501"]
+[tool.mypy]
+files = [
+    "protea/cli.py",
+    "protea/driver.py",
+    "protea/modules.py",
+    "protea/parser.py",
+    "protea/ir.py",
+    "protea/accel.py",
+    "protea/errors.py",
+    "protea/typesys.py",
+    "protea/path_aliases.py",
+]
+python_version = "3.10"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+follow_imports = "silent"
+# The codegen is built from mixins that share attributes declared across
+# several modules; mypy cannot see the composed class. Those modules are
+# checked at runtime by the compiler test suite instead.
+exclude = ["^protea/codegen/"]

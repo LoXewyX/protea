@@ -1,0 +1,5 @@
+module:
+  name: std::dict
+  description: Open-addressing string-to-string maps with arena storage and O(1) operations.
+
+source: dict.p

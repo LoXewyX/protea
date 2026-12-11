@@ -1,0 +1,80 @@
+module:
+  name: "std::sm"
+  description: "State-machine task frames: 128 bytes per task, resumed by a compiled poll function."
+
+# Protea standard-library module manifest (YAML 1.2)
+assembly:
+- sm.asm
+functions:
+  start:
+    symbol: protea_sm_start
+    params:
+    - - poll
+      - fn(*i64) -> i64
+    - - argument
+      - i64
+    return: '*u8'
+  poll:
+    symbol: protea_sm_poll
+    params:
+    - - frame
+      - '*u8'
+    return: i64
+  result:
+    symbol: protea_sm_result
+    params:
+    - - frame
+      - '*u8'
+    return: i64
+  free:
+    symbol: protea_sm_free
+    params:
+    - - frame
+      - '*u8'
+    return: void
+  run:
+    symbol: protea_sm_await
+    params:
+    - - frame
+      - '*u8'
+    return: i64
+  await_local:
+    symbol: protea_sm_await_local
+    params:
+    - - poll
+      - fn(*i64) -> i64
+    - - argument
+      - i64
+    return: i64
+  tail:
+    symbol: protea_sm_tail
+    params:
+    - - frame
+      - '*i64'
+    - - poll
+      - fn(*i64) -> i64
+    - - argument
+      - i64
+    return: void
+  reset:
+    symbol: protea_sm_reset
+    params:
+    - - frame
+      - '*u8'
+    - - poll
+      - fn(*i64) -> i64
+    - - argument
+      - i64
+    return: '*u8'
+  run_recycled:
+    symbol: protea_sm_run_recycled
+    params:
+    - - frame
+      - '*u8'
+    return: i64
+  yield_now:
+    symbol: protea_sm_yield
+    params:
+    - - value
+      - i64
+    return: '*u8'

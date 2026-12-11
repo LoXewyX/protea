@@ -34,6 +34,24 @@ class ProteaAccelTests(unittest.TestCase):
         self.assertEqual(accel.split_lines("a\nb\nc"), ["a", "b", "c"])
         self.assertEqual(accel.split_lines(""), [])
 
+    def test_split_lines_matches_python_splitlines(self):
+        # Python also breaks on lone \r, \v, \f, the file/group/record
+        # separators, NEL and the Unicode line/paragraph separators.
+        samples = [
+            "",
+            "a",
+            "a\n",
+            "a\r\nb",
+            "a\rb",
+            "a\x0bb\x0cc",
+            "a\x1cb\x1dc\x1ed",
+            "a\x85b",
+            "a\u2028b\u2029c",
+            "\n\n",
+        ]
+        for text in samples:
+            self.assertEqual(accel.split_lines(text), text.splitlines(), repr(text))
+
     def test_is_identifier(self):
         self.assertTrue(accel.is_identifier("foo_bar"))
         self.assertFalse(accel.is_identifier("1foo"))
@@ -88,6 +106,9 @@ class ProteaAccelTests(unittest.TestCase):
             "s ++ t; u -- v; w += 1; x ** 4; y >>> 2; z .. 4; == != <= >= && ||\n",
             "var weird = 'ab';\n",
             "var unterminated = \"abc\n",
+            "let digits = /[0-9]+/;\nlet path = /a\\/b/;\nlet cls = /[/]+/;\n",
+            "var half = total / 2; total /= 3; // slash in a comment / ok\n",
+            "var bad = /abc\n",
         ]
         for source in samples:
             expected = run(lexer._tokenize_python, source)

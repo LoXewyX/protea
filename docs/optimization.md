@@ -96,6 +96,118 @@ than `lanes` remaining elements become scalar tail iterations. On a 65,536-eleme
 The pass declines any loop with a non-literal bound, more than two statements,
 a different induction step, or arrays too small to amortize the preheader.
 
+## SSE2 iota stores
+
+A counted `while i < N` whose body is exactly `a[i] = i` or `a[i] = i + K`
+followed by `i = i + 1` is lowered to an SSE2 store loop.
+`N` and `K` are integer literals, `a` is a local `i64` fixed or dynamic array
+with at least `N` elements (or the runtime length check for a dynamic one), and
+the index is the loop counter. Eight XMM registers hold `i+0 .. i+15`; one trip
+writes 16 elements with `MOVDQU` and adds 16 to each lane, and a scalar tail
+covers the remainder and leaves the counter at `N`. The vectors are built from
+the entry value, so `i = 5; while i < 23 { ... }` is handled, and `K` is folded
+into the initial broadcast. `pcmpeqd`/`psrlq` manufacture the `[1, 1]` lane
+constant, so the kernel needs no `.rodata` pool.
+
+The pass declines an f64 loop plan (where XMM0-XMM15 belong to the plan), a
+non-literal bound, a bound below 16, a different step, a fixed-array parameter,
+and any other body shape.
+
+Medians of three interleaved pinned `-O2` runs, ps per element, 1 000/10 000:
+`benchmarks/arrays` fixed fill **596/597 -> 151/254** (C 321/431, Rust
+646/415), fixed write **595/614 -> 150/251** (C 296/369, Rust 304/393), dynamic
+write **405/397 -> 169/253** (C 295/369, Rust 176/248). Checksums are
+unchanged. Tests: `test_literal_bound_fill_uses_an_sse2_iota_store`,
+`test_literal_bound_fill_with_an_offset_uses_the_iota_kernel`,
+`test_dynamic_literal_bound_fill_uses_the_iota_kernel` and the native
+`test_vectorized_fill_matches_the_scalar_result`.
+
+## Dense literal `match`
+
+An integer `match` with at least four dense literal arms, literal arm values
+and a final wildcard is lowered to one `.rodata` table indexed by
+`scrutinee - lowest pattern`. The index is clamped with `cmp`/`cmova` against
+the span, and the table carries one extra slot holding the wildcard value, so
+both an out-of-range selector and a gap between patterns need no branch: the
+whole dispatch is `sub`/`mov`/`cmp`/`cmova`/`lea`/`mov`. The pass declines a
+non-integer scrutinee or result, guards, bindings, more than one pattern per
+arm, a span wider than `max(64, 4 * arms)`, and a lowest pattern that does not
+fit a signed 32-bit immediate.
+
+The same table serves every hand-written spelling of the same dispatch. At
+every optimization level the pass folds a run of at least four guards into one
+`match` when every guard compares the same integer variable to a distinct
+literal:
+
+```protea
+if x == 0 { ret 11; } if x == 1 { ret 23; } ... ret 97;              // flat
+if x == 0 { ret 11; } else if x == 1 { ret 23; } ... else { ret 97; }  // else if
+if x == 0 { ret 11; } else { if x == 1 { ret 23; } else { ... } }      // nested
+ret if x == 0 { 11 } else if x == 1 { 23 } else { 97 };            // expression
+if x == 0 { y = 11; } else if x == 1 { y = 23; } else { y = 97; }  // assignment
+```
+
+All five spellings compile to the same instructions; the flat run, the two
+statement chains and the assignment form to the value table, the expression to
+the same table through `_fold_if_expr_dispatch`.
+
+A guard may be appended to every arm (`if x == 0 && flag { ret 11; }`). When the
+guard expression is the same in every arm and is pure, the chain answers
+`guard ? table[value] : default`, so the table still applies and one test of the
+guard picks the fallback; an unpure or per-arm-different guard keeps the
+branches. The assignment form is rejected when the arm writes the scrutinee
+itself: the later guards would read the value the previous arm stored, so the
+chain is not a pure function of the original selector. This is the shape gcc and LLVM
+recognize in C and Rust; the fold is what makes the if chain in
+`benchmarks/match` cost the same 2 ns as `match`.
+
+The arm body does not have to be a literal. A statement chain (the flat run and
+the `else if` form) has no branchless lowering of its own -- it would emit a
+compare chain -- so it folds whatever the arms compute and lets the backend pick
+the lowering by cost; the eight-arm computed chain in `benchmarks/match` goes
+**17 -> 7 ns**. The `if/else if` *expression* is different: codegen already
+lowers it with `cmov`, so folding it into a `match` would only add the
+scrutinee temporary to the register pressure; it is folded only when the jump
+table is the better lowering, which leaves its cheap form (10 ns) as it was and
+turns its heavy form (**33 -> 22 ns**) into a table. A chain with a uniform
+guard keeps the literal requirement, because hoisting the guard duplicates the
+default expression and that is only free for a literal.
+
+With non-literal arm values two lowerings compete, and the backend picks one
+from the cost of the arms. The branchless `cmov` chain evaluates every arm and
+keeps the matching one, so it pays the whole arm set; a jump table evaluates
+only the selected arm, but pays one indirect jump that an unpredictable
+selector mispredicts almost every time. Over the same eight computed arms the
+`cmov` chain costs 6 ns and a jump table 14 ns, so cheap arms keep `cmov`. That
+flips once the arms do real work: with a two-round mix per arm `cmov` takes
+32 ns against 18 ns for the table, because it computes all eight arms.
+
+The choice is made from an estimated instruction count per arm body (`dd`
+literal and variable operands are free, an arithmetic node is one instruction,
+a call is twenty). `cmov` pays the sum of the arm bodies plus a compare and a
+`cmove` each; the table pays one body plus the mispredict. The table wins when
+the work `cmov` wastes, `sum - max`, exceeds `JUMP_TABLE_WASTE_LIMIT` (72
+estimated instructions). A sweep over eight arms whose bodies cost 2 to 29
+estimated instructions (waste 16 to 232) puts the real crossover between 64 and
+88: the two lowerings tie at 64 (18 vs 19 ns), the table is 22 % ahead at 88
+(18 vs 23 ns) and 2.4x ahead at 232 (24 vs 58 ns), where `cmov` keeps growing
+with the arm body and the table stays flat. The limit sits just above the tie so
+`cmov` keeps the rows it wins; one multiply per arm wastes 32 and keeps `cmov`,
+a two-round mix wastes 128 and uses the table. Arms with calls or other unpure writes are never eligible for
+`cmov`, so they always take the table. The table holds 32-bit offsets from its
+own address, so it needs no relocation and lives in `.text` next to the arms;
+the peephole keeps a label that only a data directive names.
+
+Measured in `benchmarks/match` (medians of three pinned `-O2` runs, 20 M
+selections from an LCG, `noinline` dispatchers, identical checksums):
+8 constant arms **5 -> 2 ns** (C `switch` 2, Rust `match` 2), 32 constant arms
+**20 -> 3 ns** (C 3, Rust 2), and the same arms written as an if chain
+**17 -> 2 ns** and **33 -> 3 ns**. Computed arms stay at 6 ns with `cmov`
+(7 ns for the if-chain spelling), against C 17 ns and Rust 2 ns; with real work
+per arm the light row keeps `cmov` at 10 ns (C 17, Rust 9) and the heavy row
+drops **32 -> 21 ns** on the jump table (C 18, Rust 9), **33 -> 22 ns** for the
+if-chain spelling.
+
 ## Bounds checks
 
 A Protea subscript may be negative, in which case it wraps from the end, so the
@@ -111,6 +223,55 @@ comparison alone. A subscript that already lives in a register is also used
 directly in both the comparison and the scaled `lea`, and the base is kept in a
 register temporary instead of being pushed and popped around the subscript
 evaluation.
+
+A fixed array subscript inside `for i in 0..N` already dropped its check when
+`N` equals the array length. Counted `while` loops now do the same for any
+literal bound up to the array length (`while i < 1000` on `i64[10000]`), for an
+inclusive `while i <= N` (widened to the exclusive limit `N + 1`), for a
+bound declared with `const` (the module expander leaves it as `(N as i64)`, so
+the guard unwraps the cast), and for a step other than 1 (`while i < 16 { ...;
+i += 7 }`): the literal bound still caps the counter, and a positive constant
+step keeps it non-negative once the entry guard has proved its start. The
+loop-entry guard proves the counter cannot be negative: `cmp i, 0` /
+`jl bounds_fail` is emitted once, before the loop, instead of a check per
+access.
+The guard is only emitted for a straight-line body that unconditionally
+subscripts a long-enough fixed array, the counter is neither subscripted
+elsewhere nor rewritten before the access, and the loop ends in a positive
+constant step, so a negative starting index still traps exactly where the
+first access used to. A conditional access keeps its own check. Measured on
+one pinned core with 400 rounds of a 10 000-element `i64` array, the same sum
+loop costs 0.88 ns per element with a runtime bound and 0.76 with the literal
+bound (medians of nine runs; the two highest runs were 1.06 and 1.02, so the
+gap is about 13 %).
+
+A local fixed array lives inline in the frame, so its base is `rbp - offset`
+and the scaled index folds into the same instruction: `values[i]` becomes one
+`lea rax, [rbp + rax*8 - offset]` instead of a base `lea`, a copy of the index
+and a second `lea`. On the literal-bound benchmark this took fill from 0.88 to 0.63 ns per element at 10 000 elements and write from 0.88 to 0.62.
+
+A `while i < N { total += values[i]; i += 1 }` with a local `i64` array and a
+literal `N` is lowered as a reduction instead of a loop: eight SSE2
+accumulators process 16 elements per trip with unaligned `MOVDQU` loads, a
+horizontal `PADDQ` fold produces the vector part, and a scalar tail covers the
+remaining 0..15 elements. The counter is set to `N` afterwards, so code after
+the loop sees the same post-state, and one `cmp i, 0` / `jl bounds_fail` before
+the first load keeps the trap for a negative start. A dynamic `i64[]` takes the
+same lowering after one runtime check that the length reaches `N` (and that the
+handle is not null), which is exactly where the scalar loop would have trapped.
+Fixed arrays selected for this reduction are over-aligned to 16 bytes in the
+frame, so a zero-based pass starts on an aligned address; aligned `MOVDQA`
+loads measured no faster than `MOVDQU` on the benchmark, so the kernel keeps
+`MOVDQU` and also handles odd starting indices. The transform is declined
+inside an enclosing f64 loop plan (XMM0-XMM8 belong to it).
+
+A strided form (`i += 7`) has no contiguous run to load, so it is not
+vectorized; it is emitted as a pointer walk with the counter and the
+accumulator in registers (`add r8, qword [r11]`, `add r11, 56`, `add r10, 7`)
+instead of the generic lowering, where the accumulator lives in its frame slot
+and every trip is a store-to-load chain. On the array benchmark the sequential
+sum fell from 0.90-1.33 ns to 0.15 ns per element at 1 000 and 0.26 at
+10 000, and the stride from 0.61/0.19 to 0.09/0.10 ns.
 
 A final peephole folds `mov rax, src` followed by `mov dst, rax` into a single
 `mov dst, src`. Every expression is evaluated in RAX, so reloading a

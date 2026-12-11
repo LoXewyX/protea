@@ -15,6 +15,65 @@ from .typesys import ArrayType
 
 CALLEE_SAVED_TEMP_REGS = ("r12", "r13", "r14", "r15")
 
+# Every integer width the backend can hold in one register. `cmov` selection
+# and operand reordering are sound for all of them: the admitted operators are
+# eager and non-trapping, so evaluating an arm early cannot be observed.
+INTEGER_SCALAR_TYPES = frozenset(
+    {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"}
+)
+
+# Estimated instruction count of a dispatch arm body, used to choose between the
+# branchless `cmov` selection (evaluates every arm) and a jump table (evaluates
+# one). Literals and variables are operands, not instructions; a call is priced
+# far above arithmetic because it clobbers registers and may not be inlined.
+ARM_NODE_COST = {
+    "int": 0,
+    "bool": 0,
+    "char": 0,
+    "float": 0,
+    "var": 0,
+    "call": 20,
+    "method_call": 20,
+    "index": 2,
+    "field": 1,
+}
+
+# Work `cmov` wastes by evaluating the arms a selector did not pick, in the same
+# estimated instructions. Past this much, one mispredicted indirect jump is
+# cheaper than the whole arm set. Swept with eight arms whose bodies cost 2 to
+# 29 instructions each (waste 16 to 232): the two lowerings tie at 64, the table
+# is 22 % ahead at 88 and 2.4x ahead at 232, so the limit sits just above the
+# tie to let `cmov` keep it.
+JUMP_TABLE_WASTE_LIMIT = 72
+
+
+def arm_value_cost(expression: Any) -> int:
+    """Estimate how many instructions an arm body emits."""
+    if not isinstance(expression, dict):
+        return 0
+    cost = ARM_NODE_COST.get(expression.get("kind"), 1)
+    for key, value in expression.items():
+        if key.startswith("_") or key == "kind":
+            continue
+        if isinstance(value, dict):
+            cost += arm_value_cost(value)
+        elif isinstance(value, list):
+            cost += sum(arm_value_cost(item) for item in value)
+    return cost
+
+
+def prefers_jump_table(costs: list[int]) -> bool:
+    """Whether a jump table beats evaluating every arm behind `cmov`.
+
+    `cmov` pays the sum of the arm bodies plus a compare and a conditional move
+    each; the table pays one body plus the indirect jump's mispredict. The table
+    wins when the work `cmov` wastes, the sum without its most expensive arm,
+    passes `JUMP_TABLE_WASTE_LIMIT`.
+    """
+    if not costs:
+        return False
+    return sum(costs) - max(costs) > JUMP_TABLE_WASTE_LIMIT
+
 
 def is_pure_scalar_expression(
     node: Any,
@@ -32,7 +91,7 @@ def is_pure_scalar_expression(
         return False
     kind = node.get("kind")
     typ = node.get("_type")
-    if typ not in ("i64", "bool"):
+    if typ not in INTEGER_SCALAR_TYPES and typ != "bool":
         return False
     if kind in ("int", "bool", "char"):
         return True
@@ -41,7 +100,10 @@ def is_pure_scalar_expression(
     if kind == "unary":
         return (
             node.get("op") in ("+", "-", "!", "~")
-            and ((node.get("op") == "!" and typ == "bool") or (node.get("op") != "!" and typ == "i64"))
+            and (
+                (node.get("op") == "!" and typ == "bool")
+                or (node.get("op") != "!" and typ in INTEGER_SCALAR_TYPES)
+            )
             and is_pure_scalar_expression(node.get("value"), excluded_names)
         )
     if kind == "binary":
@@ -70,7 +132,7 @@ def is_pure_scalar_expression(
         if op in ("==", "!=", "<", "<=", ">", ">="):
             if typ != "bool":
                 return False
-        elif typ not in ("i64", "bool"):
+        elif typ not in INTEGER_SCALAR_TYPES and typ != "bool":
             return False
         return is_pure_scalar_expression(node.get("left"), excluded_names) and is_pure_scalar_expression(
             node.get("right"), excluded_names

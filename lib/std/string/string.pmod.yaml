@@ -7,6 +7,7 @@ dependencies:
 - std::convert
 assembly:
 - string.asm
+source: string_text.p
 functions:
   new:
     symbol: string_new
@@ -20,6 +21,14 @@ functions:
     - - value
       - '&str'
     return: i8[]
+  from_parts:
+    symbol: string_str_from_parts
+    params:
+    - - pointer
+      - '*i8'
+    - - length
+      - i64
+    return: '&str'
   concat:
     symbol: string_concat
     params:
@@ -30,6 +39,16 @@ functions:
     return: i8[]
   fmt:
     lowering: format
+  bytes_move:
+    symbol: string_bytes_move
+    params:
+    - - destination
+      - '*u8'
+    - - source
+      - '*u8'
+    - - count
+      - i64
+    return: void
 traits:
 - name: StringBuilder
   methods:
@@ -148,6 +167,15 @@ traits:
     params:
     - - self
       - '&str'
+    return: '&str'
+  - name: slice_span
+    params:
+    - - self
+      - '&str'
+    - - start
+      - i64
+    - - end
+      - i64
     return: '&str'
   - name: eq_ignore_ascii_case
     params:
@@ -365,6 +393,16 @@ impls:
       params:
       - - self
         - '&str'
+      return: '&str'
+    slice_span:
+      symbol: string_str_slice_span
+      params:
+      - - self
+        - '&str'
+      - - start
+        - i64
+      - - end
+        - i64
       return: '&str'
     eq_ignore_ascii_case:
       symbol: string_str_eq_ignore_ascii_case

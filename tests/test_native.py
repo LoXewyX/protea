@@ -71,6 +71,531 @@ class NativeProteaTests(unittest.TestCase):
             )
             self.assertEqual(result.stdout, "7:0:30:40\n")
 
+    def test_pointer_subscript_with_division_keeps_its_base(self):
+        source_text = """
+            use std::io;
+
+            @unsafe
+            fn word_at(buffer: *u8, offset: i64, position: i64, bias: i64) -> i64 {
+                let base: *u8 = (buffer as i64 + offset) as *u8;
+                var i: i64 = 0;
+                var total: i64 = bias;
+                while i < position {
+                    total = total + (((base as *u32)[i / 4] as i64) & 4294967295);
+                    i = i + 4;
+                }
+                ret total;
+            }
+
+            fn main() {
+                var bytes: u8[16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+                let start: *u8 = (&raw bytes[0]) as *u8;
+                io::println(word_at(start, 4, 8, 0));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-division-index-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "division_index.p"
+            executable = tempdir / "division_index"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, "336728078\n")
+
+    def test_value_table_match_covers_default_and_negative_patterns(self):
+        source_text = """
+            use std::io;
+
+            noinline fn classify(x: i64) -> i64 {
+                ret match x {
+                    -3 => 100,
+                    -2 => 200,
+                    -1 => 300,
+                    0 => 400,
+                    1 => 500,
+                    2 => 600,
+                    _ => 999,
+                };
+            }
+
+            fn main() {
+                var x: i64 = -5;
+                var sum: i64 = 0;
+                while x <= 5 {
+                    sum = sum * 31 + classify(x);
+                    x += 1;
+                }
+                io::println("sum ", sum, " neg ", classify(-2), " hit ", classify(2), " miss ", classify(9));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-value-table-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "value_table.p"
+            executable = tempdir / "value_table"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            expected_sum = 0
+            for x in range(-5, 6):
+                expected = { -3: 100, -2: 200, -1: 300, 0: 400, 1: 500, 2: 600 }.get(x, 999)
+                expected_sum = expected_sum * 31 + expected
+            self.assertEqual(
+                result.stdout,
+                f"sum {expected_sum} neg 200 hit 600 miss 999\n",
+            )
+
+    def test_jump_table_match_covers_every_arm(self):
+        source_text = """
+            use std::io;
+
+            noinline fn mix(x: i64, y: i64) -> i64 {
+                ret match x {
+                    0 => ((y + 1) * 3) ^ ((y + 1) * 5) ^ ((y + 1) * 7) ^ ((y + 1) * 11) ^ ((y + 1) * 13) ^ ((y + 1) * 17),
+                    1 => ((y + 2) * 3) ^ ((y + 2) * 5) ^ ((y + 2) * 7) ^ ((y + 2) * 11) ^ ((y + 2) * 13) ^ ((y + 2) * 17),
+                    2 => ((y + 3) * 3) ^ ((y + 3) * 5) ^ ((y + 3) * 7) ^ ((y + 3) * 11) ^ ((y + 3) * 13) ^ ((y + 3) * 17),
+                    3 => ((y + 4) * 3) ^ ((y + 4) * 5) ^ ((y + 4) * 7) ^ ((y + 4) * 11) ^ ((y + 4) * 13) ^ ((y + 4) * 17),
+                    4 => ((y + 5) * 3) ^ ((y + 5) * 5) ^ ((y + 5) * 7) ^ ((y + 5) * 11) ^ ((y + 5) * 13) ^ ((y + 5) * 17),
+                    _ => y * 1000 - 1,
+                };
+            }
+
+            fn main() {
+                var x: i64 = -5;
+                var sum: i64 = 0;
+                while x <= 12 {
+                    sum = sum * 31 + mix(x, 3);
+                    x += 1;
+                }
+                io::println("sum ", sum, " neg ", mix(-2, 3), " low ", mix(0, 3), " miss ", mix(9, 3));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-jump-table-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "jump_table.p"
+            executable = tempdir / "jump_table"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+
+            def mix(x, y):
+                if 0 <= x <= 4:
+                    value = y + x + 1
+                    total = 0
+                    for factor in (3, 5, 7, 11, 13, 17):
+                        total ^= value * factor
+                    return total
+                return y * 1000 - 1
+
+            expected_sum = 0
+            for x in range(-5, 13):
+                expected_sum = (expected_sum * 31 + mix(x, 3)) & ((1 << 64) - 1)
+            if expected_sum >= 1 << 63:
+                expected_sum -= 1 << 64
+            self.assertEqual(
+                result.stdout,
+                f"sum {expected_sum} neg {mix(-2, 3)} low {mix(0, 3)} miss {mix(9, 3)}\n",
+            )
+
+    def test_computed_if_chain_covers_every_arm(self):
+        source_text = """
+            use std::io;
+
+            noinline fn chain_heavy(x: i64, y: i64) -> i64 {
+                ret if x == 0 { ((y + 1) * 3) ^ ((y + 1) * 5) ^ ((y + 1) * 7) ^ ((y + 1) * 11) ^ ((y + 1) * 13) ^ ((y + 1) * 17) ^ ((y + 1) * 19) }
+                else if x == 1 { ((y + 2) * 3) ^ ((y + 2) * 5) ^ ((y + 2) * 7) ^ ((y + 2) * 11) ^ ((y + 2) * 13) ^ ((y + 2) * 17) ^ ((y + 2) * 19) }
+                else if x == 2 { ((y + 3) * 3) ^ ((y + 3) * 5) ^ ((y + 3) * 7) ^ ((y + 3) * 11) ^ ((y + 3) * 13) ^ ((y + 3) * 17) ^ ((y + 3) * 19) }
+                else if x == 3 { ((y + 4) * 3) ^ ((y + 4) * 5) ^ ((y + 4) * 7) ^ ((y + 4) * 11) ^ ((y + 4) * 13) ^ ((y + 4) * 17) ^ ((y + 4) * 19) }
+                else if x == 4 { ((y + 5) * 3) ^ ((y + 5) * 5) ^ ((y + 5) * 7) ^ ((y + 5) * 11) ^ ((y + 5) * 13) ^ ((y + 5) * 17) ^ ((y + 5) * 19) }
+                else { y * 1000 - 1 };
+            }
+
+            noinline fn chain_light(x: i64, y: i64) -> i64 {
+                if x == 0 { ret y * 3 + 1; }
+                if x == 1 { ret y * 5 + 2; }
+                if x == 2 { ret y * 7 + 3; }
+                if x == 3 { ret y * 11 + 4; }
+                ret y * 13 + 5;
+            }
+
+            fn main() {
+                var x: i64 = -5;
+                var sum: i64 = 0;
+                while x <= 12 {
+                    sum = sum * 31 + chain_heavy(x, 3) + chain_light(x, 3);
+                    x += 1;
+                }
+                io::println("sum ", sum, " miss ", chain_heavy(9, 3), " flat " , chain_light(9, 3));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-if-chain-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "if_chain.p"
+            executable = tempdir / "if_chain"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+
+            def heavy(x, y):
+                if 0 <= x <= 4:
+                    value = y + x + 1
+                    total = 0
+                    for factor in (3, 5, 7, 11, 13, 17, 19):
+                        total ^= value * factor
+                    return total
+                return y * 1000 - 1
+
+            def light(x, y):
+                if 0 <= x <= 3:
+                    return y * (3, 5, 7, 11)[x] + x + 1
+                return y * 13 + 5
+
+            expected_sum = 0
+            for x in range(-5, 13):
+                expected_sum = (expected_sum * 31 + heavy(x, 3) + light(x, 3)) & ((1 << 64) - 1)
+            if expected_sum >= 1 << 63:
+                expected_sum -= 1 << 64
+            self.assertEqual(
+                result.stdout,
+                f"sum {expected_sum} miss {heavy(9, 3)} flat {light(9, 3)}\n",
+            )
+
+    def test_nested_if_chain_covers_every_arm(self):
+        source_text = """
+            use std::io;
+
+            noinline fn nested_const(x: i64) -> i64 {
+                if x == 0 { ret 11; } else { if x == 1 { ret 23; } else { if x == 2 { ret 35; } else { if x == 3 { ret 47; } else { ret 97; } } } }
+            }
+
+            noinline fn nested_work(x: i64, y: i64) -> i64 {
+                if x == 0 { ret ((y + 1) * 3) ^ ((y + 1) * 5) ^ ((y + 1) * 7) ^ ((y + 1) * 11) ^ ((y + 1) * 13) ^ ((y + 1) * 17) ^ ((y + 1) * 19); }
+                else { if x == 1 { ret ((y + 2) * 3) ^ ((y + 2) * 5) ^ ((y + 2) * 7) ^ ((y + 2) * 11) ^ ((y + 2) * 13) ^ ((y + 2) * 17) ^ ((y + 2) * 19); }
+                else { if x == 2 { ret ((y + 3) * 3) ^ ((y + 3) * 5) ^ ((y + 3) * 7) ^ ((y + 3) * 11) ^ ((y + 3) * 13) ^ ((y + 3) * 17) ^ ((y + 3) * 19); }
+                else { if x == 3 { ret ((y + 4) * 3) ^ ((y + 4) * 5) ^ ((y + 4) * 7) ^ ((y + 4) * 11) ^ ((y + 4) * 13) ^ ((y + 4) * 17) ^ ((y + 4) * 19); }
+                else { if x == 4 { ret ((y + 5) * 3) ^ ((y + 5) * 5) ^ ((y + 5) * 7) ^ ((y + 5) * 11) ^ ((y + 5) * 13) ^ ((y + 5) * 17) ^ ((y + 5) * 19); }
+                else { ret y * 1000 - 1; } } } } }
+            }
+
+            fn main() {
+                var x: i64 = -3;
+                var sum: i64 = 0;
+                while x <= 6 {
+                    sum = sum * 31 + nested_const(x) + nested_work(x, 3);
+                    x += 1;
+                }
+                io::println("sum ", sum, " miss ", nested_work(9, 3), " const ", nested_const(3));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-nested-if-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "nested_if.p"
+            executable = tempdir / "nested_if"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+
+            def const(x):
+                return (11, 23, 35, 47)[x] if 0 <= x <= 3 else 97
+
+            def work(x, y):
+                if 0 <= x <= 4:
+                    value = y + x + 1
+                    total = 0
+                    for factor in (3, 5, 7, 11, 13, 17, 19):
+                        total ^= value * factor
+                    return total & ((1 << 63) - 1) if total < 1 << 63 else total - (1 << 64)
+                return y * 1000 - 1
+
+            expected_sum = 0
+            for x in range(-3, 7):
+                expected_sum = (expected_sum * 31 + const(x) + work(x, 3)) & ((1 << 64) - 1)
+            if expected_sum >= 1 << 63:
+                expected_sum -= 1 << 64
+            self.assertEqual(
+                result.stdout,
+                f"sum {expected_sum} miss {work(9, 3)} const {const(3)}\n",
+            )
+
+    def test_early_return_compare_chain_keeps_every_result(self):
+        source_text = """
+            use std::io;
+
+            noinline fn classify(x: i64) -> i64 {
+                if x == -2 { ret 100; }
+                if x == 0 { ret 200; }
+                if x == 5 { ret 300; }
+                if x == 9 { ret 400; }
+                ret 999;
+            }
+
+            fn main() {
+                var x: i64 = -5;
+                var sum: i64 = 0;
+                while x <= 12 {
+                    sum = sum * 31 + classify(x);
+                    x += 1;
+                }
+                io::println("sum ", sum, " gap ", classify(3), " edge ", classify(9));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-dispatch-chain-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "dispatch_chain.p"
+            executable = tempdir / "dispatch_chain"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            expected = {-2: 100, 0: 200, 5: 300, 9: 400}
+            expected_sum = 0
+            for x in range(-5, 13):
+                expected_sum = (expected_sum * 31 + expected.get(x, 999)) & ((1 << 64) - 1)
+            if expected_sum >= 1 << 63:
+                expected_sum -= 1 << 64
+            self.assertEqual(
+                result.stdout,
+                f"sum {expected_sum} gap 999 edge 400\n",
+            )
+
+    def test_if_expr_and_assignment_dispatches_keep_every_result(self):
+        source_text = """
+            use std::io;
+
+            noinline fn expr(x: i64) -> i64 {
+                ret if x == -2 { 100 } else if x == 0 { 200 } else if x == 5 { 300 } else if x == 9 { 400 } else { 999 };
+            }
+
+            noinline fn assign(x: i64) -> i64 {
+                var y: i64 = -1;
+                if x == 0 { y = 11; } else if x == 1 { y = 23; } else if x == 2 { y = 37; } else if x == 3 { y = 41; } else { y = 97; }
+                ret y;
+            }
+
+            fn main() {
+                var sum: i64 = 0;
+                var idx: i64 = 0;
+                var x: i64 = -5;
+                while x <= 12 {
+                    sum = sum * 31 + expr(x);
+                    idx = idx * 37 + assign(x);
+                    x += 1;
+                }
+                io::println("sum ", sum, " idx ", idx, " gap ", expr(3), " hit ", assign(2));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-if-expr-dispatch-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "if_expr_dispatch.p"
+            executable = tempdir / "if_expr_dispatch"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            expr_arms = {-2: 100, 0: 200, 5: 300, 9: 400}
+            assign_arms = {0: 11, 1: 23, 2: 37, 3: 41}
+            mask = (1 << 64) - 1
+
+            def wrap(value):
+                value &= mask
+                return value - (1 << 64) if value >= 1 << 63 else value
+
+            expected_sum = 0
+            expected_idx = 0
+            for x in range(-5, 13):
+                expected_sum = wrap(expected_sum * 31 + expr_arms.get(x, 999))
+                expected_idx = wrap(expected_idx * 37 + assign_arms.get(x, 97))
+            self.assertEqual(
+                result.stdout,
+                f"sum {expected_sum} idx {expected_idx} gap 999 hit 37\n",
+            )
+
+    def test_uniform_guard_dispatches_fall_back_when_the_guard_is_false(self):
+        source_text = """
+            use std::io;
+
+            noinline fn flat(x: i64, flag: bool) -> i64 {
+                if x == 0 && flag { ret 11; }
+                if x == 1 && flag { ret 23; }
+                if x == 2 && flag { ret 37; }
+                if x == 3 && flag { ret 41; }
+                ret 97;
+            }
+
+            noinline fn expr(x: i64, flag: bool) -> i64 {
+                ret if x == 0 && flag { 11 } else if x == 1 && flag { 23 } else if x == 2 && flag { 37 } else if x == 3 && flag { 41 } else { 97 };
+            }
+
+            noinline fn assign(x: i64, flag: bool) -> i64 {
+                var y: i64 = -1;
+                if x == 0 && flag { y = 11; } else if x == 1 && flag { y = 23; } else if x == 2 && flag { y = 37; } else if x == 3 && flag { y = 41; } else { y = 97; }
+                ret y;
+            }
+
+            noinline fn mixed(x: i64, a: bool, b: bool) -> i64 {
+                if x == 0 && a { ret 11; }
+                if x == 1 && b { ret 23; }
+                if x == 2 && a { ret 37; }
+                if x == 3 && b { ret 41; }
+                ret 97;
+            }
+
+            fn main() {
+                var s: i64 = 0;
+                var i: i64 = -1;
+                while i <= 5 {
+                    s = s * 31 + flat(i, true) + expr(i, true) + assign(i, true);
+                    s = s * 17 + flat(i, false) + expr(i, false) + assign(i, false);
+                    s = s * 13 + mixed(i, true, true) + mixed(i, false, true) + mixed(i, true, false);
+                    i += 1;
+                }
+                io::println("s ", s, " m ", mixed(1, false, true), " ", mixed(1, true, false));
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-guard-dispatch-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "guard_dispatch.p"
+            executable = tempdir / "guard_dispatch"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+
+            def armed(x, enabled):
+                return {0: 11, 1: 23, 2: 37, 3: 41}.get(x, 97) if enabled else 97
+
+            def mixed(x, a, b):
+                return {0: 11 if a else 97, 1: 23 if b else 97, 2: 37 if a else 97, 3: 41 if b else 97}.get(x, 97)
+
+            mask = (1 << 64) - 1
+
+            def wrap(value):
+                value &= mask
+                return value - (1 << 64) if value >= 1 << 63 else value
+
+            expected = 0
+            for i in range(-1, 6):
+                expected = wrap(expected * 31 + armed(i, True) * 3)
+                expected = wrap(expected * 17 + armed(i, False) * 3)
+                expected = wrap(
+                    expected * 13
+                    + mixed(i, True, True)
+                    + mixed(i, False, True)
+                    + mixed(i, True, False)
+                )
+            self.assertEqual(
+                result.stdout,
+                f"s {expected} m {mixed(1, False, True)} {mixed(1, True, False)}\n",
+            )
+
+    def test_vectorized_fill_matches_the_scalar_result(self):
+        source_text = """
+            use std::array;
+            use std::io;
+
+            fn main() {
+                var fixed: i64[23] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                var i: i64 = 5;
+                while i < 23 {
+                    fixed[i] = i + 3;
+                    i += 1;
+                }
+                var fixed_total: i64 = 0;
+                var j: i64 = 0;
+                while j < 23 {
+                    fixed_total += fixed[j];
+                    j += 1;
+                }
+
+                var dynamic: i64[] = array::new<i64>(32);
+                var n: i64 = 0;
+                while n < 32 {
+                    @unused let ok: bool = dynamic.push(0);
+                    n += 1;
+                }
+                var k: i64 = 0;
+                while k < 32 {
+                    dynamic[k] = k + 1;
+                    k += 1;
+                }
+                var dynamic_total: i64 = 0;
+                var m: i64 = 0;
+                while m < 32 {
+                    dynamic_total += dynamic[m];
+                    m += 1;
+                }
+                io::println(fixed_total, ":", fixed[0], ":", fixed[5], ":", fixed[22], ":", dynamic_total, ":", dynamic[31], ":", i, ":", k);
+                dynamic.free();
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-iota-store-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "iota_store.p"
+            executable = tempdir / "iota_store"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(result.stdout, "297:0:8:25:528:32:23:32\n")
+
     def test_multi_return_beyond_two_values_and_bool_absence(self):
         source_text = """
             use std::io;
@@ -648,6 +1173,104 @@ class NativeProteaTests(unittest.TestCase):
             self.assertNotIn("SYS_MMAP", preprocessed.stdout)
             self.assertNotIn("SYS_MUNMAP", preprocessed.stdout)
 
+    def test_owned_channel_guard_frees_once_and_survives_explicit_free(self):
+        source_text = """
+            use std::channel::owned;
+            use std::io;
+
+            fn main() {
+                {
+                    var queue: Channel = owned::open(2);
+                    io::println(queue.is_open());
+                    io::println(queue.send(11));
+                    var value: i64;
+                    var ok: bool;
+                    value, ok = queue.recv();
+                    io::println(value, ":", ok);
+                    queue.close();
+                    value, ok = queue.recv();
+                    io::println(value, ":", ok);
+                    queue.free();
+                    io::println(queue.is_open());
+                }
+                {
+                    var spin: Channel = owned::open_spsc(1);
+                    io::println(spin.try_send(7));
+                    var spin_value: i64;
+                    var spin_ok: bool;
+                    spin_value, spin_ok = spin.try_recv();
+                    io::println(spin_value, ":", spin_ok);
+                }
+                {
+                    var mpsc: Channel = owned::open_mpsc(1);
+                    io::println(mpsc.send(9));
+                    var mpsc_value: i64;
+                    var mpsc_ok: bool;
+                    mpsc_value, mpsc_ok = mpsc.recv();
+                    io::println(mpsc_value, ":", mpsc_ok);
+                }
+                io::println("done");
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-channel-guard-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "channel_guard.p"
+            executable = tempdir / "channel_guard"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=20
+            )
+            self.assertEqual(result.stdout, (
+                "true\ntrue\n11:true\n0:false\nfalse\n"
+                "true\n7:true\ntrue\n9:true\ndone\n"
+            ))
+
+    def test_owned_task_pool_guard_frees_on_scope_exit(self):
+        source_text = """
+            use std::io;
+            use std::thread::task::owned;
+
+            fn work(value: i64) {
+            }
+
+            fn main() {
+                var pool: TaskPool = owned::open(2, 8);
+                io::println(pool.is_open());
+                io::println(pool.submit(work, 5));
+                io::println(pool.wait());
+                io::println(pool.free());
+                io::println(pool.is_open());
+                {
+                    var scoped: TaskPool = owned::open(1, 4);
+                    io::println(scoped.submit(work, 7));
+                }
+                io::println("done");
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-task-guard-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "task_guard.p"
+            executable = tempdir / "task_guard"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True, timeout=20
+            )
+            self.assertEqual(result.stdout, (
+                "true\ntrue\ntrue\ntrue\nfalse\ntrue\ndone\n"
+            ))
+
     def test_async_join_all_and_select_helpers(self):
         source_text = """
             use std::array;
@@ -1066,6 +1689,83 @@ class NativeProteaTests(unittest.TestCase):
             )
             self.assertEqual(result.stdout, "4084\n6566\ntrue\ntrue\n8\ntrue\n0\n")
 
+    def test_arena_free_reuses_only_the_most_recent_block(self):
+        source_text = """
+            use std::arena;
+            use std::io;
+            @unsafe
+            fn main() {
+                var a: *u8 = arena::new(64);
+                var b: *u8 = arena::new(64);
+                var cell: *u8 = arena::alloc(a, 8, 8);
+                *cell = 65;
+                arena::free(b);
+                var c: *u8 = arena::new(64);
+                io::println(c == b);
+                arena::free(a);
+                var d: *u8 = arena::new(64);
+                io::println(d == a);
+                arena::free(d);
+                arena::free(c);
+                arena::free(a);
+                var e: *u8 = arena::new(64);
+                io::println(e == a);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-arena-free-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "arena_free.p"
+            executable = tempdir / "arena_free"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+            self.assertEqual(result.stdout, "true\nfalse\ntrue\n")
+
+    def test_raw_pointer_struct_index_uses_constant_offset(self):
+        source_text = """
+            use std::arena;
+            use std::io;
+
+            type Point { x: i64, y: i64, z: i64 }
+            type Pair { a: i64, b: i64 }
+
+            @unsafe
+            fn main() {
+                let block: *u8 = arena::new(256);
+                let points: *Point = arena::alloc(block, 48, 8) as *Point;
+                points[0] = Point { x: 11, y: 22, z: 33 };
+                let p: Point = points[0];
+                io::println(p.x, " ", p.y, " ", p.z);
+                let pairs: *Pair = arena::alloc(block, 32, 8) as *Pair;
+                pairs[1] = Pair { a: 7, b: 9 };
+                let q: Pair = pairs[1];
+                io::println(q.a, " ", q.b);
+                arena::free(block);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-pointer-struct-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "pointer_struct.p"
+            executable = tempdir / "pointer_struct"
+            source.write_text(source_text, encoding="utf-8")
+            compile_result = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compile_result.returncode:
+                raise AssertionError(compile_result.stderr)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+            self.assertEqual(result.stdout, "11 22 33\n7 9\n")
+
     def test_spsc_spin_send_and_recv_preserve_order_and_drain_after_close(self):
         source_text = """
             use std::channel;
@@ -1338,6 +2038,106 @@ class NativeProteaTests(unittest.TestCase):
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "500000500000\n")
+
+    def test_float_tail_recursion_refreshes_xmm_home_on_direct_reentry(self):
+        source_text = """
+            use std::io;
+
+            noinline fn scale(value: f64) -> f64 { value * 2.0 }
+
+            noinline fn countdown(step: f64, n: f64) -> f64 {
+                var total: f64 = scale(step);
+                if n <= 0.0 {
+                    ret total * 1.0 + total * 2.0 + total * 3.0 + step + n;
+                }
+                ret countdown(step, n - 1.0);
+            }
+
+            fn main() { io::println(countdown(1.0, 100000.0)); }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-xmm-home-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "xmm_home.p"
+            asm_path = tempdir / "xmm_home.asm"
+            executable = tempdir / "xmm_home"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [
+                    str(ROOT / "proteac.py"),
+                    str(source),
+                    "-O3",
+                    "--emit-asm",
+                    str(asm_path),
+                    "-o",
+                    str(executable),
+                ],
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            asm = asm_path.read_text(encoding="utf-8")
+            body = asm.split("\ncountdown:", 1)[1].split("\nmain:", 1)[0]
+            # Every argument is already in a register, so the self-tail call
+            # re-enters after the prologue instead of at the loop header.
+            self.assertIn(".L_countdown_tail_body:", body)
+            self.assertIn("jmp .L_countdown_tail_body", body)
+            # `total` is homed in XMM8 with R12 as its GPR mirror. The direct
+            # re-entry skips the body's home loads, so the transfer has to
+            # refresh the home from that mirror first.
+            self.assertIn("movq xmm8, r12\n    jmp .L_countdown_tail_body", body)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+            self.assertEqual(result.stdout, "13\n")
+
+    def test_homed_f64_parameter_is_reloaded_at_the_tail_loop_label(self):
+        source_text = """
+            use std::io;
+
+            noinline fn refine(scale: f64, n: i64) -> f64 {
+                if n <= 0 { ret scale; }
+                let scaled = scale * 3.0;
+                ret refine(scaled, n - 1);
+            }
+
+            fn main() { io::println(refine(1.5, 10)); }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-homed-param-") as temp:
+            tempdir = Path(temp)
+            source = tempdir / "homed_param.p"
+            asm_path = tempdir / "homed_param.asm"
+            executable = tempdir / "homed_param"
+            source.write_text(source_text, encoding="utf-8")
+            subprocess.run(
+                [
+                    str(ROOT / "proteac.py"),
+                    str(source),
+                    "-O3",
+                    "--emit-asm",
+                    str(asm_path),
+                    "-o",
+                    str(executable),
+                ],
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            asm = asm_path.read_text(encoding="utf-8")
+            body = asm.split("\nrefine:", 1)[1].split("\nalign 16", 1)[0]
+            # `scale` is homed in XMM8 and is not forwarded as itself, so a
+            # direct self-tail call re-enters at the loop header. The parameter
+            # initialization sits below that label, so every re-entry writes the
+            # home straight from the incoming XMM register. Nothing has to copy
+            # the incoming value into the parameter's GPR mirror first, and the
+            # function needs no callee-saved register for it.
+            self.assertIn(".L_refine_tail_loop:\n    movq xmm8, xmm0", body)
+            self.assertNotIn("push rbx", body)
+            result = subprocess.run(
+                [str(executable)], check=True, capture_output=True, text=True
+            )
+            self.assertEqual(result.stdout, "88573.5\n")
 
     def test_function_call_argument_register_fastpath_checksum(self):
         source = ROOT / "benchmarks" / "rust_protea" / "benchmark_calls.p"

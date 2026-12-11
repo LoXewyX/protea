@@ -66,6 +66,15 @@ impl Lexer {
                 self.pos = end;
                 continue;
             }
+            if self.chars[start] == '/' && regex_can_start(&self.out, &self.chars, start) {
+                let (end, value) = self.try_regex_literal(start)?;
+                let line = self.line;
+                let col = self.col;
+                self.out.push(("REGEX".to_string(), value, line, col));
+                self.col += (end - start) as u32;
+                self.pos = end;
+                continue;
+            }
             let (kind, end) = match match_token(&self.chars, start) {
                 Some(found) => found,
                 None => {
@@ -97,6 +106,37 @@ impl Lexer {
             self.col,
         ));
         Ok(())
+    }
+
+    /// Consume a `/pattern/` literal, returning the raw source text including
+    /// both slashes. A `/` inside a character class does not close it.
+    fn try_regex_literal(&mut self, start: usize) -> Result<(usize, String), LexError> {
+        let len = self.chars.len();
+        let mut i = start + 1;
+        let mut in_class = false;
+        while i < len {
+            let ch = self.chars[i];
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == '\n' {
+                break;
+            }
+            if in_class {
+                if ch == ']' {
+                    in_class = false;
+                }
+            } else if ch == '[' {
+                in_class = true;
+            } else if ch == '/' {
+                let end = i + 1;
+                let value: String = self.chars[start..end].iter().collect();
+                return Ok((end, value));
+            }
+            i += 1;
+        }
+        Err((2, String::new(), self.line, self.col))
     }
 
     /// Consume an ``r"..."`` / ``r#"..."#`` literal. ``Ok(None)`` means the
@@ -155,6 +195,41 @@ impl Lexer {
             }
         }
         Ok(Some(end))
+    }
+}
+
+fn regex_can_start(out: &[TokenTuple], chars: &[char], start: usize) -> bool {
+    if start + 1 < chars.len() && matches!(chars[start + 1], '/' | '=') {
+        return false;
+    }
+    let last = match out.last() {
+        Some(last) => last,
+        None => return true,
+    };
+    let keyword = matches!(
+        last.1.as_str(),
+        "ret"
+            | "return"
+            | "let"
+            | "var"
+            | "if"
+            | "else"
+            | "while"
+            | "for"
+            | "in"
+            | "match"
+            | "case"
+            | "skip"
+            | "break"
+            | "and"
+            | "or"
+            | "not"
+            | "await"
+    );
+    match last.0.as_str() {
+        "NUMBER" | "FLOAT" | "STRING" | "BYTES" | "CHAR" | "REGEX" => false,
+        "ID" => keyword,
+        _ => !matches!(last.1.as_str(), ")" | "]" | "}"),
     }
 }
 

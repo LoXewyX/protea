@@ -86,3 +86,111 @@ class NativeRegexTests(unittest.TestCase):
                 "true",
             ],
         )
+
+    def test_compiled_handle(self):
+        with tempfile.TemporaryDirectory(prefix="protea-regex-") as temp:
+            directory = Path(temp)
+            executable = self.build(
+                """
+                use std::regex;
+                use std::io;
+
+                fn main() {
+                    var compiled: Regex = regex::empty();
+                    let failure = regex::compile(&mut compiled, "[a-z]+-[0-9]+");
+                    io::println(failure == null);
+                    io::println(regex::matches(&compiled, "abc-12"));
+                    io::println(regex::matches(&compiled, "abc-12x"));
+                    io::println(regex::find(&compiled, "xx abc-12 yy"));
+                    io::println(regex::matches(&compiled, "ABC-1"));
+                    // One handle is reusable across inputs.
+                    io::println(regex::matches(&compiled, "q-0"));
+                    regex::free(&mut compiled);
+                    io::println(regex::matches(&compiled, "abc-12"));
+
+                    var broken: Regex = regex::empty();
+                    let rejected = regex::compile(&mut broken, "abc(");
+                    io::println(rejected != null);
+                    io::println(regex::matches(&broken, "abc"));
+                    io::println(regex::search("xx abc yy", "abc"));
+                    io::println(regex::search("xx abc yy", "^abc"));
+                }
+                """,
+                directory,
+            )
+            result = subprocess.run(
+                [str(executable)],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [
+                "true",
+                "true",
+                "false",
+                "true",
+                "false",
+                "true",
+                "false",
+                "true",
+                "false",
+                "true",
+                "false",
+            ],
+        )
+
+    def test_regex_literals(self):
+        with tempfile.TemporaryDirectory(prefix="protea-regex-") as temp:
+            directory = Path(temp)
+            executable = self.build(
+                """
+                use std::regex;
+                use std::io;
+
+                fn main() {
+                    let digits: Regex = /[0-9]+/;
+                    io::println(regex::matches(&digits, "12345"));
+                    io::println(regex::matches(&digits, "12a"));
+                    // A literal can be passed directly where &Regex is wanted.
+                    io::println(regex::matches(/[a-z]+/, "abc"));
+                    io::println(regex::find(/at [a-z]+/, "back at home"));
+                    let slash: Regex = /a\\/b/;
+                    io::println(regex::matches(&slash, "a/b"));
+                    let cls: Regex = /[/]+/;
+                    io::println(regex::matches(&cls, "//"));
+                    // Evaluating the same literal again reuses the cached
+                    // handle instead of rebuilding the automaton.
+                    var hits: i64 = 0;
+                    var i: i64 = 0;
+                    while i < 3 {
+                        let again: Regex = /[0-9]+/;
+                        if regex::matches(&again, "7") {
+                            hits += 1;
+                        }
+                        i += 1;
+                    }
+                    io::println(hits);
+                    let broken: Regex = /abc(/;
+                    io::println(regex::matches(&broken, "abc"));
+                    // The literal syntax leaves division alone.
+                    io::println(10 / 2);
+                }
+                """,
+                directory,
+            )
+            result = subprocess.run(
+                [str(executable)],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["true", "false", "true", "true", "true", "true", "3", "false", "5"],
+        )

@@ -256,16 +256,16 @@ The standard `std::string` module builds on `i8[]` dynamic arrays. It provides e
 
 The standard `std::arena` module provides a low-level bump allocator. `arena::new` reserves one mapping, `arena::alloc` serves aligned raw-pointer storage, and `mark`/`rewind` support nested temporary regions. `reset`, `used`, `remaining`, `contains`, and `free` manage the mapping. Arena allocations are intentionally outside compiler ownership tracking; callers must free the arena exactly once.
 
-The standard `std::mem` module provides scalar `swap_*`, `replace_*`, and `take_*` helpers plus dynamic-array `fill_u8`/`copy_u8` and slice-view `fill_slice`/`copy_slice`. The byte helpers derive their bounds from the dynamic-array length. `std::buffer` provides `recv`, `send`, and `write_file` wrappers that do the same for the raw pointer/length APIs in `std::net` and `std::io`; use it instead of passing a separate count. `std::raw` collects the deliberate escape hatches. `load_unchecked<T>`/`store_unchecked<T>` and the `get_unchecked_i64`/`set_unchecked_i64`/`get_unchecked_u8`/`set_unchecked_u8` array wrappers skip bounds checks. `uninit_buffer_new` reserves arena storage that is never zero-filled and hands out `write`/`read` by byte index. `shared_load<T>`/`shared_store<T>` plus `share_pointer`/`recover_pointer` move a raw pointer across a thread boundary without copying the pointee; they do not synchronize. The `TrustedLen` interface with `trusted_range` and `copy_unchecked`/`copy_trusted_range` accepts a length once instead of checking every element. `transmute_pointer<T, U>`, `bytes_of`, and `f64_from_bits`/`f64_to_bits` reinterpret storage without copying. Every function is a promise, not a check: lengths, liveness, alignment, and concurrent writes remain the caller's responsibility. `examples/unsafe.p` shows the intended shape (validate a range once, then run an unchecked kernel), and `benchmarks/unsafe/RESULTS.md` measures it: a hoisted raw pointer is 1.67x faster than safe indexing on a full sum and 1.26x on a filtered sum, while the generic helper called per element is not inlined and buys almost nothing, so hoist `as_ptr()` inside hot loops. `std::atomic` exposes sequentially consistent `i64` `load`, `store`, `compare_exchange`, `fetch_add`, `fetch_sub`, and `swap` operations over a caller-owned aligned `i64`. The language also has `&[T]`/`&mut [T]` slice views: `&array`/`&mut array` borrow fixed arrays, `as_slice`/`as_mut_slice` borrow a `u8[]`, `len` returns the element count, and slice indexing/assignment is bounds-checked. `array::append_slice`, `net::recv_slice`, `net::send_slice`, `io::write_file_slice`, and the `channel::*_batch_slice` functions accept views directly. `std::atomic::AtomicI64` is a built-in one-field cell with `atomic::*_cell` wrappers and native methods (`cell.load()`, `cell.store(...)`, `cell.compare_exchange(...)`, `cell.fetch_add(...)`, `cell.fetch_sub(...)`, `cell.swap(...)`).
+The standard `std::mem` module provides generic `swap<T>`, `replace<T>`, and `take<T>` helpers (one compiled specialization per type argument; `take<T>` resets with the literal `0`, so it is numeric-only) plus generic dynamic-array `fill<T>`/`copy<T>` and slice-view `fill_slice`/`copy_slice`. The byte helpers derive their bounds from the dynamic-array length. `std::buffer` provides `recv`, `send`, and `write_file` wrappers that do the same for the raw pointer/length APIs in `std::net` and `std::io`; use it instead of passing a separate count. `std::raw` collects the deliberate escape hatches. `load_unchecked<T>`/`store_unchecked<T>` and the `get_unchecked<T>`/`set_unchecked<T>` array wrappers skip bounds checks. `uninit_buffer_new` reserves arena storage that is never zero-filled and hands out `write`/`read` by byte index. `shared_load<T>`/`shared_store<T>` plus `share_pointer`/`recover_pointer` move a raw pointer across a thread boundary without copying the pointee; they do not synchronize. The `TrustedLen` interface with `trusted_range` and `copy_unchecked`/`copy_trusted_range` accepts a length once instead of checking every element. `transmute_pointer<T, U>`, `bytes_of`, and `f64_from_bits`/`f64_to_bits` reinterpret storage without copying. Every function is a promise, not a check: lengths, liveness, alignment, and concurrent writes remain the caller's responsibility. `examples/unsafe.p` shows the intended shape (validate a range once, then run an unchecked kernel), and `benchmarks/unsafe/RESULTS.md` measures it: a hoisted raw pointer is 1.67x faster than safe indexing on a full sum and 1.26x on a filtered sum, while the generic helper called per element is not inlined and buys almost nothing, so hoist `as_ptr()` inside hot loops. `std::atomic` exposes sequentially consistent `i64` `load`, `store`, `compare_exchange`, `fetch_add`, `fetch_sub`, and `swap` operations over a caller-owned aligned `i64`. The language also has `&[T]`/`&mut [T]` slice views: `&array`/`&mut array` borrow fixed arrays, `as_slice`/`as_mut_slice` borrow a `u8[]`, `len` returns the element count, and slice indexing/assignment is bounds-checked. `array::append_slice`, `net::recv_slice`, `net::send_slice`, `io::write_file_slice`, and the `channel::*_batch_slice` functions accept views directly. `std::atomic::AtomicI64` is a built-in one-field cell with `atomic::*_cell` wrappers and native methods (`cell.load()`, `cell.store(...)`, `cell.compare_exchange(...)`, `cell.fetch_add(...)`, `cell.fetch_sub(...)`, `cell.swap(...)`).
 
 ## Concurrency modules
 
 The bundled concurrency modules use Linux x86-64 syscalls and require no libc. They also run in the default heap-free profile: thread stacks, task pools, and synchronization handles come from static pools, and channel headers, rings, and per-slot sequence arrays come from one 8 MiB static region (a freed channel is reclaimed at process exit).
 
 - `std::thread` / `std::async`: create OS threads with `spawn(fn(i64) -> void, value)` or `spawn_ptr(fn(*u8) -> void, pointer)`, wait with `join` / `await`, and expose yield/sleep helpers. `spawn_bytes(fn(*u8) -> void, data, size)` copies an arbitrary value into the child's own mapping first, so callers do not need to keep the original storage alive until the thread finishes. `thread::current_id()` reports the Linux TID. `thread::pin_cpu(cpu_id)` pins the calling OS thread to one logical CPU ID and returns false if the CPU is outside the process/container's allowed affinity mask. Call it at the start of a worker to pin that worker.
-- `std::thread::task`: `pool_new(worker_count, queue_capacity)` creates a fixed set of reusable native worker threads and a bounded FIFO task queue. `pool_submit` and `pool_submit_ptr` enqueue individual function-pointer tasks. `pool_submit_batch` and `pool_submit_ptr_batch` atomically enqueue multiple copies of one task/argument pair with one queue-lock acquisition and one worker notification; a batch is all-or-nothing and returns false if it cannot fit or the pool is stopping. `pool_wait` waits until the outstanding-task count reaches zero; callers should coordinate producers before using it as a batch barrier. `pool_free` stops acceptance, drains queued tasks, joins workers, and releases the pool mapping. Do not race pool destruction with submissions or waits. The requested worker count must fit under `runtime::parallelism()`. This is a worker pool layered over 1:1 Linux threads, not an M:N scheduler.
+- `std::thread::task`: `pool_new(worker_count, queue_capacity)` creates a fixed set of reusable native worker threads and a bounded FIFO task queue. `pool_submit` and `pool_submit_ptr` enqueue individual function-pointer tasks. `pool_submit_batch` and `pool_submit_ptr_batch` atomically enqueue multiple copies of one task/argument pair with one queue-lock acquisition and one worker notification; a batch is all-or-nothing and returns false if it cannot fit or the pool is stopping. `pool_wait` waits until the outstanding-task count reaches zero; callers should coordinate producers before using it as a batch barrier. `pool_free` stops acceptance, drains queued tasks, joins workers, and releases the pool mapping. Do not race pool destruction with submissions or waits. `std::thread::task::owned` adds `TaskPool`, a move-only `Drop` wrapper: `owned::open(workers, capacity)` returns the guard, `submit`/`submit_ptr`/`wait`/`free` are methods, and the destructor frees the pool at scope exit (`free` clears the handle so it never runs twice). The requested worker count must fit under `runtime::parallelism()`. This is a worker pool layered over 1:1 Linux threads, not an M:N scheduler.
 - `std::thread::runtime`: `num_cpus()` reports the number of CPUs available in the process affinity mask; `current_cpu()` reports the logical CPU running the caller, or -1 on error. `maxprocs(0)` queries the concurrency limit; a positive argument sets it and returns the prior limit. The limit bounds active spawned threads; a spawn over the limit returns `null` instead of entering a runtime-managed queue.
-- `std::channel`: bounded `i64` channels. `new` plus `send`/`recv` supports multiple senders and receivers; producers reserve TAIL with CAS and publish a per-slot sequence (four counters share a cache line), so the producer's common path takes no endpoint lock, while the generic receiver serializes its claims on the consumer lock and treats a slot whose sequence is not yet published as not available. `mpsc_new` plus `mpsc_send`/`mpsc_recv` is specialized for multiple senders and exactly one receiver; its receiver skips the consumer lock on the common dequeue path. `spsc_new`, `spsc_send`, `spsc_recv`, `spsc_try_send`, `spsc_try_recv`, `spsc_send_batch`, and `spsc_recv_batch` use a lock-free single-producer/single-consumer ring and must not be called by additional producers or consumers. `spsc_new` preserves the requested capacity while rounding its physical storage up to a power of two. Its cache-line-separated 576-byte header and slot array share one contiguous mapping; SPSC access paths derive the slot base directly from the handle, while MPMC channels retain separate mappings. Blocking single-value calls wait when full/empty, with a short spin before futex sleep. The `try` variants are nonblocking and do not notify or park either participant; they return `false`/`(0, false)` immediately on full/empty so callers can choose their retry policy. They intentionally do not notify or wake a blocking peer; use try operations on both endpoints or ensure the peer is actively polling. On x86-64, their aligned ordinary loads/stores provide the required TSO release/acquire order for slot publication and consumption. Batch send functions copy from a raw `*i64` slice and continue until all values are accepted or the channel closes; batch receive functions copy into a raw destination slice and return after receiving currently available values. Closing wakes blocking waiters; queued values can still be received after close.
+- `std::channel`: bounded `i64` channels. `new` plus `send`/`recv` supports multiple senders and receivers; producers reserve TAIL with CAS and publish a per-slot sequence (four counters share a cache line), so the producer's common path takes no endpoint lock, while the generic receiver serializes its claims on the consumer lock and treats a slot whose sequence is not yet published as not available. `mpsc_new` plus `mpsc_send`/`mpsc_recv` is specialized for multiple senders and exactly one receiver; its receiver skips the consumer lock on the common dequeue path. `spsc_new`, `spsc_send`, `spsc_recv`, `spsc_try_send`, `spsc_try_recv`, `spsc_send_batch`, and `spsc_recv_batch` use a lock-free single-producer/single-consumer ring and must not be called by additional producers or consumers. `spsc_new` preserves the requested capacity while rounding its physical storage up to a power of two. Its cache-line-separated 576-byte header and slot array share one contiguous mapping; SPSC access paths derive the slot base directly from the handle, while MPMC channels retain separate mappings. Blocking single-value calls wait when full/empty, with a short spin before futex sleep. The `try` variants are nonblocking and do not notify or park either participant; they return `false`/`(0, false)` immediately on full/empty so callers can choose their retry policy. They intentionally do not notify or wake a blocking peer; use try operations on both endpoints or ensure the peer is actively polling. On x86-64, their aligned ordinary loads/stores provide the required TSO release/acquire order for slot publication and consumption. Batch send functions copy from a raw `*i64` slice and continue until all values are accepted or the channel closes; batch receive functions copy into a raw destination slice and return after receiving currently available values. Closing wakes blocking waiters; queued values can still be received after close. `std::channel::owned` adds `Channel`, a move-only `Drop` wrapper: `owned::open`/`open_spsc`/`open_mpsc` return the guard, `send`/`try_send`/`recv`/`try_recv`/`close`/`is_open`/`free` are methods that dispatch on the channel mode, and the destructor frees the ring at scope exit (`free` clears the handle so it never runs twice). The raw `channel::*` functions remain the zero-overhead and batch path.
 - `std::sync`: futex-backed synchronization primitives. Includes a wait group (`waitgroup_*`), a futex-backed mutex (`mutex_*`), a test-and-set spinlock (`spinlock_*`), a read-write lock (`rwlock_*`), a condition variable (`cond_new`, `cond_wait`, `cond_signal`, `cond_broadcast`, `cond_free`), a barrier (`barrier_new`, `barrier_wait`, `barrier_free`), a run-once gate (`once_new`, `once_run`, `once_free`), and a reference-counted handle over an opaque `*u8` data pointer (`arc_*`). Typed convenience wrappers protect/share a single `i64` (`mutex_i64_*`, `arc_i64_*`) or a single `*u8` (`mutex_ptr_*`, `arc_ptr_*`). A run-once cell (`oncecell_new`, `oncecell_get`, `oncecell_set`, `oncecell_free`) stores a `*u8` value at most once. Condition variables: `cond_new`, `cond_wait`, `cond_signal`, `cond_broadcast`, `cond_free`. Add the full task count before starting workers, and free only after wait completes; mutexes/spinlocks/rwlocks must be unlocked before freeing; `arc_drop`/`arc_i64_drop` free the handle (not the wrapped data) when the last reference is dropped.
 
 Direct `std::thread`/`std::async` spawning uses a 1:1 OS-thread model, not an M:N task scheduler. Each direct spawn uses a 1 MiB stack and has no automatic queue; in the default heap-free profile the stack comes from a static pool of 32 that `join` returns for reuse. Heap-free synchronization handles come from a 64-slot static pool. `std::thread::task` adds an explicit bounded queue and reuses a fixed set of 1:1 worker threads; it does not implement work stealing or task-level suspension. `maxprocs` is a cap on simultaneously active Protea child threads, including pool workers, not a count of runtime scheduler workers. CPU affinity is explicit and applies to the calling OS thread; CPU IDs are logical Linux CPU IDs, not ordinal positions within the allowed mask. Join every successful handle exactly once; a repeated or stale join returns false. Channel and wait-group storage must outlive all concurrent users.
@@ -309,7 +309,12 @@ the server against actix-web on requests per second.
 validates any JSON value and rejects trailing content. `json::has_key`,
 `json::string_value`, `json::i64_value`, `json::f64_value`, `json::bool_value`,
 and `json::raw_value` read a field from a top-level object; the typed accessors
-return `(value, error?)` and validate the whole document first. `json::has_path`,
+return `(value, error?)` and validate the whole document first. The generic
+spellings `json::value<T>(document, key)` and `json::at<T>(document, path)`
+accept `i64`, `f64`, `bool`, or `String` and rewrite at compile time to the
+matching typed reader (`i64_value`/`i64_at`, ...), with no run-time cast or
+dispatch. Likewise `json::push<T>(output, value)` selects the matching
+`push_i64`/`push_u64`/`push_f32`/`push_f64`/`push_bool` writer. `json::has_path`,
 `json::raw_at`, `json::string_at`, `json::i64_at`, `json::u64_at`, `json::f64_at`, and
 `json::bool_at` accept dotted paths such as `user.name` or `items.0` to reach
 nested objects and arrays; `json::array_length` counts array elements and
@@ -436,10 +441,67 @@ x11::close(&mut window);
 
 `x11::wait_event` polls the display socket with a timeout and returns
 `EVENT_NONE`, `EVENT_REPAINT` (an Expose), or `EVENT_CLOSE` (Escape, the
-window manager's close request, or DestroyNotify). Only local displays are
+window manager's close request, or DestroyNotify). For games, `next_event`
+reports each input event without folding it into a summary:
+
+```protea
+var event: x11::Event = x11::empty_event();
+let failure: error? = x11::next_event(&window, 16, &mut event);
+if event.kind == x11::EVENT_KEY_DOWN { /* event.keysym, event.keycode */ }
+if event.kind == x11::EVENT_MOUSE_MOVE { /* event.x, event.y */ }
+if event.kind == x11::EVENT_MOUSE_DOWN { /* event.button, event.pressed */ }
+if event.kind == x11::EVENT_ENTER { /* pointer entered the window */ }
+```
+
+`x11::load_keymap` builds the keycode-to-keysym table so games can compare
+`event.keysym` against ASCII (`'w'`, `'a'`, `'s'`, `'d'`) and the arrow keys
+(`0xff51`..`0xff54`) instead of raw keycodes. Escape is reported as a normal
+key event, so the caller decides what it means. Only local displays are
 supported, the client uses the root visual, and the window keeps the size given
 to `open`. See `examples/fractal_window.p`, which renders the fractal once,
 animates the palette, and repaints on Expose.
+
+### 2D game engine
+
+`lib/game` is a small non-std engine on top of `std::x11`, `std::gfx` and
+`std::io`. It owns the window, a 60 Hz frame loop, keyboard and mouse state as
+action bitmasks (`down`, `just_pressed`, `just_released`), scene fades
+(`go_to`), drawing helpers (rectangles, lines, circles, gradients, a 5x7 bitmap
+font, buttons and hover tests), and synthesized PCM sound effects through the
+ALSA backend in `std::io`. It is a library, not a `std` module, so a project
+imports it through a path alias:
+
+```toml
+[paths]
+"game" = ["../lib/game/game.p"]
+```
+
+```protea
+use game;
+
+fn main() -> error? {
+    var app: App = game::empty_app();
+    let failure: error? = game::open(&mut app, 720, 520, "My Game");
+    if failure != null { ret failure; }
+    while game::running(&app) {
+        game::begin_frame(&mut app);
+        // ... draw the current scene ...
+        game::end_frame(&mut app);
+    }
+    game::close(&mut app);
+    ret null;
+}
+```
+
+`examples/orb_drift` is the full demo project (scenes, WASD and arrows, mouse hover
+and click pulses, particles, pause, game over and sound), and
+`lib/game/templates/game.p` is a copy-ready starter with a menu and a movable
+player. Build the demo as a project, which also resolves the `game` alias:
+
+```sh
+cd examples/orb_drift && ../../protea.py build --release
+./target/release/orb_drift
+```
 
 ## Rust-style imports
 
@@ -480,6 +542,22 @@ wildcards, the wildcard with the longest prefix wins, and multiple targets are
 tried in order. A target resolves to a `.p` file or a directory containing
 `mod.p`.
 
+### Module resolution order
+
+Source imports that are not `std::` modules are resolved in this order:
+
+- `use package::name;` resolves `name` from the project source directory (the
+directory of `package.main`) and then from the project root. `package` is the
+`[package] name` in `Protea.toml`, so `orb_drift::config` reaches
+`src/config.p` in a project whose entry point is `src/main.p`.
+- `use name;` and the equivalent `use "name";` try the importing file's
+directory, then the project root, then the library root. At the library root,
+`lib/game/game.p` and `lib/game/mod.p` are both accepted, so a local library
+such as `lib/game` is imported as `use game;` without a path alias.
+- `use "./name.p";` (and any quoted path with an extension) is file-relative:
+it only looks next to the importing file and in the project root.
+- `[paths]` aliases still win for quoted imports, and they remain the way to
+name a library under an arbitrary alias.
 
 ## Protea source modules
 
@@ -498,7 +576,8 @@ module. Source modules
 can import other standard modules and ordinary `.p` modules.
 
 The bundled `lib/std/math/math.p` is a small example. Its `square`, `min`, and
-`max` functions are ordinary Protea code, not compiler intrinsics.
+`max` functions are ordinary generic Protea code, not compiler intrinsics:
+`math::min(a, b)` infers the numeric type and `math::max<i32>(a, b)` names it.
 
 
 ## Protea source-module constants

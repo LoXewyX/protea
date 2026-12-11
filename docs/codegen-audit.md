@@ -50,7 +50,7 @@ optimización, son huecos del generador.
 > experimento del punto 1» y «El experimento del punto 1, segunda vuelta» al
 > final de esta sección.
 
-`ARG_REGS` es `rdi, rsi, rdx, rcx, r8, r9` (`protea/codegen.py:328`) y no hay
+`ARG_REGS` es `rdi, rsi, rdx, rcx, r8, r9` (`protea/codegen/function.py`) y no hay
 registros XMM en la lista, así que un `f64` viaja como sus 64 bits en un GPR.
 Consecuencias visibles en `escape_time`:
 
@@ -493,6 +493,14 @@ recargan de `.rodata` dentro de bucles:
 En el archivo, 78 cargas de 29 constantes distintas (`1.0` nueve veces, `0.0`
 ocho).
 
+**Parcial (2026-12-04):** la comparación ya no materializa su hoja derecha.
+`ucomisd` admite m64 o XMM, así que las tres rutas de comparación emiten
+`ucomisd xmm{left}, qword [rel c]` (o `xmm8`-`xmm15` si el local está homado)
+y sólo cargan en `xmm1` cuando el lado derecho es un árbol. En `escape_time`
+se va un `movsd` por iteración; en el render de `gfx_bench`, 15 instrucciones.
+El render sigue neutro (±0,2 % en A/B de 21 pasadas por orden), así que se
+mantiene por ser estrictamente menos trabajo, no por tiempo.
+
 **Qué falta:** para los patrones de bits de `f64`/`f32` que no cambian (0.0,
 1.0, 4.0, -2.0, máscaras), cargar una vez fuera del bucle a un registro libre
 cuando el bucle no tiene llamadas; y para los inmediatos, preferir
@@ -595,6 +603,343 @@ Conviene no romperlos al tocar lo anterior:
 - Multiversión de `fma` ya funcionando: el stub elige cuerpo una vez y el
   `--cpu baseline` quita el probe.
 
+## 13. La guarda de un bucle materializaba la comparación (2026-12-04)
+
+La condición de `while sample_x < supersample && !inside` en `render_rows`
+de `examples/fractal_window.p` costaba 17 líneas y cinco saltos, y se evaluaba
+cuatro veces por píxel (2×2 muestras):
+
+```asm
+    mov r10, qword [rbp - 192]
+    mov rax, r13
+    cmp r10, rax
+    jge .L_render_rows_chain_false_18
+    mov eax, 1
+    jmp .L_render_rows_chain_done_19
+.L_render_rows_chain_false_18:
+    xor eax, eax
+.L_render_rows_chain_done_19:
+    test rax, rax
+    jz .L_render_rows_logic_short_16
+    movzx eax, byte [rbp - 225]
+    test rax, rax
+    sete al
+    movzx rax, al
+    test rax, rax
+    setne al
+    movzx rax, al
+    jmp .L_render_rows_logic_done_17
+```
+
+Hay tres desperdicios independientes, y los tres eran de la generación, no
+del texto:
+
+1. `gen_compare_chain` no tenía ruta directa para el caso de dos operandos.
+   La cadena guarda el operando izquierdo porque puede necesitar compararlo
+   con varios operandos siguientes, pero con dos no hay nada que guardar: el
+   derecho se materializaba en `rax` y la comparación leía una copia. Ahora,
+   si el derecho es un local, una ranura de marco, una constante de bucle o un
+   literal que cabe en `imm32`, se emite `cmp rax, {operando}`; si además el
+   izquierdo ya vive en un registro, `cmp {reg}, {operando}` sin cargar nada.
+2. `gen_logic` normalizaba el operando derecho de `&&`/`||` con
+   `test`/`setne`/`movzx`, aunque una comparación, `!` o un literal `bool` ya
+   deja 0 o 1: tres instrucciones sobre el camino que no cortocircuita, es
+   decir en cada iteración. Se omite cuando la forma del nodo garantiza
+   0/1 (`_emits_canonical_bool`).
+3. `setcc al` / `movzx R, al` seguido de `test R, R` / `setne al` /
+   `movzx R, al` es la identidad: el primer par ya canonizó el valor. Un
+   peephole la borra cuando las banderas no se leen después (comprobado
+   siguiendo también un `jmp` hasta su etiqueta).
+
+La guarda queda en 11 líneas y dos saltos, y `fractal_window.p` pasa de
+6 844 a 6 565 líneas de ensamblado (−4,1 %) con la misma salida. En los 66
+ejemplos a las opciones por defecto el total va de 81 152 a 76 082 líneas
+(−6,2 %), sin que ningún archivo crezca.
+
+Medido con A/B de dos binarios en la misma máquina (el «viejo» es una copia
+del árbol con los tres cambios desactivados; compila byte a byte el mismo asm
+que antes de empezar):
+
+| banco | antiguo | nuevo | Δ |
+|---|---|---|---|
+| `benchmarks/json` (dos sesiones de 7 pasadas) | 193–212 | 168–185 | −13 a −15 % (mediana) |
+| `benchmarks/map` insert | 45–48 ms | 38–41 ms | −13 % |
+| `benchmarks/map` lookup | 44–48 ms | 40–41 ms | −13 % |
+| `fractal.p` 640×400 (render, 3 pasadas) | 251–257 ms | 249–255 ms | neutro, PPM md5 idéntico |
+
+El render del fractal no se mueve porque su bucle interior está dominado por
+`sqrt`/`ln`; lo que estos cambios quitan son comparaciones de guarda, y ahí
+`json` y `map` (bucles con contador) sí lo notan. La salida es idéntica en
+todos los casos: los 1 217 tests, el fuzzer diferencial de 60 casos, los
+checksums de los bancos y el PPM del fractal.
+
+### Lo que todavía ataca este frente
+
+Con la guarda arreglada, el cuerpo del bucle de pintado de `fractal_window.p`
+(480×300 = 144 000 píxeles por fotograma, el bucle que corre mientras la
+ventana está abierta) sigue teniendo, por píxel:
+
+```asm
+    mov rax, qword [rbp - 312]      ; índice del bucle, recargado 3 veces
+    lea rax, [r15 + rax*8]
+    mov rax, qword [rax]
+    mov qword [rbp - 320], rax      ; valor, guardado y recargado
+    test rax, rax
+    jge .L_main_else_35
+    mov rax, qword [rbp - 168]
+    ...
+    mov rax, qword [rbp - 240]      ; palette_steps (4096) recargado
+    sub rax, 1                      ; 4095 recalculado
+    and rax, r13
+    mov rdx, rax
+    sar rdx, 63                     ; arreglo de signo que no puede activarse
+    and rdx, qword [r10]
+    add rax, rdx
+    cmp rax, qword [r10]
+    jae .L_main_bounds_fail
+```
+
+Es el punto 6 (índice y `shade` en memoria) más dos cosas nuevas, las dos de
+riesgo bajo y ambas medidas aquí sólo por lectura del ensamblado:
+
+- **La constante `let` no se propaga.** `palette_steps` es `let … = 4096` y
+  cada vuelta hace `mov rax, [rbp - 240]` + `sub rax, 1`. Si el optimizador
+  plegara un `let` escalar de tipo entero, `palette_steps - 1` sería 4095,
+  entraría en `imm32` y el `and` sería inmediato.
+- **El arreglo de signo del índice es demostrablemente muerto.**
+  `_is_non_negative_expr` ya sabe que `x & m` no es negativo cuando `m` es un
+  literal no negativo; con la constante plegada, `& 4095` dispara esa prueba y
+  `_non_negative_index` elimina `mov rdx, rax` / `sar rdx, 63` /
+  `and rdx, [r10]` / `add rax, rdx`, cuatro instrucciones por acceso a array.
+  El archivo conserva 13 arreglos de signo y 42 comprobaciones de límites (más
+  71 de puntero nulo); el bucle de pintado ejecuta una de cada por píxel.
+
+Y lo que no es un peephole sino asignación: `index`, `shade` y `offset` viven
+en el marco. Promover el inductor de un bucle que no llama a nada (aquí el
+cuerpo no tiene ninguna llamada) es el cambio de mayor recorrido que queda en
+este archivo; el mecanismo ya existe (punto 6, contador prestado de
+`temp_regs`), pero hoy sólo se activa cuando el cuerpo contiene una llamada.
+
+## 14. La constante `let` no llegaba plegada al subíndice (2026-12-04)
+
+El punto 11 de la tabla está hecho: `substitute_immutable_scalar_literals`
+—que hasta ahora sólo corría en `-O3`— también corre en los niveles bajos, con
+dos límites deliberados. En `examples/fractal_window.p` la lectura de la paleta
+pasa de:
+
+```asm
+    mov rax, qword [rbp - 240]      ; palette_steps (4096)
+    sub rax, 1
+    and rax, r13
+    mov rdx, rax
+    sar rdx, 63
+    and rdx, qword [r10]
+    add rax, rdx
+    cmp rax, qword [r10]
+```
+
+a:
+
+```asm
+    add rax, qword [rbp - 296]
+    and rax, 4095
+    cmp rax, qword [r10]
+```
+
+Siete instrucciones menos por píxel, y con los dos registros que libera la
+máscara el allocator se queda con el inductor del bucle en `r12`
+(`inc r12`) en lugar de recargarlo del marco tres veces por vuelta. El archivo
+baja de 6 566 a 6 552 líneas; los 66 ejemplos con flags por defecto, de 76 148
+a 76 134, y en `-O3` de 76 282 a 76 262 (ningún archivo crece en ninguno de los
+dos niveles). El arreglo de signo del archivo pasa de 13 a 12 y el PPM 640×400
+sigue con el mismo md5.
+
+Los dos límites, ambos aprendidos midiendo:
+
+- **Sólo dentro de un subíndice por debajo de `-O3`.** Habilitar la sustitución
+  en todo el cuerpo plegaba también condiciones y expresiones completas:
+  `a + (b * (c + (d * …)))` quedaba en `mov rax, 15`, y `if let`/`match` sobre
+  un `let` constante se resolvían en tiempo de compilación. Es correcto, pero
+  vacía los tests que fijan el plan de presión de registros y el *lowering* de
+  `match`/`if let`, y cambia el contrato de `-O1`. Acotada al subíndice, la
+  ganancia que buscábamos se queda y el resto del código sale igual.
+- **Sólo enteros que caben en `imm32`.** En `benchmarks/json` el límite
+  `1844674407370955161` no cabe en un inmediato: sustituirlo convertía
+  `cmp rbx, qword [rbp - 80]` en `mov r10, imm64` / `cmp rbx, r10`, porque por
+  debajo de `-O2` el `store` que declara el `let` todavía no se elimina como
+  muerto. Con el filtro, el archivo no cambia.
+
+Lo que quedaba de este ataque era el punto 12 (promover el inductor de un bucle
+sin llamadas); aquí salió gratis al liberarse dos registros, pero no era una
+decisión del allocator. Está hecho en el punto 15.
+
+## 15. El inductor de un bucle sin llamadas no se promovía (2026-12-04)
+
+El punto 12 de la tabla está hecho. El mecanismo del punto 6 ya existía:
+`_loop_counter_candidate` reconoce `while i < bound` con un contador `i64` en
+el marco que el cuerpo escribe una sola vez, y `gen_stmt_while` lo pasa a un
+temporal preservado (`temp_regs`, reservado con `reserved_loop_regs`) durante
+el bucle, con un único store de vuelta al salir. Pero la elegibilidad tenía dos
+puertas que lo limitaban a los bucles **con** llamada: el sitio de llamada
+exigía `self.has_call` (la función entera) y `_loop_counter_candidate` exigía
+`_statement_contains_call(body)`. Un cuerpo sin llamadas quedaba a lo que
+decidiera el asignador por sentencia, que es exactamente donde se pierde: en
+`save_png` el contador del CRC se recargaba del marco para la condición, para
+la lectura del cuerpo y para el latch.
+
+El cambio quita las dos puertas, con dos límites aprendidos midiendo:
+
+- **Un cuerpo sin llamadas sólo promueve si él mismo lee el contador.** Un
+  contador que sólo tocan el latch y el `i += 1` ya sale compacto en su ranura
+  (`mov`/`add`/`mov` contra `inc`), y quitarle un temporal al cuerpo cuesta más
+  de lo que ahorra: con un solo temporal libre, un bucle de cuatro acumuladores
+  pasó de 110 a 115 líneas porque cada expresión empezó a usar `push rax` /
+  `pop rcx`. Cuando el cuerpo lee el contador, en cambio, el asignador está
+  dejando recargas reales sobre la mesa y la promoción las elimina.
+- **Sólo se toma el registro si queda otro temporal libre** (`require_spare`),
+  para que el cuerpo conserve su scratch. Es la misma condición del caso
+  anterior vista desde el otro lado, y no cambió ninguno de los bucles que sí
+  ganan en el corpus.
+
+Efecto medido sobre los 66 ejemplos, flags por defecto: 76 134 → **76 067**
+líneas; `-O3`: 76 262 → **76 204**. Cambian cinco archivos: `fractal` −1
+(`save_png`), `hashset` −4 (`add_bytes`), `http_server` +2 y
+`http_handler_server` +2, y `json` ya no cambia tras el segundo límite. Los dos
+que crecen lo hacen por el `push r15`/`pop r15` que el registro preservado
+añade al prólogo y al epílogo, una sola vez por función, mientras el cuerpo del
+bucle pierde dos instrucciones por vuelta (`mov r14, [rbp-64]` + `inc` en vez
+de `mov`/`add`/`mov`, y la condición y el latch leen `r14` en vez del marco);
+en `discard_chunked` ese bucle recorre el cuerpo de la petición byte a byte.
+`examples/fractal_window.p` sale **byte idéntico**: el inductor del bucle de
+pintado ya estaba en `r12` desde el punto 11 y `_loop_counter_candidate` no
+actúa sobre un contador que el allocator ya tiene en registro.
+
+Verificación: 1 222 tests y 667 subtests pasan; el fuzzer diferencial de 60
+casos no reporta discrepancias; `make check-examples` limpio; `benchmarks/json`,
+`map` y `math` ensamblan byte-idénticos; `benchmarks/gfx_bench` cambia sólo en
+`save_png` y su render queda dentro del ruido (A/B intercalado de 9 rondas:
+mínimo +0,07 %, mediana +0,12 %; `present` +0,14 %/+0,75 %, que es el orden de
+las rondas, no la señal). No hay por tanto una mejora de tiempo que declarar:
+lo que baja es el número de instrucciones por iteración de esos bucles. Test
+nuevo: `test_a_call_free_loop_reading_its_counter_keeps_it_in_a_register`
+(falla contra el árbol anterior y pina además que el cuerpo no gane spills).
+
+## 16. Sobrecarga restante en el ejemplo de `Display` (2026-12-05)
+
+Auditoría del ensamblado de este programa (257 líneas, `User__fmt` 116 y el
+envoltorio genérico 29):
+
+```protea
+type User { name: String, age: i64 }
+class User: Display { fn fmt(self: &User, out: &mut String) {
+    out.append_str(self.name.as_str());
+    out.append_str(" (");
+    out.append_i64(self.age);
+    out.append_str(" years old)");
+} }
+fn foo<T>(value: &T) -> String { var out = string::new(64); value.fmt(&mut out); ret out; }
+```
+
+Lo que ya es óptimo y no hay que tocar: la llamada del genérico es directa
+(`call User__fmt`, devirtualizada al monomorfizar; `inline fn` en el método **no**
+la inlinea, medido), el layout de `User` ya llega al formateo (`[r12]`,
+`[r12+8]`), y los `append_str` de literales ya se emiten como fast path inline
+con `array_append_bytes` sólo en la rama de crecimiento.
+
+Tres patrones se repetían y se han eliminado en `peephole_assembly`:
+
+- **`mov R, S` + `mov R, [R]`.** El cuerpo de un método vuelve a leer el receptor
+  `&mut` antes de cada append: cuatro copias por cuerpo. Ahora es un solo
+  `mov R, [S]`. El test existente
+  `test_peephole_does_not_fold_alu_operand_that_reads_rax` cazó la primera
+  versión de la regla, que no comprobaba el mnemónico y se comía un `add`; la
+  regla exige `mov` en las dos líneas.
+- **`test X, X` / `js L` / `test X, X` / `jz L`.** `test` limpia OF, así que
+  `js ∪ jz` sobre el mismo resultado es exactamente `jle`: una instrucción y un
+  salto menos por append.
+- **`push A` / `push B` / `pop C` / `pop D`.** El staging de dos argumentos por
+  la pila son cuatro instrucciones donde bastan dos copias. Cuando `C` es `A`
+  hay que emitir `mov D, A` antes de `mov C, B`; el caso en que ambos destinos
+  son las fuentes necesita un temporal y se deja intacto.
+
+Efecto: `examples` completo (67 archivos) 80 567 → **79 798** líneas (−769), y
+el ejemplo de `Display` 257 → **249**. Los archivos que más bajan son `map`
+(−171), `json` (−139), `set` (−136), `http_handler_server` (−80) y `hashset`
+(−63).
+
+Sin mejora de tiempo que declarar: A/B intercalado de 9 pares con
+`benchmarks/json` da mediana 169 → 169 ns, y `benchmarks/map` queda igual
+(37/37 ms). Las instrucciones retiradas están en el setup por append y en la
+rama fría de crecimiento, no en el cuerpo del bucle.
+
+Lo que sigue habiendo y no se ha tocado:
+
+1. **Guarda de `as_str`.** Cinco instrucciones y dos saltos por uso (32 en
+   `fractal_window`). El camino caliente no puede demostrar que el `String` no
+   es nulo, y compartir el bloque en un helper cambiaría esas instrucciones por
+   un `call`/`ret` en el camino caliente.
+2. ~~**Staging de un solo argumento.**~~ Resuelto, y la nota anterior estaba
+   mal. Se decía que el `pop` de un argumento único quedaba separado por el
+   cálculo del argumento, pero en una llamada de un solo argumento no hay nada
+   que se evalúe después del valor: el par `push`/`pop` era adyacente y el
+   peephole ya lo plegaba a un `mov`. La consecuencia es que el ensamblado final
+   no gana ni una instrucción con este arreglo; lo que se retira es trabajo de
+   emisión. `_emit_single_argument_destination` (en `codegen/calls.py`) planifica
+   el destino antes de emitir el valor en las tres rutas que hacían staging: ABI
+   C, la ruta general (`&str` y agregados) y la split-ABI. Medido sobre los 67
+   ejemplos: 273 pares `push`/`pop` menos en el flujo emitido (`push` 3 636 →
+   **3 363**, líneas crudas 74 917 → **74 644**), y el ensamblado final idéntico
+   salvo el orden de `mov rdi, rax` y `mov rsi, rdx`. El staging que sí queda en
+   el binario es el de llamadas con    **varios** argumentos. Ahí se ha aplicado la mitad que no necesita planificar
+   nada más: el **último** argumento no tiene nada evaluado después, así que se
+   escribe directo en su slot (y el par `&str` mueve primero la longitud, porque
+   el slot del puntero puede ser `RDX`), el puntero oculto de resultado agregado
+   se emite como `lea <slot>, [rbp - N]` y una llamada de cero argumentos que
+   devuelve un agregado recibe su `rdi` directo. Efecto: `examples` completo
+   79 813 → **79 783** líneas en el ensamblado final (−30, en cinco archivos:
+   `regex_literals` −12, `fractal` −8, `fractal_window` y `hashset` −4,
+   `unsafe` −2) y el flujo emitido 74 644 → **74 136** líneas (pares en pila
+   3 363 → **2 878**).
+
+   Los argumentos intermedios ya no van a la pila cuando el presupuesto de
+   presión tiene un registro preservado libre: `save_rax_temp` (el mismo que usa
+   la ruta escalar, alimentado por `_nested_call_staging_pressure`) guarda el
+   valor en `r12` y el sitio de llamada queda `lea r12, [rbp - 16]` / `mov rdi,
+   r12` en vez de `lea rax, [rbp - 16]` / `push rax` / `pop rdi`; si no hay
+   registro, el `pop` va directo al registro de argumento (`pop rdi`) en lugar
+   de pasar por el acumulador. El par `&str` conserva sus dos palabras en pila.
+   `examples` completo: 79 783 → **79 685** (−98; `set` −21, `map` −19,
+   `fractal_window` −14, `hashset` −10, `regex_literals` −9, `json` −8,
+   `http_server` −7). La cifra de tiempo ya existe: `benchmarks/calls`
+   (2026-12-05) llama en bucle con argumentos que son resultados de otra
+   llamada, que es lo que fuerza el staging, y mide de 0 a 6 argumentos más el
+   par `&str` en cada posición, cada bucle en su propia función. Mediana de 9
+   pasadas: 307, 553, 963, 1 315, 1 693, 2 165 y 2 359 ps para 0-6 argumentos.
+   Contra una reconstrucción temporal que escalona todo en la pila, y **tras
+   arreglar la alineación** (ver abajo), los dos planes cuestan lo mismo: las
+   diferencias cambian de signo por fila y caben en el ruido de ±50 ps. Es un
+   ahorro de instrucciones y de emisión (un par `push`/`pop` por argumento
+   escalonado pasa a dos `mov`, y el último argumento se salta la pila), no una
+   mejora de tiempo medible; el banco queda como guardia de regresión. Tablas y
+   comandos en `benchmarks/calls/RESULTS.md`.
+
+   El pico de 5,8 ns de la fila de 5 argumentos no era staging ni el bucle: con
+   `align 16`, ese bucle arrancaba a caballo de una ventana de instrucciones de
+   32 bytes y costaba 2,5 veces más, y reordenar funciones movía el pico a otra
+   fila. Reensamblar el mismo `.asm` con `align 32` en la etiqueta del bucle lo
+   devolvía a 2,1 ns sin cambiar una instrucción, así que el compilador ahora
+   alinea las entradas de bucle a 32 bytes (mismo motivo que el relleno a 16 de
+   las entradas de función): que un bucle caliente no se mueva porque un cambio
+   no relacionado desplace su dirección. Cuesta como mucho 16 bytes de relleno
+   por bucle (+1,8 % de texto en `gfx_bench`, +7,8 % en el banco pequeño) y el
+   render de gfx queda neutro (31,9 ms en ambos builds, intercalado).
+
+El retorno muerto de las funciones `void` ya no existe: `_emit_ownership_cleanup`
+no aparca `rax`/`rdx` cuando la función no devuelve nada y el marco pierde los
+dos slots, cuatro instrucciones menos por función `void`. Con los tres
+peepholes y este arreglo, el ejemplo de `Display` queda en **245** líneas
+(desde 257) y los 67 ejemplos en **79 746** (desde 80 567).
+
 ## Lo que ya se probó y no ganó
 
 Dos arreglos de esta lista se implementaron y se midieron sobre
@@ -654,20 +999,61 @@ confirma el diagnóstico de IPC: el render está limitado por puertos FP, así q
 quitar enteros y accesos a pila no mueve el reloj. La ganancia real vendrá de
 las 2 copias `movapd` y del `4.0`, que sí son FP.
 
+### La copia del parámetro homado a su espejo (2026-12-04)
+
+El prólogo de una función con auto-llamada de cola escribía el argumento XMM de
+un parámetro homado también en su espejo GPR, con el argumento de que la
+reentrada directa a `.L_<fn>_tail_body` recarga los hogares desde los espejos.
+El argumento es falso: la inicialización de parámetros se emite **debajo** de
+`.L_<fn>_tail_loop`, así que cada reentrada vuelve a ejecutarla y carga el hogar
+desde el registro XMM entrante. Los únicos lectores del espejo son el parqueo
+de una llamada, el sync diferido y el store-back del epílogo, y los tres lo
+escriben antes de leerlo, así que la copia era muerta.
+
+La rama además **sí era alcanzable**, al contrario de lo que se anotó en su
+momento: `let scaled = scale * 3.0` lee el parámetro en una sentencia sin
+llamada y la llamada de cola no lo nombra, así que `_reads_precede_first_call`
+lo deja homarse. Con `refine(scale: f64, n: i64)` el prólogo pierde
+`movq rbx, xmm0` y, con él, el `push rbx`/`pop rbx` que el registro arrastraba:
+cinco instrucciones de entrada y salida pasan a tres, con la misma salida
+(`88573.5`). En el corpus el ensamblado no cambia (ni en `examples/*.p` ni en
+los dos bancos, a `-O1`, `-O2` y `-O3`), que es justo la razón de que la copia
+sobreviviera tanto tiempo: ninguna prueba ni ejemplo la ejecutaba.
+
+### El par `&str` escalonado en registros preservados (2026-12-05)
+
+Con los argumentos intermedios ya en un registro preservado cuando lo hay, el
+siguiente candidato era el par `&str` (puntero + longitud), que seguía yendo a
+la pila. Se implementó guardando las dos palabras con el mismo mecanismo (un
+temporal para cada una, o pila si no había) y se midió sobre el corpus: **peor
+en todos los archivos que toca**. `examples` completo pasa de 79 685 a
+79 734 líneas (+49): `regex_literals` +13, `set` +11, `json` +9, `map` +7,
+`hashset` +5, `fractal_window` y `http_handler_server` +2.
+
+La razón es que en el sitio de llamada no se ahorra nada: el par cuesta dos
+`mov` al guardar y dos al colocar, igual que los dos `push` y los dos `pop`, y
+además el peephole ya plegaba `push rax`/`push rdx`/`pop rsi`/`pop rdi` a dos
+movimientos. Lo único que añade es un registro preservado más en
+`temp_regs`, que el prólogo y el epílogo salvan y restauran: +2 instrucciones
+por función afectada sin ninguna compensación en el sitio. Revertido; el par
+sigue en la pila, con un comentario en `calls.py` que explica por qué.
+
 ## Prioridad sugerida
 
 | # | Cambio | Alcance | Riesgo |
 |---|---|---|---|
-| 1 | ~~Argumentos `f64`/`f32` en XMM~~ (medido y adoptado en la segunda vuelta; el retorno sigue en RAX; ver arriba) | `codegen.py` (ABI, prólogo, retorno, `extern`) | alto |
-| 2 | ~~Parqueo de hogares sólo si están vivos a través de la llamada~~ (medido y descartado; ver arriba) | `codegen.py` + `eliminate_redundant_xmm_parking` | medio |
+| 1 | ~~Argumentos `f64`/`f32` en XMM~~ (medido y adoptado en la segunda vuelta; el retorno sigue en RAX; ver arriba) | `protea/codegen/` (ABI, prólogo, retorno, `extern`) | alto |
+| 2 | ~~Parqueo de hogares sólo si están vivos a través de la llamada~~ (medido y descartado; ver arriba) | `protea/codegen/` + `eliminate_redundant_xmm_parking` | medio |
 | 3 | Inliner con coste para cuerpos con memoria; `inline` en helpers de `x11` | `optimizer.py`, `lib/std/x11/x11.p` | medio |
-| 4 | Asignación de registros para contadores y parámetros en bucles | `codegen.py` | medio |
+| 4 | Asignación de registros para contadores y parámetros en bucles | `protea/codegen/` | medio |
 | 5 | `new(n)` + `push` → almacenes directos | `optimizer.py` | medio |
-| 6 | Diagnóstico de arrays de pila grandes; `getenv` sin 32 KiB | `codegen.py`/`semantics`, `lib/std/os/os.p` | bajo |
+| 6 | Diagnóstico de arrays de pila grandes; `getenv` sin 32 KiB | `protea/codegen/`/`semantics`, `lib/std/os/os.p` | bajo |
 | 7 | Pase de limpieza del asm (movs, movzx, imul, etiquetas) | post-proceso del texto | bajo |
-| 8 | Contracción `a*b+c` a FMA (opt-in) | `codegen.py` + bandera | medio |
-| 9 | Carga única de constantes de bucle y pool de bits | `codegen.py` | bajo |
+| 8 | Contracción `a*b+c` a FMA (opt-in) | `protea/codegen/` + bandera | medio |
+| 9 | Carga única de constantes de bucle y pool de bits | `protea/codegen/` | bajo |
 | 10 | CSE local de subexpresiones repetidas | `optimizer.py` | bajo |
+| 11 | ~~Plegar `let` escalares enteros en subíndices~~ (adoptado en el punto 14) | `optimizer.py` | bajo |
+| 12 | ~~Promover el inductor de un bucle sin llamadas~~ (adoptado en el punto 15) | `protea/codegen/` | medio |
 
 Los puntos 6, 7, 9 y 10 son independientes y de bajo riesgo. El 1 está
 adoptado en su mitad de argumentos (con el espejo diferido y el hogar XMM para
@@ -675,8 +1061,8 @@ parámetros de solo lectura muertos antes de la primera llamada); el retorno
 sigue en `rax` porque no paga. El 2 quita
 instrucciones reales del camino de escape (10 de 36) pero ese camino sólo se
 ejecuta una vez por píxel que escapa, mientras el 93 % de las iteraciones son
-del bucle interior. Con esas dos descartadas, el único cambio de esta lista que
-puede mover el render es el 8 (contracción a FMA o reasociación de la
+del bucle interior. Con el 12 adoptado (punto 15) y esas dos descartadas, el
+único cambio que queda en esta lista y puede mover el render es el 8 (contracción a FMA o reasociación de la
 recurrencia, ambos opt-in porque cambian el último bit): el bucle corre a ~11,5
 ciclos por vuelta sobre una cadena de 12, y LLVM, que sí fusiona, lo lleva a
 8,8. Los puntos 3, 5, 9 y 10 ahorran trabajo real pero fuera del bucle

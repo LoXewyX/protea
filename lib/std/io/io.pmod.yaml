@@ -6,6 +6,7 @@ module:
 assembly:
 - io.asm
 - io_array.asm
+- io_audio.asm
 dependencies:
 - std::array
 functions:
@@ -187,6 +188,29 @@ functions:
     symbol: io_flush
     params: []
     return: (i64, error?)
+  audio_open:
+    symbol: io_audio_open
+    params:
+    - - rate
+      - i64
+    return: i64
+  audio_write:
+    symbol: io_audio_write
+    unsafe: true
+    params:
+    - - handle
+      - i64
+    - - samples
+      - '*i16'
+    - - frames
+      - i64
+    return: i64
+  audio_close:
+    symbol: io_audio_close
+    params:
+    - - handle
+      - i64
+    return: void
   read_line:
     symbol: io_read_line
     params: []

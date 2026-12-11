@@ -13,8 +13,16 @@ string_true: db "true"
 string_false: db "false"
 string_replacement: db 0xef, 0xbf, 0xbd
 
+section .bss
+alignb 1
+; 0 = not detected, 1 = unavailable, 2 = available. Written only with the
+; same value by racing threads, so the checks need no lock.
+string_avx2_flag: resb 1
+string_erms_flag: resb 1
+
 section .text
 global string_new
+global string_bytes_move
 global string_from_str
 global string_as_str
 global string_str_as_ptr
@@ -24,11 +32,15 @@ global string_str_starts_with
 global string_str_contains
 global string_str_ends_with
 global string_str_trim_ascii
+global string_str_slice_span
 global string_str_strip_prefix
 global string_str_strip_suffix
 global string_str_eq_ignore_ascii_case
 global string_str_find_substring
 global string_str_rfind_substring
+global string_str_count_substring
+global string_str_is_ascii
+global string_str_contains_ascii_whitespace
 global string_concat
 global string_append_str
 global string_append_range
@@ -41,6 +53,172 @@ global string_append_error
 ; capacity -> i8[]
 string_new:
     jmp array_new_i8
+
+; Detect AVX2 once: CPUID leaf 7 EBX bit 5, after checking OSXSAVE/AVX and
+; that XCR0 actually saves the YMM state (otherwise AVX instructions fault).
+string_detect_avx2:
+    push rbx
+    mov eax, 0
+    cpuid
+    cmp eax, 7
+    jb .detect_no
+    mov eax, 1
+    cpuid
+    mov eax, ecx
+    and eax, 0x18000000
+    cmp eax, 0x18000000
+    jne .detect_no
+    xor ecx, ecx
+    xgetbv
+    and eax, 6
+    cmp eax, 6
+    jne .detect_no
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x20
+    jz .detect_no
+    mov byte [rel string_avx2_flag], 2
+    pop rbx
+    ret
+.detect_no:
+    mov byte [rel string_avx2_flag], 1
+    pop rbx
+    ret
+
+; Detect ERMS once: CPUID leaf 7 EBX bit 9 means `rep movsb` uses the fast
+; string engine. It is the best copy for large, non-overlapping ranges, but
+; its block engine degrades badly when source and destination overlap, so it
+; is never used for a shifted tail.
+string_detect_erms:
+    push rbx
+    mov eax, 0
+    cpuid
+    cmp eax, 7
+    jb .erms_no
+    mov eax, 7
+    xor ecx, ecx
+    cpuid
+    test ebx, 0x200
+    jz .erms_no
+    mov byte [rel string_erms_flag], 2
+    pop rbx
+    ret
+.erms_no:
+    mov byte [rel string_erms_flag], 1
+    pop rbx
+    ret
+
+; (destination: *u8, source: *u8, count: i64) -> void. Forward copy for
+; overlapping ranges where destination < source (a tail shifted left).
+; Writes stay behind the read cursor, so a forward copy is safe for any
+; overlap in this direction. Large non-overlapping copies use `rep movsb`
+; with ERMS; AVX2 moves 128 bytes per iteration for overlapping tails; SSE2
+; is the portable fallback.
+string_bytes_move:
+    cmp byte [rel string_avx2_flag], 0
+    jne .check_erms
+    push rdx
+    call string_detect_avx2
+    pop rdx
+.check_erms:
+    cmp byte [rel string_erms_flag], 0
+    jne .bytes_move_known
+    push rdx
+    call string_detect_erms
+    pop rdx
+.bytes_move_known:
+    cmp byte [rel string_erms_flag], 2
+    jne .check_avx2
+    cmp rdx, 1024
+    jb .check_avx2
+    mov rax, rsi
+    sub rax, rdi
+    cmp rax, rdx
+    jb .check_avx2
+    mov rcx, rdx
+    rep movsb
+    ret
+.check_avx2:
+    cmp byte [rel string_avx2_flag], 2
+    jne .bytes_move_sse
+    jmp .bytes_move_avx2_entry
+.bytes_move_sse:
+    mov r8, rdx
+    shr r8, 6
+    jz .bytes_move_small
+.bytes_move_block:
+    movdqu xmm0, [rsi]
+    movdqu xmm1, [rsi + 16]
+    movdqu xmm2, [rsi + 32]
+    movdqu xmm3, [rsi + 48]
+    movdqu [rdi], xmm0
+    movdqu [rdi + 16], xmm1
+    movdqu [rdi + 32], xmm2
+    movdqu [rdi + 48], xmm3
+    add rsi, 64
+    add rdi, 64
+    dec r8
+    jnz .bytes_move_block
+    and rdx, 63
+    jmp .bytes_move_small
+
+.bytes_move_avx2_entry:
+    mov r8, rdx
+    shr r8, 7
+    jz .bytes_move_avx2_remainder
+.bytes_move_avx2_block:
+    vmovdqu ymm0, [rsi]
+    vmovdqu ymm1, [rsi + 32]
+    vmovdqu ymm2, [rsi + 64]
+    vmovdqu ymm3, [rsi + 96]
+    vmovdqu [rdi], ymm0
+    vmovdqu [rdi + 32], ymm1
+    vmovdqu [rdi + 64], ymm2
+    vmovdqu [rdi + 96], ymm3
+    add rsi, 128
+    add rdi, 128
+    dec r8
+    jnz .bytes_move_avx2_block
+    and rdx, 127
+.bytes_move_avx2_remainder:
+    test rdx, 64
+    jz .bytes_move_avx2_32
+    vmovdqu ymm0, [rsi]
+    vmovdqu ymm1, [rsi + 32]
+    vmovdqu [rdi], ymm0
+    vmovdqu [rdi + 32], ymm1
+    add rsi, 64
+    add rdi, 64
+    and rdx, 63
+.bytes_move_avx2_32:
+    test rdx, 32
+    jz .bytes_move_avx2_done
+    vmovdqu ymm0, [rsi]
+    vmovdqu [rdi], ymm0
+    add rsi, 32
+    add rdi, 32
+    and rdx, 31
+.bytes_move_avx2_done:
+    vzeroupper
+    jmp .bytes_move_small
+
+.bytes_move_small:
+    mov rcx, rdx
+    shr rcx, 4
+    jz .bytes_move_tail
+.bytes_move_16:
+    movdqu xmm0, [rsi]
+    movdqu [rdi], xmm0
+    add rsi, 16
+    add rdi, 16
+    dec rcx
+    jnz .bytes_move_16
+.bytes_move_tail:
+    mov rcx, rdx
+    and rcx, 15
+    rep movsb
+    ret
 
 ; (value: &str) -> i8[]. Copy a borrowed UTF-8 slice into owned storage.
 string_from_str:
@@ -88,6 +266,14 @@ string_as_str:
 ; (&str) -> *i8. The slice data pointer is the first ABI component.
 string_str_as_ptr:
     mov rax, rdi
+    ret
+
+; (*i8, i64) -> &str. Assemble a borrowed text view from a pointer and a
+; length. The caller guarantees both describe initialized UTF-8 bytes.
+global string_str_from_parts
+string_str_from_parts:
+    mov rax, rdi
+    mov rdx, rsi
     ret
 
 ; (&str) -> i64. Return the UTF-8 byte length.
@@ -154,6 +340,27 @@ string_str_contains:
     ret
 .contains_false:
     xor eax, eax
+    ret
+
+; (&str, i64, i64) -> &str. Borrow bytes in [start, end), clamping both
+; bounds so callers cannot form a view outside the source.
+; ABI: self=(rdi,rsi), start=rdx, end=rcx; result=(rax,rdx).
+string_str_slice_span:
+    test rdx, rdx
+    jns .slice_span_start_ok
+    xor edx, edx
+.slice_span_start_ok:
+    cmp rcx, rsi
+    jle .slice_span_end_ok
+    mov rcx, rsi
+.slice_span_end_ok:
+    cmp rdx, rcx
+    jle .slice_span_ordered
+    mov rcx, rdx
+.slice_span_ordered:
+    lea rax, [rdi + rdx]
+    sub rcx, rdx
+    mov rdx, rcx
     ret
 
 ; (value: &str, suffix: &str) -> bool.
@@ -558,13 +765,21 @@ string_append_i64:
     neg rax
 .append_i64_digits:
     lea rsi, [rbp - 16]
-    mov r9d, 10
+    ; Divide by ten with the reciprocal instead of `div`: the 64-bit divide is
+    ; 20-40 cycles per digit and dominates a ten-digit number. `mul` plus the
+    ; shift is the exact unsigned quotient for every 64-bit input.
+    mov r9, 0xCCCCCCCCCCCCCCCD
 .append_i64_convert:
-    xor edx, edx
-    div r9
-    add dl, '0'
-    mov byte [rsi], dl
+    mov r10, rax
+    mul r9
+    shr rdx, 3
+    lea rcx, [rdx + rdx * 4]
+    add rcx, rcx
+    sub r10, rcx
+    add r10b, '0'
+    mov byte [rsi], r10b
     dec rsi
+    mov rax, rdx
     test rax, rax
     jnz .append_i64_convert
     test r8b, r8b

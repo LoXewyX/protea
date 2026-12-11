@@ -32,9 +32,10 @@ intended to test specific compiler paths, not to rank the languages overall.
 | `threads` | 1,024 native thread creations, joins, and no-op task bodies | `1024` |
 | `task-pool` | 1,024 no-op tasks submitted to reusable bounded worker pools | `1024` |
 | `async-spawn` | Protea's current async facade versus Rust standard threads | `1024` |
+| `async-await` | 1,024 tasks spawned and awaited through each language's async facility: Protea `std::async` (one OS thread per task), Rust `async fn` on a std-only executor, and C stackful coroutines over `ucontext` | `1024` |
 | `channel-throughput` | 200,000 values through a bounded producer/consumer channel | `339998300000` |
-| `channel-small-throughput` | Same values through a 128-slot ring, whose derived tail publication stride is 16 | `339998300000` |
-| `channel-medium-throughput` | Same values through a 256-slot ring, whose derived tail publication stride is 32 | `339998300000` |
+| `channel-small-throughput` | Same values through a 128-slot ring, whose derived tail publication stride is 32 | `339998300000` |
+| `channel-medium-throughput` | Same values through a 256-slot ring, whose derived tail publication stride is 64 | `339998300000` |
 | `channel-capped-throughput` | Same values through a 512-slot ring, the smallest capacity whose derived stride reaches its cap | `339998300000` |
 | `channel-large-throughput` | Same values through a 4096-slot ring, exercising the capacity-scaled tail publication stride | `339998300000` |
 | `channel-mpmc-roundtrip` | 200,000 uncontended send/receive pairs on one thread | `339998300000` |
@@ -53,6 +54,10 @@ intended to test specific compiler paths, not to rank the languages overall.
 | `channel-spsc-batch-large-throughput` | 312,500 repeated 64-value transfers through a four-batch (256-value) SPSC ring | `10710000000` |
 | `channel-batch-throughput` | Same 200,000 values transferred 64 at a time; Rust sends fixed `[i64; 64]` messages | `339998300000` |
 | `waitgroup-fan-in` | 128 four-worker completion fan-ins versus Rust's standard `Barrier` | `512` |
+| `sync-mutex-contention` | 250,000 contended lock/increment/unlock rounds on one mutex from four threads plus the main thread | `250000` |
+| `sync-rwlock-readers` | 400,000 read-lock/unlock rounds on one shared rwlock from three threads plus the main thread, each summing the guarded value | `400000` |
+| `sync-condvar-handoff` | 20,000 mutex-plus-condvar hand-offs ping-ponged between the main thread and one worker | `40000` |
+| `process-spawn-wait` | 200 sequential `/bin/sh -c true` spawn plus wait cycles; both sides pay the same shell exec | `200` |
 | `conditionals-if` | 20M-iteration eight-way `if`/`else` chain over a data-dependent xorshift selector | `-5706370437842960047` |
 | `conditionals-match-dense` | Same selector and arm values as `conditionals-if` as a `match` over eight contiguous keys | `-5706370437842960047` |
 | `conditionals-match-sparse` | Same arm values as `conditionals-match-dense` with keys 12,500 apart, so no small jump table is possible | `-5706370437842960047` |
@@ -63,6 +68,14 @@ intended to test specific compiler paths, not to rank the languages overall.
 
 Both implementations use wrapping 64-bit arithmetic where required. The
 runner verifies that all runs produce the expected matching checksum.
+
+A workload may also declare a third source under the `c` key. It is compiled
+with `cc -O3`, timed in the same interleaved rotation as the other two, and
+must produce the same checksum, so a C column is reported next to Rust and
+Protea plus a `C/Rust` ratio. `async-await` is the only three-language
+workload: C has no `async`/`await`, so its implementation uses `ucontext`
+stackful coroutines, the closest equivalent in the standard toolchain (and, as
+the numbers show, a far cheaper one than a thread per task).
 
 ### Interpretation notes
 
@@ -179,7 +192,7 @@ runner verifies that all runs produce the expected matching checksum.
   the remaining gap is the generic MPMC receiver's per-item HEAD claim against
   Rust's MPSC `sync_channel`, not a ring-layout artifact.
 - `channel-medium-throughput` places a 256-slot ring between the smaller rings
-  and the capped stride. Its derived stride of 32 is double the 16 of
+  and the capped stride. Its derived stride of 64 is double the 32 of
   `channel-small-throughput` and half the 128 that `channel-capped-throughput`
   and everything larger derive, so the three workloads together pin the
   doubling sequence up to the clamp: a 1024-slot ring would already be clamped
@@ -259,8 +272,9 @@ recursive call), not an IR one.
 
 ## Build and run
 
-Requirements: Linux x86-64, Python 3, Rust (`rustc`), NASM, and GNU `ld`.
-From the repository root:
+Requirements: Linux x86-64, Python 3, Rust (`rustc`), NASM, GNU `ld`, and a C
+compiler (`cc`) for the workloads that ship a C implementation. From the
+repository root:
 
 Each workload reports whole-process CPU utilization (CPU time divided by wall
 time; values above 100% use multiple threads) and sampled peak RSS for both
@@ -338,6 +352,10 @@ python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-batch-th
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-spsc-batch-large-throughput --warmups 2 --runs 7
 python benchmarks/rust_protea/run_benchmarks.py --workload channel-batch-throughput --warmups 3 --runs 15
 python benchmarks/rust_protea/run_benchmarks.py --workload waitgroup-fan-in --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload sync-mutex-contention --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload sync-rwlock-readers --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload sync-condvar-handoff --warmups 3 --runs 15
+python benchmarks/rust_protea/run_benchmarks.py --workload process-spawn-wait --warmups 3 --runs 15
 
 # Run all configured workloads
 python benchmarks/rust_protea/run_benchmarks.py --workload all --warmups 3 --runs 15 --memory-runs 1
@@ -544,7 +562,11 @@ their own threads on specific P/E cores. `threads`, `async-spawn`, and
 instead, because `thread::spawn` caps concurrent children at the size of the
 affinity mask and those workloads run four spawns at a time: a two-CPU mask
 makes their third and fourth spawns return null, which turns `threads` into a
-timing-dependent checksum and leaves `waitgroup-fan-in` waiting forever. The
+timing-dependent checksum and leaves `waitgroup-fan-in` waiting forever.
+`sync-mutex-contention` and `sync-rwlock-readers` need the same four-CPU mask
+for the same reason (four and three concurrent children respectively), while
+`sync-condvar-handoff` runs one worker on `0,2` and `process-spawn-wait` stays
+on a single P-core. The
 two-producer MPSC workloads (`channel-mpsc-throughput`,
 `channel-mpsc-generic-control`) use `0,2,3`, so their producer/consumer triple
 runs on three logical CPUs instead of time-sharing two; CPUs `2` and `3` are

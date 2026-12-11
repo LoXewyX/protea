@@ -563,6 +563,42 @@ array_capacity:
 
 ; RDI=handle, RSI=value. EAX=bool.
 array_push:
+    ; Leaf fast path: a push into reserved capacity needs no callee-saved
+    ; registers, so it avoids ten stack traffic instructions per call. The
+    ; growth path below still spills because it calls the allocator.
+    test rdi, rdi
+    jz .push_fast_fail
+    mov rax, qword [rdi]
+    cmp rax, qword [rdi + 8]
+    jae .push_slow_entry
+    mov rdx, qword [rdi + 16]
+    mov rcx, qword [rdi + 24]
+    cmp rcx, 1
+    je .push_fast_byte
+    cmp rcx, 2
+    je .push_fast_word
+    cmp rcx, 4
+    je .push_fast_dword
+    mov qword [rdx + rax * 8], rsi
+    jmp .push_fast_commit
+.push_fast_byte:
+    mov byte [rdx + rax], sil
+    jmp .push_fast_commit
+.push_fast_word:
+    mov word [rdx + rax * 2], si
+    jmp .push_fast_commit
+.push_fast_dword:
+    mov dword [rdx + rax * 4], esi
+.push_fast_commit:
+    inc rax
+    mov qword [rdi], rax
+    mov eax, 1
+    ret
+.push_fast_fail:
+    xor eax, eax
+    ret
+
+.push_slow_entry:
     push rbx
     push r12
     push r13
@@ -681,9 +717,24 @@ array_append_bytes:
     mov r10, rdi
     mov rdi, qword [r10 + 16]
     add rdi, r8
+    ; `rep movsb` pays a fixed setup of tens of cycles, which dominates the
+    ; one-to-four byte appends of key formatting and number printing. Below a
+    ; cache line, a byte loop is several times faster.
+    cmp rdx, 16
+    jb .append_bytes_small
     mov rcx, rdx
     cld
     rep movsb
+    mov qword [r10], r9
+    jmp .append_bytes_fast_ok
+.append_bytes_small:
+    xor ecx, ecx
+.append_bytes_small_loop:
+    mov al, byte [rsi + rcx]
+    mov byte [rdi + rcx], al
+    inc rcx
+    cmp rcx, rdx
+    jb .append_bytes_small_loop
     mov qword [r10], r9
 .append_bytes_fast_ok:
     mov eax, 1
@@ -2033,9 +2084,6 @@ ARRAY_SORT_WRAPPER bool, 5
 ARRAY_SORT_WRAPPER char, 0
 ARRAY_SORT_WRAPPER error, 0
 
-section .note.GNU-stack noalloc noexec nowrite progbits
-
-
 ; Return the data pointer from any dynamic-array handle.
 ; All typed array handles share the same 32-byte header layout.
 global array_as_ptr
@@ -2047,3 +2095,5 @@ array_as_ptr:
 .array_as_ptr_empty:
     xor eax, eax
     ret
+
+section .note.GNU-stack noalloc noexec nowrite progbits

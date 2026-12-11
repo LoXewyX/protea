@@ -18,31 +18,35 @@ pub fn sign(value: i64) -> i64 {
     if value < 0 { -1 } else { if value > 0 { 1 } else { 0 } }
 }
 
-pub fn min(left: i64, right: i64) -> i64 {
+// `min`, `max`, `clamp`, `square` and `cube` are generic over numeric types:
+// `math::min(a, b)` infers the element type from its arguments and
+// `math::max<i32>(a, b)` names it explicitly. Each type argument compiles to
+// its own specialization, so the i64 form is the same code as before.
+pub fn min<T>(left: T, right: T) -> T {
     if left < right { left } else { right }
 }
 
-pub fn max(left: i64, right: i64) -> i64 {
+pub fn max<T>(left: T, right: T) -> T {
     if left > right { left } else { right }
 }
 
-pub fn min3(a: i64, b: i64, c: i64) -> i64 {
+pub fn min3<T>(a: T, b: T, c: T) -> T {
     min(min(a, b), c)
 }
 
-pub fn max3(a: i64, b: i64, c: i64) -> i64 {
+pub fn max3<T>(a: T, b: T, c: T) -> T {
     max(max(a, b), c)
 }
 
-pub fn clamp(value: i64, lo: i64, hi: i64) -> i64 {
+pub fn clamp<T>(value: T, lo: T, hi: T) -> T {
     if value < lo { lo } else { if value > hi { hi } else { value } }
 }
 
-pub fn square(value: i64) -> i64 {
+pub fn square<T>(value: T) -> T {
     value * value
 }
 
-pub fn cube(value: i64) -> i64 {
+pub fn cube<T>(value: T) -> T {
     value * value * value
 }
 

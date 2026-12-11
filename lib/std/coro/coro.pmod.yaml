@@ -1,0 +1,22 @@
+module:
+  name: "std::coro"
+  description: "Stackful coroutines: one small stack per task, run to completion cooperatively."
+
+# Protea standard-library module manifest (YAML 1.2)
+assembly:
+- coro.asm
+functions:
+  spawn:
+    symbol: protea_coro_spawn
+    params:
+    - - entry
+      - fn(i64) -> i64
+    - - argument
+      - i64
+    return: '*u8'
+  run:
+    symbol: protea_coro_run
+    params:
+    - - task
+      - '*u8'
+    return: i64

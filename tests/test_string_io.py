@@ -300,6 +300,64 @@ class NativeStringIoTests(unittest.TestCase):
                 timeout=10,
             )
 
+    def test_text_indexing_and_slicing_follow_python(self):
+        result = self.compile_and_run("""
+            use std::io;
+            use std::string;
+
+            fn main() {
+                io::println("idx0=", "text"[0]);
+                io::println("idx1=", "text"[1]);
+                io::println("idxlast=", "text"[-1]);
+                io::println("tail=", "text"[1:]);
+                io::println("drop=", "text"[:-1]);
+                io::println("mid=", "text"[1:3]);
+                io::println("all=", "text"[:]);
+                io::println("past=", "text"[99:]);
+
+                @unused var text: String = string::from_str("café ☕");
+                io::println("u0=", text[0]);
+                io::println("u3=", text[3]);
+                io::println("u4=", text[4]);
+                io::println("umid=", text[1:4]);
+                io::println("utail=", text[4:]);
+                io::println("udrop=", text[:-2]);
+                io::println("ufull=", text[:]);
+                io::println("ulast=", text[-1]);
+                io::println("unext=", text[-2:]);
+                io::println("oob=", text[100] == '\\0');
+
+                @unused var view: &str = text.as_str();
+                io::println("v4=", view[4]);
+                io::println("vtail=", view[4:]);
+            }
+        """)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            [
+                "idx0=t",
+                "idx1=e",
+                "idxlast=t",
+                "tail=ext",
+                "drop=tex",
+                "mid=ex",
+                "all=text",
+                "past=",
+                "u0=c",
+                "u3=é",
+                "u4= ",
+                "umid=afé",
+                "utail= ☕",
+                "udrop=café",
+                "ufull=café ☕",
+                "ulast=☕",
+                "unext= ☕",
+                "oob=true",
+                "v4= ",
+                "vtail= ☕",
+            ],
+        )
+
     def test_format_owned_result_supports_utf8_types_and_escaped_braces(self):
         result = self.compile_and_run("""
             use std::io;
@@ -489,6 +547,7 @@ class NativeStringIoTests(unittest.TestCase):
     def test_read_all_handles_input_larger_than_one_buffer(self):
         result = self.compile_and_run("""
             use std::io;
+            use std::string;
             fn main() {
                 var data: i8[] = io::read_all();
                 io::println(data.len(), "|", data[0] as i64, "|", data[9999] as i64);
@@ -503,6 +562,7 @@ class NativeStringIoTests(unittest.TestCase):
             escaped_path = str(source_file).replace("\\", "\\\\").replace('"', '\\"')
             result = self.compile_and_run(f"""
                 use std::io;
+                use std::string;
                 fn main() {{
                     var data: i8[] = io::read_file("{escaped_path}");
                     io::println(data.len(), "|", data[0] as i64, "|", data[11999] as i64);

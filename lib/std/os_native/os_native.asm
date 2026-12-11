@@ -33,9 +33,7 @@ os_getcwd:
     mov eax, 79                 ; SYS_getcwd
     syscall
     test rax, rax
-    js .getcwd_done
-    test rax, rax
-    jz .getcwd_done
+    jle .getcwd_done
     cmp byte [rdi + rax - 1], 0
     jne .getcwd_done
     dec rax                     ; drop the trailing NUL from the count

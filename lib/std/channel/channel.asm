@@ -262,10 +262,6 @@ protea_channel_alloc:
 protea_channel_release:
     ret
 
-section .rodata
-channel_null_error: db "channel: null handle", 0
-
-section .text
 global protea_channel_new
 global protea_channel_mpsc_new
 global protea_channel_spsc_new
@@ -382,7 +378,7 @@ protea_channel_new:
     mov rcx, 1
 .new_pub_stride_scale:
     cmp rcx, rax
-    jae .new_pub_stride_ready
+    jae .new_pub_stride_done
     cmp rcx, MPMC_PUB_BATCH_MAX
     jae .new_pub_stride_dump
     shl rcx, 1
@@ -2315,7 +2311,8 @@ protea_channel_spsc_send_batch:
 .spsc_send_batch_closed:
     xor eax, eax
     xchg dword [r12 + SPSC_SEND_WAITERS], eax
-    jmp .spsc_send_batch_retry
+    mov rax, r15
+    jmp .spsc_send_batch_done
 .spsc_send_batch_done:
     pop r15
     pop r14

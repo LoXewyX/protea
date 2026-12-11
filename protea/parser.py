@@ -17,6 +17,7 @@ from .literals import (
     char_literal_value,
     parse_integer_token,
     parse_number_node,
+    regex_literal_value,
     split_numeric_literal,
     string_literal_value,
 )
@@ -45,6 +46,74 @@ def _parse_integer_token(token: Token) -> int:
         return parse_integer_token(token.value)
     except LiteralError as error:
         raise ProteaError(f"{token.line}:{token.col}: {error}") from None
+
+
+_JSON_ESCAPES = {
+    '"': '\\"',
+    "\\": "\\\\",
+    "\b": "\\b",
+    "\f": "\\f",
+    "\n": "\\n",
+    "\r": "\\r",
+    "\t": "\\t",
+}
+
+
+def _json_quote(text: str) -> str:
+    """Quote `text` as a compact JSON string."""
+    out = ['"']
+    for char in text:
+        escaped = _JSON_ESCAPES.get(char)
+        if escaped is not None:
+            out.append(escaped)
+        elif ord(char) < 0x20:
+            out.append(f"\\u{ord(char):04x}")
+        else:
+            out.append(char)
+    out.append('"')
+    return "".join(out)
+
+
+def _json_constant_text(node: dict[str, Any]) -> str | None:
+    """JSON spelling of a constant expression, or None when it is not one."""
+    kind = node.get("kind")
+    if kind == "string":
+        return _json_quote(node["value"])
+    if kind == "int":
+        return str(node["value"])
+    if kind == "float":
+        value = node["value"]
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return repr(value)
+    if kind == "bool":
+        return "true" if node["value"] else "false"
+    if kind == "null":
+        return "null"
+    if kind == "unary" and node["op"] in ("-", "+"):
+        operand = node["value"]
+        if operand.get("kind") not in ("int", "float"):
+            return None
+        text = _json_constant_text(operand)
+        if text is None:
+            return None
+        return text if node["op"] == "+" else "-" + text
+    return None
+
+
+def _json_object_text(fields: list[tuple[str, dict[str, Any]]]) -> str | None:
+    """Compact JSON object for a map literal whose values are all constants.
+
+    Returns None as soon as one value needs to be evaluated at run time, in
+    which case the literal falls back to one `map::set` per member.
+    """
+    parts: list[str] = []
+    for key, value in fields:
+        text = _json_constant_text(value)
+        if text is None:
+            return None
+        parts.append(_json_quote(key) + ":" + text)
+    return "{" + ",".join(parts) + "}"
 
 
 _STATIC_CALL_TYPES = {
@@ -140,12 +209,12 @@ class Parser:
         self,
         tokens: list[Token],
         cfg: CfgContext | None = None,
-        path: str | None = None,
+        path: str | Path | None = None,
         allow_await_identifier: bool = False,
     ):
         self.toks = tokens
         self.cfg = cfg or CfgContext.default()
-        self.path = path
+        self.path = str(path) if isinstance(path, Path) else path
         self.allow_await_identifier = allow_await_identifier
         self.i = 0
         self.loop_id = 0
@@ -159,6 +228,7 @@ class Parser:
         # canonicalizes that path to the internal name below.
         self.struct_names: set[str] = set()
         self.generated_functions: list[dict[str, Any]] = []
+        self.saw_regex_literal = False
 
     def tok(self) -> Token:
         return self.toks[self.i]
@@ -242,11 +312,11 @@ class Parser:
 
     def _async_fn_error(self, token: Any) -> ProteaError:
         return ProteaError(
-            f"{token.line}:{token.col}: `async fn` is not supported; this release has no futures or scheduler; use a plain `fn`, or mark a free function `@thread_entry` and spawn it",
+            f"{token.line}:{token.col}: `async fn` is only supported as a free function definition",
             code="E0204",
             hint=(
-                "`await` only joins a thread handle from `thread::spawn` or "
-                "`async::spawn`"
+                "an async function runs as a coroutine on its own stack; methods and "
+                "prototype declarations have no coroutine entry yet"
             ),
         )
 
@@ -295,6 +365,11 @@ class Parser:
         # entry point and the nullability-aware entry point are the same.
         return self.parse_type()
 
+    def _array_of_pointer(self, typ: Any) -> Any:
+        if isinstance(typ, ArrayType):
+            return ArrayType(self._array_of_pointer(typ.element), typ.count)
+        return "*" + type_name(typ)
+
     def _parse_type_atom(self) -> Any:
         if self.at("fn"):
             self.take()
@@ -317,7 +392,17 @@ class Parser:
         if self.at("*"):
             self.take()
             inner = self._parse_type_core()
-            if isinstance(inner, (ArrayType, DynamicArrayType)) or inner == "void":
+            if isinstance(inner, ArrayType):
+                # `*u8[4]` is an array of four pointers, matching C: the
+                # subscript binds before the pointer, so the pointee is the
+                # element type. Pointer-to-array stays unsupported.
+                leaf = inner
+                while isinstance(leaf, ArrayType):
+                    leaf = leaf.element
+                if isinstance(leaf, DynamicArrayType) or leaf == "void":
+                    raise ProteaError("arrays of void are not supported")
+                return self._array_of_pointer(inner)
+            if isinstance(inner, DynamicArrayType) or inner == "void":
                 raise ProteaError("raw pointers to arrays or void are not supported")
             return "*" + type_name(inner)
 
@@ -345,12 +430,12 @@ class Parser:
             if token.value == "str" and not mutable:
                 self.take()
                 if self.at("["):
-                    dimensions: list[int] = []
+                    array_dimensions: list[int] = []
                     while self.at("["):
                         self.take()
                         if self.at("]"):
                             self.take()
-                            if dimensions:
+                            if array_dimensions:
                                 raise ProteaError("dynamic arrays cannot be nested inside fixed-size array dimensions")
                             return DynamicArrayType("&str")
                         length = self.take()
@@ -362,9 +447,9 @@ class Parser:
                         self.expect("]")
                         if count < 1 or count > 65536:
                             raise ProteaError(f"{length.line}:{length.col}: array length must be between 1 and 65536")
-                        dimensions.append(count)
+                        array_dimensions.append(count)
                     result: Any = ReferenceType("&str", lifetime)
-                    for count in reversed(dimensions):
+                    for count in reversed(array_dimensions):
                         result = ArrayType(result, count)
                     return result
                 return ReferenceType("&str", lifetime)
@@ -382,7 +467,7 @@ class Parser:
                 f"{token.line}:{token.col}: expected a numeric, bool, char, error, void, type, enum, function, &str, or pointer/reference type"
             )
         # User-defined type and enum names are resolved during semantic analysis.
-        base = self.take().value
+        base: Any = self.take().value
         if base == "f16":
             self._require_f16_experimental(token)
         qualified_atomic = False
@@ -416,7 +501,7 @@ class Parser:
             base = NullableType(base)
 
         if self.at("["):
-            dimensions: list[int] = []
+            array_dimensions = []
             while self.at("["):
                 self.take()
                 if self.at("]") or self.at(">") or self.at(".."):
@@ -436,7 +521,7 @@ class Parser:
                         self.expect("<")
                         self.expect("]")
                         growth = "shrink"
-                    if dimensions:
+                    if array_dimensions:
                         raise ProteaError("dynamic arrays cannot be nested inside fixed-size array dimensions")
                     element_name = base if isinstance(base, str) else type_name(base.element)
                     scalar_elements = {
@@ -478,15 +563,15 @@ class Parser:
                 self.expect("]")
                 if count < 1 or count > 65536:
                     raise ProteaError(f"{length.line}:{length.col}: array length must be between 1 and 65536")
-                dimensions.append(count)
+                array_dimensions.append(count)
             if base == "void" or (isinstance(base, NullableType) and base.element == "void"):
                 raise ProteaError("arrays of void are not supported")
             # `i64[2][3]` is two rows with three i64 values per row.
             # Build the nested value type from the innermost dimension out.
-            result: Any = base
-            for count in reversed(dimensions):
-                result = ArrayType(result, count)
-            return result
+            array_result: Any = base
+            for count in reversed(array_dimensions):
+                array_result = ArrayType(array_result, count)
+            return array_result
         return base
 
     def parse_params(self) -> list[tuple[str, Any]]:
@@ -667,8 +752,12 @@ class Parser:
         attribute_data: dict[str, dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         start = self.tok()
+        is_async = False
         if self.at("async"):
-            raise self._async_fn_error(self.take())
+            async_token = self.take()
+            if method_owner is not None or declaration_only:
+                raise self._async_fn_error(async_token)
+            is_async = True
         if self.at("thread"):
             raise self._thread_fn_error(
                 self.tok(), method=method_owner is not None or declaration_only
@@ -718,6 +807,7 @@ class Parser:
             "lifetimes": lifetimes,
             "type_params": type_params,
             "body": body,
+            "is_async": is_async,
             "method_owner": method_owner,
             "trait_name": trait_name,
             "noinline": noinline,
@@ -2025,8 +2115,8 @@ class Parser:
                 attribute_inline = any(item in ("inline", "inline(always)") for item in attributes)
                 attribute_noinline = any(item in ("noinline", "inline(never)") for item in attributes)
                 noinline = keyword_noinline or attribute_noinline
-                inline = keyword_inline or attribute_inline
-                if noinline and inline:
+                is_inline = keyword_inline or attribute_inline
+                if noinline and is_inline:
                     raise ProteaError("a function cannot be both inline and noinline")
                 test_attribute = "test" in attributes
                 if test_attribute and not self.cfg.flag("test"):
@@ -2039,7 +2129,7 @@ class Parser:
                     # this marker for callers that later add stricter scopes.
                     protected=protected,
                         noinline=noinline,
-                    inline=inline,
+                    inline=is_inline,
                     attributes=attributes,
                     attribute_data=attribute_data,
                 )
@@ -2058,6 +2148,26 @@ class Parser:
         funcs.extend(self.generated_functions)
         for implementation in impls:
             funcs.extend(implementation["methods"])
+        if self.saw_regex_literal and not any(
+            item.get("kind") == "module" and item.get("path") == "std::regex"
+            for item in imports
+        ):
+            # A `/pattern/` literal desugars to `regex::literal("pattern")`, so
+            # the module is imported for the program whether or not the source
+            # spells the `use` out.
+            imports.append(
+                {
+                    "kind": "module",
+                    "path": "std::regex",
+                    "alias": None,
+                    "selected": [],
+                    "selected_only": False,
+                    "wildcard": False,
+                    "attributes": [],
+                    "line": 0,
+                    "col": 0,
+                }
+            )
         return {
             "imports": imports,
             "externs": externs,
@@ -2072,6 +2182,8 @@ class Parser:
         }
 
     def parse_block(self, allow_tail: bool = False) -> list[dict[str, Any]]:
+        previous_allow_tail = getattr(self, "_allow_tail", True)
+        self._allow_tail = allow_tail
         self.expect("{")
         body: list[dict[str, Any]] = []
         while not self.at("}"):
@@ -2104,7 +2216,7 @@ class Parser:
                         }
                     )
             if stmt["kind"] == "tail":
-                if not allow_tail:
+                if not self._allow_tail:
                     token = self.toks[self.i - 1]
                     raise ProteaError(
                         f"{token.line}:{token.col}: implicit ret expressions are only allowed at the end of a value block"
@@ -2113,6 +2225,7 @@ class Parser:
                     token = self.tok()
                     raise ProteaError(f"{token.line}:{token.col}: a block's implicit value must be its final statement")
         self.expect("}")
+        self._allow_tail = previous_allow_tail
         return body
 
     def parse_var_decl(self, consume_semicolon: bool = True, allow_infer: bool = True) -> dict[str, Any]:
@@ -2135,12 +2248,14 @@ class Parser:
                 if name in seen:
                     raise ProteaError("duplicate destination in destructuring declaration")
                 seen.add(name)
+            types = self._parse_var_multi_types() if self.at(":") else None
             self.expect("=")
-            init = self.parse_expr()
+            init: Any = self.parse_expr()
             self.optional_semicolon()
             return {
                 "kind": "var_multi",
                 "names": names,
+                "types": types,
                 "init": init,
                 "mutable": mutable,
             }
@@ -2173,21 +2288,23 @@ class Parser:
                 names.append(self.ident())
             if len(names) < 2:
                 raise ProteaError("a destructuring declaration needs at least two names")
-            seen: set[str] = set()
+            seen_destructured: set[str] = set()
             for item in names:
                 if item == "_":
                     continue
-                if item in seen:
+                if item in seen_destructured:
                     raise ProteaError("duplicate destination in destructuring declaration")
-                seen.add(item)
+                seen_destructured.add(item)
+            types = self._parse_var_multi_types() if self.at(":") else None
             self.expect("=")
-            init = self.parse_expr()
+            multi_init = self.parse_expr()
             if consume_semicolon:
                 self.optional_semicolon()
             return {
                 "kind": "var_multi",
                 "names": names,
-                "init": init,
+                "types": types,
+                "init": multi_init,
                 "mutable": mutable,
             }
         if self.at(":"):
@@ -2206,7 +2323,19 @@ class Parser:
             self.take()
             if self._looks_like_map_literal():
                 map_fields = self._parse_map_literal()
-                init = {"kind": "call", "name": "std::map::new", "args": []}
+                literal = _json_object_text(map_fields)
+                if literal is None:
+                    init = {"kind": "call", "name": "std::map::new", "args": []}
+                else:
+                    # Every value is a constant, so the whole object is one
+                    # JSON text the compiler renders here: the runtime cost is
+                    # a copy into owned storage, with no per-member `set`.
+                    map_fields = None
+                    init = {
+                        "kind": "call",
+                        "name": "std::map::from_literal",
+                        "args": [{"kind": "string", "value": literal}],
+                    }
             else:
                 init = self.parse_expr()
         if typ == "infer" and init is None:
@@ -2223,6 +2352,24 @@ class Parser:
         if map_fields is not None:
             node["_map_fields"] = map_fields
         return node
+
+    def _parse_var_multi_types(self) -> list[Any]:
+        """Types of a multi-value declaration: `: i64, u32` or `: (i64, u32)`."""
+        self.expect(":")
+        types: list[Any] = []
+        if self.at("("):
+            self.take()
+            types.append(self._parse_type_core())
+            while self.at(","):
+                self.take()
+                types.append(self._parse_type_core())
+            self.expect(")")
+            return types
+        types.append(self._parse_type_core())
+        while self.at(","):
+            self.take()
+            types.append(self._parse_type_core())
+        return types
 
     def parse_if_condition(self) -> dict[str, Any]:
         if self.at("("):
@@ -2626,7 +2773,10 @@ class Parser:
             self.take()
             return {"kind": "expr", "value": expr}
         if self.at("}"):
-            return {"kind": "tail", "value": expr}
+            if getattr(self, "_allow_tail", True):
+                return {"kind": "tail", "value": expr}
+            self.optional_semicolon()
+            return {"kind": "expr", "value": expr}
         if self.at_stmt_boundary():
             return {"kind": "expr", "value": expr}
         self.expect(";")
@@ -2832,7 +2982,7 @@ class Parser:
             return True
         return (
             index + 1 < len(self.toks)
-            and self.toks[index].kind == "STRING"
+            and self.toks[index].kind in ("STRING", "ID")
             and self.toks[index + 1].value == ":"
         )
 
@@ -2840,15 +2990,24 @@ class Parser:
         self.expect("{")
         fields: list[tuple[str, dict[str, Any]]] = []
         while not self.at("}"):
-            if self.tok().kind != "STRING":
-                token = self.tok()
+            token = self.tok()
+            if token.kind == "STRING":
+                key = string_literal_value(token.value)
+            elif token.kind == "ID":
+                # Bare identifier keys, as in `{name: "ada"}`.
+                key = token.value
+            else:
                 raise ProteaError(
-                    f"{token.line}:{token.col}: map literal keys must be string literals"
+                    f"{token.line}:{token.col}: map literal keys must be string literals or identifiers"
                 )
-            key = string_literal_value(self.tok().value)
             self.take()
             self.expect(":")
             value = self.parse_expr()
+            for previous, _ in fields:
+                if previous == key:
+                    raise ProteaError(
+                        f"{token.line}:{token.col}: duplicate key '{key}' in map literal"
+                    )
             fields.append((key, value))
             if self.at(","):
                 self.take()
@@ -2953,6 +3112,15 @@ class Parser:
         elif token.kind == "STRING":
             self.take()
             left = {"kind": "string", "value": string_literal_value(token.value)}
+        elif token.kind == "REGEX":
+            self.take()
+            self.saw_regex_literal = True
+            left = {
+                "kind": "call",
+                "name": "regex::literal",
+                "args": [{"kind": "string", "value": regex_literal_value(token.value)}],
+                "_regex_literal": True,
+            }
         elif token.kind == "CHAR":
             self.take()
             value = char_literal_value(token.value)
@@ -3054,6 +3222,22 @@ class Parser:
             self.take()
             left = self.parse_expr()
             self.expect(")")
+        elif token.value == "{" and self._looks_like_map_literal():
+            # A map literal is also an expression, so `[{name: "ada"}]` builds
+            # an array of JSON documents rather than being syntax only valid
+            # right after `var x: T =`.
+            fields = self._parse_map_literal()
+            literal = _json_object_text(fields)
+            if literal is None:
+                raise ProteaError(
+                    f"{token.line}:{token.col}: a map literal used as an expression "
+                    "requires all of its values to be constants"
+                )
+            left = {
+                "kind": "call",
+                "name": "std::map::from_literal",
+                "args": [{"kind": "string", "value": literal}],
+            }
         elif token.value == "[":
             self.take()
             items = []
@@ -3081,7 +3265,16 @@ class Parser:
                 left = {"kind": "cast", "value": left, "target": target_type}
                 continue
             if self.at("."):
-                self.take()
+                dot_token = self.take()
+                if self.at("await"):
+                    self.take()
+                    left = {
+                        "kind": "await",
+                        "value": left,
+                        "_line": dot_token.line,
+                        "_col": dot_token.col,
+                    }
+                    continue
                 member_name = self.ident()
                 type_args: list[Any] = []
                 if self.at("<") and self._looks_like_method_type_args():

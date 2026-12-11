@@ -655,11 +655,60 @@ class ProteaModuleImportTests(unittest.TestCase):
                 paths=parse_path_aliases({"~/*": ["src/lib/*"]}),
             )
 
-    def test_extensionless_quoted_import_requires_an_alias(self):
+    def test_extensionless_quoted_import_resolves_like_a_bare_import(self):
         self.write("math.p", "pub fn answer() -> i64 { 42 }")
-        source = self.write("main.p", 'use "math"; fn main() {}')
-        with self.assertRaisesRegex(ProteaError, "require a matching \\[paths\\] alias"):
-            compile_source(source)
+        source = self.write(
+            "main.p",
+            'use "math"; fn main() { @unused let value: i64 = math::answer(); }',
+        )
+        asm, _imports, _ir = compile_source(source, optimize_level=2)
+        self.assertIn("__protea_mod_math__answer", asm)
+
+    def test_unquoted_import_falls_back_to_the_library_root(self):
+        self.write("lib/game/game.p", "pub fn ping() -> i64 { ret 7; }")
+        source = self.write(
+            "src/main.p",
+            "use game; fn main() { @unused let value: i64 = game::ping(); }",
+        )
+        asm, _imports, _ir = compile_source(
+            source, optimize_level=2, project_root=self.root
+        )
+        self.assertIn("__protea_mod_game__ping", asm)
+
+    def test_quoted_extensionless_import_falls_back_to_the_library_root(self):
+        self.write("lib/game/game.p", "pub fn ping() -> i64 { ret 7; }")
+        source = self.write(
+            "src/main.p",
+            'use "game"; fn main() { @unused let value: i64 = game::ping(); }',
+        )
+        asm, _imports, _ir = compile_source(
+            source, optimize_level=2, project_root=self.root
+        )
+        self.assertIn("__protea_mod_game__ping", asm)
+
+    def test_project_name_prefix_resolves_a_project_source_module(self):
+        self.write(
+            "Protea.toml",
+            '[package]\nname = "orb_drift"\nmain = "src/main.p"\n',
+        )
+        self.write("src/config.p", "pub fn answer() -> i64 { ret 42; }")
+        source = self.write(
+            "src/main.p",
+            "use orb_drift::config; fn main() { @unused let value: i64 = config::answer(); }",
+        )
+        asm, _imports, _ir = compile_source(
+            source, optimize_level=2, project_root=self.root
+        )
+        self.assertIn("__protea_mod_config__answer", asm)
+
+    def test_dot_relative_import_resolves_next_to_the_importer(self):
+        self.write("src/config.p", "pub fn answer() -> i64 { ret 42; }")
+        source = self.write(
+            "src/main.p",
+            'use "./config.p"; fn main() { @unused let value: i64 = config::answer(); }',
+        )
+        asm, _imports, _ir = compile_source(source, optimize_level=2)
+        self.assertIn("__protea_mod_config__answer", asm)
 
     def test_path_alias_validation_rejects_multiple_wildcards(self):
         with self.assertRaisesRegex(ProteaError, "more than one"):
@@ -1159,8 +1208,10 @@ functions:
         self.assertIn("extern c_add", asm)
         self.assertIn("call c_add", asm)
         self.assertEqual(imports, [asm_path.resolve()])
-        # C ABI uses the System V integer argument registers.
-        self.assertIn("mov rdi,", asm)
+        # C ABI uses the System V integer argument registers. The first argument
+        # arrives in RDI either copied from the accumulator or popped straight
+        # out of its staging slot.
+        self.assertTrue("mov rdi," in asm or "pop rdi" in asm, asm)
         self.assertIn("mov rsi,", asm)
 
     def test_imported_extern_call_requires_unsafe_caller(self):

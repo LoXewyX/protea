@@ -34,104 +34,15 @@ pub fn store_unchecked<T>(pointer: *T, index: i64, value: T) -> void {
 }
 
 // Array convenience wrappers. They take a borrow so the caller keeps
-// ownership of the array.
+// ownership of the array. One specialization is compiled per element type, so
+// the code is the same as a hand-written per-type wrapper.
 @unsafe
-pub fn get_unchecked_i64(values: &i64[], index: i64) -> i64 {
+pub fn get_unchecked<T>(values: &T[], index: i64) -> T {
     ret values.as_ptr()[index];
 }
 
 @unsafe
-pub fn set_unchecked_i64(values: &i64[], index: i64, value: i64) -> void {
-    values.as_ptr()[index] = value;
-}
-
-@unsafe
-pub fn get_unchecked_u8(values: &u8[], index: i64) -> u8 {
-    ret values.as_ptr()[index];
-}
-
-@unsafe
-pub fn set_unchecked_u8(values: &u8[], index: i64, value: u8) -> void {
-    values.as_ptr()[index] = value;
-}
-
-@unsafe
-pub fn get_unchecked_i16(values: &i16[], index: i64) -> i16 {
-    ret values.as_ptr()[index];
-}
-
-@unsafe
-pub fn set_unchecked_i16(values: &i16[], index: i64, value: i16) -> void {
-    values.as_ptr()[index] = value;
-}
-
-@unsafe
-pub fn get_unchecked_i32(values: &i32[], index: i64) -> i32 {
-    ret values.as_ptr()[index];
-}
-
-@unsafe
-pub fn set_unchecked_i32(values: &i32[], index: i64, value: i32) -> void {
-    values.as_ptr()[index] = value;
-}
-
-@unsafe
-pub fn get_unchecked_u16(values: &u16[], index: i64) -> u16 {
-    ret values.as_ptr()[index];
-}
-
-@unsafe
-pub fn set_unchecked_u16(values: &u16[], index: i64, value: u16) -> void {
-    values.as_ptr()[index] = value;
-}
-
-@unsafe
-pub fn get_unchecked_u32(values: &u32[], index: i64) -> u32 {
-    ret values.as_ptr()[index];
-}
-
-@unsafe
-pub fn set_unchecked_u32(values: &u32[], index: i64, value: u32) -> void {
-    values.as_ptr()[index] = value;
-}
-
-@unsafe
-pub fn get_unchecked_f32(values: &f32[], index: i64) -> f32 {
-    ret values.as_ptr()[index];
-}
-
-@unsafe
-pub fn set_unchecked_f32(values: &f32[], index: i64, value: f32) -> void {
-    values.as_ptr()[index] = value;
-}
-
-@unsafe
-pub fn get_unchecked_f64(values: &f64[], index: i64) -> f64 {
-    ret values.as_ptr()[index];
-}
-
-@unsafe
-pub fn set_unchecked_f64(values: &f64[], index: i64, value: f64) -> void {
-    values.as_ptr()[index] = value;
-}
-
-@unsafe
-pub fn get_unchecked_u64(values: &u64[], index: i64) -> u64 {
-    ret values.as_ptr()[index];
-}
-
-@unsafe
-pub fn set_unchecked_u64(values: &u64[], index: i64, value: u64) -> void {
-    values.as_ptr()[index] = value;
-}
-
-@unsafe
-pub fn get_unchecked_bool(values: &bool[], index: i64) -> bool {
-    ret values.as_ptr()[index];
-}
-
-@unsafe
-pub fn set_unchecked_bool(values: &bool[], index: i64, value: bool) -> void {
+pub fn set_unchecked<T>(values: &T[], index: i64, value: T) -> void {
     values.as_ptr()[index] = value;
 }
 

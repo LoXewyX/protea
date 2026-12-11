@@ -8,6 +8,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import tomllib
 import yaml
 
 from .cfg import CfgContext
@@ -63,7 +64,7 @@ def resolve_assembly_path(
         matched = match_path_alias(str(raw), path_aliases)
         if matched is not None:
             alias, capture = matched
-            candidates = alias_target_paths(alias, capture, root)
+            candidates: list[Path] = list(alias_target_paths(alias, capture, root))
             for candidate in candidates:
                 if candidate.is_file() and candidate.suffix in ASSEMBLY_SUFFIXES:
                     return candidate.resolve()
@@ -72,7 +73,7 @@ def resolve_assembly_path(
                 f"cannot find imported assembly file {raw!r}; path alias "
                 f"{alias.pattern!r} matched but searched {searched}"
             )
-    candidates = (path,) if path.is_absolute() else (base_dir / path, root / path)
+    candidates = [path] if path.is_absolute() else [base_dir / path, root / path]
     for candidate in candidates:
         if candidate.is_file() and candidate.suffix in ASSEMBLY_SUFFIXES:
             return candidate.resolve()
@@ -165,6 +166,35 @@ def expand_protea_modules(
     )
     std_root = (configured_std or (project_root / "lib")).resolve()
     std_tree = (std_root / "std").resolve()
+
+    # A project manifest names the package and, through package.main, the
+    # directory that holds its source modules. Unquoted imports can then use
+    # the package name as a prefix (`use orb_drift::config;`).
+    project_name: str | None = None
+    project_source_root = project_root
+    project_manifest = project_root / "Protea.toml"
+    if project_manifest.is_file():
+        try:
+            manifest_data = tomllib.loads(
+                project_manifest.read_text(encoding="utf-8")
+            )
+        except (OSError, tomllib.TOMLDecodeError):
+            manifest_data = {}
+        if isinstance(manifest_data, dict):
+            package = manifest_data.get("package")
+            if isinstance(package, dict):
+                name = package.get("name")
+                if isinstance(name, str) and name:
+                    project_name = name
+                entry = package.get("main")
+                if not isinstance(entry, str) or not entry:
+                    build = manifest_data.get("build")
+                    if isinstance(build, dict):
+                        entry = build.get("source")
+                if not isinstance(entry, str) or not entry:
+                    entry = "src/main.p"
+                if isinstance(entry, str) and entry:
+                    project_source_root = (project_root / entry).parent.resolve()
 
     all_funcs = list(program.get("funcs", []))
     root_used_methods: set[str] = set()
@@ -355,14 +385,48 @@ def expand_protea_modules(
             return [relative.with_suffix(".p"), relative / "mod.p"]
         return []
 
+    def with_bases(relative: Path, bases: tuple[Path, ...]) -> list[Path]:
+        """Resolve a module-relative path against each base, keeping order."""
+        candidates: list[Path] = []
+        for item in source_relatives(relative):
+            if item.is_absolute():
+                candidates.append(item)
+            else:
+                candidates.extend(base / item for base in bases)
+        return candidates
+
+    def library_candidates(parts: list[str]) -> list[Path]:
+        """Candidate paths for a module in the library root (`lib`)."""
+        if not parts:
+            return []
+        relative = Path(*parts)
+        candidates = [std_root / item for item in source_relatives(relative)]
+        # `lib/game/game.p` mirrors the std layout: a directory whose entry
+        # source has the same name (`lib/std/io/io.p`).
+        candidates.append(std_root / relative / f"{parts[-1]}.p")
+        return candidates
+
+    def resolve_source(candidates: list[Path]) -> Path | None:
+        seen: set[Path] = set()
+        unique: list[Path] = []
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            unique.append(candidate)
+        candidates.clear()
+        candidates.extend(unique)
+        for candidate in candidates:
+            if candidate.is_file() and candidate.suffix == ".p":
+                return candidate.resolve()
+        return None
+
     def resolve_protea_path(import_item: dict[str, Any], base_dir: Path) -> Path:
         raw = import_item["path"]
         raw_path = Path(raw)
-        aliased = False
         if import_item["kind"] == "protea" and paths and not raw_path.is_absolute():
             matched = match_path_alias(raw, paths)
             if matched is not None:
-                aliased = True
                 alias, capture = matched
                 searched: list[Path] = []
                 for target in alias_target_paths(alias, capture, project_root):
@@ -375,26 +439,32 @@ def expand_protea_modules(
                     f"cannot find Protea module {raw!r}; path alias "
                     f"{alias.pattern!r} matched but searched {joined}"
                 )
-        if import_item["kind"] == "protea":
-            if raw_path.suffix == "" and not aliased:
-                raise ProteaError(
-                    f"cannot find Protea module {raw!r}; extensionless quoted "
-                    "imports require a matching [paths] alias"
-                )
-            relatives = source_relatives(raw_path)
-        else:
-            relatives = source_relatives(Path(*raw.split("::")))
+
+        parts = raw.split("::")
         candidates: list[Path] = []
-        for relative in relatives:
-            if relative.is_absolute():
-                candidates.append(relative)
-            else:
-                candidates.extend((base_dir / relative, project_root / relative))
-        for candidate in candidates:
-            if candidate.is_file() and candidate.suffix == ".p":
-                return candidate.resolve()
-        searched = ", ".join(str(item) for item in candidates)
-        raise ProteaError(f"cannot find Protea module {raw!r}; searched {searched}")
+        if project_name and parts and parts[0] == project_name and len(parts) > 1:
+            # `use orb_drift::config` means the project's own source module.
+            relative = Path(*parts[1:])
+            candidates.extend(
+                with_bases(relative, (project_source_root, project_root))
+            )
+        elif import_item["kind"] == "protea" and raw_path.suffix:
+            # A quoted path with an extension is file-relative, as before.
+            candidates.extend(with_bases(raw_path, (base_dir, project_root)))
+        else:
+            # Unquoted and extensionless quoted imports: a file next to the
+            # importer or in the project root wins, then the library root.
+            candidate_path = Path(*parts)
+            candidates.extend(
+                with_bases(candidate_path, (base_dir, project_root))
+            )
+            candidates.extend(library_candidates(parts))
+
+        resolved = resolve_source(candidates)
+        if resolved is not None:
+            return resolved
+        searched_paths = ", ".join(str(item) for item in candidates)
+        raise ProteaError(f"cannot find Protea module {raw!r}; searched {searched_paths}")
 
     def resolve_std_manifest(raw: str) -> Path:
         parts = raw.split("::")
@@ -973,6 +1043,102 @@ def expand_protea_modules(
             return symbol
         raise ProteaError(f"cannot find standard module function {name!r}")
 
+    _MAP_GET_SUFFIXES = {
+        "i64": "i64",
+        "f64": "f64",
+        "bool": "bool",
+        # A `(String, error?)` result cannot be destructured yet (only scalar,
+        # raw-pointer and error results can), so String maps to the existing
+        # single-value getter, which returns "" when the key is absent.
+        "String": "str",
+    }
+
+    def rewrite_map_get_call(node: dict[str, Any]) -> None:
+        """Lower `map::get<T>(map, key)` before the call is resolved.
+
+        Module resolution requires the named function to exist, and there is no
+        generic `get`: the return type differs per `T`. Rewrite the spelling to
+        the concrete getter here, the same way `array::new<T>` names a
+        constructor per element type. `hashmap::get` ends with `map::get` too
+        and is not this builtin.
+        """
+        if node.get("kind") != "call":
+            return
+        name = node.get("name")
+        if not isinstance(name, str) or not name.endswith("map::get"):
+            return
+        if name.endswith("hashmap::get"):
+            return
+        type_args = node.get("type_args") or []
+        if len(type_args) != 1:
+            raise ProteaError(
+                f"{name} requires exactly one type argument, "
+                f"e.g. map::get<i64>(&map, key)"
+            )
+        raw = type_args[0]
+        suffix = _MAP_GET_SUFFIXES.get(raw) if isinstance(raw, str) else None
+        if suffix is None:
+            raise ProteaError(
+                f"{name} supports i64, f64, bool and String, not {raw}"
+            )
+        node["name"] = f"{name}_{suffix}"
+        node["type_args"] = None
+
+    _JSON_TYPE_SUFFIXES = {
+        "value": {
+            "i64": "i64_value",
+            "f64": "f64_value",
+            "bool": "bool_value",
+            "String": "string_value",
+        },
+        "at": {
+            "i64": "i64_at",
+            "f64": "f64_at",
+            "bool": "bool_at",
+            "String": "string_at",
+        },
+        "push": {
+            "i64": "push_i64",
+            "u64": "push_u64",
+            "f32": "push_f32",
+            "f64": "push_f64",
+            "bool": "push_bool",
+        },
+    }
+
+    def rewrite_json_read_call(node: dict[str, Any]) -> None:
+        """Lower `json::value<T>` / `json::at<T>` / `json::push<T>`.
+
+        The suffix names the value type, so there is no generic body to
+        compile: the rewrite selects the existing typed function, exactly like
+        `map::get<T>`, and adds no run-time cast or dispatch.
+        """
+        if node.get("kind") != "call":
+            return
+        name = node.get("name")
+        if not isinstance(name, str):
+            return
+        module, separator, function = name.rpartition("::")
+        if not separator or not module.endswith("json"):
+            return
+        suffixes = _JSON_TYPE_SUFFIXES.get(function)
+        if suffixes is None:
+            return
+        type_args = node.get("type_args") or []
+        if len(type_args) != 1:
+            raise ProteaError(
+                f"{name} requires exactly one type argument, "
+                f"e.g. json::{function}<i64>(document, key)"
+            )
+        raw = type_args[0]
+        concrete = suffixes.get(raw) if isinstance(raw, str) else None
+        if concrete is None:
+            raise ProteaError(
+                f"{name} supports i64, f64, bool and String, not {raw}"
+            )
+        node["name"] = f"{module}::{concrete}"
+        node["type_args"] = None
+
     def rewrite_calls(
         value: Any,
         local_names: dict[str, str],
@@ -984,6 +1150,8 @@ def expand_protea_modules(
         requester: Path | None = None,
     ) -> None:
         def visit(node: dict[str, Any]) -> bool:
+            rewrite_map_get_call(node)
+            rewrite_json_read_call(node)
             if (
                 node.get("kind") == "method_call"
                 and node.get("method") == "fmt"
@@ -1259,20 +1427,20 @@ def expand_protea_modules(
             # Collect the public API before consuming the parsed function nodes.
             # Each source module is parsed for this namespace and never reused,
             # so the nodes can be rewritten and transferred directly to all_funcs.
-            exports: dict[str, str] = {}
+            public_exports: dict[str, str] = {}
             for fn in parsed_functions:
                 if not fn.get("public") or fn.get("method_owner"):
                     continue
                 original = fn["name"]
                 symbol = symbols_by_function[id(fn)]
                 if len(overload_arities[original]) > 1:
-                    exports[f"{original}#{len(fn.get('params', []))}"] = symbol
+                    public_exports[f"{original}#{len(fn.get('params', []))}"] = symbol
                 else:
-                    exports[original] = symbol
+                    public_exports[original] = symbol
             for global_decl in parsed.get("globals", []):
                 if global_decl.get("public"):
                     original = global_decl["name"]
-                    exports[original] = local_globals[original]
+                    public_exports[original] = local_globals[original]
             for fn in parsed_functions:
                 if id(fn) not in method_function_ids:
                     fn["name"] = symbols_by_function[id(fn)]
@@ -1327,11 +1495,11 @@ def expand_protea_modules(
                 for global_decl in parsed.get("globals", [])
                 if global_decl.get("public")
             }
-            loaded_protea_modules[cache_key] = exports
+            loaded_protea_modules[cache_key] = public_exports
             loaded_protea_constants[cache_key] = public_constants
             loaded_protea_globals[cache_key] = public_globals
             loaded_protea_types[cache_key] = exported_type_names
-            return exports
+            return public_exports
         finally:
             active_paths.pop()
 
@@ -1612,9 +1780,9 @@ def expand_protea_modules(
                     used_imports.update(type_import_owners.get(name, ()))
                 return
             if type(typ).__name__ in ("StructType", "EnumType"):
-                name = getattr(typ, "name", None)
-                if isinstance(name, str) and name in root_types:
-                    used_imports.update(type_import_owners.get(name, ()))
+                type_name = getattr(typ, "name", None)
+                if isinstance(type_name, str) and type_name in root_types:
+                    used_imports.update(type_import_owners.get(type_name, ()))
                 return
             for attribute in ("element", "ret"):
                 mark_type(getattr(typ, attribute, None))
@@ -1683,6 +1851,8 @@ def expand_protea_modules(
                 mark_owners(asm_module_import_owners, head)
 
         def visit(node: dict[str, Any]) -> bool:
+            rewrite_map_get_call(node)
+            rewrite_json_read_call(node)
             if (
                 node.get("kind") == "method_call"
                 and node.get("method") == "fmt"
@@ -1924,9 +2094,9 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
                 name = name[:start]
             found.add(name)
             return
-        name = getattr(value, "name", None)
-        if isinstance(name, str):
-            found.add(name)
+        attr_name = getattr(value, "name", None)
+        if isinstance(attr_name, str):
+            found.add(attr_name)
         for attribute in ("element", "ret"):
             child = getattr(value, attribute, None)
             if child is not None:
@@ -2072,6 +2242,20 @@ def prune_unused_module_functions(program: dict[str, Any]) -> dict[str, Any]:
 
         walk(value)
         return found
+
+    # Sema lowers map indexing (`m["k"]`, `m["items"][0]`) to these
+    # helpers after this pass runs, so they have no source reference to keep
+    # them alive. They are only present when std::map was actually imported.
+    # Sema lowers text indexing and slicing (`s[i]`, `s[a:b]`) to these
+    # helpers after this pass runs, so they need the same treatment.
+    for name in (
+        "__protea_mod_std__map__at",
+        "__protea_mod_std__map__at_index",
+        "__protea_mod_std__string__char_at",
+        "__protea_mod_std__string__slice_text",
+    ):
+        if name in by_name:
+            kept.add(name)
 
     pending = list(kept)
     while pending:

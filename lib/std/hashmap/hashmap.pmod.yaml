@@ -1,0 +1,5 @@
+module:
+  name: std::hashmap
+  description: Open-addressing string-to-i64 maps with arena keys and O(1) operations.
+
+source: hashmap.p

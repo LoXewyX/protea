@@ -10,6 +10,9 @@ from pathlib import Path
 
 from . import __version__
 from .accel import fnv1a_64, scan_nasm_files, split_lines
+from .async_lower import (
+    lower_async_await,
+)
 from .cfg import CfgContext
 from .codegen import Compiler as AssemblyCompiler
 from .errors import ProteaError, clear_warnings, pending_warnings, render_error, render_json
@@ -56,7 +59,7 @@ def _nasm_symbols_from_declaration(line: str, directive: str) -> set[str]:
     return symbols
 
 
-_NASM_SYMBOLS_CACHE: dict[tuple[str, str, int], set[str]] = {}
+_NASM_SYMBOLS_CACHE: dict[tuple[str, str, int, int], set[str]] = {}
 
 
 def _nasm_declared_symbols(path: Path, directive: str) -> set[str]:
@@ -152,6 +155,7 @@ def compile_source(
     paths: tuple[PathAlias, ...] = (),
     deny_warnings: bool = False,
     warn_levels: dict[str, str] | None = None,
+    check_only: bool = False,
 ) -> tuple[str, list[Path], str | None]:
     if source_path.suffix != ".p":
         raise ProteaError("Protea source files must use the .p extension")
@@ -194,6 +198,7 @@ def compile_source(
             exc.add_location(path=source_path)
             raise
     try:
+        parsed = lower_async_await(parsed)
         parsed = expand_protea_modules(
             parsed,
             source_path,
@@ -218,6 +223,13 @@ def compile_source(
         raise ProteaError("optimization level must be between 0 and 3")
     optimize(ir, optimize_level)
     ir_text = format_ir(ir) if dump_ir else None
+    imports = resolve_imports(ir.imports, source_path)
+    if check_only:
+        # Type checking ends at the typed IR. Generating assembly here used to
+        # dominate `check` and the result was thrown away; only the imported
+        # assembly list is still needed for the mapping-syscall validation.
+        report_warnings(deny_warnings, warn_levels)
+        return "", imports, ir_text
     compiler_program = ir.to_dict()
     compiler_program["_asm_globals"] = checked.get("_asm_globals", {})
     compiler_program["_opt_level"] = optimize_level
@@ -227,7 +239,6 @@ def compile_source(
     except ProteaError as exc:
         exc.add_location(path=source_path)
         raise
-    imports = resolve_imports(ir.imports, source_path)
     std_assembly_imports = {Path(path).resolve() for path in checked.get("_std_assembly_imports", [])}
     explicit_assembly_imports = {Path(path).resolve() for path in checked.get("_explicit_assembly_imports", [])}
     imports = prune_unused_std_assembly(
@@ -445,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
             paths=path_aliases,
             deny_warnings=args.deny_warnings,
             warn_levels=warn_levels,
+            check_only=args.check,
         )
         validate_static_imports(imports)
         if ir_text is not None:

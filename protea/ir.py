@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
@@ -109,8 +110,8 @@ def lower_to_ir(program: dict[str, Any], *, take_ownership: bool = False) -> IRP
     return IRProgram(imports, externs, functions, hooks)
 
 
-def _expressions(statements: list[dict[str, Any]]):
-    def walk(value: Any):
+def _expressions(statements: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    def walk(value: Any) -> Iterator[dict[str, Any]]:
         if isinstance(value, dict):
             is_expr = value.get("kind") in {
                 "int",

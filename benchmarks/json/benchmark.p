@@ -82,7 +82,94 @@ fn main() -> error? {
         ret finished_error;
     }
 
+    let reparsing_ms: i64 = (finished - started) / 1000000;
+
+    // Same six reads against an index built once. The document is parsed
+    // outside the loop, so the timed part is only the path resolution and the
+    // decode of the value asked for.
+    var doc: Parsed = json::parse(document);
+    if !json::valid_handle(&doc) {
+        ret error("json: the document did not index");
+    }
+
+    started, started_error = time::now_ns();
+    if started_error != null {
+        ret started_error;
+    }
+
+    index = 0;
+    while index < rounds {
+        let name2: String = json::str_in(&doc, "name");
+        checksum += name2.byte_len();
+
+        var age2: i64;
+        var age_err2: error?;
+        age2, age_err2 = json::i64_in(&doc, "age");
+        if age_err2 != null {
+            ret age_err2;
+        }
+        checksum += age2;
+
+        var score2: f64;
+        var score_err2: error?;
+        score2, score_err2 = json::f64_in(&doc, "score");
+        if score_err2 != null {
+            ret score_err2;
+        }
+        checksum += (score2 as i64);
+
+        var active2: bool;
+        var active_err2: error?;
+        active2, active_err2 = json::bool_in(&doc, "active");
+        if active_err2 != null {
+            ret active_err2;
+        }
+        if active2 {
+            checksum += 1;
+        }
+
+        let role2: String = json::str_in(&doc, "user.roles.1");
+        checksum += role2.byte_len();
+
+        var second2: i64;
+        var second_err2: error?;
+        second2, second_err2 = json::i64_in(&doc, "stats.values.1");
+        if second_err2 != null {
+            ret second_err2;
+        }
+        checksum += second2;
+        index += 1;
+    }
+
+    finished, finished_error = time::now_ns();
+    if finished_error != null {
+        ret finished_error;
+    }
+    let indexed_ms: i64 = (finished - started) / 1000000;
+
+    // Cost of the index itself, one document at a time.
+    started, started_error = time::now_ns();
+    if started_error != null {
+        ret started_error;
+    }
+    let parse_rounds: i64 = 2000;
+    index = 0;
+    while index < parse_rounds {
+        var fresh: Parsed = json::parse(document);
+        checksum += json::node_count(&fresh);
+        json::release(&mut fresh);
+        index += 1;
+    }
+    finished, finished_error = time::now_ns();
+    if finished_error != null {
+        ret finished_error;
+    }
+    let parse_ns: i64 = (finished - started) / parse_rounds;
+
+    json::release(&mut doc);
     io::println(checksum);
-    io::println((finished - started) / 1000000);
+    io::println(reparsing_ms);
+    io::println(indexed_ms);
+    io::println(parse_ns);
     ret null;
 }

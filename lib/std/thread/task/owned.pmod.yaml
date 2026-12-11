@@ -1,0 +1,8 @@
+module:
+  name: "std::thread::task::owned"
+  description: "Move-only owning TaskPool with Drop over std::thread::task handles."
+
+dependencies:
+- "std::thread::task"
+
+source: owned.p

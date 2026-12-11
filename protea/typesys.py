@@ -14,6 +14,8 @@ class ReferenceType(str):
     compatibility after the declaration checks run.
     """
 
+    lifetime: str | None
+
     def __new__(cls, value: str, lifetime: str | None = None):
         instance = str.__new__(cls, value)
         instance.lifetime = lifetime
@@ -439,8 +441,8 @@ def can_coerce(got: Any, expected: Any, node: dict[str, Any] | None = None) -> b
         value = _constant_integer(node)
         if value is None:
             return False
-        limit = 65504.0 if expected == "f16" else None
-        return limit is None or abs(value) <= limit
+        f16_limit: float | None = 65504.0 if expected == "f16" else None
+        return f16_limit is None or abs(value) <= f16_limit
     if got == "i64" and expected in INTEGER_TYPES and node is not None:
         value = _constant_integer(node)
         if value is not None:

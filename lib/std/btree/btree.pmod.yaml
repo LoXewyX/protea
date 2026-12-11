@@ -1,0 +1,5 @@
+module:
+  name: std::btree
+  description: Ordered string-to-i64 B-trees with arena-backed nodes and O(log n) operations.
+
+source: btree.p

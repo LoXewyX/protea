@@ -7,7 +7,9 @@ import json
 import os
 import re
 import sys
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 _LOCATION_PREFIX = re.compile(r"^(\d+):(\d+):\s*(.*)$", re.DOTALL)
 
@@ -134,7 +136,7 @@ def diagnostic_code(message: str) -> str | None:
     return None
 
 
-def suggest_name(name: str, candidates: object, *, limit: int = 3) -> str | None:
+def suggest_name(name: str, candidates: Iterable[object], *, limit: int = 3) -> str | None:
     """Return a ``did you mean`` hint for a misspelled identifier."""
     try:
         pool = [str(candidate) for candidate in candidates if candidate]
@@ -340,7 +342,7 @@ class ProteaError(Exception):
 class ProteaWarning(ProteaError):
     """A non-fatal diagnostic that still carries a code and a location."""
 
-    def __init__(self, message: str, **kwargs: object) -> None:
+    def __init__(self, message: str, **kwargs: Any) -> None:
         kwargs.setdefault("severity", "warning")
         super().__init__(message, **kwargs)
 

@@ -56,13 +56,9 @@ pub fn try_fold_unary(
 }
 
 fn wrap_i64(value: i128) -> i64 {
-    let u = (value as u64);
-    if u >= (1u64 << 63) {
-        (u as i64)
-    } else {
-        u as i64
-    }
-    // Two's complement reinterpretation: cast u64 -> i64 already does this.
+    // Truncating to 64 bits and reinterpreting as i64 is exactly what the
+    // language's wrapping arithmetic does; the cast performs both steps.
+    value as i64
 }
 
 #[pyfunction]
@@ -373,10 +369,9 @@ pub fn expr_parity(node: &Bound<'_, PyAny>, parity: Vec<(String, i64)>) -> Optio
                                         return Some(0);
                                     }
                                     if mask == 1 {
-                                        if let Some(l) = left.as_ref() {
-                                            return go(&l, pmap);
-                                        } else {
-                                            return None;
+                                        {
+                                            let l = left.as_ref()?;
+                                            return go(l, pmap);
                                         }
                                     }
                                     return None;
@@ -401,10 +396,9 @@ pub fn expr_parity(node: &Bound<'_, PyAny>, parity: Vec<(String, i64)>) -> Optio
                                         return Some(0);
                                     }
                                     if mask == 1 {
-                                        if let Some(r) = right.as_ref() {
-                                            return go(&r, pmap);
-                                        } else {
-                                            return None;
+                                        {
+                                            let r = right.as_ref()?;
+                                            return go(r, pmap);
                                         }
                                     }
                                     return None;
@@ -492,12 +486,12 @@ pub fn pure_expr(node: &Bound<'_, PyAny>) -> bool {
                     .unwrap_or(false);
                 if !is_float {
                     // constant_int_value of right
-                    let denom = right.as_ref().and_then(|r| constant_int_value(r.py(), r));
+                    let denom = right.as_ref().and_then(|r| constant_int_value(r));
                     if denom.is_none() || denom == Some(0) {
                         return false;
                     }
                     if denom == Some(-1) {
-                        let num = left.as_ref().and_then(|l| constant_int_value(l.py(), l));
+                        let num = left.as_ref().and_then(|l| constant_int_value(l));
                         if num.is_none() || num == Some(i64::MIN) {
                             return false;
                         }
@@ -505,7 +499,7 @@ pub fn pure_expr(node: &Bound<'_, PyAny>) -> bool {
                 }
             }
             if op == "**" {
-                let exp = right.as_ref().and_then(|r| constant_int_value(r.py(), r));
+                let exp = right.as_ref().and_then(|r| constant_int_value(r));
                 if exp.is_none() || exp.unwrap() < 0 {
                     return false;
                 }
@@ -569,8 +563,8 @@ pub fn is_literal(node: &Bound<'_, PyAny>) -> bool {
         Some("range") => {
             let start = dict.get_item("start").ok().flatten();
             let end = dict.get_item("end").ok().flatten();
-            let s = start.as_ref().and_then(|n| constant_int_value(n.py(), n));
-            let e = end.as_ref().and_then(|n| constant_int_value(n.py(), n));
+            let s = start.as_ref().and_then(|n| constant_int_value(n));
+            let e = end.as_ref().and_then(|n| constant_int_value(n));
             s.is_some() && e.is_some()
         }
         _ => false,
@@ -687,7 +681,7 @@ pub fn is_non_negative_expr(node: &Bound<'_, PyAny>, non_negative: Vec<String>) 
                 }
                 Some(">>") => {
                     if let Some(l) = left.as_ref() {
-                        is_non_negative_expr(&l, non_negative)
+                        is_non_negative_expr(l, non_negative)
                     } else {
                         false
                     }
@@ -700,7 +694,7 @@ pub fn is_non_negative_expr(node: &Bound<'_, PyAny>, non_negative: Vec<String>) 
 }
 
 #[pyfunction]
-pub fn constant_int_value(py: Python<'_>, node: &Bound<'_, PyAny>) -> Option<i64> {
+pub fn constant_int_value(node: &Bound<'_, PyAny>) -> Option<i64> {
     // Replicate _constant_int_value: handle int/char/unary +/-. Operates on
     // a Python dict mirroring the Protea IR node.
     if !node.is_instance_of::<pyo3::types::PyDict>() {
@@ -726,7 +720,7 @@ pub fn constant_int_value(py: Python<'_>, node: &Bound<'_, PyAny>) -> Option<i64
             match op.as_deref() {
                 Some("+") | Some("-") => {
                     let inner = dict.get_item("value").ok().flatten()?;
-                    let val = constant_int_value(py, &inner)?;
+                    let val = constant_int_value(&inner)?;
                     if op.as_deref() == Some("-") {
                         Some(-val)
                     } else {
@@ -780,7 +774,7 @@ pub fn replace_constants(
             {
                 let copy_mod = py.import("copy")?;
                 let deepcopy = copy_mod.getattr("deepcopy")?;
-                let mut repl = deepcopy.call1((c,))?.cast_into::<pyo3::types::PyDict>()?;
+                let repl = deepcopy.call1((c,))?.cast_into::<pyo3::types::PyDict>()?;
                 // set _type
                 let ty = dict.get_item("_type").ok().flatten();
                 if let Some(t) = ty {
@@ -816,15 +810,7 @@ pub fn replace_constants(
         {
             let out = pyo3::types::PyDict::new(py);
             for (k, v) in dict.iter() {
-                if k.extract::<String>().ok().as_deref() == Some("value") {
-                    out.set_item(k, v)?;
-                } else {
-                    out.set_item(k, v)?;
-                }
-            }
-            // ensure value not replaced
-            if let Some(v) = dict.get_item("value").ok().flatten() {
-                out.set_item("value", v)?;
+                out.set_item(k, v)?;
             }
             return Ok(out.into());
         }
@@ -912,7 +898,7 @@ pub fn expr_names(node: &Bound<'_, PyAny>) -> Vec<String> {
 #[pyfunction]
 pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec<String>>) -> PyResult<Py<PyAny>> {
     let py = statements.py();
-    let mut live_out_set: std::collections::HashSet<String> = live_out.unwrap_or_default().into_iter().collect();
+    let live_out_set: std::collections::HashSet<String> = live_out.unwrap_or_default().into_iter().collect();
     // convert statements list
     let stmts: Vec<Bound<'_, PyAny>> = if let Ok(list) = statements.cast::<pyo3::types::PyList>() {
         list.iter().collect()
@@ -923,7 +909,6 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
     for _iter in 0..8 {
         // suffix reads
         let n = current.len();
-        let mut suffix_reads: Vec<std::collections::HashSet<String>> = Vec::with_capacity(n);
         let mut running: std::collections::HashSet<String> = live_out_set.clone();
         // compute reversed
         let mut rev_suffix: Vec<std::collections::HashSet<String>> = Vec::with_capacity(n);
@@ -933,7 +918,7 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
             running = union_sets(&running, &statement_reads_py(st));
         }
         rev_suffix.reverse();
-        suffix_reads = rev_suffix;
+        let suffix_reads = rev_suffix;
 
         // processed: recurse into if/block
         let mut processed: Vec<Bound<'_, PyAny>> = Vec::with_capacity(n);
@@ -1131,9 +1116,9 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
         }
         // reverse
         reversed_result.reverse();
-        let result_list = pyo3::types::PyList::new(py, reversed_result.iter().map(|x| x.clone())).unwrap();
+        let result_list = pyo3::types::PyList::new(py, reversed_result.iter().cloned()).unwrap();
         // convergence check
-        let cur_list = pyo3::types::PyList::new(py, current.iter().map(|x| x.clone())).unwrap();
+        let cur_list = pyo3::types::PyList::new(py, current.iter().cloned()).unwrap();
         let cur_repr = structural_repr_py(cur_list.as_any());
         let res_repr = structural_repr_py(result_list.as_any());
         if cur_repr == res_repr {
@@ -1141,7 +1126,7 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
         }
         current = reversed_result;
     }
-    let result_list = pyo3::types::PyList::new(py, current.iter().map(|x| x.clone())).unwrap();
+    let result_list = pyo3::types::PyList::new(py, current.iter().cloned()).unwrap();
     Ok(result_list.into())
 }
 
@@ -1227,7 +1212,7 @@ fn deepcopy_pc<'py>(py: Python<'py>, obj: &Bound<'py, PyAny>) -> PyResult<Bound<
 fn run_block_pc<'py>(
     py: Python<'py>,
     items: &Bound<'py, PyAny>,
-    mut env: Bound<'py, pyo3::types::PyDict>,
+    env: Bound<'py, pyo3::types::PyDict>,
     blocked: &Vec<String>,
 ) -> PyResult<Bound<'py, pyo3::types::PyList>> {
     let out = pyo3::types::PyList::empty(py);
@@ -1296,8 +1281,7 @@ fn run_block_pc<'py>(
                             .flatten()
                             .and_then(|v| v.extract().ok())
                             .unwrap_or_else(|| "=".to_string());
-                        if op != "=" && previous.is_some() {
-                            let prev = previous.unwrap();
+                        if let Some(prev) = previous.filter(|_| op != "=") {
                             let val_now = st.get_item("value").ok().flatten().unwrap();
                             let combined = pyo3::types::PyDict::new(py);
                             combined.set_item("kind", "binary")?;
@@ -1689,7 +1673,7 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
     // helper: assignments
     fn assignments(value: &Bound<'_, PyAny>) -> std::collections::BTreeMap<String, Vec<Py<PyAny>>> {
         let mut found: std::collections::BTreeMap<String, Vec<Py<PyAny>>> = std::collections::BTreeMap::new();
-        let py = value.py();
+        let _py = value.py();
         if let Ok(list) = value.cast::<pyo3::types::PyList>() {
             for item in list.iter() {
                 let sub = assignments(&item);
@@ -1785,9 +1769,9 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
             return Some(dict.as_any().clone().unbind());
         }
         // recurse
-        let mut new_dict = pyo3::types::PyDict::new(py);
+        let new_dict = pyo3::types::PyDict::new(py);
         for (k, v) in dict.iter() {
-            let key: String = k.extract().unwrap_or_default();
+            let _key: String = k.extract().unwrap_or_default();
             if v.is_instance_of::<pyo3::types::PyDict>() || v.is_instance_of::<pyo3::types::PyList>() {
                 if let Some(r) = remove_targets(&v, dead) {
                     new_dict.set_item(k, r.into_bound(py)).ok();
@@ -1822,7 +1806,7 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
             // outside reads: read_names of processed except index
             let mut outside = std::collections::HashSet::new();
             // build list without index
-            let mut others = pyo3::types::PyList::empty(py);
+            let others = pyo3::types::PyList::empty(py);
             for i in 0..n {
                 if i == index { continue; }
                 others.append(processed.get_item(i).unwrap()).ok();

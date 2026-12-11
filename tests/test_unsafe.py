@@ -26,8 +26,8 @@ fn main() {
     let pointer: *i64 = values.as_ptr();
 
     // Unchecked indexing, both by array borrow and by raw pointer.
-    io::println(raw::get_unchecked_i64(&values, 2));
-    raw::set_unchecked_i64(&values, 0, 7);
+    io::println(raw::get_unchecked(&values, 2));
+    raw::set_unchecked(&values, 0, 7);
     io::println(values[0]);
     io::println(raw::load_unchecked<i64>(pointer, 1));
     raw::store_unchecked<i64>(pointer, 1, 55);

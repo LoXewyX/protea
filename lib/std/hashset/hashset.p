@@ -21,6 +21,7 @@
 use std::arena;
 use std::display;
 use std::json;
+use std::map;
 use std::set;
 use std::string;
 
@@ -434,33 +435,30 @@ pub fn add(target: &mut HashSet, key: &str) -> error? {
         let capacity: i64 = target.capacity;
         let mask: i64 = capacity - 1;
         var slot: i64 = short_hash & mask;
+        let ctrl_base: i64 = capacity * 16 + target.key_capacity;
+        let needle_ctrl: i64 = 128 + (short_hash & 127);
+        let needle_word: i64 = needle_ctrl * 72340172838076673;
+        var zero_words: i64[4] = [0, 0, 0, 0];
+        var needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word];
+        let zero_ptr: *u8 = (&raw zero_words[0]) as *u8;
+        let needle_ptr: *u8 = (&raw needle_words[0]) as *u8;
         var tombstone: i64 = -1;
         var done: bool = false;
         while done == false {
             if slot + 32 <= capacity {
-                let ctrl_base: i64 = capacity * 16 + target.key_capacity;
-                let needle_ctrl: i64 = 128 + (short_hash & 127);
-                var zero_ctrl: u8[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-                let zero_ptr: *u8 = &raw zero_ctrl[0];
                 let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
                 let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
                 var first_empty: i64 = 32;
                 if empty_mask != 0 {
                     first_empty = trailing_zeros(empty_mask);
                 }
-                var found_match: bool = false;
-                var lm: i64 = 0;
-                while lm < first_empty {
-                    if target.storage[ctrl_base + slot + lm] as i64 == needle_ctrl {
-                        if slots[slot + lm] == slot_value {
-                            found_match = true;
-                            break;
-                        }
+                var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
+                while candidates != 0 {
+                    let bit: i64 = trailing_zeros(candidates);
+                    candidates = candidates & (candidates - 1);
+                    if slots[slot + bit] == slot_value {
+                        ret null;
                     }
-                    lm += 1;
-                }
-                if found_match {
-                    ret null;
                 }
                 if tombstone < 0 {
                     var tm: i64 = 0;
@@ -536,35 +534,38 @@ fn add_bytes(target: &mut HashSet, source: *u8, length: i64) -> error? {
     let mask: i64 = capacity - 1;
     let ctrl_base: i64 = capacity * 16 + target.key_capacity;
     let needle_ctrl: i64 = 128 + (hash & 127);
+    let needle_word: i64 = needle_ctrl * 72340172838076673;
+    var zero_words: i64[4] = [0, 0, 0, 0];
+    var needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word];
+    let zero_ptr: *u8 = (&raw zero_words[0]) as *u8;
+    let needle_ptr: *u8 = (&raw needle_words[0]) as *u8;
     var slot: i64 = hash & mask;
     var tombstone: i64 = -1;
     var done: bool = false;
     while done == false {
         if slot + 32 <= capacity {
-            var zero_ctrl: u8[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-            let zero_ptr: *u8 = &raw zero_ctrl[0];
             let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
             let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
             var first_empty: i64 = 32;
             if empty_mask != 0 {
-                    first_empty = trailing_zeros(empty_mask);
-                }
-            var l: i64 = 0;
-            while l < first_empty {
-                if target.storage[ctrl_base + slot + l] as i64 == needle_ctrl {
-                    let existing: i64 = slots[slot + l];
-                    if existing != 1
-                        && slot_length(existing) == 7
-                        && slot_hash_value(existing) == hash
-                    {
-                        let stored_len: i64 = slots[capacity + slot + l];
-                        let stored_ptr: i64 = slot_data(existing);
-                        if stored_len == length && key_matches_bytes(target, stored_ptr, source, length) {
-                            ret null;
-                        }
+                first_empty = trailing_zeros(empty_mask);
+            }
+            var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
+            while candidates != 0 {
+                let bit: i64 = trailing_zeros(candidates);
+                candidates = candidates & (candidates - 1);
+                let l: i64 = slot + bit;
+                let existing: i64 = slots[l];
+                if existing != 1
+                    && slot_length(existing) == 7
+                    && slot_hash_value(existing) == hash
+                {
+                    let stored_len: i64 = slots[capacity + l];
+                    let stored_ptr: i64 = slot_data(existing);
+                    if stored_len == length && key_matches_bytes(target, stored_ptr, source, length) {
+                        ret null;
                     }
                 }
-                l += 1;
             }
             if tombstone < 0 {
                 var tm: i64 = 0;
@@ -684,25 +685,25 @@ pub fn has(target: &HashSet, key: &str) -> bool {
         let ctrl_base: i64 = capacity * 16 + target.key_capacity;
         let needle_ctrl: i64 = 128 + (short_hash & 127);
         var slot: i64 = short_hash & mask;
-        var zero_ctrl: u8[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+        let needle_word: i64 = needle_ctrl * 72340172838076673;
+        var zero_words: i64[4] = [0, 0, 0, 0];
+        var needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word];
+        let zero_ptr: *u8 = (&raw zero_words[0]) as *u8;
+        let needle_ptr: *u8 = (&raw needle_words[0]) as *u8;
         while true {
             if slot + 32 <= capacity {
                 let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
-                let zero_ptr: *u8 = &raw zero_ctrl[0];
-                let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
-                var first_empty: i64 = 32;
-                if empty_mask != 0 {
-                    first_empty = trailing_zeros(empty_mask);
-                }
-                var l: i64 = 0;
-                while l < first_empty {
-                    if target.storage[ctrl_base + slot + l] as i64 == needle_ctrl {
-                        if slots[slot + l] == slot_value {
-                            ret true;
-                        }
+                // A packed slot equal to ours is the key itself, so a hit
+                // needs only the H2 mask; the empty mask is for stopping.
+                var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
+                while candidates != 0 {
+                    let bit: i64 = trailing_zeros(candidates);
+                    candidates = candidates & (candidates - 1);
+                    if slots[slot + bit] == slot_value {
+                        ret true;
                     }
-                    l += 1;
                 }
+                let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
                 if empty_mask != 0 {
                     ret false;
                 }
@@ -734,34 +735,33 @@ fn has_bytes(target: &HashSet, source: *u8, length: i64) -> bool {
     let mask: i64 = capacity - 1;
     let ctrl_base: i64 = capacity * 16 + target.key_capacity;
     let needle_ctrl: i64 = 128 + (hash & 127);
+    let needle_word: i64 = needle_ctrl * 72340172838076673;
+    var zero_words: i64[4] = [0, 0, 0, 0];
+    var needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word];
+    let zero_ptr: *u8 = (&raw zero_words[0]) as *u8;
+    let needle_ptr: *u8 = (&raw needle_words[0]) as *u8;
     var slot: i64 = hash & mask;
     while true {
         if slot + 32 <= capacity {
-            var zero_ctrl: u8[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-            let zero_ptr: *u8 = &raw zero_ctrl[0];
             let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
-            let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
-            var first_empty: i64 = 32;
-            if empty_mask != 0 {
-                    first_empty = trailing_zeros(empty_mask);
-                }
-            var l: i64 = 0;
-            while l < first_empty {
-                if target.storage[ctrl_base + slot + l] as i64 == needle_ctrl {
-                    let existing: i64 = slots[slot + l];
-                    if existing != 1
-                        && slot_length(existing) == 7
-                        && slot_hash_value(existing) == hash
-                    {
-                        let stored_len: i64 = slots[capacity + slot + l];
-                        let stored_ptr: i64 = slot_data(existing);
-                        if stored_len == length && key_matches_bytes(target, stored_ptr, source, length) {
-                            ret true;
-                        }
+            var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
+            while candidates != 0 {
+                let bit: i64 = trailing_zeros(candidates);
+                candidates = candidates & (candidates - 1);
+                let l: i64 = slot + bit;
+                let existing: i64 = slots[l];
+                if existing != 1
+                    && slot_length(existing) == 7
+                    && slot_hash_value(existing) == hash
+                {
+                    let stored_len: i64 = slots[capacity + l];
+                    let stored_ptr: i64 = slot_data(existing);
+                    if stored_len == length && key_matches_bytes(target, stored_ptr, source, length) {
+                        ret true;
                     }
                 }
-                l += 1;
             }
+            let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
             if empty_mask != 0 {
                 ret false;
             }
@@ -828,32 +828,31 @@ pub fn remove(target: &mut HashSet, key: &str) -> error? {
     let capacity: i64 = target.capacity;
     let mask: i64 = capacity - 1;
     var slot: i64 = hash & mask;
+    let ctrl_base: i64 = capacity * 16 + target.key_capacity;
+    let needle_ctrl: i64 = 128 + (hash & 127);
+    let needle_word: i64 = needle_ctrl * 72340172838076673;
+    var zero_words: i64[4] = [0, 0, 0, 0];
+    var needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word];
+    let zero_ptr: *u8 = (&raw zero_words[0]) as *u8;
+    let needle_ptr: *u8 = (&raw needle_words[0]) as *u8;
     if length <= 4 {
         var done: bool = false;
         while done == false {
             if slot + 32 <= capacity {
-                let ctrl_base: i64 = capacity * 16 + target.key_capacity;
-                let needle_ctrl: i64 = 128 + (hash & 127);
-                var zero_ctrl: u8[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-                let zero_ptr: *u8 = &raw zero_ctrl[0];
                 let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
-                let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
-                var first_empty: i64 = 32;
-                if empty_mask != 0 {
-                    first_empty = trailing_zeros(empty_mask);
-                }
-                var l: i64 = 0;
-                while l < first_empty {
-                    if target.storage[ctrl_base + slot + l] as i64 == needle_ctrl {
-                        if slots[slot + l] == short_value {
-                            target.storage[ctrl_base + slot + l] = 1 as u8;
-                            slots[slot + l] = 1;
-                            target.count -= 1;
-                            ret null;
-                        }
+                var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
+                while candidates != 0 {
+                    let bit: i64 = trailing_zeros(candidates);
+                    candidates = candidates & (candidates - 1);
+                    let l: i64 = slot + bit;
+                    if slots[l] == short_value {
+                        target.storage[ctrl_base + l] = 1 as u8;
+                        slots[l] = 1;
+                        target.count -= 1;
+                        ret null;
                     }
-                    l += 1;
                 }
+                let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
                 if empty_mask != 0 {
                     ret error("hashset: missing key");
                 }
@@ -887,38 +886,37 @@ fn remove_bytes(target: &mut HashSet, source: *u8, length: i64) -> error? {
     let mask: i64 = capacity - 1;
     let ctrl_base: i64 = capacity * 16 + target.key_capacity;
     let needle_ctrl: i64 = 128 + (hash & 127);
+    let needle_word: i64 = needle_ctrl * 72340172838076673;
+    var zero_words: i64[4] = [0, 0, 0, 0];
+    var needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word];
+    let zero_ptr: *u8 = (&raw zero_words[0]) as *u8;
+    let needle_ptr: *u8 = (&raw needle_words[0]) as *u8;
     var slot: i64 = hash & mask;
     var done: bool = false;
     while done == false {
         if slot + 32 <= capacity {
-            var zero_ctrl: u8[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-            let zero_ptr: *u8 = &raw zero_ctrl[0];
             let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
-            let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
-            var first_empty: i64 = 32;
-            if empty_mask != 0 {
-                    first_empty = trailing_zeros(empty_mask);
-                }
-            var l: i64 = 0;
-            while l < first_empty {
-                if target.storage[ctrl_base + slot + l] as i64 == needle_ctrl {
-                    let current: i64 = slots[slot + l];
-                    if current != 1
-                        && slot_length(current) == 7
-                        && slot_hash_value(current) == hash
-                    {
-                        let stored_len: i64 = slots[capacity + slot + l];
-                        let stored_ptr: i64 = slot_data(current);
-                        if stored_len == length && key_matches_bytes(target, stored_ptr, source, length) {
-                            target.storage[target.capacity * 16 + target.key_capacity + slot + l] = 1 as u8;
-                            slots[slot + l] = 1;
-                            target.count -= 1;
-                            ret null;
-                        }
+            var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
+            while candidates != 0 {
+                let bit: i64 = trailing_zeros(candidates);
+                candidates = candidates & (candidates - 1);
+                let l: i64 = slot + bit;
+                let current: i64 = slots[l];
+                if current != 1
+                    && slot_length(current) == 7
+                    && slot_hash_value(current) == hash
+                {
+                    let stored_len: i64 = slots[capacity + l];
+                    let stored_ptr: i64 = slot_data(current);
+                    if stored_len == length && key_matches_bytes(target, stored_ptr, source, length) {
+                        target.storage[ctrl_base + l] = 1 as u8;
+                        slots[l] = 1;
+                        target.count -= 1;
+                        ret null;
                     }
                 }
-                l += 1;
             }
+            let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
             if empty_mask != 0 {
                 ret error("hashset: missing key");
             }
@@ -1021,7 +1019,9 @@ pub fn from_json(output: &mut HashSet, text: &str) -> error? {
         ret error("hashset: expected a JSON object");
     }
     clear(output);
-    let values: String = set::values_json(text);
+    var parsed: Map = map::from_literal(text);
+    let values: String = map::keys_json(&parsed);
+    map::free(&mut parsed);
     var length: i64 = 0;
     var length_error: error? = null;
     length, length_error = json::array_length(values.as_str(), "");
@@ -1090,31 +1090,37 @@ pub fn union(target: &mut HashSet, other: &HashSet) -> error? {
                 let union_capacity: i64 = target.capacity;
                 let union_mask: i64 = union_capacity - 1;
                 var union_slot: i64 = union_hash & union_mask;
+                let union_ctrl_base: i64 = union_capacity * 16 + target.key_capacity;
+                let union_needle_ctrl: i64 = 128 + (union_hash & 127);
+                let union_needle_word: i64 = union_needle_ctrl * 72340172838076673;
+                var union_zero_words: i64[4] = [0, 0, 0, 0];
+                var union_needle_words: i64[4] = [union_needle_word, union_needle_word, union_needle_word, union_needle_word];
+                let union_zero_ptr: *u8 = (&raw union_zero_words[0]) as *u8;
+                let union_needle_ptr: *u8 = (&raw union_needle_words[0]) as *u8;
                 var union_tombstone: i64 = -1;
                 var union_found: bool = false;
                 var union_done: bool = false;
                 while union_done == false {
                     if union_slot + 32 <= union_capacity {
-                        let union_ctrl_base: i64 = union_capacity * 16 + target.key_capacity;
-                        let union_needle_ctrl: i64 = 128 + (union_hash & 127);
-                        var zero_ctrl: u8[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-                        let zero_ptr: *u8 = &raw zero_ctrl[0];
                         let ctrl_ptr: *u8 = &raw target.storage[union_ctrl_base + union_slot];
-                        let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
+                        let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, union_zero_ptr);
                         var first_empty: i64 = 32;
                         if empty_mask != 0 {
-                    first_empty = trailing_zeros(empty_mask);
-                }
+                            first_empty = trailing_zeros(empty_mask);
+                        }
+                        var before: i64 = 4294967295;
+                        if first_empty < 32 {
+                            before = (1 << first_empty) - 1;
+                        }
+                        var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, union_needle_ptr) & before;
                         var found_match: bool = false;
-                        var lm: i64 = 0;
-                        while lm < first_empty {
-                            if target.storage[union_ctrl_base + union_slot + lm] as i64 == union_needle_ctrl {
-                                if union_slots[union_slot + lm] == union_slot_value {
-                                    found_match = true;
-                                    break;
-                                }
+                        while candidates != 0 {
+                            let bit: i64 = trailing_zeros(candidates);
+                            candidates = candidates & (candidates - 1);
+                            if union_slots[union_slot + bit] == union_slot_value {
+                                found_match = true;
+                                break;
                             }
-                            lm += 1;
                         }
                         if found_match {
                             union_found = true;
@@ -1220,30 +1226,36 @@ pub fn intersection(target: &mut HashSet, other: &HashSet) -> error? {
                 let inter_capacity: i64 = other.capacity;
                 let inter_mask: i64 = inter_capacity - 1;
                 var inter_slot: i64 = inter_hash & inter_mask;
+                let inter_ctrl_base: i64 = inter_capacity * 16 + other.key_capacity;
+                let inter_needle_ctrl: i64 = 128 + (inter_hash & 127);
+                let inter_needle_word: i64 = inter_needle_ctrl * 72340172838076673;
+                var inter_zero_words: i64[4] = [0, 0, 0, 0];
+                var inter_needle_words: i64[4] = [inter_needle_word, inter_needle_word, inter_needle_word, inter_needle_word];
+                let inter_zero_ptr: *u8 = (&raw inter_zero_words[0]) as *u8;
+                let inter_needle_ptr: *u8 = (&raw inter_needle_words[0]) as *u8;
                 present = false;
                 var inter_done: bool = false;
                 while inter_done == false {
                     if inter_slot + 32 <= inter_capacity {
-                        let inter_ctrl_base: i64 = inter_capacity * 16 + other.key_capacity;
-                        let inter_needle_ctrl: i64 = 128 + (inter_hash & 127);
-                        var zero_ctrl: u8[32] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
-                        let zero_ptr: *u8 = &raw zero_ctrl[0];
                         let ctrl_ptr: *u8 = &raw other.storage[inter_ctrl_base + inter_slot];
-                        let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
+                        let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, inter_zero_ptr);
                         var first_empty: i64 = 32;
                         if empty_mask != 0 {
-                    first_empty = trailing_zeros(empty_mask);
-                }
-                        var lm: i64 = 0;
+                            first_empty = trailing_zeros(empty_mask);
+                        }
+                        var before: i64 = 4294967295;
+                        if first_empty < 32 {
+                            before = (1 << first_empty) - 1;
+                        }
+                        var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, inter_needle_ptr) & before;
                         var found_match: bool = false;
-                        while lm < first_empty {
-                            if other.storage[inter_ctrl_base + inter_slot + lm] as i64 == inter_needle_ctrl {
-                                if inter_slots[inter_slot + lm] == inter_slot_value {
-                                    found_match = true;
-                                    break;
-                                }
+                        while candidates != 0 {
+                            let bit: i64 = trailing_zeros(candidates);
+                            candidates = candidates & (candidates - 1);
+                            if inter_slots[inter_slot + bit] == inter_slot_value {
+                                found_match = true;
+                                break;
                             }
-                            lm += 1;
                         }
                         if found_match {
                             present = true;

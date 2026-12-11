@@ -262,9 +262,6 @@ io_read_file:
     pop rbp
     ret
 
-section .note.GNU-stack noalloc noexec nowrite progbits
-
-
 section .bss
 alignb 16
 __protea_io_copy_buffer: resb 8192
@@ -443,3 +440,5 @@ io_copy:
     pop rbx
     pop rbp
     ret
+
+section .note.GNU-stack noalloc noexec nowrite progbits

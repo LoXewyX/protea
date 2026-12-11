@@ -31,6 +31,7 @@ TARGET = HERE / "target"
 # up to 16% MAD) remains a measurement issue handled with `--pin 4` or sibling
 # isolation, not by giving up the core.
 DEFAULT_PIN_CPUS = "0,2"
+C_OPT_FLAGS = ("-O3",)
 SMT_SIBLINGS_PATH = "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
 THREAD_SPAWN_MARKERS = (
     "thread::spawn", "thread::join", "thread::pin_cpu", "std::thread",
@@ -205,6 +206,15 @@ WORKLOADS = {
         "clock": "monotonic wall clock",
         "description": "Protea async facade (currently OS threads) versus Rust std::thread lifecycle",
     },
+    "async-await": {
+        "rust": HERE / "benchmark_async_await.rs",
+        "protea": HERE / "benchmark_async_await.p",
+        "c": HERE / "benchmark_async_await.c",
+        "checksum": 1_024,
+        "pin": "0,1,2,3",
+        "clock": "monotonic wall clock",
+        "description": "1,024 tasks spawned and awaited through each language's async facility: Protea std::async (OS thread per task), Rust async fn on a std-only executor, and C stackful coroutines over ucontext",
+    },
     "channel-mpmc-throughput": {
         "rust": HERE / "benchmark_channel.rs",
         "protea": HERE / "benchmark_channel.p",
@@ -217,14 +227,14 @@ WORKLOADS = {
         "protea": HERE / "benchmark_channel_small.p",
         "checksum": 339_998_300_000,
         "clock": "monotonic wall clock",
-        "description": "200,000 values through a bounded channel with a 128-slot ring, whose derived tail publication stride is 16 between the 8 of the 64-slot default and the 32 of the 256-slot workload",
+        "description": "200,000 values through a bounded channel with a 128-slot ring, whose derived tail publication stride is 32 between the 16 of the 64-slot default and the 64 of the 256-slot workload",
     },
     "channel-medium-throughput": {
         "rust": HERE / "benchmark_channel_medium.rs",
         "protea": HERE / "benchmark_channel_medium.p",
         "checksum": 339_998_300_000,
         "clock": "monotonic wall clock",
-        "description": "200,000 values through a bounded channel with a 256-slot ring, where the derived tail publication stride is 32 and still below its cap",
+        "description": "200,000 values through a bounded channel with a 256-slot ring, where the derived tail publication stride is 64 and still below its cap",
     },
     "channel-capped-throughput": {
         "rust": HERE / "benchmark_channel_capped.rs",
@@ -445,6 +455,37 @@ WORKLOADS = {
         "clock": "monotonic wall clock",
         "description": "128 four-worker completion fan-ins using Protea waitgroup versus Rust Barrier",
     },
+    "sync-mutex-contention": {
+        "rust": HERE / "benchmark_sync_mutex.rs",
+        "protea": HERE / "benchmark_sync_mutex.p",
+        "checksum": 250_000,
+        "pin": "0,1,2,3",
+        "clock": "monotonic wall clock",
+        "description": "250,000 contended lock/increment/unlock rounds on one mutex from four threads plus the main thread",
+    },
+    "sync-rwlock-readers": {
+        "rust": HERE / "benchmark_sync_rwlock.rs",
+        "protea": HERE / "benchmark_sync_rwlock.p",
+        "checksum": 400_000,
+        "pin": "0,1,2,3",
+        "clock": "monotonic wall clock",
+        "description": "400,000 read-lock/unlock rounds on one shared rwlock from three threads plus the main thread, each summing the guarded value",
+    },
+    "sync-condvar-handoff": {
+        "rust": HERE / "benchmark_sync_condvar.rs",
+        "protea": HERE / "benchmark_sync_condvar.p",
+        "checksum": 40_000,
+        "pin": "0,2",
+        "clock": "monotonic wall clock",
+        "description": "20,000 mutex-plus-condvar hand-offs ping-ponged between the main thread and one worker",
+    },
+    "process-spawn-wait": {
+        "rust": HERE / "benchmark_process_spawn.rs",
+        "protea": HERE / "benchmark_process_spawn.p",
+        "checksum": 200,
+        "clock": "monotonic wall clock",
+        "description": "200 sequential /bin/sh -c true spawn plus wait cycles; both sides pay the same shell exec",
+    },
 }
 
 
@@ -491,8 +532,10 @@ def smt_siblings(cpu: int) -> set[int]:
 
 
 def spawns_threads(config: dict[str, object]) -> bool:
-    """Whether either implementation of a workload creates its own threads."""
-    for key in ("rust", "protea"):
+    """Whether any implementation of a workload creates its own threads."""
+    for key in ("rust", "protea", "c"):
+        if key not in config:
+            continue
         try:
             source = Path(config[key]).read_text(encoding="utf-8")
         except OSError:
@@ -695,15 +738,20 @@ def run_workload(
     name: str,
     config: dict[str, object],
     rustc: str,
+    cc: str | None,
     args: argparse.Namespace,
 ) -> tuple[float, float, float, float]:
     rust_source = Path(config["rust"])
     protea_source = Path(config["protea"])
+    c_source = Path(config["c"]) if "c" in config else None
+    if c_source is not None and cc is None:
+        raise SystemExit(f"Missing required tool for {name}: cc (C compiler)")
     expected_checksum = int(config["checksum"])
     run_args = [str(value) for value in config.get("args", [])]
     pin = resolve_pin(args, config)
     rust_exe = TARGET / f"benchmark-{name}-rust"
     protea_exe = TARGET / f"benchmark-{name}-protea"
+    c_exe = TARGET / f"benchmark-{name}-c"
 
     # Protea uses `@` for attributes everywhere (including the Rust reference
     # implementations). rustc only understands `#[...]`, so preprocess the
@@ -744,13 +792,20 @@ def run_workload(
     protea_command.extend(["-o", str(protea_exe)])
     run_checked(protea_command)
 
+    if c_source is not None:
+        print(f"Building C ({cc} {' '.join(C_OPT_FLAGS)})...")
+        run_checked([str(cc), *C_OPT_FLAGS, str(c_source), "-o", str(c_exe)])
+
     with isolated_siblings(pin, args.isolate):
-        samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
-        checksums: dict[str, set[int]] = {"Rust": set(), "Protea": set()}
-        process_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
-        cpu_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
-        rss_samples: dict[str, list[int]] = {"Rust": [], "Protea": []}
         executables = [("Rust", rust_exe, "rust"), ("Protea", protea_exe, "protea")]
+        if c_source is not None:
+            executables.append(("C", c_exe, "c"))
+        labels = [label for label, _exe, _language in executables]
+        samples: dict[str, list[int]] = {label: [] for label in labels}
+        checksums: dict[str, set[int]] = {label: set() for label in labels}
+        process_samples: dict[str, list[int]] = {label: [] for label in labels}
+        cpu_samples: dict[str, list[int]] = {label: [] for label in labels}
+        rss_samples: dict[str, list[int]] = {label: [] for label in labels}
 
         for _ in range(args.warmups):
             for label, exe, language in executables:
@@ -771,34 +826,38 @@ def run_workload(
             if pair.get("Rust", 0):
                 paired_ratios.append(pair["Protea"] / pair["Rust"])
 
-        if len(checksums["Rust"]) != 1 or len(checksums["Protea"]) != 1:
-            raise SystemExit(f"Non-deterministic checksum(s) for {name}: {checksums}")
-        rust_checksum = next(iter(checksums["Rust"]))
-        protea_checksum = next(iter(checksums["Protea"]))
-        if rust_checksum != protea_checksum or rust_checksum != expected_checksum:
-            raise SystemExit(
-                f"Checksum mismatch for {name}: Rust={rust_checksum}, Protea={protea_checksum}, "
-                f"expected={expected_checksum}"
-            )
+        for label in labels:
+            found = checksums[label]
+            if len(found) != 1:
+                raise SystemExit(f"Non-deterministic checksum(s) for {name}/{label}: {found}")
+            checksum = next(iter(found))
+            if checksum != expected_checksum:
+                raise SystemExit(
+                    f"Checksum mismatch for {name}/{label}: {checksum}, "
+                    f"expected={expected_checksum}"
+                )
 
         clock_description = str(config.get("clock", "per-thread CPU clock; excludes scheduler wait"))
         print(f"\nTimed workload ({clock_description}):")
-        summarize("Rust", samples["Rust"])
-        summarize("Protea", samples["Protea"])
+        for label in labels:
+            summarize(label, samples[label])
         rust_central = central_value(samples["Rust"], args.stat)
         protea_central = central_value(samples["Protea"], args.stat)
         label = {"median": "medians", "min": "mins", "trimmed": "trimmed medians"}.get(args.stat, "medians")
         if rust_central:
             print(f"Ratio of {label}: {protea_central / rust_central:.3f}x (above 1.0 means Protea took longer)")
+            if "C" in samples:
+                c_central = central_value(samples["C"], args.stat)
+                print(f"Ratio of {label} (C/Rust): {c_central / rust_central:.3f}x (above 1.0 means C took longer)")
         print(f"Median paired ratio: {statistics.median(paired_ratios):.3f}x")
 
         print("\nWhole-process wall time (includes process startup and output):")
-        summarize("Rust", process_samples["Rust"])
-        summarize("Protea", process_samples["Protea"])
+        for label in labels:
+            summarize(label, process_samples[label])
         wall_ratio = central_value(process_samples["Protea"], args.stat) / central_value(
             process_samples["Rust"], args.stat
         )
-        print(f"Matching checksum: {rust_checksum}")
+        print(f"Matching checksum: {expected_checksum}")
 
         # RSS sampling runs after timing so the sampler cannot steal time from
         # the measured workload. One run is always collected; --memory-runs
@@ -813,7 +872,7 @@ def run_workload(
                 rss_samples[label].append(rss_kib)
 
         print("\nResource usage (whole process; CPU can exceed 100% across threads):")
-        for label in ("Rust", "Protea"):
+        for label in labels:
             cpu_percent = statistics.median(
                 100.0 * cpu_ns / process_ns
                 for cpu_ns, process_ns in zip(cpu_samples[label], process_samples[label])
@@ -824,7 +883,7 @@ def run_workload(
 
         if args.memory_runs:
             print("\nAdditional peak resident memory samples (sampled VmHWM):")
-            for label in ("Rust", "Protea"):
+            for label in labels:
                 print(
                     f"{label:16} median {statistics.median(rss_samples[label]):8.0f} KiB  "
                     f"min {min(rss_samples[label]):8d} KiB  max {max(rss_samples[label]):8d} KiB"
@@ -987,13 +1046,17 @@ def main() -> int:
         unavailable = [str(path) for path in args.ab if not path.is_file()]
         if unavailable:
             parser.error("--ab binaries not found: " + ", ".join(unavailable))
+    names = list(WORKLOADS) if args.workload == "all" else [args.workload]
+    needs_c = any("c" in WORKLOADS[name] for name in names)
     needed_tools = ("taskset",) if args.ab is not None else ("rustc", "nasm", "ld")
+    if args.ab is None and needs_c:
+        needed_tools = (*needed_tools, "cc")
     tool_paths = {name: shutil.which(name) for name in needed_tools}
     missing = [name for name, path in tool_paths.items() if path is None]
     if missing:
         raise SystemExit(
             "Missing required tools: " + ", ".join(missing) +
-            ". Install Rust, NASM, and GNU binutils before running the benchmark."
+            ". Install Rust, NASM, GNU binutils, and a C compiler (cc) before running the benchmark."
         )
     if not (ROOT / "proteac.py").is_file():
         raise SystemExit(f"Protea compiler not found: {ROOT / 'proteac.py'}")
@@ -1017,17 +1080,18 @@ def main() -> int:
                 f"{DEFAULT_PIN_CPUS} otherwise) except workloads that place their own threads",
     }.get(args.pin, f"CPUs {args.pin}")
     print(f"CPU pinning: {pin_summary}")
-    names = list(WORKLOADS) if args.workload == "all" else [args.workload]
     ratios: list[tuple[float, float, float, float]] = []
     for name in names:
         config = WORKLOADS[name]
         if args.ab is not None:
             run_ab(name, config, (args.ab[0], args.ab[1]), args)
             continue
-        for key in ("rust", "protea"):
-            if not Path(config[key]).is_file():
+        for key in ("rust", "protea", "c"):
+            if key in config and not Path(config[key]).is_file():
                 raise SystemExit(f"Benchmark source missing: {config[key]}")
-        ratios.append(run_workload(name, config, tool_paths["rustc"], args))
+        ratios.append(
+            run_workload(name, config, tool_paths["rustc"], tool_paths.get("cc"), args)
+        )
 
     if len(ratios) > 1:
         cpu_geomean = math.exp(sum(math.log(cpu) for cpu, _wall, _cpu_use, _rss in ratios) / len(ratios))

@@ -16,6 +16,7 @@ benchmarks/**/target/
 
 # interop demo: exported assembly, cargo build directory, and the binary
 examples/interop/native/*.s
+benchmarks/interop_math/helper.s
 examples/interop/interop
 examples/interop/rust/target/
 examples/interop/cargo_serde/native/

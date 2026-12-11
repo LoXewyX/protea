@@ -8,35 +8,35 @@ use std::set;
 use std::string;
 
 fn main() -> error? {
-    var letters: String = set::new();
+    var letters: Set = set::new();
     set::add(&mut letters, "a");
     set::add(&mut letters, "b");
     set::add(&mut letters, "c");
 
     io::println(letters.as_str());
-    io::println(set::len(letters.as_str()));
-    io::println(set::has(letters.as_str(), "b"));
-    io::println(set::values_json(letters.as_str()).as_str());
+    io::println(set::len(&letters));
+    io::println(set::has(&letters, "b"));
+    io::println(set::values_json(&letters).as_str());
     io::println(json::has_key(letters.as_str(), "c"));
 
-    var other: String = set::new();
+    var other: Set = set::new();
     set::add(&mut other, "b");
     set::add(&mut other, "d");
 
-    let merged: error? = set::union(&mut letters, other.as_str());
+    let merged: error? = set::union(&mut letters, &other);
     if merged != null {
         ret merged;
     }
-    io::println(set::values_json(letters.as_str()).as_str());
+    io::println(set::values_json(&letters).as_str());
 
-    let common: error? = set::intersection(&mut letters, other.as_str());
+    let common: error? = set::intersection(&mut letters, &other);
     if common != null {
         ret common;
     }
-    io::println(set::values_json(letters.as_str()).as_str());
+    io::println(set::values_json(&letters).as_str());
 
     // Fixed-capacity set: try_add never reallocates.
-    var fixed: String = set::new_static(16);
+    var fixed: Set = set::new_static(16);
     let first: error? = set::try_add(&mut fixed, "a");
     if first != null {
         ret first;
@@ -47,5 +47,9 @@ fn main() -> error? {
 
     set::clear(&mut letters);
     io::println(letters.as_str());
+
+    set::free(&mut letters);
+    set::free(&mut other);
+    set::free(&mut fixed);
     ret null;
 }

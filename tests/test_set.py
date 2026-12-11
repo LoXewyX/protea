@@ -51,34 +51,34 @@ class NativeSetTests(unittest.TestCase):
                 use std::string;
 
                 fn main() -> error? {
-                    var s: String = set::new();
+                    var s: Set = set::new();
                     set::add(&mut s, "a");
                     set::add(&mut s, "b");
                     set::add(&mut s, "c");
                     io::println(s.as_str());
-                    io::println(set::len(s.as_str()));
-                    io::println(set::has(s.as_str(), "b"));
-                    io::println(set::has(s.as_str(), "z"));
-                    io::println(set::values_json(s.as_str()).as_str());
+                    io::println(set::len(&s));
+                    io::println(set::has(&s, "b"));
+                    io::println(set::has(&s, "z"));
+                    io::println(set::values_json(&s).as_str());
                     io::println(json::has_key(s.as_str(), "c"));
 
-                    var other: String = set::new();
+                    var other: Set = set::new();
                     set::add(&mut other, "b");
                     set::add(&mut other, "d");
 
-                    let merged: error? = set::union(&mut s, other.as_str());
+                    let merged: error? = set::union(&mut s, &other);
                     io::println(merged == null);
-                    io::println(set::values_json(s.as_str()).as_str());
+                    io::println(set::values_json(&s).as_str());
 
-                    let common: error? = set::intersection(&mut s, other.as_str());
+                    let common: error? = set::intersection(&mut s, &other);
                     io::println(common == null);
-                    io::println(set::values_json(s.as_str()).as_str());
+                    io::println(set::values_json(&s).as_str());
 
                     let removed: error? = set::remove(&mut s, "b");
                     io::println(removed != null);
-                    io::println(set::values_json(s.as_str()).as_str());
+                    io::println(set::values_json(&s).as_str());
 
-                    var fixed: String = set::new_static(16);
+                    var fixed: Set = set::new_static(16);
                     let first: error? = set::try_add(&mut fixed, "a");
                     io::println(first == null);
                     let second: error? = set::try_add(&mut fixed, "b");
@@ -133,7 +133,7 @@ class NativeSetTests(unittest.TestCase):
                 use std::string;
 
                 fn main() -> error? {
-                    var s: String = set::new();
+                    var s: Set = set::new();
                     var i: i64 = 0;
                     while i < 4000 {
                         let key: String = i.to_string();
@@ -141,10 +141,10 @@ class NativeSetTests(unittest.TestCase):
                         if added != null { ret added; }
                         i += 1;
                     }
-                    io::println(set::len(s.as_str()));
-                    io::println(set::has(s.as_str(), "0"));
-                    io::println(set::has(s.as_str(), "3999"));
-                    io::println(set::has(s.as_str(), "4000"));
+                    io::println(set::len(&s));
+                    io::println(set::has(&s, "0"));
+                    io::println(set::has(&s, "3999"));
+                    io::println(set::has(&s, "4000"));
                     ret null;
                 }
                 """,
@@ -173,8 +173,8 @@ class NativeSetTests(unittest.TestCase):
                 use std::string;
 
                 fn main() -> error? {
-                    var a: String = set::new();
-                    var b: String = set::new();
+                    var a: Set = set::new();
+                    var b: Set = set::new();
                     var i: i64 = 0;
                     while i < 1000 {
                         let key_a: String = i.to_string();
@@ -187,18 +187,18 @@ class NativeSetTests(unittest.TestCase):
                         set::add(&mut b, key_b.as_str());
                         i += 1;
                     }
-                    let merged: error? = set::union(&mut a, b.as_str());
+                    let merged: error? = set::union(&mut a, &b);
                     if merged != null { ret merged; }
-                    io::println(set::len(a.as_str()));
-                    io::println(set::has(a.as_str(), "0"));
-                    io::println(set::has(a.as_str(), "1499"));
-                    io::println(set::has(a.as_str(), "1500"));
-                    let common: error? = set::intersection(&mut a, b.as_str());
+                    io::println(set::len(&a));
+                    io::println(set::has(&a, "0"));
+                    io::println(set::has(&a, "1499"));
+                    io::println(set::has(&a, "1500"));
+                    let common: error? = set::intersection(&mut a, &b);
                     if common != null { ret common; }
-                    io::println(set::len(a.as_str()));
-                    io::println(set::has(a.as_str(), "500"));
-                    io::println(set::has(a.as_str(), "999"));
-                    io::println(set::has(a.as_str(), "0"));
+                    io::println(set::len(&a));
+                    io::println(set::has(&a, "500"));
+                    io::println(set::has(&a, "999"));
+                    io::println(set::has(&a, "0"));
                     ret null;
                 }
                 """,
@@ -224,25 +224,24 @@ class NativeSetTests(unittest.TestCase):
                 """
                 use std::io;
                 use std::set;
-                use std::string;
 
                 fn main() -> error? {
-                    var a: String = set::new();
+                    var a: Set = set::new();
                     set::add(&mut a, "a\\\"b");
                     set::add(&mut a, "c\\\\d");
 
-                    var b: String = set::parse("{\\\"a\\\\u0022b\\\":null,\\\"z\\\":null}");
-                    let merged: error? = set::union(&mut a, b.as_str());
+                    var b: Set = set::parse("{\\\"a\\\\u0022b\\\":null,\\\"z\\\":null}");
+                    let merged: error? = set::union(&mut a, &b);
                     io::println(merged == null);
-                    io::println(set::len(a.as_str()));
-                    io::println(set::has(a.as_str(), "a\\\"b"));
-                    io::println(set::has(a.as_str(), "z"));
+                    io::println(set::len(&a));
+                    io::println(set::has(&a, "a\\\"b"));
+                    io::println(set::has(&a, "z"));
 
-                    let common: error? = set::intersection(&mut a, b.as_str());
+                    let common: error? = set::intersection(&mut a, &b);
                     io::println(common == null);
-                    io::println(set::len(a.as_str()));
-                    io::println(set::has(a.as_str(), "a\\\"b"));
-                    io::println(set::has(a.as_str(), "c\\\\d"));
+                    io::println(set::len(&a));
+                    io::println(set::has(&a, "a\\\"b"));
+                    io::println(set::has(&a, "c\\\\d"));
                     ret null;
                 }
                 """,
@@ -268,17 +267,15 @@ class NativeSetTests(unittest.TestCase):
                 """
                 use std::io;
                 use std::set;
-                use std::string;
 
                 fn main() {
-                    var s: String = set::new();
+                    var s: Set = set::new();
                     let missing: error? = set::remove(&mut s, "x");
                     io::println(missing != null);
-                    let bad_union: error? = set::union(&mut s, "[1]");
-                    io::println(bad_union != null);
                     io::println(set::is_set("[1]"));
-                    io::println(set::parse("[1]").byte_len());
-                    io::println(set::len(s.as_str()));
+                    var bad: Set = set::parse("[1]");
+                    io::println(set::len(&bad));
+                    io::println(set::len(&s));
                 }
                 """,
                 directory,
@@ -291,4 +288,4 @@ class NativeSetTests(unittest.TestCase):
                 check=True,
                 timeout=10,
             )
-            self.assertEqual(result.stdout.splitlines(), ["true", "true", "false", "0", "0"])
+            self.assertEqual(result.stdout.splitlines(), ["true", "false", "0", "0"])
