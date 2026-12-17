@@ -23,8 +23,7 @@
 // slot iterator yet: read a member back with `get` after `set`, or keep the
 // keys yourself.
 
-use std::arena;
-use std::string;
+use std::{arena, string};
 
 // Each slot is self-contained in 32 bytes, so a probe loads one cache line and
 // gets everything the comparison needs:
@@ -68,9 +67,9 @@ fn empty_map() -> HashMap {
 inline fn slot_hash(hash: i64) -> i64 {
     // 0 marks an empty slot and -1 a tombstone; neither may be a live hash.
     if hash == 0 || hash == -1 {
-        ret -2;
+        ret -2
     }
-    ret hash;
+    hash
 }
 
 @nonnull
@@ -78,26 +77,24 @@ fn hash_string(value: &str) -> i64 {
     // An unsigned view makes every byte a 0..255 value on its own: the sign
     // fixup the signed view needed added a branch (or a cmov) per byte to
     // the innermost loop of every lookup.
-    let source: *u8 = value.as_ptr() as *u8;
-    let length: i64 = value.byte_len();
-    var hash: i64 = -3750763034362895579;
-    var position: i64 = 0;
+    let {source: *u8 = value.as_ptr() as *u8, length: i64 = value.byte_len()};
+    var {hash: i64 = -3750763034362895579, position: i64 = 0};
     while position < length {
         hash = (hash ^ source[position] as i64) * 1099511628211;
         position += 1;
     }
-    ret hash;
+    hash
 }
 
 @unsafe
 fn slot_region(target: &HashMap) -> *i64 {
-    ret target.storage as *i64;
+    target.storage as *i64
 }
 
 @unsafe
 fn key_region(target: &HashMap) -> *u8 {
     let base: *u8 = target.storage;
-    ret &raw base[target.capacity * SLOT_BYTES];
+    &raw base[target.capacity * SLOT_BYTES]
 }
 
 // Smallest power-of-two capacity that keeps `count` members under a 3/4 load.
@@ -106,14 +103,16 @@ fn capacity_for(count: i64) -> i64 {
     while slots * 3 < count * 4 {
         slots *= 2;
     }
-    ret slots;
+    slots
 }
 
 fn allocate(slot_count: i64, key_capacity: i64) -> HashMap {
-    let total: i64 = slot_count * SLOT_BYTES + key_capacity;
-    let arena_pointer: *u8 = arena::new(total);
+    let {
+        total: i64 = slot_count * SLOT_BYTES + key_capacity,
+        arena_pointer: *u8 = arena::new(total)
+    };
     if arena_pointer == null {
-        ret empty_map();
+        ret empty_map()
     }
     let storage: *u8 = arena::alloc(arena_pointer, total, 8);
     if storage == null {
@@ -139,33 +138,33 @@ fn allocate(slot_count: i64, key_capacity: i64) -> HashMap {
 // Empty map with `capacity` slots (rounded up to a power of two, at least 8).
 pub fn new_capacity(minimum: i64) -> HashMap {
     var actual: i64 = capacity_for(minimum);
-    ret allocate(actual, actual * 8);
+    allocate(actual, actual * 8)
 }
 
 pub fn new() -> HashMap {
-    ret new_capacity(8);
+    new_capacity(8)
 }
 
 // Empty map with room for `capacity` members before the next growth.
 pub fn with_capacity(members: i64) -> HashMap {
     if members <= 0 {
-        ret new();
+        ret new()
     }
-    ret new_capacity(members);
+    new_capacity(members)
 }
 
 pub fn free(target: &mut HashMap) {
     if target.arena != null {
         arena::free(target.arena);
     }
-    (*target) = empty_map();
+    *target = empty_map();
 }
 
 // Remove every member, keeping the current allocation.
 @unsafe
 pub fn clear(target: &mut HashMap) {
     if target.storage == null {
-        ret;
+        ret
     }
     let slots: *i64 = slot_region(target);
     var slot: i64 = 0;
@@ -179,26 +178,27 @@ pub fn clear(target: &mut HashMap) {
 }
 
 pub fn len(target: &HashMap) -> i64 {
-    ret target.count;
+    target.count
 }
 
 // Number of slots currently allocated.
 pub fn capacity(target: &HashMap) -> i64 {
-    ret target.capacity;
+    target.capacity
 }
 
 // Compare the key stored in `slot` with `key`, reading only that slot.
 @unsafe
 @nonnull
 fn key_equals(target: &HashMap, slot: i64, key: &str) -> bool {
-    let slots: *i64 = target.storage as *i64;
-    let base: i64 = slot * SLOT_WORDS;
-    let length: i64 = slots[base + 2];
+    let {
+        slots: *i64 = target.storage as *i64,
+        base: i64 = slot * SLOT_WORDS,
+        length: i64 = slots[base + 2]
+    };
     if length != key.byte_len() {
-        ret false;
+        ret false
     }
-    let source: *u8 = key.as_ptr() as *u8;
-    let payload: i64 = slots[base + 3];
+    let {source: *u8 = key.as_ptr() as *u8, payload: i64 = slots[base + 3]};
     if length <= INLINE_BYTES {
         // The key shares the slot's cache line, so the comparison needs no
         // second load and no bounds check: the stored length bounds it. The
@@ -208,19 +208,16 @@ fn key_equals(target: &HashMap, slot: i64, key: &str) -> bool {
         let packed_bytes: *u8 = (slots as i64 + (base + 3) * 8) as *u8;
         if length == INLINE_BYTES {
             // A full word is one compare, and the load stays inside the key.
-            ret (packed_bytes as *u64)[0] == (source as *u64)[0];
+            ret (packed_bytes as *u64)[0] == (source as *u64)[0]
         }
         // Four bytes at a time while they fit: an unaligned 32-bit load is one
         // instruction on x86 and never reads past `length`, so a 5-7 byte key
         // pays one word compare plus a short tail instead of five loop trips.
-        let packed_words: *u32 = packed_bytes as *u32;
-        let source_words: *u32 = source as *u32;
-        var position: i64 = 0;
-        var remaining: i64 = length;
-        var word_index: i64 = 0;
+        let {packed_words: *u32 = packed_bytes as *u32, source_words: *u32 = source as *u32};
+        var {position: i64 = 0, remaining: i64 = length, word_index: i64 = 0};
         while remaining >= 4 {
             if packed_words[word_index] != source_words[word_index] {
-                ret false;
+                ret false
             }
             word_index += 1;
             position += 4;
@@ -228,7 +225,7 @@ fn key_equals(target: &HashMap, slot: i64, key: &str) -> bool {
         }
         while position < length {
             if packed_bytes[position] != source[position] {
-                ret false;
+                ret false
             }
             position += 1;
         }
@@ -238,21 +235,23 @@ fn key_equals(target: &HashMap, slot: i64, key: &str) -> bool {
     var offset: i64 = 0;
     while offset < length {
         if stored[offset] != source[offset] {
-            ret false;
+            ret false
         }
         offset += 1;
     }
-    ret true;
+    true
 }
 
 // Copy `key` into `slot`: inline when it fits, otherwise into the long-key
 // area. Returns false when the key area is full.
 @unsafe
 fn store_key(target: &mut HashMap, slot: i64, key: &str) -> bool {
-    let length: i64 = key.byte_len();
-    let source: *u8 = key.as_ptr() as *u8;
-    let slots: *i64 = target.storage as *i64;
-    let base: i64 = slot * SLOT_WORDS;
+    let {
+        length: i64 = key.byte_len(),
+        source: *u8 = key.as_ptr() as *u8,
+        slots: *i64 = target.storage as *i64,
+        base: i64 = slot * SLOT_WORDS
+    };
     if length <= INLINE_BYTES {
         // Zero the word and write the key bytes into it in order; the slot is
         // little-endian, so no shift, mask, or constant per byte is needed.
@@ -266,10 +265,9 @@ fn store_key(target: &mut HashMap, slot: i64, key: &str) -> bool {
         ret true;
     }
     if target.key_bytes + length > target.key_capacity {
-        ret false;
+        ret false
     }
-    let area: *u8 = key_region(target);
-    let start: i64 = target.key_bytes;
+    let {area: *u8 = key_region(target), start: i64 = target.key_bytes};
     var offset: i64 = 0;
     while offset < length {
         area[start + offset] = source[offset];
@@ -277,7 +275,7 @@ fn store_key(target: &mut HashMap, slot: i64, key: &str) -> bool {
     }
     target.key_bytes = start + length;
     slots[base + 3] = (&raw area[start]) as i64;
-    ret true;
+    true
 }
 
 // Rebuild the table with at least twice the slots, dropping tombstones and
@@ -287,23 +285,25 @@ fn store_key(target: &mut HashMap, slot: i64, key: &str) -> bool {
 fn grow(target: &mut HashMap, extra: i64) {
     var next_capacity: i64 = target.capacity * 2;
     if next_capacity < 8 {
-        next_capacity = 8;
+        next_capacity = 8
     }
     while next_capacity * 3 < (target.count + extra) * 4 {
         next_capacity *= 2;
     }
     var next_key_capacity: i64 = target.key_capacity * 2;
     if next_key_capacity < 64 {
-        next_key_capacity = 64;
+        next_key_capacity = 64
     }
 
     var next: HashMap = allocate(next_capacity, next_key_capacity);
     if next.storage == null {
-        ret;
+        ret
     }
-    let mask: i64 = next_capacity - 1;
-    let next_slots: *i64 = slot_region(&next);
-    let next_area: *u8 = key_region(&next);
+    let {
+        mask: i64 = next_capacity - 1,
+        next_slots: *i64 = slot_region(&next),
+        next_area: *u8 = key_region(&next)
+    };
     var key_cursor: i64 = 0;
 
     // A map that never allocated (empty_map) has no old block to copy from.
@@ -313,18 +313,20 @@ fn grow(target: &mut HashMap, extra: i64) {
         while slot < target.capacity {
             let hash: i64 = slots[slot * SLOT_WORDS];
             if hash != 0 && hash != -1 {
-                let length: i64 = slots[slot * SLOT_WORDS + 2];
-                let payload: i64 = slots[slot * SLOT_WORDS + 3];
+                let {
+                    length: i64 = slots[slot * SLOT_WORDS + 2],
+                    payload: i64 = slots[slot * SLOT_WORDS + 3]
+                };
                 var placed: i64 = hash & mask;
                 while next_slots[placed * SLOT_WORDS] != 0 {
-                    placed = (placed + 1) & mask;
+                    placed = placed + 1 & mask;
                 }
                 let next_base: i64 = placed * SLOT_WORDS;
                 next_slots[next_base] = hash;
                 next_slots[next_base + 1] = slots[slot * SLOT_WORDS + 1];
                 next_slots[next_base + 2] = length;
                 if length <= INLINE_BYTES {
-                    next_slots[next_base + 3] = payload;
+                    next_slots[next_base + 3] = payload
                 } else {
                     let stored: *u8 = payload as *u8;
                     var position: i64 = 0;
@@ -346,13 +348,13 @@ fn grow(target: &mut HashMap, extra: i64) {
     if target.arena != null {
         arena::free(target.arena);
     }
-    (*target) = next;
+    *target = next;
 }
 
 // Make room for `additional` new members without rehashing.
 pub fn reserve(target: &mut HashMap, additional: i64) {
     if additional <= 0 {
-        ret;
+        ret
     }
     if target.capacity == 0 || (target.used + additional) * 4 > target.capacity * 3 {
         grow(target, additional);
@@ -365,67 +367,56 @@ fn find(target: &HashMap, key: &str) -> i64 {
     var hash: i64 = hash_string(key);
     // 0 marks an empty slot and -1 a tombstone, so neither may be a live hash.
     if hash == 0 || hash == -1 {
-        hash = -2;
+        hash = -2
     }
-    let slots: *i64 = target.storage as *i64;
-    let mask: i64 = target.capacity - 1;
-    var slot: i64 = hash & mask;
-    var probes: i64 = 0;
+    let {slots: *i64 = target.storage as *i64, mask: i64 = target.capacity - 1};
+    var {slot: i64 = hash & mask, probes: i64 = 0};
     while probes <= mask {
         let stored: i64 = slots[slot * SLOT_WORDS];
         if stored == 0 {
-            ret -1;
+            ret -1
         }
         if stored == hash && key_equals(target, slot, key) {
-            ret slot;
+            ret slot
         }
-        slot = (slot + 1) & mask;
+        slot = slot + 1 & mask;
         probes += 1;
     }
-    ret -1;
+    -1
 }
 
 @unsafe
 pub fn set(target: &mut HashMap, key: &str, value: i64) -> error? {
-    let length: i64 = key.byte_len();
-    let needed: i64 = length;
-    if target.capacity == 0
-        || (target.used + 1) * 4 > target.capacity * 3
-        || (length > INLINE_BYTES && target.key_bytes + needed > target.key_capacity)
-    {
+    let {length: i64 = key.byte_len(), needed: i64 = length};
+    if target.capacity == 0 || (target.used + 1) * 4 > target.capacity * 3 || length > INLINE_BYTES && target.key_bytes + needed > target.key_capacity {
         grow(target, 1);
         // A failed grow leaves the table untouched; report instead of writing
         // past the key arena.
-        if target.capacity == 0
-            || (target.used + 1) * 4 > target.capacity * 3
-            || (length > INLINE_BYTES && target.key_bytes + needed > target.key_capacity)
-        {
-            ret error("hashmap: out of memory");
+        if target.capacity == 0 || (target.used + 1) * 4 > target.capacity * 3 || length > INLINE_BYTES && target.key_bytes + needed > target.key_capacity {
+            ret error("hashmap: out of memory")
         }
     }
 
     var hash: i64 = hash_string(key);
     if hash == 0 || hash == -1 {
-        hash = -2;
+        hash = -2
     }
-    let slots: *i64 = target.storage as *i64;
-    let mask: i64 = target.capacity - 1;
-    var slot: i64 = hash & mask;
-    var tombstone: i64 = -1;
+    let {slots: *i64 = target.storage as *i64, mask: i64 = target.capacity - 1};
+    var {slot: i64 = hash & mask, tombstone: i64 = -1};
     while true {
         let stored: i64 = slots[slot * SLOT_WORDS];
         if stored == 0 {
-            break;
+            break
         }
         if stored == -1 {
             if tombstone < 0 {
-                tombstone = slot;
+                tombstone = slot
             }
         } else if stored == hash && key_equals(target, slot, key) {
             slots[slot * SLOT_WORDS + 1] = value;
             ret null;
         }
-        slot = (slot + 1) & mask;
+        slot = slot + 1 & mask;
     }
 
     var reused: bool = false;
@@ -444,16 +435,15 @@ pub fn set(target: &mut HashMap, key: &str, value: i64) -> error? {
     slots[slot * SLOT_WORDS + 2] = length;
     target.count += 1;
     if reused == false {
-        target.used += 1;
+        target.used += 1
     }
-    ret null;
 }
 
 pub fn has(target: &HashMap, key: &str) -> bool {
     if target.capacity == 0 {
-        ret false;
+        ret false
     }
-    ret find(target, key) >= 0;
+    find(target, key) >= 0
 }
 
 @unsafe
@@ -465,7 +455,7 @@ pub fn get(target: &HashMap, key: &str) -> (i64, error?) {
             ret slots[slot * SLOT_WORDS + 1], null;
         }
     }
-    ret 0, error("hashmap: missing key");
+    0, error("hashmap: missing key")
 }
 
 // Value of `key`, or `fallback` when the key is absent.
@@ -478,7 +468,7 @@ pub fn get_or(target: &HashMap, key: &str, fallback: i64) -> i64 {
             ret slots[slot * SLOT_WORDS + 1];
         }
     }
-    ret fallback;
+    fallback
 }
 
 @unsafe
@@ -492,5 +482,5 @@ pub fn remove(target: &mut HashMap, key: &str) -> error? {
             ret null;
         }
     }
-    ret error("hashmap: missing key");
+    error("hashmap: missing key")
 }

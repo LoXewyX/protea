@@ -8,6 +8,7 @@ from typing import (
 if TYPE_CHECKING:
     from .compiler import FunctionCompiler
 
+from .. import accel
 from ..errors import (
     ProteaError,
 )
@@ -372,11 +373,6 @@ class PressureMixin:
         else:
             return None
         return max(left_pressure, rhs_pressure)
-
-
-    @staticmethod
-    def _is_register_update_tree(node: Any, target_name: str) -> bool:
-        return FunctionCompiler._register_update_pressure(node, target_name) is not None
 
 
     @staticmethod
@@ -763,6 +759,9 @@ class PressureMixin:
 
     @classmethod
     def _nested_call_staging_pressure(cls, node: Any) -> int:
+        native = accel.ast_nested_call_staging_pressure(node)
+        if native is not None:
+            return native
         if isinstance(node, dict):
             pressure = 0
             if node.get("kind") == "call":
@@ -956,8 +955,8 @@ class PressureMixin:
         if rhs[0] != "imm" and scalar_size(lhs[2]) != scalar_size(rhs[2]):
             return False
 
-        left_kind, left_value, left_type = lhs
-        right_kind, right_value, right_type = rhs
+        left_kind, left_value, _ = lhs
+        right_kind, right_value, _ = rhs
         if right_kind == "imm":
             immediate = int(right_value)
             if -(1 << 31) <= immediate < (1 << 31):

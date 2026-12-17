@@ -44,11 +44,12 @@ _LOCATION_KEYS = frozenset({"_line", "_col", "_path"})
 
 def _strip_locations(value: Any) -> Any:
     """Return a copy of an AST/IR value without diagnostic source metadata."""
-    if isinstance(value, dict):
+    kind = type(value)
+    if kind is dict:
         return {key: _strip_locations(child) for key, child in value.items() if key not in _LOCATION_KEYS}
-    if isinstance(value, list):
+    if kind is list:
         return [_strip_locations(child) for child in value]
-    if isinstance(value, tuple):
+    if kind is tuple:
         return tuple(_strip_locations(child) for child in value)
     return value
 
@@ -56,6 +57,36 @@ def _strip_locations(value: Any) -> Any:
 def _structural_repr(value: Any) -> str:
     """Canonical repr for optimizer equality, ignoring source locations."""
     return repr(_strip_locations(value))
+
+
+def _structural_equal(left: Any, right: Any) -> bool:
+    """Compare two AST/IR values ignoring diagnostic source metadata.
+
+    Unlike ``_structural_repr(a) == _structural_repr(b)`` this allocates no
+    stripped copy or repr string and stops at the first differing field.
+    """
+    if left is right:
+        return True
+    left_kind = type(left)
+    right_kind = type(right)
+    if left_kind is not right_kind:
+        return False
+    if left_kind is dict:
+        left_keys = [key for key in left if key not in _LOCATION_KEYS]
+        if len(left_keys) != len(right) - sum(1 for key in right if key in _LOCATION_KEYS):
+            return False
+        for key in left_keys:
+            if key not in right or not _structural_equal(left[key], right[key]):
+                return False
+        return True
+    if left_kind is list or left_kind is tuple:
+        if len(left) != len(right):
+            return False
+        for a, b in zip(left, right, strict=True):
+            if not _structural_equal(a, b):
+                return False
+        return True
+    return left == right
 
 
 def _wrap_i64(value: int) -> int:
@@ -1917,19 +1948,6 @@ def _shift_counter_use(node: Any, name: str, shift: int) -> Any:
     return node
 
 
-def _replace_sum_base(expression: dict[str, Any], old: str, replacement: str) -> dict[str, Any]:
-    """Replace the unique accumulator at the base of a left-associated sum."""
-    copied = deepcopy(expression)
-    current = copied
-    while current.get("kind") == "binary" and current.get("op") == "+":
-        left = current.get("left", {})
-        if left.get("kind") == "var" and left.get("name") == old:
-            current["left"] = {"kind": "var", "name": replacement, "_type": "i64"}
-            return copied
-        current = left
-    raise AssertionError("validated accumulator base disappeared")
-
-
 def _affine_state_expression(state_name: str, index_name: str, factor: int, scale: int, offset: int) -> dict[str, Any]:
     """Build ``state * factor + index * scale + offset`` for a closed form step."""
     return {
@@ -2068,33 +2086,6 @@ def _quad_affine_loop_plan(
         "declarations": [],
         "finalizer": None,
     }
-
-
-def _match_induction_affine_expression(node: Any, counter_name: str) -> tuple[int, int] | None:
-    """Match the exact i64 expression ``counter * coefficient + offset``."""
-    if not isinstance(node, dict) or node.get("kind") != "binary" or node.get("op") != "+":
-        return None
-    left, right = node.get("left", {}), node.get("right", {})
-    if right.get("kind") == "int":
-        offset = int(right.get("value", 0))
-        product = left
-    elif left.get("kind") == "int":
-        offset = int(left.get("value", 0))
-        product = right
-    else:
-        return None
-    if not isinstance(product, dict) or product.get("kind") != "binary" or product.get("op") != "*":
-        return None
-    p_left, p_right = product.get("left", {}), product.get("right", {})
-    if p_left.get("kind") == "var" and p_left.get("name") == counter_name and p_right.get("kind") == "int":
-        coefficient = int(p_right.get("value", 0))
-    elif p_right.get("kind") == "var" and p_right.get("name") == counter_name and p_left.get("kind") == "int":
-        coefficient = int(p_left.get("value", 0))
-    else:
-        return None
-    if coefficient == 0 or node.get("_type", "i64") != "i64":
-        return None
-    return _wrap_i64(coefficient), _wrap_i64(offset)
 
 
 def _match_induction_scaled_expression(
@@ -2656,6 +2647,113 @@ def _inlinable_body(
         declarations.append((name, init))
         seen.add(name)
     return declarations, expression
+
+
+def inline_forwarding_calls(program: IRProgram) -> int:
+    """Call the wrapped function directly through pure forwarding wrappers.
+
+    Method syntax is sugar over a free function: `pub class App` implements
+    `fill_rect(self, ...)` as `fill_rect(self, ...)`, so `app.fill_rect(...)`
+    used to keep a second stack frame and argument shuffle that
+    `fill_rect(&mut app, ...)` did not have. The wrapper is only an alias when
+    its whole body is a single `ret callee(params...)` that forwards every
+    parameter unchanged, in the same order, with matching types. Rewriting the
+    call site to the callee is then exact and works for effectful functions and
+    non-scalar parameters, which the pure-scalar inliner cannot handle.
+
+    `noinline` wrappers are respected, cycles are left alone, and only call
+    nodes change: a wrapper used as a value keeps its own body. Returns the
+    number of rewritten call sites.
+    """
+    functions = {function.name: function for function in program.functions}
+
+    def type_key(typ: Any) -> str:
+        return typ if isinstance(typ, str) else repr(typ)
+
+    aliases: dict[str, str] = {}
+    for function in program.functions:
+        if function.noinline or function.name == "main":
+            continue
+        if len(function.body) != 1:
+            continue
+        statement = function.body[0]
+        kind = statement.get("kind")
+        if kind == "expr":
+            # A `void` wrapper lowers to an expression statement, not a tail.
+            call = statement.get("value")
+        elif kind in ("tail", "ret") and statement.get("values") is None:
+            call = statement.get("value")
+        else:
+            continue
+        if not isinstance(call, dict) or call.get("kind") != "call":
+            continue
+        target_name = call.get("name")
+        if (
+            not isinstance(target_name, str)
+            or target_name == function.name
+            or target_name not in functions
+            or call.get("_coerce_to") is not None
+        ):
+            continue
+        args = call.get("args") or []
+        if len(args) != len(function.params):
+            continue
+        if any(
+            arg.get("kind") != "var" or arg.get("name") != parameter
+            for arg, (parameter, _typ) in zip(args, function.params)
+        ):
+            continue
+        target = functions[target_name]
+        if len(target.params) != len(function.params):
+            continue
+        if type_key(target.return_type) != type_key(function.return_type):
+            continue
+        if any(
+            type_key(target_type) != type_key(wrapper_type)
+            for (_name, wrapper_type), (_other, target_type) in zip(
+                function.params, target.params
+            )
+        ):
+            continue
+        aliases[function.name] = target_name
+
+    def resolve(name: str) -> str:
+        seen = {name}
+        while name in aliases:
+            name = aliases[name]
+            if name in seen:
+                return ""
+            seen.add(name)
+        return name
+
+    resolved = {
+        name: target
+        for name in aliases
+        if (target := resolve(name)) and target != name
+    }
+    if not resolved:
+        return 0
+
+    rewritten = 0
+
+    def rewrite(value: Any) -> Any:
+        nonlocal rewritten
+        if isinstance(value, list):
+            return [rewrite(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(rewrite(item) for item in value)
+        if not isinstance(value, dict):
+            return value
+        if value.get("kind") == "call":
+            target = resolved.get(value.get("name"))
+            if target is not None:
+                value["name"] = target
+                rewritten += 1
+        return {key: rewrite(child) for key, child in value.items()}
+
+    for function in program.functions:
+        function.body = rewrite(function.body)
+    return rewritten
 
 
 def inline_small_functions(program: IRProgram) -> int:
@@ -4038,53 +4136,48 @@ def _reassigned_to_unknown_sign(value: Any, non_negative: set[str] | frozenset[s
     a variable whose every update preserves non-negativity (``i = i + 1``,
     ``affine = affine + 131``) is not reported.
     """
-    # A nested declaration or loop binding can shadow a name that was
-    # non-negative in the enclosing scope; treat those names as unsafe.
-    def declared_names(node: Any) -> set[str]:
-        names: set[str] = set()
+    if not getattr(sys.modules[__name__], "_accel_disabled", False):
+        from .accel import available as _accel_avail
+        from .accel import reassigned_to_unknown_sign as _accel_rus
 
-        def scan(child: Any) -> None:
-            if isinstance(child, dict):
-                # Variable *references* are also ``kind == "var"``; only a
-                # declaration carries a ``type`` alongside the name.
-                if child.get("kind") == "var" and "type" in child and isinstance(child.get("name"), str):
-                    names.add(child["name"])
-                for grandchild in child.values():
-                    scan(grandchild)
-            elif isinstance(child, (list, tuple)):
-                for grandchild in child:
-                    scan(grandchild)
-
-        scan(node)
-        return names
-
-    unsafe: set[str] = declared_names(value)
-
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            if node.get("kind") == "for_in":
+        if _accel_avail():
+            native = _accel_rus(value, non_negative)
+            if native is not None:
+                return native
+    unsafe: set[str] = set()
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            node_kind = node.get("kind")
+            # A nested declaration or loop binding can shadow a name that was
+            # non-negative in the enclosing scope; treat those names as unsafe.
+            if node_kind == "var" and "type" in node and isinstance(node.get("name"), str):
+                unsafe.add(node["name"])
+            elif node_kind == "for_in":
                 for key in ("name", "index_name"):
                     if isinstance(node.get(key), str):
                         unsafe.add(node[key])
-            if node.get("kind") == "match":
+            elif node_kind == "match":
                 # Match arm bindings are scoped per arm; do not reason about
                 # any name in a block that contains one.
                 unsafe.add("*")
-            if node.get("kind") == "assign":
+            elif node_kind == "assign":
                 target = node.get("target", {})
                 if target.get("kind") == "var" and isinstance(target.get("name"), str):
                     op = node.get("op", "=")
-                    value = node.get("value", {})
-                    keeps_sign = op in ("=", "+=") and _is_non_negative_expr(value, non_negative)
+                    right = node.get("value", {})
+                    keeps_sign = op in ("=", "+=") and _is_non_negative_expr(right, non_negative)
                     if not keeps_sign:
                         unsafe.add(target["name"])
-            for child in node.values():
-                walk(child)
-        elif isinstance(node, (list, tuple)):
-            for child in node:
-                walk(child)
-
-    walk(value)
+            if node_kind == "match":
+                # A match anywhere in the subtree already makes every name
+                # unsafe; no need to keep scanning for sign evidence.
+                return unsafe
+            stack.extend(node.values())
+        elif kind is list or kind is tuple:
+            stack.extend(node)
     return unsafe
 
 
@@ -4396,6 +4489,7 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     optimize_imperative_triangular_sums(program) if level >= 3 else 0
     self_tail_loops = optimize_self_tail_call_to_loop(program) if level >= 3 else 0
     inlined_calls = inline_small_functions(program) if level >= 2 else 0
+    forwarded_calls = inline_forwarding_calls(program)
     read_only_globals = _read_only_globals_by_function(program)
     known_functions = frozenset(fn.name for fn in program.functions)
     affine_exponentiations_applied = 0
@@ -4542,6 +4636,8 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
         program.passes.append("literal-dispatch-chain-folding")
     if protected_functions:
         program.passes.append("external-global-functions-preserved")
+    if forwarded_calls:
+        program.passes.append("forwarding-call-elision")
     if level >= 2:
         program.passes.extend(
             [
@@ -5095,7 +5191,7 @@ def _licm_declared_names(value: Any) -> set[str]:
     names: set[str] = set()
 
     def walk(node: Any) -> None:
-        if isinstance(node, dict):
+        if type(node) is dict:
             kind = node.get("kind")
             # Both declarations and variable expressions use kind="var";
             # only declarations carry a source-level "type" field.
@@ -5111,7 +5207,7 @@ def _licm_declared_names(value: Any) -> set[str]:
                         names.add(arm["_binding"])
             for child in node.values():
                 walk(child)
-        elif isinstance(node, (list, tuple)):
+        elif type(node) is list or type(node) is tuple:
             for child in node:
                 walk(child)
 
@@ -5121,42 +5217,45 @@ def _licm_declared_names(value: Any) -> set[str]:
 
 def _licm_loop_writes(value: Any) -> set[str]:
     """Find locals assigned or incremented anywhere in a loop region."""
-    written: set[str] = set()
+    if not getattr(sys.modules[__name__], "_accel_disabled", False):
+        from .accel import available as _accel_avail
+        from .accel import licm_loop_writes as _accel_llw
 
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            kind = node.get("kind")
-            if kind == "assign":
+        if _accel_avail():
+            native = _accel_llw(value)
+            if native is not None:
+                return native
+    written: set[str] = set()
+    stack: list[Any] = [value]
+    mutating_methods = {"push", "set", "pop", "insert", "remove", "clear", "free"}
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            node_kind = node.get("kind")
+            if node_kind == "assign":
                 target = node.get("target", {})
                 if target.get("kind") == "var":
                     written.add(target.get("name"))
-            elif kind == "assign_multi":
+            elif node_kind == "assign_multi":
                 for target in node.get("targets", []):
                     if target.get("kind") == "var":
                         written.add(target.get("name"))
-            elif kind == "postfix":
+            elif node_kind == "postfix":
                 target = node.get("target", {})
                 if target.get("kind") == "var":
                     written.add(target.get("name"))
-            elif kind == "call" and node.get("_method") and node.get("_method_name") in {
-                "push",
-                "set",
-                "pop",
-                "insert",
-                "remove",
-                "clear",
-                "free",
-            }:
+            elif (
+                node_kind == "call"
+                and node.get("_method")
+                and node.get("_method_name") in mutating_methods
+            ):
                 args = node.get("args", [])
                 if args and args[0].get("kind") == "var":
                     written.add(args[0].get("name"))
-            for child in node.values():
-                walk(child)
-        elif isinstance(node, (list, tuple)):
-            for child in node:
-                walk(child)
-
-    walk(value)
+            stack.extend(node.values())
+        elif kind is list or kind is tuple:
+            stack.extend(node)
     written.discard(None)
     return written
 
@@ -5469,13 +5568,15 @@ def loop_invariant_code_motion(
             return tuple(replace_candidates(item, replacements) for item in value)
         if not isinstance(value, dict):
             return value
-        replacement = replacements.get(_structural_repr(value))
-        if replacement is not None:
-            return {
-                "kind": "var",
-                "name": replacement,
-                "_type": value.get("_type", "i64"),
-            }
+        kind = value.get("kind")
+        if kind in ("int", "bool", "char", "null", "var", "unary", "binary", "compare_chain", "call"):
+            replacement = replacements.get(_structural_repr(value))
+            if replacement is not None:
+                return {
+                    "kind": "var",
+                    "name": replacement,
+                    "_type": value.get("_type", "i64"),
+                }
         return {
             key: replace_candidates(child, replacements)
             if key not in ("_type", "name", "type", "mutable", "_binding", "_binding_type")
@@ -5792,7 +5893,7 @@ def _literal_dispatch_run(
             or value is None
             or arm_scrutinee is None
             or arm_scrutinee[0] != name
-            or _structural_repr(arm_scrutinee[3]) != _structural_repr(guard)
+            or not _structural_equal(arm_scrutinee[3], guard)
             or arm_scrutinee[1] in seen
             or not _dispatch_arm_value(value, guard)
             or _value_type(value) not in _DISPATCH_RESULT_TYPES
@@ -5866,7 +5967,7 @@ def _nested_literal_dispatch(statement: dict[str, Any]) -> dict[str, Any] | None
                 return None
         elif (
             scrutinee[0] != name
-            or _structural_repr(scrutinee[3]) != _structural_repr(guard)
+            or not _structural_equal(scrutinee[3], guard)
             or body[0] != shape
             or (
                 shape == "assign"
@@ -6023,7 +6124,7 @@ def _if_expr_dispatch_match(node: dict[str, Any]) -> dict[str, Any] | None:
             name, scrutinee_expr, guard = arm_name, arm_scrutinee, arm_guard
             if guard is not None and not is_pure_scalar_expression(guard):
                 return None
-        elif arm_name != name or _structural_repr(arm_guard) != _structural_repr(guard):
+        elif arm_name != name or not _structural_equal(arm_guard, guard):
             return None
         value = yes[0]["value"]
         if (
@@ -8135,7 +8236,14 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
         for arm in node["arms"]:
             if arm.get("guard") is not None:
                 arm["guard"] = fold_expr(arm["guard"])
-            arm["value"] = fold_expr(arm["value"])
+            if arm.get("block") is not None:
+                arm["block"] = optimize_block(arm["block"])
+            else:
+                arm["value"] = fold_expr(arm["value"])
+        # A block arm may declare locals, so it cannot be replaced by the
+        # folded scrutinee arm the way a plain value arm can.
+        if any(arm.get("block") is not None for arm in node["arms"]):
+            return node
         scrutinee = node["value"]
         if scrutinee["kind"] in ("int", "char", "bool"):
             value = scrutinee["value"]
@@ -8250,12 +8358,8 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                     continue
                 x1, y1 = xor_term["left"], xor_term["right"]
                 x2, y2 = and_term["left"], and_term["right"]
-                same_order = _structural_repr(x1) == _structural_repr(x2) and _structural_repr(y1) == _structural_repr(
-                    y2
-                )
-                reverse_order = _structural_repr(x1) == _structural_repr(y2) and _structural_repr(
-                    y1
-                ) == _structural_repr(x2)
+                same_order = _structural_equal(x1, x2) and _structural_equal(y1, y2)
+                reverse_order = _structural_equal(x1, y2) and _structural_equal(y1, x2)
                 if not (same_order or reverse_order):
                     continue
                 add_terms[index] = {
@@ -8367,13 +8471,13 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 return {"kind": "bool", "value": True, "_type": "bool"}
         if (
             op in ("-", "^", "==", "!=", "<", "<=", ">", ">=")
-            and _structural_repr(left) == _structural_repr(right)
+            and _structural_equal(left, right)
             and _pure_expr(left)
         ):
             if op in ("-", "^"):
                 return {"kind": "int", "value": 0, "_type": node.get("_type", "i64")}
             return {"kind": "bool", "value": op in ("==", "<=", ">="), "_type": "bool"}
-        if op in ("&", "|") and _structural_repr(left) == _structural_repr(right) and _pure_expr(left):
+        if op in ("&", "|") and _structural_equal(left, right) and _pure_expr(left):
             return left
         # Strength reduction: modulo by a power of two. For unsigned types the
         # remainder is exactly the low bits, so the whole operation becomes a
@@ -8553,8 +8657,8 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 and right.get("kind") == "binary"
                 and right.get("op") == "|"
                 and (
-                    _structural_repr(left) == _structural_repr(right.get("left"))
-                    or _structural_repr(left) == _structural_repr(right.get("right"))
+                    _structural_equal(left, right.get("left"))
+                    or _structural_equal(left, right.get("right"))
                 )
             ):
                 return left
@@ -8563,8 +8667,8 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 and left.get("kind") == "binary"
                 and left.get("op") == "|"
                 and (
-                    _structural_repr(right) == _structural_repr(left.get("left"))
-                    or _structural_repr(right) == _structural_repr(left.get("right"))
+                    _structural_equal(right, left.get("left"))
+                    or _structural_equal(right, left.get("right"))
                 )
             ):
                 return right
@@ -8573,8 +8677,8 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 and right.get("kind") == "binary"
                 and right.get("op") == "&"
                 and (
-                    _structural_repr(left) == _structural_repr(right.get("left"))
-                    or _structural_repr(left) == _structural_repr(right.get("right"))
+                    _structural_equal(left, right.get("left"))
+                    or _structural_equal(left, right.get("right"))
                 )
             ):
                 return left
@@ -8583,8 +8687,8 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 and left.get("kind") == "binary"
                 and left.get("op") == "&"
                 and (
-                    _structural_repr(right) == _structural_repr(left.get("left"))
-                    or _structural_repr(right) == _structural_repr(left.get("right"))
+                    _structural_equal(right, left.get("left"))
+                    or _structural_equal(right, left.get("right"))
                 )
             ):
                 return right
@@ -8596,28 +8700,28 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 op == "+"
                 and right.get("kind") == "binary"
                 and right.get("op") == "-"
-                and _structural_repr(left) == _structural_repr(right.get("right"))
+                and _structural_equal(left, right.get("right"))
             ):
                 return right.get("left")
             if (
                 op == "+"
                 and left.get("kind") == "binary"
                 and left.get("op") == "-"
-                and _structural_repr(right) == _structural_repr(left.get("right"))
+                and _structural_equal(right, left.get("right"))
             ):
                 return left.get("left")
             # (x + a) - a == x  and  (x - a) + a == x.
             if op == "-" and left.get("kind") == "binary" and left.get("op") == "+":
-                if _structural_repr(left.get("right")) == _structural_repr(right):
+                if _structural_equal(left.get("right"), right):
                     return left.get("left")
-                elif _structural_repr(left.get("left")) == _structural_repr(right):
+                elif _structural_equal(left.get("left"), right):
                     return left.get("right")
             # a - (a - b) == b.
             if (
                 op == "-"
                 and right.get("kind") == "binary"
                 and right.get("op") == "-"
-                and _structural_repr(left) == _structural_repr(right.get("left"))
+                and _structural_equal(left, right.get("left"))
             ):
                 return right.get("right")
             # x % -1 == 0 (remainder is always zero).

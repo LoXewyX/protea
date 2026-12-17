@@ -1,6 +1,7 @@
 use std::io;
-use "modules/math.p";
+
 use "modules/json.p";
+use "modules/math.p";
 
 // A root-level parse can coexist with math::parse and json::parse.
 fn parse(value: i64) -> i64 {
@@ -8,7 +9,9 @@ fn parse(value: i64) -> i64 {
 }
 
 fn main() {
-    io::println("math::parse(5) = ", math::parse(5));
-    io::println("json::parse(5) = ", json::parse(5));
-    io::println("parse(5) = ", parse(5));
+    io::{
+        println("math::parse(5) = ", math::parse(5));
+        println("json::parse(5) = ", json::parse(5));
+        println("parse(5) = ", parse(5));
+    }
 }

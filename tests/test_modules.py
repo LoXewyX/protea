@@ -632,6 +632,46 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertIn("__protea_mod_math__double", asm)
         self.assertIn("__protea_mod_utils__triple", asm)
 
+    def test_nested_modules_can_import_public_types_and_their_methods(self):
+        self.write("shapes.p", """
+            pub type Point { pub x: i64 }
+            pub class Point {
+                pub fn get(self: &Point) -> i64 { self.x }
+            }
+        """)
+        # A module importing another module's type used to fail while the
+        # root could import it, so a layered project could not share a World.
+        # Loading shapes.p twice must also not duplicate its methods.
+        self.write("draw.p", """
+            use "shapes.p";
+            pub fn twice(p: &Point) -> i64 { p.get() * 2 }
+        """)
+        asm, _imports, _ir = self.compile("""
+            use "shapes.p";
+            use "draw.p";
+            fn main() {
+                var p: Point = Point { x: 21 };
+                @unused let value: i64 = draw::twice(&p);
+            }
+        """)
+        self.assertIn("__protea_mod_draw__twice", asm)
+
+    def test_nested_modules_can_alias_an_imported_type(self):
+        self.write("shapes.p", "pub type Point { pub x: i64 }")
+        self.write("draw.p", """
+            use "shapes.p"::{Point as P};
+            pub fn name(p: &P) -> i64 { p.x }
+        """)
+        asm, _imports, _ir = self.compile("""
+            use "shapes.p";
+            use "draw.p";
+            fn main() {
+                var p: Point = Point { x: 9 };
+                @unused let value: i64 = draw::name(&p);
+            }
+        """)
+        self.assertIn("__protea_mod_draw__name", asm)
+
     def test_path_alias_uses_fallback_targets_in_order(self):
         self.write("src/lib/value.p", "pub fn answer() -> i64 { 42 }")
         source = self.write("src/main.p", '''

@@ -413,7 +413,7 @@ gfx::free(&mut canvas);
 
 ### X11 windows
 
-`std::x11` is a dependency-free X11 client: it connects to the server's Unix
+`std::display::x11` is a dependency-free X11 client: it connects to the server's Unix
 socket, authenticates with the MIT-MAGIC-COOKIE-1 entry from `$XAUTHORITY` (or
 `~/.Xauthority`), and speaks the wire protocol directly, so no libc, Xlib, or
 XCB is involved. It implements the setup handshake, `CreateWindow`, `CreateGC`,
@@ -425,7 +425,7 @@ mutably:
 
 ```protea
 use std::gfx;
-use std::x11;
+use std::display::x11;
 
 var window: Window = x11::empty_window();
 let failure: error? = x11::open(&mut window, 640, 400, "fractal");
@@ -445,7 +445,7 @@ window manager's close request, or DestroyNotify). For games, `next_event`
 reports each input event without folding it into a summary:
 
 ```protea
-var event: x11::Event = x11::empty_event();
+var event: Event = x11::empty_event();
 let failure: error? = x11::next_event(&window, 16, &mut event);
 if event.kind == x11::EVENT_KEY_DOWN { /* event.keysym, event.keycode */ }
 if event.kind == x11::EVENT_MOUSE_MOVE { /* event.x, event.y */ }
@@ -461,10 +461,78 @@ supported, the client uses the root visual, and the window keeps the size given
 to `open`. See `examples/fractal_window.p`, which renders the fractal once,
 animates the palette, and repaints on Expose.
 
+### Wayland windows
+
+`std::display::wayland` is the matching Wayland client. It connects to
+`$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY` (defaulting to `/tmp/wayland-0`), binds
+`wl_compositor`, `wl_shm`, `xdg_wm_base` and `wl_seat` from the registry, and
+presents XRGB8888 frames through a `memfd` shared-memory buffer, so it also
+needs no libc or libwayland. It reports `EVENT_CLOSE` (the toplevel close
+request or a compositor error), keyboard and pointer events; the `EVENT_*`
+numbers match the X11 backend. Its public types are `WaylandWindow` and
+`WaylandEvent` so both display clients can be linked into one program.
+
+```protea
+use std::display::wayland;
+
+var window: WaylandWindow = wayland::empty_window();
+let failure: error? = wayland::open(&mut window, 640, 400, "hello");
+if failure != null { ret failure; }
+wayland::put_image(&window, canvas.width, canvas.height, canvas.pixels);
+var event: WaylandEvent = wayland::empty_event();
+let polled: error? = wayland::next_event(&mut window, 16, &mut event);
+if event.kind == wayland::EVENT_CLOSE { /* closed */ }
+if event.kind == wayland::EVENT_KEY_DOWN {
+    let symbol: i64 = wayland::key_symbol(event.keycode);
+}
+wayland::close(&mut window);
+```
+
+Wayland delivers evdev keycodes instead of X11 keysyms; `wayland::key_symbol`
+translates the common keys (letters, digits, arrows, Space, Enter, Escape,
+Tab and Backspace) to the same keysym values the X11 backend reports. The
+keymap event's file descriptor is consumed and closed by the client. The
+window keeps the size given to `open`, and only the first seat is used.
+
+### Choosing Wayland or X11
+
+`std::display::window` wraps both clients and picks one at runtime. `open`
+tries Wayland first and falls back to X11 when the compositor socket is missing
+or the required globals are unavailable, so the same binary runs on either
+session without a flag:
+
+```protea
+use std::display::window;
+
+var surface: Surface = window::empty_window();
+let failure: error? = window::open(&mut surface, 640, 400, "hello");
+if failure != null { ret failure; }
+var keymap: Keyboard = window::load_keymap(&surface);
+window::put_image(&surface, canvas.width, canvas.height, canvas.pixels);
+var event: InputEvent = window::empty_event();
+window::next_event(&mut surface, 16, &mut event);
+if event.kind == window::EVENT_KEY_DOWN {
+    let symbol: i64 = window::key_symbol(&keymap, event.keycode);
+}
+window::free_keymap(&mut keymap);
+window::close(&mut surface);
+```
+
+The event kinds and keysyms are the same on both backends, so input handling
+does not branch. The public type names are `Surface`, `InputEvent` and
+`Keyboard` because the compiler keeps one global type namespace and the X11
+client already owns `Window`, `Event` and `Keymap`.
+
+To require one protocol instead of trying both, pass `window::BACKEND_WAYLAND`
+or `window::BACKEND_X11` to `window::open_backend`. An explicit backend never
+falls back, so a missing compositor or X server is returned as an error;
+`window::BACKEND_AUTO` matches the behavior of `window::open`.
+
 ### 2D game engine
 
-`lib/game` is a small non-std engine on top of `std::x11`, `std::gfx` and
-`std::io`. It owns the window, a 60 Hz frame loop, keyboard and mouse state as
+`lib/game` is a small non-std engine on top of `std::display::window` (Wayland
+when available, X11 otherwise), `std::gfx` and `std::io`. It owns the window, a
+60 Hz frame loop, keyboard and mouse state as
 action bitmasks (`down`, `just_pressed`, `just_released`), scene fades
 (`go_to`), drawing helpers (rectangles, lines, circles, gradients, a 5x7 bitmap
 font, buttons and hover tests), and synthesized PCM sound effects through the
@@ -477,21 +545,38 @@ imports it through a path alias:
 ```
 
 ```protea
-use game;
+use game::{App, empty_app, SCENE_MENU};
 
 fn main() -> error? {
-    var app: App = game::empty_app();
-    let failure: error? = game::open(&mut app, 720, 520, "My Game");
+    var app: App = empty_app();
+    let failure: error? = app.open(720, 520, "My Game");
     if failure != null { ret failure; }
-    while game::running(&app) {
-        game::begin_frame(&mut app);
-        // ... draw the current scene ...
-        game::end_frame(&mut app);
+    while app.is_running() {
+        app.begin_frame();
+        if app.scene == SCENE_MENU { /* ... draw the current scene ... */ }
+        app.end_frame();
     }
-    game::close(&mut app);
+    app.close();
     ret null;
 }
 ```
+
+Every function that takes an `App` is also a method on it, so a game can use
+selective imports (`use game::{App, empty_app, SCENE_MENU, ACTION_LEFT};`) and
+call `app.text(...)`, `(app.down() & ACTION_LEFT) != 0`, `app.go_to(...)`, and so
+on. `app.button(...)` returns a `Button` with `hovered` and `clicked` fields. The
+free functions (`game::text(&mut app, ...)`, `game::open(&mut app, ...)`) remain
+available as the underlying implementation.
+
+The engine keeps tuning in public constants and fields rather than game-specific
+literals: `app.sample_rate` selects the audio rate passed to `io::audio_open`
+(and `chiptune::start_engine_at`), `app.button_style` skins `button`/`button_big`,
+and `move_with_input` updates a 2D point from the held action mask without call
+overhead (`@inline`). `chiptune` contains no embedded soundtrack: projects
+register flat score tables with `chiptune::request_score(track, data, steps)` for
+track ids `0..TRACK_CAPACITY-1`, choosing layer masks and style flags
+(`LAYER_LEAD`, `LAYER_PADS`, `STYLE_SOFT_PADS`, etc.). A track without a registered
+score plays silence instead of reading a built-in melody.
 
 `examples/orb_drift` is the full demo project (scenes, WASD and arrows, mouse hover
 and click pulses, particles, pause, game over and sound), and

@@ -28,61 +28,61 @@ pub fn open_mpsc(capacity: i64) -> Channel {
 pub class Channel {
     pub fn is_open(self: &Channel) -> bool {
         if self.handle == null {
-            ret false;
+            ret false
         }
-        ret not channel::is_closed(self.handle);
+        not channel::is_closed(self.handle)
     }
 
     pub fn send(self: &mut Channel, value: i64) -> bool {
         if self.handle == null {
-            ret false;
+            ret false
         }
         if self.mode == 1 {
-            ret channel::spsc_send(self.handle, value);
+            ret channel::spsc_send(self.handle, value)
         }
         if self.mode == 2 {
-            ret channel::mpsc_send(self.handle, value);
+            ret channel::mpsc_send(self.handle, value)
         }
-        ret channel::send(self.handle, value);
+        channel::send(self.handle, value)
     }
 
     pub fn try_send(self: &mut Channel, value: i64) -> bool {
         if self.handle == null {
-            ret false;
+            ret false
         }
         if self.mode == 1 {
-            ret channel::spsc_try_send(self.handle, value);
+            ret channel::spsc_try_send(self.handle, value)
         }
         if self.mode == 2 {
-            ret channel::mpsc_send(self.handle, value);
+            ret channel::mpsc_send(self.handle, value)
         }
-        ret channel::send_try(self.handle, value);
+        channel::send_try(self.handle, value)
     }
 
     pub fn recv(self: &mut Channel) -> (i64, bool) {
         if self.handle == null {
-            ret 0, false;
+            ret 0, false
         }
         if self.mode == 1 {
-            ret channel::spsc_recv(self.handle);
+            ret channel::spsc_recv(self.handle)
         }
         if self.mode == 2 {
-            ret channel::mpsc_recv(self.handle);
+            ret channel::mpsc_recv(self.handle)
         }
-        ret channel::recv(self.handle);
+        channel::recv(self.handle)
     }
 
     pub fn try_recv(self: &mut Channel) -> (i64, bool) {
         if self.handle == null {
-            ret 0, false;
+            ret 0, false
         }
         if self.mode == 1 {
-            ret channel::spsc_try_recv(self.handle);
+            ret channel::spsc_try_recv(self.handle)
         }
         if self.mode == 2 {
-            ret channel::mpsc_recv(self.handle);
+            ret channel::mpsc_recv(self.handle)
         }
-        ret channel::recv_try(self.handle);
+        channel::recv_try(self.handle)
     }
 
     pub fn close(self: &mut Channel) {

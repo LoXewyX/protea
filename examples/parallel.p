@@ -1,7 +1,4 @@
-use std::async;
-use std::io;
-use std::thread::runtime;
-use std::sync;
+use std::{async, io, sync, thread::runtime};
 
 @thread_entry
 fn complete_one(group: *u8) {
@@ -9,10 +6,12 @@ fn complete_one(group: *u8) {
 }
 
 fn main() {
-    let cpu_count: i64 = runtime::num_cpus();
-    let task_count: i64 = if cpu_count > 1 { 2 } else { 1 };
-    let previous_limit: i64 = runtime::maxprocs(task_count);
-    let current_limit: i64 = runtime::maxprocs(0);
+    let {
+        cpu_count: i64 = runtime::num_cpus(),
+        task_count: i64 = if cpu_count > 1 { 2 } else { 1 },
+        previous_limit: i64 = runtime::maxprocs(task_count),
+        current_limit: i64 = runtime::maxprocs(0)
+    };
 
     var group: *u8 = sync::waitgroup_new();
     if group == null {
@@ -22,8 +21,10 @@ fn main() {
     sync::waitgroup_add(group, task_count);
     var first: *u8 = async::spawn_ptr(complete_one, group);
     if first == null {
-        sync::waitgroup_add(group, -task_count);
-        sync::waitgroup_free(group);
+        sync::{
+            waitgroup_add(group, -task_count);
+            waitgroup_free(group);
+        }
         runtime::maxprocs(previous_limit);
         ret;
     }
@@ -41,6 +42,10 @@ fn main() {
     sync::waitgroup_free(group);
     runtime::maxprocs(previous_limit);
 
-    io::println("cpus=", cpu_count, " previous parallelism=", previous_limit,
-                " current parallelism=", current_limit);
+    io::println("cpus=",
+        cpu_count,
+        " previous parallelism=",
+        previous_limit,
+        " current parallelism=",
+        current_limit);
 }

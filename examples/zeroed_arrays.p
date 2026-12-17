@@ -13,9 +13,11 @@ fn main() {
     values[63] = 64;
     scratch[32] = 32;
 
-    io::println(values[0]);
-    io::println(values[32]);
-    io::println(values[63]);
-    io::println(scratch[0]);
-    io::println(scratch[32]);
+    io::{
+        println(values[0]);
+        println(values[32]);
+        println(values[63]);
+        println(scratch[0]);
+        println(scratch[32]);
+    }
 }

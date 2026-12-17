@@ -7,13 +7,16 @@ fn main() {
     *score_ref = 42;
 
     // The original value can be accessed again after the borrow's last use.
-    io::println(score);
-    io::println();
+    io::{
+        println(score);
+        println();
+    }
 
     // Multiple shared borrows may coexist.
-    let first: &i64 = &score;
-    let second: &i64 = &score;
-    io::println(*first);
-    io::println(*second);
-    io::println();
+    let {first: &i64 = &score, second: &i64 = &score};
+    io::{
+        println(*first);
+        println(*second);
+        println();
+    }
 }

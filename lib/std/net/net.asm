@@ -32,6 +32,7 @@ default rel
 
 %define SYS_READ       0
 %define SYS_WRITE      1
+%define SYS_SENDTO     44
 %define SYS_CLOSE      3
 %define SYS_SOCKET     41
 %define SYS_CONNECT    42
@@ -54,6 +55,7 @@ default rel
 %define SHUT_RDWR      2
 %define LISTEN_BACKLOG 1024
 %define EINTR          -4
+%define MSG_NOSIGNAL   0x4000
 
 section .rodata
 __protea_net_error: db "net: system call failed", 0
@@ -333,11 +335,16 @@ net_send:
     cmp r15, r14
     jae .send_ok
 
-    mov eax, SYS_WRITE
+    ; sendto with MSG_NOSIGNAL: a peer that closed the socket makes the
+    ; call fail with EPIPE instead of delivering SIGPIPE to the process.
+    mov eax, SYS_SENDTO
     mov rdi, r12
     lea rsi, [r13 + r15]
     mov rdx, r14
     sub rdx, r15
+    mov r10, MSG_NOSIGNAL
+    xor r8d, r8d
+    xor r9d, r9d
     syscall
     cmp rax, EINTR
     je .send_loop

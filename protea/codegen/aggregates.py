@@ -1297,7 +1297,7 @@ class AggregatesMixin:
                 continue
             if isinstance(field_type, StructType):
                 nested_values = value.get("_field_values")
-                if nested_values is not None and value.get("kind") == "struct_lit":
+                if nested_values is not None and value.get("kind") in ("struct_lit", "tuple_lit"):
                     self._emit_struct_initializer(field_type, absolute, nested_values)
                     continue
                 # Any other named-field value already denotes an address, so

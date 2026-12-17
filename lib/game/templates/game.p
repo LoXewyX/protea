@@ -9,73 +9,110 @@
 //   [build]
 //   std-path = "path/to/protea/lib"
 //
-//
-// The engine owns the window, the frame loop, input, fades and audio. Games
-// only draw the current scene and change state.
+// The engine owns the window, the frame loop, input, fades and audio. This
+// template only keeps the game state and rules. All tunables live in the
+// constants below; skinning buttons is a matter of changing app.button_style.
 
-use std::gfx;
-use game;
+use game::{App, Button, DEFAULT_FPS_CAP, empty_app, SCENE_MENU, SCENE_PLAY, ACTION_CANCEL};
 
-const SCENE_MENU: i64 = 0;
-const SCENE_PLAY: i64 = 1;
+const WINDOW_WIDTH: i64 = 640;
+const WINDOW_HEIGHT: i64 = 400;
+
+const BACKGROUND: u32 = 0x0c0e1c;
+const TEXT_COLOR: u32 = 0xffffff;
+const MUTED_COLOR: u32 = 0x8c96b4;
+const PLAYER_COLOR: u32 = 0x5aebbe;
+
+const PLAYER_RADIUS: i64 = 16;
+const HOVER_RADIUS: i64 = 22;
+const PLAYER_SPEED: f64 = 240.0;
+const START_X: f64 = 320.0;
+const START_Y: f64 = 200.0;
+
+const MENU_TITLE_Y: i64 = 120;
+const MENU_HINT_Y: i64 = 160;
+const MENU_BUTTON_Y: i64 = 220;
+const HUD_X: i64 = 20;
+const HUD_LABEL_Y: i64 = 20;
+const HUD_SCORE_Y: i64 = 36;
+
+const START_FREQUENCY: f64 = 660.0;
+const START_MS: i64 = 60;
+const START_VOLUME: i64 = 1800;
+const HIT_FREQUENCY: f64 = 880.0;
+const HIT_MS: i64 = 35;
+const HIT_VOLUME: i64 = 1400;
+
+// Inline helper so resetting a run is one call and adds no call overhead.
+@inline
+fn reset_run(player_x: &mut f64, player_y: &mut f64, score: &mut i64) {
+    *player_x = START_X;
+    *player_y = START_Y;
+    *score = 0;
+}
 
 fn main() -> error? {
-    var app: App = game::empty_app();
-    let failure: error? = game::open(&mut app, 640, 400, "My Game");
+    var app: App = empty_app();
+    app.set_fps_cap(DEFAULT_FPS_CAP);
+    let failure: error? = app.open(WINDOW_WIDTH, WINDOW_HEIGHT, "My Game");
     if failure != null {
-        ret failure;
+        ret failure
     }
 
-    var player_x: f64 = 320.0;
-    var player_y: f64 = 220.0;
-    var score: i64 = 0;
+    var {player_x: f64 = START_X, player_y: f64 = START_Y, score: i64 = 0};
 
-    while game::running(&app) {
-        game::begin_frame(&mut app);
+    while app.is_running() {
+        app.begin_frame();
 
         if app.scene_changed && app.scene == SCENE_PLAY {
-            player_x = 320.0;
-            player_y = 220.0;
-            score = 0;
+            reset_run(&mut player_x, &mut player_y, &mut score);
         }
 
         if app.scene == SCENE_MENU {
-            game::clear(&mut app, gfx::rgb(12, 14, 28));
-            game::text_size(&mut app, 2);
-            game::text_centered(&mut app, 320, 120, "MY GAME", gfx::rgb(255, 255, 255));
-            game::text_size(&mut app, 1);
-            game::text_centered(&mut app, 320, 160, "WASD TO MOVE", gfx::rgb(140, 150, 180));
-            if game::button(&mut app, 250, 220, 140, "START") {
-                game::go_to(&mut app, SCENE_PLAY);
-                game::beep(&mut app, 660.0, 60, 1800);
+            app.{
+                clear(BACKGROUND);
+                text_size(2);
+                text_centered(WINDOW_WIDTH / 2, MENU_TITLE_Y, "MY GAME", TEXT_COLOR);
+                text_size(1);
+                text_centered(WINDOW_WIDTH / 2, MENU_HINT_Y, "WASD TO MOVE", MUTED_COLOR);
             }
-        } else {
-            let speed: f64 = 240.0;
-            if game::down(&app, game::ACTION_LEFT) { player_x -= speed * app.dt; }
-            if game::down(&app, game::ACTION_RIGHT) { player_x += speed * app.dt; }
-            if game::down(&app, game::ACTION_UP) { player_y -= speed * app.dt; }
-            if game::down(&app, game::ACTION_DOWN) { player_y += speed * app.dt; }
-
-            game::clear(&mut app, gfx::rgb(12, 14, 28));
-            let hot: bool = game::hovered(&app, player_x as i64 - 16, player_y as i64 - 16, 32, 32);
-            if hot {
-                game::circle(&mut app, player_x as i64, player_y as i64, 22, gfx::rgb(255, 255, 255));
-                if app.input.clicked {
-                    score += 1;
-                    game::beep(&mut app, 880.0, 35, 1400);
+            let start: Button = app.button(WINDOW_WIDTH / 2, MENU_BUTTON_Y, "START");
+            if start.clicked {
+                app.{
+                    go_to(SCENE_PLAY);
+                    beep(START_FREQUENCY, START_MS, START_VOLUME);
                 }
             }
-            game::fill_circle(&mut app, player_x as i64, player_y as i64, 16, gfx::rgb(90, 235, 190));
-            game::text(&mut app, 20, 20, "SCORE", gfx::rgb(150, 160, 190));
-            game::number(&mut app, 20, 36, score, gfx::rgb(255, 255, 255), 2);
-            if game::just_pressed(&app, game::ACTION_CANCEL) {
-                game::go_to(&mut app, SCENE_MENU);
+        } else {
+            app.{
+                move_with_input(&mut player_x, &mut player_y, PLAYER_SPEED);
+                clear(BACKGROUND);
+            }
+
+            let half: i64 = PLAYER_RADIUS;
+            let hot: bool = app.hovered(player_x as i64 - half,
+                player_y as i64 - half,
+                PLAYER_RADIUS * 2,
+                PLAYER_RADIUS * 2);
+            if hot {
+                app.circle(player_x as i64, player_y as i64, HOVER_RADIUS, TEXT_COLOR);
+                if app.input.clicked {
+                    score += 1;
+                    app.beep(HIT_FREQUENCY, HIT_MS, HIT_VOLUME);
+                }
+            }
+            app.{
+                fill_circle(player_x as i64, player_y as i64, PLAYER_RADIUS, PLAYER_COLOR);
+                text(HUD_X, HUD_LABEL_Y, "SCORE", MUTED_COLOR);
+                number(HUD_X, HUD_SCORE_Y, score, TEXT_COLOR, 2);
+            }
+            if app.just_pressed(ACTION_CANCEL) {
+                app.go_to(SCENE_MENU);
             }
         }
 
-        game::end_frame(&mut app);
+        app.end_frame();
     }
 
-    game::close(&mut app);
-    ret null;
+    app.close();
 }

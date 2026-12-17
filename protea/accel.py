@@ -23,6 +23,174 @@ def available() -> bool:
     return _native is not None
 
 
+_AST_INTRINSICS_CONFIGURED = False
+
+
+def configure_ast_intrinsics(names: Iterable[str]) -> None:
+    """Install the lowered-call names the native AST scanner ignores."""
+    global _AST_INTRINSICS_CONFIGURED
+    if _native is None or _AST_INTRINSICS_CONFIGURED:
+        return
+    try:
+        _native.set_intrinsic_names([str(name) for name in names])
+        _AST_INTRINSICS_CONFIGURED = True
+    except Exception:
+        pass
+
+
+def ast_var_counts(value: Any) -> dict[str, int] | None:
+    if _native is None:
+        return None
+    try:
+        return dict(_native.ast_var_counts(value))
+    except Exception:
+        return None
+
+
+def ast_names(value: Any) -> set[str] | None:
+    if _native is None:
+        return None
+    try:
+        return set(_native.ast_names(value))
+    except Exception:
+        return None
+
+
+def ast_updated_var_names(value: Any) -> set[str] | None:
+    if _native is None:
+        return None
+    try:
+        return set(_native.ast_updated_var_names(value))
+    except Exception:
+        return None
+
+
+def ast_call_count(value: Any) -> int | None:
+    if _native is None:
+        return None
+    try:
+        return int(_native.ast_call_count(value))
+    except Exception:
+        return None
+
+
+def ast_contains_call(value: Any) -> bool | None:
+    if _native is None:
+        return None
+    try:
+        return bool(_native.ast_contains_call(value))
+    except Exception:
+        return None
+
+
+def xmm_f64_loops_allowed(value: Any, blockers: Iterable[str]) -> bool | None:
+    if _native is None:
+        return None
+    try:
+        return bool(_native.xmm_f64_loops_allowed(value, [str(name) for name in blockers]))
+    except Exception:
+        return None
+
+
+_AST_BUILTINS_CONFIGURED = False
+
+
+def configure_ast_builtins(names: Iterable[str]) -> None:
+    global _AST_BUILTINS_CONFIGURED
+    if _native is None or _AST_BUILTINS_CONFIGURED:
+        return
+    try:
+        _native.set_builtin_names([str(name) for name in names])
+        _AST_BUILTINS_CONFIGURED = True
+    except Exception:
+        pass
+
+
+def ast_nonintrinsic_call_count(value: Any) -> int | None:
+    if _native is None:
+        return None
+    try:
+        return int(_native.ast_nonintrinsic_call_count(value))
+    except Exception:
+        return None
+
+
+def ast_nested_call_staging_pressure(value: Any) -> int | None:
+    if _native is None:
+        return None
+    try:
+        return int(_native.ast_nested_call_staging_pressure(value))
+    except Exception:
+        return None
+
+
+def ast_call_end_positions(value: Any) -> list[int] | None:
+    if _native is None:
+        return None
+    try:
+        return list(_native.ast_call_end_positions(value))
+    except Exception:
+        return None
+
+
+def ast_written_names(value: Any) -> set[str] | None:
+    if _native is None:
+        return None
+    try:
+        return set(_native.ast_written_names(value))
+    except Exception:
+        return None
+
+
+def ast_find_range_call_args(value: Any) -> list[Any] | None:
+    if _native is None:
+        return None
+    try:
+        return list(_native.ast_find_range_call_args(value))
+    except Exception:
+        return None
+
+
+def ast_find_slice_literal_nodes(value: Any) -> list[Any] | None:
+    if _native is None:
+        return None
+    try:
+        return list(_native.ast_find_slice_literal_nodes(value))
+    except Exception:
+        return None
+
+
+def ast_address_taken_by_block(value: Any) -> dict[int, set[str]] | None:
+    if _native is None:
+        return None
+    try:
+        return {
+            int(block): set(names)
+            for block, names in dict(_native.ast_address_taken_by_block(value)).items()
+        }
+    except Exception:
+        return None
+
+
+def ast_address_taken_names(value: Any) -> set[str] | None:
+    if _native is None:
+        return None
+    try:
+        return set(_native.ast_address_taken_names(value))
+    except Exception:
+        return None
+
+
+def ast_fill_locations(value: Any, line: int, col: int, path: str | None) -> bool:
+    if _native is None:
+        return False
+    try:
+        _native.ast_fill_locations(value, line, col, path)
+        return True
+    except Exception:
+        return False
+
+
 def parallel_sum(values: Iterable[int]) -> int:
     if _native is not None:
         return _native.parallel_sum(list(values))
@@ -458,6 +626,26 @@ def scan_nasm_files(paths: Iterable[str | Path], directive: str) -> list[list[st
     if _native is not None:
         return _native.scan_nasm_files([str(p) for p in paths], directive)
     return [scan_nasm_file(str(p), directive) for p in paths]
+
+
+def licm_loop_writes(value: Any) -> set[str] | None:
+    """Native loop-write scan, or None when the accelerator is unavailable."""
+    if _native is None:
+        return None
+    try:
+        return set(_native.licm_loop_writes(value))
+    except Exception:
+        return None
+
+
+def reassigned_to_unknown_sign(value: Any, non_negative: set[str] | frozenset[str]) -> set[str] | None:
+    """Native sign-invalidation scan, or None when the accelerator is unavailable."""
+    if _native is None:
+        return None
+    try:
+        return set(_native.reassigned_to_unknown_sign(value, list(non_negative)))
+    except Exception:
+        return None
 
 
 def eliminate_dead_stores(statements: Any, live_out: set[str] | None = None) -> Any:

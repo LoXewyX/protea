@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from protea.codegen.assembly import strip_dead_assembly
 from protea.driver import compile_source
 from protea.errors import ProteaError
 from protea.registers import can_reorder_commutative_operands, expression_pressure
@@ -1481,6 +1482,19 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("999", asm)
         self.assertIn("PIR v1", ir)
 
+    def test_register_update_with_module_constant_uses_immediate(self):
+        # Module constants arrive as `(N as i64)`; the in-place update path
+        # used to look for a local with that name and crash.
+        asm, _, _ = self.compile_text("""
+            const STEP: i64 = 7;
+            fn main() -> i64 {
+                var total: i64 = 0;
+                total += STEP;
+                total
+            }
+        """)
+        self.assertIn("add rbx, 7", asm)
+
     def test_constant_array_element_store_is_immediate(self):
         asm, _, _ = self.compile_text("""
             fn main() -> i64 {
@@ -1904,7 +1918,7 @@ class ProteaCompilerTests(unittest.TestCase):
             }
         """)
         self.assertIn("movdqu [r11 + 112], xmm7", asm)
-        self.assertIn("add rax, 7", asm)
+        self.assertRegex(asm, r"add r(?:ax|bx), 7")
 
     def test_dynamic_literal_bound_fill_uses_the_iota_kernel(self):
         asm, _, _ = self.compile_text("""
@@ -1990,6 +2004,34 @@ class ProteaCompilerTests(unittest.TestCase):
     def test_functions_cannot_return_fixed_arrays(self):
         with self.assertRaisesRegex(ProteaError, "functions cannot ret fixed-size arrays"):
             self.compile_text("fn make() -> i64[2] { 0 } fn main() -> i64 { 0 }")
+
+    def test_non_void_function_must_cover_every_returning_path(self):
+        # A trailing `expr;` is a discarded statement, not a value: the body
+        # then falls off the end. The backend used to answer that with a zero,
+        # which silently became a null `&str` pointer at run time.
+        with self.assertRaisesRegex(ProteaError, "control can reach the end"):
+            self.compile_text(
+                'fn pick(x: i64) -> &str { if x > 0 { ret "yes"; } "no"; }\n'
+                "fn main() -> i64 { 0 }"
+            )
+
+    def test_non_void_function_rejects_an_if_without_a_final_return(self):
+        with self.assertRaisesRegex(ProteaError, "control can reach the end"):
+            self.compile_text(
+                "fn pick(x: i64) -> i64 { if x > 0 {} }\n"
+                "fn main() -> i64 { pick(1) }"
+            )
+
+    def test_return_after_an_empty_if_is_still_accepted(self):
+        self.compile_text(
+            "fn test() -> i64 { if true {} ret - 1 }\n"
+            "fn test2() -> i64 { if true {} - 1 }\n"
+            "fn main() -> i64 { test() + test2() }"
+        )
+
+    def test_nullable_return_may_fall_through_as_null(self):
+        # `error?` spells success as null, so an empty body is valid there.
+        self.compile_text("fn main() -> error? { }")
 
     def test_constant_out_of_bounds_is_compile_error(self):
         with self.assertRaisesRegex(ProteaError, "constant array index 2"):
@@ -3690,6 +3732,57 @@ class ProteaCompilerTests(unittest.TestCase):
             }
         """, optimize_level=3)
         self.assertIn("call accumulate", asm)
+
+    def test_forwarding_methods_call_the_free_function_directly(self):
+        asm, _imports, ir = self.compile_text("""
+            pub type Counter { pub value: i64, }
+            fn bump(counter: &mut Counter, amount: i64) -> i64 {
+                counter.value += amount;
+                ret counter.value;
+            }
+            fn tap(counter: &mut Counter, amount: i64) {
+                counter.value += amount;
+            }
+            pub class Counter {
+                pub fn add(self: &mut Counter, amount: i64) -> i64 {
+                    bump(self, amount)
+                }
+                pub fn poke(self: &mut Counter, amount: i64) {
+                    tap(self, amount);
+                }
+                @noinline
+                pub fn slow(self: &mut Counter, amount: i64) -> i64 {
+                    bump(self, amount)
+                }
+            }
+            fn main() {
+                var counter: Counter = Counter { value: 0 };
+                @unused let a: i64 = counter.add(3);
+                counter.poke(4);
+                @unused let c: i64 = counter.slow(5);
+            }
+        """, optimize_level=1)
+        # `app.text(...)` compiles exactly like `text(&mut app, ...)`: the
+        # wrapper frame is removed at the call site.
+        self.assertNotIn("call Counter__add", asm)
+        self.assertNotIn("call Counter__poke", asm)
+        self.assertIn("call Counter__slow", asm)
+        self.assertEqual(ir.count("Counter__add("), 1)
+
+    def test_forwarding_requires_unchanged_ordered_arguments(self):
+        asm, _imports, _ir = self.compile_text("""
+            fn target(a: i64, b: i64) -> i64 { a * 10 + b }
+            fn swapped(a: i64, b: i64) -> i64 { target(b, a) }
+            fn shifted(a: i64) -> i64 { target(a, 1) }
+            fn through(a: i64) -> i64 { shifted(a) }
+            fn main() {
+                @unused let a: i64 = swapped(1, 2);
+                @unused let b: i64 = through(3);
+            }
+        """, optimize_level=1)
+        self.assertIn("call swapped", asm)
+        self.assertIn("call shifted", asm)
+        self.assertNotIn("call through", asm)
 
     def test_rust_style_function_attributes_control_inlining(self):
         asm, _imports, ir = self.compile_text("""
@@ -6138,6 +6231,21 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn(".L_main_match_arm_", asm)
         self.assertIn("cmp r8, 5", asm)
 
+    def test_match_uses_named_constants_as_patterns(self):
+        asm, _, _ = self.compile_text("""
+            const SCENE_MENU: i64 = 0;
+            const SCENE_PLAY: i64 = 1;
+            fn main() -> i64 {
+                let scene: i64 = 1;
+                match scene {
+                    SCENE_MENU => 10,
+                    SCENE_PLAY => 20,
+                    _ => 30,
+                }
+            }
+        """)
+        self.assertIn(".L_main_match_arm_", asm)
+
     def test_match_bool_exhaustiveness(self):
         self.compile_text("fn main() -> i64 { match true { true => 1, false => 0 } }")
         with self.assertRaisesRegex(ProteaError, "non-exhaustive bool match"):
@@ -6959,9 +7067,12 @@ class ProteaCompilerTests(unittest.TestCase):
                 total
             }
         """)
-        self.assertNotIn("for_", asm)
-        self.assertNotIn("99", asm)
-        self.assertIn("mov qword [rbp -", asm)
+        body = "\n".join(self._function_body(asm, "main"))
+        self.assertNotIn("for_", body)
+        # Restrict the search to main: the runtime message strings live in
+        # .rodata and can contain the digits of the discarded store.
+        self.assertNotIn("99", body)
+        self.assertIn("mov qword [rbp -", body)
 
     def test_O3_hoists_safe_loop_invariant_scalar_expression(self):
         source = """
@@ -9383,3 +9494,90 @@ class LiteralAppendRunTests(unittest.TestCase):
         self.assertIsNone(error)
         # `append_i64` still sits between the two merged literals.
         self.assertIn("string_append_i64", assembly)
+class DeadAssemblyStripTests(unittest.TestCase):
+    def test_unreachable_code_labels_and_strings_are_removed(self):
+        text = """section .text
+global _start
+_start:
+    call main
+    ret
+main:
+    lea rax, [rel __protea_string_0]
+    ret
+    mov rax, 1
+.L_main_ret:
+    ret
+.L_dead_block:
+    ret
+section .rodata
+__protea_string_0: db 65, 0
+__protea_string_1: db 66, 0
+"""
+        stripped = strip_dead_assembly(text)
+        self.assertNotIn("mov rax, 1", stripped)
+        self.assertNotIn("__protea_string_1", stripped)
+        self.assertIn(".L_main_ret:", stripped)
+        self.assertIn("__protea_string_0", stripped)
+        self.assertIn("lea rax, [rel __protea_string_0]", stripped)
+
+
+class OptionalAndMatchBlockRunTests(unittest.TestCase):
+    """Nullable unwrapping and block-bodied match arms behave end to end."""
+
+    def run_program(self, source_text: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="protea-optional-") as temp:
+            source = Path(temp) / "case.p"
+            executable = Path(temp) / "case"
+            source.write_text(source_text, encoding="utf-8")
+            compiled = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O1", "--cpu", "baseline",
+                 "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compiled.returncode:
+                raise AssertionError(compiled.stderr)
+            return subprocess.run([str(executable)], check=False, text=True, capture_output=True)
+
+    def test_nullable_compare_question_mark_and_block_arms(self):
+        result = self.run_program("""
+            use std::io;
+
+            fn pick(value: i64?) -> i64? {
+                let inner: i64 = value?;
+                ret inner;
+            }
+
+            fn main() {
+                let absent: i64? = null;
+                let present: i64? = 7;
+                io::println(absent == 0, " ", present == 7, " ", present == null);
+                io::println(pick(present) == 7);
+                io::println(pick(absent) == null);
+                match absent {
+                    null => {
+                        io::println("none");
+                    }
+                    _ => {
+                        io::println("some");
+                    }
+                }
+                let label: i64 = match 4 {
+                    1 | 2 => {
+                        10
+                    }
+                    3..=5 if true => {
+                        let bumped: i64 = 5;
+                        bumped * 2
+                    }
+                    _ => {
+                        0
+                    }
+                };
+                io::println(label);
+            }
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["true true false", "true", "true", "none", "10"],
+        )

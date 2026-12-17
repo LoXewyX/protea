@@ -24,6 +24,16 @@ XMM_F64_HOME_REGS = tuple(f"xmm{index}" for index in range(8, 16))
 
 CALLEE_SAVED_MIRROR_REGS = ("rbx", *CALLEE_SAVED_TEMP_REGS)
 
+# Messages written to stderr by the runtime check stubs before exiting. They
+# are interned as ordinary string constants so a failure names its cause
+# instead of leaving only the process exit status behind.
+RUNTIME_CHECK_MESSAGES = {
+    "bounds": "protea: index out of bounds\n",
+    "null": "protea: null pointer dereference\n",
+    "arithmetic": "protea: arithmetic overflow or division by zero\n",
+    "assert": "protea: assertion failed\n",
+}
+
 
 STATEMENT_KINDS = frozenset(
     {

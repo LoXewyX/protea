@@ -8,6 +8,7 @@ from typing import (
 if TYPE_CHECKING:
     from .compiler import Compiler, FunctionCompiler
 
+from .. import accel as _accel
 from ..errors import (
     ProteaError,
     suggest_name,
@@ -26,6 +27,8 @@ from ..registers import (
 from ..typesys import (
     ArrayType,
     DynamicArrayType,
+    MultiReturnType,
+    NullableType,
     RangeType,
     StructType,
     UnionType,
@@ -41,10 +44,20 @@ from .assembly import (
     _block_terminates,
 )
 from .common import (
+    RUNTIME_CHECK_MESSAGES,
     STATEMENT_KINDS,
     XMM_F64_HOME_REGS,
     is_aggregate_return,
 )
+
+_accel.configure_ast_intrinsics(
+    set(INTRINSICS)
+    | set(SIMD_INTRINSICS)
+    | set(FLOAT_INTRINSICS)
+    | set(FMA_INTRINSICS)
+    | set(ROUNDING_INTRINSICS)
+)
+_accel.configure_ast_builtins(set(BUILTIN_NAMES))
 
 
 class SupportMixin:
@@ -140,6 +153,7 @@ class SupportMixin:
         self.drop_cleanup = bool(self.droppable_struct_names)
         self.scope_cleanup_stack: list[list[str]] = []
         self.loop_scope_depths: list[int] = []
+
         needs_array_runtime = self.ownership_cleanup or any(
             isinstance(info.get("type"), StructType) and compiler.type_contains_owned_array(info["type"])
             for info in self.vars.values()
@@ -415,6 +429,43 @@ class SupportMixin:
         self.layout_vars()
 
 
+    def _fallthrough_returns_null(self) -> bool:
+        """Whether zero is a valid result when the body reaches its end.
+
+        `void` and inferred functions use the zero in RAX as their empty
+        result, and a nullable return spells absence as null. Every other
+        return type must be covered by an explicit return or tail value.
+        """
+        ret = self.fn["ret"]
+        if isinstance(ret, str) and ret in ("void", "infer"):
+            return True
+        if isinstance(ret, NullableType):
+            return True
+        if isinstance(ret, MultiReturnType):
+            return not ret.items or all(isinstance(item, NullableType) for item in ret.items)
+        return False
+
+    def _emit_runtime_failure(self, label: str, kind: str, status: int) -> None:
+        """Emit a check stub that reports its cause on stderr, then exits.
+
+        The exit status keeps the documented codes, but a null dereference or
+        a bounds failure now leaves a message instead of a silent exit.
+        """
+        message = RUNTIME_CHECK_MESSAGES[kind]
+        # A dedicated label keeps the check text out of the string-literal
+        # numbering, which tests and debug output rely on.
+        symbol = f"__protea_runtime_{kind}_msg"
+        self.emit(label + ":")
+        self.emit("mov eax, 1")
+        self.emit("mov edi, 2")
+        self.emit(f"lea rsi, [rel {symbol}]")
+        self.emit(f"mov edx, {len(message)}")
+        self.emit("syscall")
+        self.emit(f"mov edi, {status}")
+        self.emit("mov eax, 60")
+        self.emit("syscall")
+        self.emit("ud2")
+
     def _external_link_name(self, call: dict[str, Any]) -> str:
         name = call.get("name")
         if not isinstance(name, str):
@@ -425,6 +476,9 @@ class SupportMixin:
 
     @classmethod
     def _node_contains_call(cls, node: Any) -> bool:
+        native = _accel.ast_contains_call(node)
+        if native is not None:
+            return native
         if isinstance(node, dict):
             if node.get("kind") == "call":
                 return True
@@ -437,6 +491,9 @@ class SupportMixin:
     @staticmethod
     def _has_nonintrinsic_call(statements: Any) -> bool:
         """Return whether a function body contains a real ABI call."""
+        native = _accel.ast_nonintrinsic_call_count(statements)
+        if native is not None:
+            return native > 0
         has_call = False
 
         def walk(value: Any) -> None:
@@ -459,6 +516,9 @@ class SupportMixin:
     @staticmethod
     def _nonintrinsic_call_count(statements: Any) -> int:
         """Count real ABI call sites in a function body."""
+        native = _accel.ast_nonintrinsic_call_count(statements)
+        if native is not None:
+            return native
         count = 0
 
         def walk(value: Any) -> None:
@@ -741,12 +801,23 @@ class SupportMixin:
 
 
     @classmethod
-    def _count_calls_in(cls, node: Any) -> int:
+    def _count_calls_in(cls, node: Any, cache: dict[int, int] | None = None) -> int:
         """Count real call sites, ignoring intrinsics.
 
         An intrinsic is a single instruction, so it neither pays a frame nor
-        clobbers the XMM homes that the caller keeps across a call.
+        clobbers the XMM homes that the caller keeps across a call. Callers that
+        query overlapping subtrees pass a `cache`, which makes a plan that asks
+        about every local of a loop walk the body only once.
         """
+        if cache is not None:
+            key = id(node)
+            if key in cache:
+                return cache[key]
+        native = _accel.ast_call_count(node)
+        if native is not None:
+            if cache is not None:
+                cache[id(node)] = native
+            return native
         if isinstance(node, dict):
             own = 0
             if node.get("kind") == "call":
@@ -760,14 +831,21 @@ class SupportMixin:
                 )
                 if not lowered:
                     own = 1
-            return own + sum(cls._count_calls_in(child) for child in node.values())
-        if isinstance(node, (list, tuple)):
-            return sum(cls._count_calls_in(child) for child in node)
-        return 0
+            count = own + sum(cls._count_calls_in(child, cache) for child in node.values())
+        elif isinstance(node, (list, tuple)):
+            count = sum(cls._count_calls_in(child, cache) for child in node)
+        else:
+            count = 0
+        if cache is not None:
+            cache[key] = count
+        return count
 
 
     @classmethod
     def _statement_contains_call(cls, node: Any) -> bool:
+        native = _accel.ast_contains_call(node)
+        if native is not None:
+            return native
         if isinstance(node, dict):
             if node.get("kind") == "call":
                 return True
@@ -779,6 +857,9 @@ class SupportMixin:
 
     @staticmethod
     def _count_name_uses(value: Any, name: str) -> int:
+        native = _accel.ast_var_counts(value)
+        if native is not None:
+            return int(native.get(name, 0))
         if isinstance(value, dict):
             count = 1 if value.get("kind") == "var" and value.get("name") == name else 0
             return count + sum(FunctionCompiler._count_name_uses(child, name) for child in value.values())
@@ -1115,7 +1196,17 @@ class SupportMixin:
         for name in body_plan:
             self.vars[name].pop("xmm_reg", None)
         if not _block_terminates(self.fn["body"]):
-            self.emit("xor eax, eax")
+            # A fallthrough is only a valid result when the signature can
+            # represent absence as zero (void, inferred, or nullable). Any
+            # other return type must have been rejected by the front end: do
+            # not manufacture a null pointer/struct for it here too.
+            if self._fallthrough_returns_null():
+                self.emit("xor eax, eax")
+            else:
+                raise ProteaError(
+                    f"function {self.name}: control can reach the end without "
+                    f"returning a `{type_name(self.fn['ret'])}` value"
+                )
         self.emit(self.return_label + ":")
         # Every exit converges here, so one store per homed local brings its
         # mirror up to date before the deferred blocks, the ownership cleanup
@@ -1172,29 +1263,13 @@ class SupportMixin:
             self.emit(f"call {link_name}")
             self.emit(f"jmp {done}")
         if self.bounds_fail_used:
-            self.emit(self.bounds_fail_label + ":")
-            self.emit("mov edi, 101")
-            self.emit("mov eax, 60")
-            self.emit("syscall")
-            self.emit("ud2")
+            self._emit_runtime_failure(self.bounds_fail_label, "bounds", 101)
         if self.null_fail_used:
-            self.emit(self.null_fail_label + ":")
-            self.emit("mov edi, 102")
-            self.emit("mov eax, 60")
-            self.emit("syscall")
-            self.emit("ud2")
+            self._emit_runtime_failure(self.null_fail_label, "null", 102)
         if self.arithmetic_fail_used:
-            self.emit(self.arithmetic_fail_label + ":")
-            self.emit("mov edi, 103")
-            self.emit("mov eax, 60")
-            self.emit("syscall")
-            self.emit("ud2")
+            self._emit_runtime_failure(self.arithmetic_fail_label, "arithmetic", 103)
         if self.assert_fail_used:
-            self.emit(self.assert_fail_label + ":")
-            self.emit("mov edi, 104")
-            self.emit("mov eax, 60")
-            self.emit("syscall")
-            self.emit("ud2")
+            self._emit_runtime_failure(self.assert_fail_label, "assert", 104)
         if self.stack_depth != 0:
             raise ProteaError(f"internal compiler error: unbalanced expression stack in {self.name}")
         if self.active_temps:

@@ -4,8 +4,7 @@
 // or stderr. The active level defaults to info (1): debug=0, info=1,
 // warn=2, error=3.
 
-use std::io;
-use std::string;
+use std::{io, string};
 
 var log_level: i64 = 1;
 var log_to_stderr: bool = false;
@@ -17,7 +16,7 @@ pub fn set_level(new_level: i64) -> void {
 
 @unsafe
 pub fn level() -> i64 {
-    ret log_level;
+    log_level
 }
 
 @unsafe
@@ -27,7 +26,7 @@ pub fn set_stderr(enabled: bool) -> void {
 
 @unsafe
 pub fn stderr_enabled() -> bool {
-    ret log_to_stderr;
+    log_to_stderr
 }
 
 @unsafe
@@ -43,13 +42,13 @@ fn emit(level_name: &str, message: &str) -> void {
 
 @unsafe
 inline fn should_log(msg_level: i64, threshold: i64) -> bool {
-    ret msg_level >= threshold;
+    msg_level >= threshold
 }
 
 @unsafe
 pub fn log(msg_level: i64, message: &str) -> void {
     if !should_log(msg_level, log_level) {
-        ret;
+        ret
     }
     if msg_level == 0 {
         emit("DEBUG", message);

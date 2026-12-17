@@ -4,8 +4,7 @@ fn increment(value: i64) -> i64 {
 }
 
 fn main() {
-    var total: i64 = 0;
-    var i: i64 = 0;
+    var {total: i64 = 0, i: i64 = 0};
 
     while i < 5 {
         total = increment(total);

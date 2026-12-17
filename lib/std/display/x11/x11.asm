@@ -1,4 +1,4 @@
-; Fast, allocation-free PutImage for std::x11.
+; Fast, allocation-free PutImage for std::display::x11.
 ;
 ; x11_put_image_bands(socket, window_id, gc, depth, params, pixels) -> bytes
 ;   params[0] = width, params[1] = height. Pixels are 0x00RRGGBB words.

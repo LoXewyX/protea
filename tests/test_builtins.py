@@ -31,6 +31,61 @@ class BuiltinCompileTests(unittest.TestCase):
                 )
             )
 
+    def test_slices_borrow_their_owner_until_last_use(self):
+        with self.assertRaisesRegex(
+            ProteaError, "cannot mutate 'values' while it is borrowed"
+        ):
+            compile_source(
+                self._write(
+                    """
+                    use std::array;
+                    fn main() {
+                        var values: u8[] = array::new<u8>(1);
+                        let view = as_slice(&values);
+                        values.push(2);
+                        @unused let first: u8 = view[0];
+                        values.free();
+                    }
+                    """
+                )
+            )
+        with self.assertRaisesRegex(
+            ProteaError, "cannot create mutable borrow of 'values'"
+        ):
+            compile_source(
+                self._write(
+                    """
+                    use std::array;
+                    fn main() {
+                        var values: u8[] = array::new<u8>(1);
+                        let first = as_mut_slice(&mut values);
+                        let second = as_mut_slice(&mut values);
+                        first[0] = 1;
+                        second[0] = 2;
+                        values.free();
+                    }
+                    """
+                )
+            )
+        with self.assertRaisesRegex(
+            ProteaError, "cannot move or free 'values' while it is borrowed"
+        ):
+            compile_source(
+                self._write(
+                    """
+                    use std::array;
+                    fn main() {
+                        var values: i64[] = array::new<i64>(2);
+                        values.push(1);
+                        values.push(2);
+                        let view = values[0:2];
+                        values.free();
+                        @unused let first: i64 = view[0];
+                    }
+                    """
+                )
+            )
+
     def test_raw_pointer_length_api_requires_unsafe_caller(self):
         with self.assertRaisesRegex(
             ProteaError, r"call to unsafe function 'recv'.*@unsafe"
@@ -432,6 +487,81 @@ class BuiltinCompileTests(unittest.TestCase):
                 )
             )
 
+    def test_struct_destructuring_validates_type_and_fields(self):
+        with self.assertRaisesRegex(ProteaError, "cannot destructure Bar with pattern Foo"):
+            compile_source(
+                self._write(
+                    """
+                    type Foo { x: i64, y: i64 }
+                    type Bar { x: i64, y: i64 }
+                    fn main() {
+                        let bar = Bar { x: 1, y: 2 };
+                        let Foo { x, .. } = bar;
+                    }
+                    """
+                )
+            )
+        with self.assertRaisesRegex(ProteaError, "missing field"):
+            compile_source(
+                self._write(
+                    """
+                    type Foo { x: i64, y: i64 }
+                    fn main() {
+                        let foo = Foo { x: 1, y: 2 };
+                        let Foo { x } = foo;
+                    }
+                    """
+                )
+            )
+        with self.assertRaisesRegex(ProteaError, "has no field"):
+            compile_source(
+                self._write(
+                    """
+                    type Foo { x: i64, y: i64 }
+                    fn main() {
+                        let foo = Foo { x: 1, y: 2 };
+                        let Foo { z, .. } = foo;
+                    }
+                    """
+                )
+            )
+
+    def test_array_destructuring_rejects_wrong_shape_and_dynamic_arrays(self):
+        with self.assertRaisesRegex(ProteaError, "array pattern binds 2 elements but the array has 3"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        let values: i64[3] = [1, 2, 3];
+                        let [a, b] = values;
+                    }
+                    """
+                )
+            )
+        with self.assertRaisesRegex(ProteaError, "binds 2 elements from an array of 1"):
+            compile_source(
+                self._write(
+                    """
+                    fn main() {
+                        let values: i64[1] = [1];
+                        let [a, .., c] = values;
+                    }
+                    """
+                )
+            )
+        with self.assertRaisesRegex(ProteaError, "requires a fixed-size array"):
+            compile_source(
+                self._write(
+                    """
+                    use std::array;
+                    fn main() {
+                        let values: i64[] = array::new<i64>(3);
+                        let [.., x] = values;
+                    }
+                    """
+                )
+            )
+
     def test_pair_try_requires_error_returning_enclosing_function(self):
         with self.assertRaisesRegex(
             ProteaError, "requires the enclosing function to return"
@@ -504,6 +634,115 @@ class NativeBuiltinTests(unittest.TestCase):
                 timeout=10,
             )
 
+    def test_struct_destructuring_binds_fields_and_rest_is_zero_cost(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+            type Foo { x: i64, y: i64 }
+            fn main() {
+                let foo = Foo { x: 1, y: 2 };
+                let Foo { x: xvar, y: yvar } = foo;
+                io::println(xvar);
+                io::println(yvar);
+                let Foo { x, .. } = foo;
+                io::println(x);
+                var Foo { x: mx, y: my } = foo;
+                mx += 10;
+                my += 20;
+                io::println(mx);
+                io::println(my);
+            }
+            """
+        )
+        self.assertEqual(result.stdout.splitlines(), ["1", "2", "1", "11", "22"])
+
+    def test_tuple_values_support_access_parameters_and_destructuring(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+            fn sum(t: (i32, i32, i32)) -> i32 { t.0 + t.1 + t.2 }
+            fn main() {
+                let tuple: i32, i32, i32 = 1, 2, 3;
+                let .., last = tuple;
+                let first, .., end = tuple;
+                let inferred = 4, 5;
+                let (left, right) = inferred;
+                var mutable_tuple: i32, i32 = 10, 20;
+                mutable_tuple.0 += 5;
+                let wrapped: (i32, i32) = (7, 8);
+                let (x, y) = wrapped;
+                io::println(sum(tuple));
+                io::println(last);
+                io::println(first);
+                io::println(end);
+                io::println(left, " ", right);
+                io::println(mutable_tuple.0, " ", mutable_tuple.1);
+                io::println(x, " ", y);
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["6", "3", "1", "3", "4 5", "15 20", "7 8"],
+        )
+
+    def test_pointer_slices_and_const_literals_of_str(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+            const names: &[&str] = &["foo", "bar", "baz"];
+            fn main() {
+                io::println(names[0]);
+                io::println(names[2]);
+                io::println(len(names));
+                let local: &[&str] = &["a", "bb"];
+                for item in local { io::println(item); }
+            }
+            """
+        )
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["foo", "baz", "3", "a", "bb"],
+        )
+
+    def test_fixed_array_destructuring_supports_rest_and_exact_patterns(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+            fn main() {
+                let values: i32[3] = [10, 20, 30];
+                let [.., last] = values;
+                let [first, .., end] = values;
+                let [a, b, c] = values;
+                io::println(last);
+                io::println(first);
+                io::println(end);
+                io::println(a);
+                io::println(b);
+                io::println(c);
+            }
+            """
+        )
+        self.assertEqual(result.stdout.splitlines(), ["30", "10", "30", "10", "20", "30"])
+
+    def test_multi_return_destructuring_accepts_rest_in_bare_and_parenthesized_forms(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+            fn triple() -> i64, i64, i64 { ret 1, 2, 3; }
+            fn main() {
+                let .., c = triple();
+                let a, .., last = triple();
+                let (first, ..) = triple();
+                io::println(c);
+                io::println(a);
+                io::println(last);
+                io::println(first);
+            }
+            """
+        )
+        self.assertEqual(result.stdout.splitlines(), ["3", "1", "3", "1"])
+
     def test_pointer_array_fields_store_and_index(self):
         result = self.compile_and_run("""
             use std::io;
@@ -534,6 +773,29 @@ class NativeBuiltinTests(unittest.TestCase):
             }
         """)
         self.assertEqual(result.stdout, "3 true true\n3 4\n0 10 20\n")
+
+    def test_pipeline_operators_accept_borrows_derefs_and_multiple_arguments(self):
+        result = self.compile_and_run(
+            """
+            use std::io;
+            fn add(a: i64, b: i64) -> i64 { a + b }
+            fn triple(a: i64, b: i64, c: i64) -> i64 { a + b * 10 + c * 100 }
+            fn bump(value: i64) -> i64 { value + 1 }
+            fn touch(place: &mut i64, value: i64) { *place += value; }
+            fn get(place: &i64) -> i64 { *place }
+            fn main() {
+                var x: i64 = 5;
+                &mut x |> touch(6);
+                io::println(x);
+                &x |> get() |> bump() |> io::println();
+                let view: &i64 = &x;
+                *view |> bump() |> io::println();
+                io::println(7 |> triple(2, 3));
+                io::println(add(1) <| add(2) <| 100);
+            }
+            """
+        )
+        self.assertEqual(result.stdout.splitlines(), ["11", "12", "12", "327", "103"])
 
     def test_pipeline_operators_apply_functions_and_methods(self):
         result = self.compile_and_run("""

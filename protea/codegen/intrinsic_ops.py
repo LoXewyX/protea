@@ -694,7 +694,11 @@ class IntrinsicOpsMixin:
         cases: list[tuple[int, dict[str, Any]]] = []
         wildcard = None
         for index, arm in enumerate(arms):
-            if arm.get("guard") is not None or arm.get("_binding") is not None:
+            if (
+                arm.get("guard") is not None
+                or arm.get("_binding") is not None
+                or arm.get("value") is None
+            ):
                 return None
             patterns = arm.get("patterns", [])
             if len(patterns) != 1:
@@ -888,7 +892,11 @@ class IntrinsicOpsMixin:
         keys: dict[int, int] = {}
         default_index = None
         for index, arm in enumerate(arms):
-            if arm.get("guard") is not None or arm.get("_binding") is not None:
+            if (
+                arm.get("guard") is not None
+                or arm.get("_binding") is not None
+                or arm.get("value") is None
+            ):
                 return None
             patterns = arm.get("patterns", [])
             if not patterns:
@@ -995,6 +1003,14 @@ class IntrinsicOpsMixin:
         return True
 
 
+    def gen_match_arm_block(self, block: list[dict[str, Any]]) -> None:
+        """Evaluate a `=> { ... }` arm, yielding its tail expression if any."""
+        if block and block[-1]["kind"] == "tail":
+            self.gen_value_block(block)
+            return
+        self._gen_scoped_statements(block)
+        self.emit("xor eax, eax")
+
     def gen_match_expr(self, node: dict[str, Any]) -> None:
         self.gen_expr(node["value"])
         value_type = self.expr_type(node["value"])
@@ -1042,6 +1058,9 @@ class IntrinsicOpsMixin:
                     self.emit(f"jmp {arm_label}")
                 elif pk in ("int", "char", "bool", "enum_variant"):
                     self.emit_cmp_imm(reg, int(pattern["value"]))
+                    self.emit(f"je {arm_label}")
+                elif pk == "null":
+                    self.emit_cmp_imm(reg, 0)
                     self.emit(f"je {arm_label}")
                 elif pk == "type":
                     self.emit_cmp_imm(reg, int(pattern["_type_index"]))
@@ -1120,7 +1139,10 @@ class IntrinsicOpsMixin:
                 self.emit("test rax, rax")
                 fallback = test_labels[index + 1] if index + 1 < len(test_labels) else no_match
                 self.emit(f"jz {fallback}")
-            self.gen_expr(arm["value"])
+            if arm.get("block") is not None:
+                self.gen_match_arm_block(arm["block"])
+            else:
+                self.gen_expr(arm["value"])
             self.emit(f"jmp {done}")
         self.emit(no_match + ":")
         self.emit("ud2")

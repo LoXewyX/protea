@@ -1,7 +1,4 @@
-use std::http;
-use std::io;
-use std::string;
-use std::time;
+use std::{http, io, string, time};
 
 // Each @route function is called only when its method and path match.
 // The compiler generates a `routes` dispatcher with a static if-chain, so the
@@ -18,7 +15,6 @@ use std::time;
 // repeated as arguments. GET is the default method, so `@route("/hello")` is
 // shorthand for `@route(method: "GET", path: "/hello")`; pass the method
 // first for other verbs, as in `@route("POST", "/form")`.
-
 @route("/")
 fn index() -> String {
     http::res("Hello, World!")
@@ -31,10 +27,9 @@ fn health() -> String {
 
 @route("/greet")
 fn greet(query: &str) -> String {
-    let name_owner: String = http::query_value(query, "name");
-    let name: &str = name_owner.as_str();
+    let {name_owner: String = http::query_value(query, "name"), name: &str = name_owner.as_str()};
     if name.byte_len() == 0 {
-        ret http::res("Hello, stranger!");
+        ret http::res("Hello, stranger!")
     }
     http::res("Hello, {}!".fmt(name))
 }
@@ -43,7 +38,7 @@ fn greet(query: &str) -> String {
 fn hello_name(query: &str, name: &str) -> String {
     let note: String = http::query_value(query, "note");
     if note.byte_len() == 0 {
-        ret http::res("Hello, {}!".fmt(name));
+        ret http::res("Hello, {}!".fmt(name))
     }
     http::res("Hello, {}! ({})".fmt(name, note.as_str()))
 }
@@ -61,10 +56,12 @@ fn query_route(query: &str) -> String {
 
 @route("POST", "/form")
 fn form(_query: &str, body: &str) -> String {
-    let form_name_owner: String = http::query_value(body, "name");
-    let form_name: &str = form_name_owner.as_str();
+    let {
+        form_name_owner: String = http::query_value(body, "name"),
+        form_name: &str = form_name_owner.as_str()
+    };
     if form_name.byte_len() == 0 {
-        ret http::res("Hello, form stranger!");
+        ret http::res("Hello, form stranger!")
     }
     http::res("Hello, {}!".fmt(form_name))
 }
@@ -85,7 +82,7 @@ fn time_route() -> String {
     var now_error: error?;
     now, now_error = time::unix_ns();
     if now_error != null {
-        ret http::res(500, "clock unavailable");
+        ret http::res(500, "clock unavailable")
     }
     http::res("unix_ns={}".fmt(now))
 }
@@ -93,15 +90,15 @@ fn time_route() -> String {
 fn main() -> error? {
     var (written, write_error) = io::write(b"http server listening on http://127.0.0.1:8082\n");
     if write_error != null {
-        ret write_error;
+        ret write_error
     }
     written, write_error = io::flush();
     if write_error != null {
-        ret write_error;
+        ret write_error
     }
 
     let (status, server_error) = http::serve(8082, routes);
     if status < 0 {
-        ret server_error;
+        ret server_error
     }
 }

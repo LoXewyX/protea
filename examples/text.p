@@ -4,27 +4,32 @@ fn identity(text: &str) -> &str {
 }
 
 fn main() {
-    let greeting: &str = "Hello, ";
-    let target: &str = identity("Protea!");
+    let {greeting: &str = "Hello, ", target: &str = identity("Protea!")};
 
-    io::print(greeting);
-    io::print(target);
-    io::print(" ");
-    io::print("λ");
-    io::println();
+    io::{
+        print(greeting);
+        print(target);
+        print(" ");
+        print("λ");
+        println();
+    }
 
-    io::print('λ');
-    io::print(' ');
-    io::print('✓');
-    io::print(' ');
-    io::print('\U0001F600');
-    io::println();
+    io::{
+        print('λ');
+        print(' ');
+        print('✓');
+        print(' ');
+        print('\U0001F600');
+        println();
+    }
 
     let letters: char[3] = ['P', 'E', 'B'];
-    io::print(letters[0]);
-    io::print(letters[1]);
-    io::print(letters[2]);
-    io::println();
+    io::{
+        print(letters[0]);
+        print(letters[1]);
+        print(letters[2]);
+        println();
+    }
 
     io::println(123456789);
 }

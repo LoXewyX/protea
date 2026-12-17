@@ -22,10 +22,9 @@ use std::arena;
 //
 // The index is not compared with the array length. Reading past `len` returns
 // whatever lives after the element; writing past it corrupts memory.
-
 @unsafe
 pub fn load_unchecked<T>(pointer: *T, index: i64) -> T {
-    ret pointer[index];
+    pointer[index]
 }
 
 @unsafe
@@ -38,7 +37,7 @@ pub fn store_unchecked<T>(pointer: *T, index: i64, value: T) -> void {
 // the code is the same as a hand-written per-type wrapper.
 @unsafe
 pub fn get_unchecked<T>(values: &T[], index: i64) -> T {
-    ret values.as_ptr()[index];
+    values.as_ptr()[index]
 }
 
 @unsafe
@@ -63,11 +62,11 @@ pub type UninitBuffer {
 pub fn uninit_buffer_new(bytes: i64) -> UninitBuffer {
     var buffer: UninitBuffer = UninitBuffer { arena: null, bytes: null, count: 0 };
     if bytes <= 0 {
-        ret buffer;
+        ret buffer
     }
     let arena: *u8 = arena::new(bytes);
     if arena == null {
-        ret buffer;
+        ret buffer
     }
     let storage: *u8 = arena::alloc(arena, bytes, 8);
     if storage == null {
@@ -77,15 +76,15 @@ pub fn uninit_buffer_new(bytes: i64) -> UninitBuffer {
     buffer.arena = arena;
     buffer.bytes = storage;
     buffer.count = bytes;
-    ret buffer;
+    buffer
 }
 
 pub fn uninit_buffer_valid(buffer: &UninitBuffer) -> bool {
-    ret buffer.bytes != null;
+    buffer.bytes != null
 }
 
 pub fn uninit_buffer_len(buffer: &UninitBuffer) -> i64 {
-    ret buffer.count;
+    buffer.count
 }
 
 @unsafe
@@ -95,7 +94,7 @@ pub fn uninit_buffer_write(buffer: &UninitBuffer, index: i64, value: u8) -> void
 
 @unsafe
 pub fn uninit_buffer_read(buffer: &UninitBuffer, index: i64) -> u8 {
-    ret buffer.bytes[index];
+    buffer.bytes[index]
 }
 
 pub fn uninit_buffer_free(buffer: UninitBuffer) -> void {
@@ -113,7 +112,7 @@ pub fn uninit_buffer_free(buffer: UninitBuffer) -> void {
 
 @unsafe
 pub fn shared_load<T>(pointer: *T) -> T {
-    ret pointer[0];
+    pointer[0]
 }
 
 @unsafe
@@ -123,12 +122,12 @@ pub fn shared_store<T>(pointer: *T, value: T) -> void {
 
 // Erase a typed pointer so a `fn(*u8) -> void` thread entry can take it.
 pub fn share_pointer<T>(pointer: *T) -> *u8 {
-    ret pointer as *u8;
+    pointer as *u8
 }
 
 @unsafe
 pub fn recover_pointer<T>(pointer: *u8) -> *T {
-    ret pointer as *T;
+    pointer as *T
 }
 
 // --- TrustedLen -------------------------------------------------------------
@@ -152,9 +151,9 @@ pub class CountedRange: TrustedLen {
     pub fn size_hint(self: &CountedRange) -> (i64, i64) {
         var count: i64 = self.end - self.start;
         if count < 0 {
-            count = 0;
+            count = 0
         }
-        ret count, count;
+        count, count
     }
 }
 
@@ -193,20 +192,20 @@ pub fn copy_trusted_range<T>(destination: *T, source: *T, range: &CountedRange) 
 
 @unsafe
 pub fn transmute_pointer<T, U>(pointer: *T) -> *U {
-    ret pointer as *U;
+    pointer as *U
 }
 
 @unsafe
 pub fn bytes_of<T>(value: &T) -> *u8 {
-    ret (&raw *value) as *u8;
+    (&raw * value) as *u8
 }
 
 // Bit-preserving float conversions, built on the language's `to_bits` and
 // `from_bits` intrinsics. These are safe because the layouts are defined.
 pub fn f64_from_bits(bits: u64) -> f64 {
-    ret from_bits_f64(bits);
+    from_bits_f64(bits)
 }
 
 pub fn f64_to_bits(value: f64) -> u64 {
-    ret to_bits_f64(value);
+    to_bits_f64(value)
 }

@@ -1,0 +1,5 @@
+module:
+  name: game::audio::chiptune
+  description: Retro wave synthesizer and looping chiptune sequencer for the game module.
+
+source: chiptune.p

@@ -13,6 +13,7 @@ pub const MIN_NEG: f64 = -2.2250738585072014e-308;
 
 // Difference between 1.0 and the next representable value.
 pub const EPSILON: f64 = 2.220446049250313e-16;
+pub const BITS: i64 = 64;
 
 // A module constant must be a literal and no literal spells NaN or an infinity,
 // so the three specials are zero-cost functions: each body is the `from_bits`

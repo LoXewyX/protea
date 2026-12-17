@@ -1,14 +1,14 @@
 use std::io;
 fn divide(numerator: i64, denominator: i64) -> (i64, error?) {
     if denominator == 0 {
-        ret 0, error("division by zero");
+        ret 0, error("division by zero")
     }
-    ret numerator / denominator, null;
+    numerator / denominator, null
 }
 
 // Propagate the pair unchanged, just as a Go function returns (value, err).
 fn divide_forwarded(numerator: i64, denominator: i64) -> (i64, error?) {
-    ret divide(numerator, denominator);
+    divide(numerator, denominator)
 }
 
 // Explicit Go-style check-and-propagate pattern.
@@ -17,9 +17,9 @@ fn double_if_valid(value: i64) -> (i64, error?) {
     var err: error?;
     result, err = divide_forwarded(value, 1);
     if err != null {
-        ret 0, err;
+        ret 0, err
     }
-    ret result * 2, null;
+    result * 2, null
 }
 
 fn main() -> error? {
@@ -33,27 +33,27 @@ fn main() -> error? {
 
     value, err = double_if_valid(5);
     if err != null {
-        ret err;
+        ret err
     }
 
     // Each write_* function returns (bytes_written, error?), like Go's io APIs.
     _, err = io::write(b"write succeeded: ");
     if err != null {
-        ret err;
+        ret err
     }
 
     _, err = io::write_i64(value);
     if err != null {
-        ret err;
+        ret err
     }
 
     _, err = io::write_char('λ');
     if err != null {
-        ret err;
+        ret err
     }
 
     _, err = io::write_newline();
     if err != null {
-        ret err;
+        ret err
     }
 }

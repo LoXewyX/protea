@@ -94,6 +94,49 @@ class StructType:
 
 
 @dataclass(frozen=True)
+class TupleTypeSpec:
+    """Unresolved tuple type annotation such as ``i32, i32, i32``."""
+
+    items: tuple[Any, ...]
+
+
+@dataclass(frozen=True)
+class TupleType(StructType):
+    """A first-class fixed tuple value stored with ordinary aggregate layout.
+
+    It subclasses ``StructType`` so every existing named-field storage path
+    (locals, arguments, returns, field reads, copies) handles it directly;
+    tuple fields are named ``"0"``, ``"1"``, ... and accessed positionally.
+    """
+
+    def __str__(self) -> str:
+        return "(" + ", ".join(type_name(field_type) for _name, field_type, _offset in self.fields) + ")"
+
+
+def make_tuple_type(items: tuple[Any, ...] | list[Any]) -> TupleType:
+    resolved = tuple(items)
+    if len(resolved) < 2:
+        raise ProteaError("a tuple type needs at least two elements")
+    fields: list[tuple[str, Any, int]] = []
+    cursor = 0
+    max_align = 1
+    for index, item in enumerate(resolved):
+        if item == "void" or item == "str":
+            raise ProteaError(f"tuple elements cannot have type {type_name(item)}")
+        if isinstance(item, (MultiReturnType, TupleTypeSpec)):
+            raise ProteaError(f"tuple elements cannot have type {type_name(item)}")
+        alignment = min(type_align(item), 8)
+        size = type_size(item)
+        cursor = (cursor + alignment - 1) // alignment * alignment
+        fields.append((str(index), item, cursor))
+        cursor += size
+        max_align = max(max_align, alignment)
+    cursor = (cursor + max_align - 1) // max_align * max_align
+    name = "(" + ", ".join(type_name(item) for item in resolved) + ")"
+    return TupleType(name, tuple(fields), cursor, max_align)
+
+
+@dataclass(frozen=True)
 class MultiReturnType:
     """Scalar ret values.
 
@@ -253,10 +296,6 @@ def is_error_type(typ: Any) -> bool:
 
 def is_nullable_type(typ: Any) -> bool:
     return isinstance(typ, NullableType)
-
-
-def is_union_type(typ: Any) -> bool:
-    return isinstance(typ, UnionType)
 
 
 def nullable_element(typ: Any) -> Any:

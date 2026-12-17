@@ -5,12 +5,7 @@ fn add(left: i64, right: i64) -> i64 {
 }
 
 fn main() {
-    let a: i64 = 1;
-    let b: i64 = 2;
-    let c: i64 = 3;
-    let d: i64 = 4;
-    let e: i64 = 5;
-    let f: i64 = 6;
+    let {a: i64 = 1, b: i64 = 2, c: i64 = 3, d: i64 = 4, e: i64 = 5, f: i64 = 6};
 
     // Deep nesting spills beyond R12-R15.
     let nested: i64 = a + (b + (c + (d + (e + f))));

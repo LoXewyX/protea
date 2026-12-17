@@ -47,6 +47,12 @@ class VectorMixin:
 
     def _emit_register_update_step(self, target_reg: str, op: str, rhs: dict[str, Any]) -> None:
         mnemonic = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor"}[op]
+        # Module constants are substituted as `(N as i64)`, which
+        # `_simple_scalar_operand` accepts as a literal; unwrap the cast so the
+        # immediate path still applies instead of looking for a local name.
+        if rhs.get("kind") == "cast" and isinstance(rhs.get("value"), dict):
+            if rhs["value"].get("kind") in ("int", "bool", "char"):
+                rhs = rhs["value"]
         if rhs.get("kind") in ("int", "bool", "char"):
             value = int(rhs["value"])
             if op == "*" and value != 0:
@@ -95,6 +101,8 @@ class VectorMixin:
             operand = info["reg"]
         elif info.get("arg_reg"):
             operand = info["arg_reg"]
+        elif info.get("external_global"):
+            operand = f"qword [rel {info['link_name']}]"
         else:
             operand = f"qword [rbp - {info['offset']}]"
         self.emit(f"{mnemonic} {target_reg}, {operand}")

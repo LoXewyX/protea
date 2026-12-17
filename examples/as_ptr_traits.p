@@ -1,5 +1,4 @@
-use std::array;
-use std::string;
+use std::{array, string};
 
 fn main() {
     let bytes: u8[] = array::new<u8>(8);

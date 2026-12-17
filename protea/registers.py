@@ -190,7 +190,11 @@ def expression_pressure(
         arms = max(
             (
                 max(
-                    expression_pressure(a["value"], excluded_names),
+                    (
+                        statement_pressure(a["block"], excluded_names)
+                        if a.get("block") is not None
+                        else expression_pressure(a["value"], excluded_names)
+                    ),
                     expression_pressure(a["guard"], excluded_names) if a.get("guard") else 0,
                 )
                 for a in node["arms"]

@@ -74,7 +74,7 @@ SM_RUN_RECYCLED = "std::sm::run_recycled"
 CORO_SPAWN = "std::coro::spawn"
 CORO_RUN = "std::coro::run"
 
-TAG, POLL, STATE, RESULT, CHILD, ARG = 0, 1, 2, 3, 4, 5
+STATE, RESULT, CHILD, ARG = 2, 3, 4, 5
 FIRST_LOCAL = 6
 # A fused tail await leaves its pending adjustment here, so the value the task
 # reports is the deepest result plus everything on the way out.

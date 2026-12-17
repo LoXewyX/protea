@@ -1,20 +1,21 @@
-use std::channel;
-use std::io;
-use std::thread::runtime;
-use std::thread;
+use std::{channel, io, thread, thread::runtime};
 
 @thread_entry
 fn producer(output: *u8) {
-    channel::send(output, 21);
-    channel::send(output, 21);
-    channel::close(output);
+    channel::{
+        send(output, 21);
+        send(output, 21);
+        close(output);
+    }
 }
 
 fn main() {
     var queue: *u8 = channel::new(2);
-    let cpus: i64 = runtime::num_cpus();
-    let old_limit: i64 = runtime::set_parallelism(cpus);
-    let producer_thread: *u8 = thread::spawn_ptr(producer, queue);
+    let {
+        cpus: i64 = runtime::num_cpus(),
+        old_limit: i64 = runtime::set_parallelism(cpus),
+        producer_thread: *u8 = thread::spawn_ptr(producer, queue)
+    };
     if producer_thread == null {
         channel::close(queue);
     }
@@ -34,7 +35,11 @@ fn main() {
     }
     runtime::set_parallelism(old_limit);
     io::println("cpus=", cpus, " old_limit=", old_limit);
-    io::println("received=", first + second, " valid=", first_ok and second_ok,
-                " closed=", not closed_ok);
+    io::println("received=",
+        first + second,
+        " valid=",
+        first_ok and second_ok,
+        " closed=",
+        not closed_ok);
     channel::free(queue);
 }

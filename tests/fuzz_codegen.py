@@ -37,7 +37,6 @@ LOOP_INPUTS = [0, 1, 2, 7, 10, 101, 1000]
 # `while i != 0 { i -= 2 }` never terminates for an odd start, so the shapes
 # that step by two only see bounds they can reach.
 EVEN_LOOP_INPUTS = [0, 2, 8, 10, 100, 1000]
-CALL_INPUTS = [0, 1, -1, 3, -5, 7, 999_999, -999_999]
 MAX_SHIFT = 31
 
 

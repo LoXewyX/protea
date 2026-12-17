@@ -351,10 +351,28 @@ def expand_protea_modules(
 
     active_paths: list[Path] = []
     loaded_protea_modules: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
+    # The same source file is loaded under one namespace per importer, and each
+    # namespace rewrites the parsed tree. Parse each file once per compilation
+    # and hand every other importer a deep copy instead of re-tokenizing it.
+    parsed_module_cache: dict[tuple[Path, int], dict[str, Any]] = {}
+    cfg_cache_id = id(cfg)
     loaded_protea_constants: dict[tuple[Path, tuple[str, ...]], dict[str, dict[str, Any]]] = {}
     loaded_protea_globals: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
     loaded_protea_types: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
+    # A source file is compiled once, under the namespace of its first importer.
+    # Importing the same file through another path (for example
+    # `audio::chiptune` inside the package and `game::audio::chiptune` outside)
+    # must reuse those symbols: a second copy would get its own globals and
+    # silently break shared state such as the audio engine request.
+    module_namespaces: dict[Path, tuple[str, ...]] = {}
     loaded_std: dict[Path, dict[str, str]] = {}
+
+    def module_cache_key(
+        module_path: Path, namespace: list[str]
+    ) -> tuple[Path, tuple[str, ...]]:
+        resolved = module_path.resolve()
+        canonical = module_namespaces.get(resolved)
+        return (resolved, canonical if canonical is not None else tuple(namespace))
     internal_std_manifests: set[Path] = set()
     active_std: list[Path] = []
     imported_namespace_sources: dict[str, str] = {}
@@ -535,6 +553,75 @@ def expand_protea_modules(
             f"(standard-library root: {std_root})",
             hint=suggest_name(raw, available),
         )
+
+    def _std_module_exists(path: str) -> bool:
+        try:
+            resolve_std_manifest(path)
+            return True
+        except ProteaError:
+            return False
+
+    def _module_exists(path_kind: str, path: str, base_dir: Path) -> bool:
+        if path_kind == "module" and (path == "std" or path.startswith("std::")):
+            return _std_module_exists(path)
+        probe = {
+            "kind": path_kind,
+            "path": path,
+            "alias": None,
+            "selected": [],
+            "selected_only": False,
+            "wildcard": False,
+            "attributes": [],
+        }
+        try:
+            resolve_protea_path(probe, base_dir)
+            return True
+        except ProteaError:
+            return False
+
+    def normalize_import_item(item: dict[str, Any], base_dir: Path) -> list[dict[str, Any]]:
+        """Resolve ``module::symbol`` and namespace groups into canonical imports.
+
+        A path that does not name a module is reinterpreted as a symbol selected
+        from its parent module, and a group whose base is a namespace directory
+        has each direct child treated as a child module.
+        """
+        kind = item.get("kind")
+        if kind not in ("module", "protea"):
+            return [item]
+        path = str(item.get("path", ""))
+        if not path or item.get("wildcard"):
+            return [item]
+        selected = list(item.get("selected", []))
+        if item.get("selected_only") and selected:
+            parent_exists = _module_exists(kind, path, base_dir)
+            children_are_modules = all(
+                _module_exists(kind, f"{path}::{entry['name']}", base_dir)
+                for entry in selected
+            )
+            if not parent_exists or children_are_modules:
+                expanded: list[dict[str, Any]] = []
+                for entry in selected:
+                    child_path = f"{path}::{entry['name']}"
+                    if not _module_exists(kind, child_path, base_dir):
+                        return [item]
+                    child = dict(item)
+                    child["path"] = child_path
+                    child["alias"] = entry["alias"] if entry["alias"] != entry["name"] else None
+                    child["selected"] = []
+                    child["selected_only"] = False
+                    expanded.append(child)
+                return expanded
+        if not item.get("selected_only") and "::" in path and not _module_exists(kind, path, base_dir):
+            parent, name = path.rsplit("::", 1)
+            if _module_exists(kind, parent, base_dir):
+                child = dict(item)
+                child["path"] = parent
+                child["alias"] = None
+                child["selected"] = [{"name": name, "alias": item.get("alias") or name}]
+                child["selected_only"] = True
+                return [child]
+        return [item]
 
     def mangle(parts: list[str], name: str) -> str:
         clean = [re.sub(r"[^A-Za-z0-9_]", "_", part) for part in parts]
@@ -1139,6 +1226,31 @@ def expand_protea_modules(
         node["name"] = f"{module}::{concrete}"
         node["type_args"] = None
 
+    def _constant_match_pattern(literal: Any) -> dict[str, Any] | None:
+        node = literal
+        while isinstance(node, dict) and node.get("kind") == "cast":
+            node = node.get("value")
+        if not isinstance(node, dict):
+            return None
+        sign = 1
+        if node.get("kind") == "unary" and node.get("op") in ("+", "-"):
+            sign = -1 if node.get("op") == "-" else 1
+            node = node.get("value")
+            while isinstance(node, dict) and node.get("kind") == "cast":
+                node = node.get("value")
+            if not isinstance(node, dict):
+                return None
+        kind = node.get("kind")
+        if kind == "int":
+            return {"pattern_kind": "int", "value": sign * int(node["value"])}
+        if kind == "float" and sign == 1:
+            return None
+        if kind == "char" and sign == 1:
+            return {"pattern_kind": "char", "value": node["value"]}
+        if kind == "bool" and sign == 1:
+            return {"pattern_kind": "bool", "value": bool(node["value"])}
+        return None
+
     def rewrite_calls(
         value: Any,
         local_names: dict[str, str],
@@ -1150,6 +1262,15 @@ def expand_protea_modules(
         requester: Path | None = None,
     ) -> None:
         def visit(node: dict[str, Any]) -> bool:
+            if node.get("pattern_kind") == "binding":
+                name = node.get("name", "")
+                replacement = local_constants.get(name) or namespace_constants.get(name)
+                if replacement is not None:
+                    pattern = _constant_match_pattern(replacement)
+                    if pattern is not None:
+                        node.clear()
+                        node.update(pattern)
+                        return True
             rewrite_map_get_call(node)
             rewrite_json_read_call(node)
             if (
@@ -1226,10 +1347,10 @@ def expand_protea_modules(
         if resolved in active_paths:
             cycle = " -> ".join(str(item) for item in active_paths + [resolved])
             raise ProteaError(f"cyclic Protea module import: {cycle}")
+        canonical = module_namespaces.get(resolved)
+        if canonical is not None:
+            return loaded_protea_modules.get((resolved, canonical), {})
         cache_key = (resolved, tuple(namespace))
-        cached_exports = loaded_protea_modules.get(cache_key)
-        if cached_exports is not None:
-            return cached_exports
         active_paths.append(resolved)
         trusted_uninit = requester_is_std(resolved)
         try:
@@ -1239,13 +1360,20 @@ def expand_protea_modules(
                 raise ProteaError(
                     f"cannot read Protea module {resolved}: {exc}", path=resolved
                 ) from exc
-            try:
-                parsed = Parser(
-                    tokenize(module_text), cfg=cfg, path=resolved
-                ).parse()
-            except ProteaError as exc:
-                exc.add_location(path=resolved)
-                raise
+            parsed_key = (resolved, cfg_cache_id)
+            cached_parsed = parsed_module_cache.get(parsed_key)
+            if cached_parsed is None:
+                try:
+                    parsed = Parser(
+                        tokenize(module_text), cfg=cfg, path=resolved
+                    ).parse()
+                except ProteaError as exc:
+                    exc.add_location(path=resolved)
+                    raise
+                # The cache owns a pristine copy; callers freely rewrite theirs.
+                parsed_module_cache[parsed_key] = deepcopy(parsed)
+            else:
+                parsed = deepcopy(cached_parsed)
             if any(fn["name"] == "main" for fn in parsed.get("funcs", [])):
                 raise ProteaError(
                     f"module {resolved} cannot define an entry-point function named main"
@@ -1320,7 +1448,10 @@ def expand_protea_modules(
                     local_names[original] = symbol
                 symbols_by_function[id(fn)] = symbol
 
-            for item in parsed.get("imports", []):
+            normalized_module_imports: list[dict[str, Any]] = []
+            for raw_item in parsed.get("imports", []):
+                normalized_module_imports.extend(normalize_import_item(raw_item, resolved.parent))
+            for item in normalized_module_imports:
                 kind = item["kind"]
                 if kind == "module" and item["path"].startswith("std::"):
                     child_name = item.get("alias") or _module_name(item["path"])
@@ -1328,10 +1459,16 @@ def expand_protea_modules(
                     manifest_path = resolve_std_manifest(item["path"])
                     source_module = std_module_source(manifest_path)
                     child_globals: dict[str, str] = {}
+                    child_constants: dict[str, dict[str, Any]] = {}
+                    child_types: dict[str, str] = {}
                     if source_module is not None:
                         module_namespace = ["std", *item["path"].split("::")[1:]]
-                        module_key = (source_module, tuple(module_namespace))
+                        module_key = module_cache_key(source_module, module_namespace)
                         child_globals = loaded_protea_globals.get(module_key, {})
+                        child_constants = loaded_protea_constants.get(module_key, {})
+                        for (type_path, _type_ns), names in loaded_protea_types.items():
+                            if type_path == source_module:
+                                child_types.update(names)
                     if not item.get("selected_only"):
                         check_name_available(
                             child_name, imported_namespaces, str(resolved)
@@ -1341,16 +1478,31 @@ def expand_protea_modules(
                             namespace_names[f"{child_name}::{exported_name}"] = symbol
                         for exported_name, symbol in child_globals.items():
                             namespace_globals[f"{child_name}::{exported_name}"] = symbol
+                        for exported_name, literal in child_constants.items():
+                            namespace_constants[f"{child_name}::{exported_name}"] = literal
                     for exported_name, symbol in exports.items():
                         namespace_names[f"{item['path']}::{exported_name}"] = symbol
                     for exported_name, symbol in child_globals.items():
                         namespace_globals[f"{item['path']}::{exported_name}"] = symbol
+                    for exported_name, literal in child_constants.items():
+                        namespace_constants[f"{item['path']}::{exported_name}"] = literal
                     for selected in item.get("selected", []):
                         original, local = selected["name"], selected["alias"]
                         if original in exports:
                             namespace_names[local] = exports[original]
                         elif original in child_globals:
                             namespace_globals[local] = child_globals[original]
+                        elif original in child_types:
+                            if local != original:
+                                program.setdefault("type_aliases", []).append(
+                                    {
+                                        "name": local,
+                                        "target": original,
+                                        "public": False,
+                                        "attributes": [],
+                                        "_imported_module": True,
+                                    }
+                                )
                         else:
                             raise ProteaError(
                                 f"module symbol {item['path']}::{original} is not public or does not exist"
@@ -1361,9 +1513,13 @@ def expand_protea_modules(
                     child_name = item.get("alias") or _module_name(child_path)
                     child_namespace = child_name if item.get("mod") else _module_name(child_path)
                     exports = load_module(child_path, namespace + [child_namespace])
-                    child_key = (child_path.resolve(), tuple(namespace + [child_name]))
+                    child_key = module_cache_key(child_path, namespace + [child_name])
                     child_constants = loaded_protea_constants.get(child_key, {})
                     child_globals = loaded_protea_globals.get(child_key, {})
+                    child_types: dict[str, str] = {}
+                    for (type_path, _type_ns), names in loaded_protea_types.items():
+                        if type_path == child_path.resolve():
+                            child_types.update(names)
                     if not item.get("selected_only"):
                         check_name_available(
                             child_name, imported_namespaces, str(resolved)
@@ -1383,6 +1539,17 @@ def expand_protea_modules(
                             namespace_constants[local] = child_constants[original]
                         elif original in child_globals:
                             namespace_globals[local] = child_globals[original]
+                        elif original in child_types:
+                            if local != original:
+                                program.setdefault("type_aliases", []).append(
+                                    {
+                                        "name": local,
+                                        "target": original,
+                                        "public": False,
+                                        "attributes": [],
+                                        "_imported_module": True,
+                                    }
+                                )
                         else:
                             raise ProteaError(
                                 f"module symbol {original!r} is not public or does not exist in {child_path}"
@@ -1441,12 +1608,26 @@ def expand_protea_modules(
                 if global_decl.get("public"):
                     original = global_decl["name"]
                     public_exports[original] = local_globals[original]
+            existing_function_names = {fn["name"] for fn in all_funcs}
+            existing_function_sources = {
+                fn["name"]: fn.get("_imported_path") for fn in all_funcs
+            }
             for fn in parsed_functions:
+                # Methods keep their unmangled `Type__method` name and are
+                # global, unlike namespaced free functions. A source module can
+                # be loaded once per importer namespace, so only the first load
+                # of that same file may contribute its methods.
+                if (
+                    id(fn) in method_function_ids
+                    and existing_function_sources.get(fn["name"]) == str(resolved)
+                ):
+                    continue
                 if id(fn) not in method_function_ids:
                     fn["name"] = symbols_by_function[id(fn)]
                 fn["public"] = False
                 fn["_trusted_uninit"] = trusted_uninit
                 fn["_imported_module"] = True
+                fn["_imported_path"] = str(resolved)
                 rewrite_calls(
                     fn["body"], local_names, namespace_names,
                     local_constants, namespace_constants,
@@ -1454,35 +1635,65 @@ def expand_protea_modules(
                     requester=resolved,
                 )
                 all_funcs.append(fn)
+                existing_function_names.add(fn["name"])
+                existing_function_sources[fn["name"]] = fn.get("_imported_path")
 
             exported_type_names: dict[str, str] = {}
+            # The same source module can be loaded once per importing namespace
+            # (functions are mangled per namespace). Types are global in the
+            # final program, so only the first load may declare them.
+            existing_type_sources = {
+                declaration.get("name"): declaration.get("_imported_path")
+                for key in ("structs", "enums", "type_aliases")
+                for declaration in program.get(key, [])
+            }
+            existing_type_sources.update(
+                {
+                    trait.get("name"): trait.get("_imported_path")
+                    for trait in all_traits
+                }
+            )
             for declaration in parsed.get("structs", []):
                 declaration["_imported_module"] = True
                 declaration["_imported_path"] = str(resolved)
-                program.setdefault("structs", []).append(declaration)
+                if existing_type_sources.get(declaration["name"]) != str(resolved):
+                    program.setdefault("structs", []).append(declaration)
+                    existing_type_sources[declaration["name"]] = str(resolved)
                 if declaration.get("public"):
                     exported_type_names[declaration["name"]] = "type"
             for declaration in parsed.get("enums", []):
                 declaration["_imported_module"] = True
                 declaration["_imported_path"] = str(resolved)
-                program.setdefault("enums", []).append(declaration)
+                if existing_type_sources.get(declaration["name"]) != str(resolved):
+                    program.setdefault("enums", []).append(declaration)
+                    existing_type_sources[declaration["name"]] = str(resolved)
                 if declaration.get("public"):
                     exported_type_names[declaration["name"]] = "enum"
             for alias in parsed.get("type_aliases", []):
                 alias["_imported_module"] = True
                 alias["_imported_path"] = str(resolved)
-                program.setdefault("type_aliases", []).append(alias)
+                if existing_type_sources.get(alias["name"]) != str(resolved):
+                    program.setdefault("type_aliases", []).append(alias)
+                    existing_type_sources[alias["name"]] = str(resolved)
                 if alias.get("public"):
                     exported_type_names[alias["name"]] = "alias"
             for trait in parsed.get("traits", []):
                 trait["_imported_module"] = True
                 trait["_imported_path"] = str(resolved)
-                all_traits.append(trait)
+                if existing_type_sources.get(trait["name"]) != str(resolved):
+                    all_traits.append(trait)
+                    existing_type_sources[trait["name"]] = str(resolved)
                 if trait.get("public"):
                     exported_type_names[trait["name"]] = "trait"
             for implementation in parsed.get("impls", []):
                 implementation["_imported_module"] = True
                 implementation["_imported_path"] = str(resolved)
+                method_names = {
+                    method["name"]
+                    for method in implementation.get("methods", [])
+                }
+                if method_names and method_names <= existing_function_names:
+                    continue
                 all_impls.append(implementation)
 
             public_constants = {
@@ -1495,6 +1706,7 @@ def expand_protea_modules(
                 for global_decl in parsed.get("globals", [])
                 if global_decl.get("public")
             }
+            module_namespaces[resolved] = tuple(namespace)
             loaded_protea_modules[cache_key] = public_exports
             loaded_protea_constants[cache_key] = public_constants
             loaded_protea_globals[cache_key] = public_globals
@@ -1503,7 +1715,10 @@ def expand_protea_modules(
         finally:
             active_paths.pop()
 
-    for item in program.get("imports", []):
+    normalized_root_imports: list[dict[str, Any]] = []
+    for raw_item in program.get("imports", []):
+        normalized_root_imports.extend(normalize_import_item(raw_item, source_path.parent))
+    for item in normalized_root_imports:
         kind = item["kind"]
         record_id = len(import_records)
         import_records.append(
@@ -1543,7 +1758,7 @@ def expand_protea_modules(
             module_source = std_module_source(manifest_path)
             if module_source is not None:
                 module_namespace = ["std", *item["path"].split("::")[1:]]
-                module_key = (module_source, tuple(module_namespace))
+                module_key = module_cache_key(module_source, module_namespace)
                 module_constants = loaded_protea_constants.get(module_key, {})
                 module_globals = loaded_protea_globals.get(module_key, {})
                 module_types = loaded_protea_types.get(module_key, {})
@@ -1627,7 +1842,7 @@ def expand_protea_modules(
             record["module_name"] = module_name
             module_namespace = [module_name if item.get("mod") else _module_name(module_path)]
             exports = load_module(module_path, module_namespace)
-            module_key = (module_path.resolve(), tuple(module_namespace))
+            module_key = module_cache_key(module_path, module_namespace)
             module_constants = loaded_protea_constants.get(module_key, {})
             module_globals = loaded_protea_globals.get(module_key, {})
             module_types = loaded_protea_types.get(module_key, {})
@@ -1851,6 +2066,25 @@ def expand_protea_modules(
                 mark_owners(asm_module_import_owners, head)
 
         def visit(node: dict[str, Any]) -> bool:
+            if node.get("pattern_kind") == "binding":
+                name = node.get("name", "")
+                if not any(key in node for key in ("type", "init", "mutable")):
+                    mark_qualified(name)
+                replacement = local_root_constants.get(name)
+                if replacement is not None:
+                    pattern = _constant_match_pattern(replacement)
+                    if pattern is not None:
+                        used_root_constants.add(name)
+                        node.clear()
+                        node.update(pattern)
+                        return True
+                replacement = root_constants.get(name)
+                if replacement is not None:
+                    pattern = _constant_match_pattern(replacement)
+                    if pattern is not None:
+                        node.clear()
+                        node.update(pattern)
+                        return True
             rewrite_map_get_call(node)
             rewrite_json_read_call(node)
             if (
@@ -1906,7 +2140,7 @@ def expand_protea_modules(
                     if manifest_path is not None and manifest_path.suffix == ".p":
                         add_std_module(module_path, requester=source_path)
                         namespace = ["std", *module_path.split("::")[1:]]
-                        module_key = (manifest_path.resolve(), tuple(namespace))
+                        module_key = module_cache_key(manifest_path, namespace)
                         constants = loaded_protea_constants.get(module_key, {})
                         replacement = constants.get(const_name)
                         if replacement is not None:

@@ -1,6 +1,7 @@
 use std::string;
 
-fn consume(value: &str) {}
+fn consume(value: &str) {
+}
 
 fn main() {
     let owned: String = string::from_str("Protea");

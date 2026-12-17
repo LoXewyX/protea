@@ -8,6 +8,7 @@ from typing import (
 if TYPE_CHECKING:
     from .compiler import FunctionCompiler
 
+from .. import accel
 from ..errors import (
     ProteaError,
 )
@@ -44,7 +45,7 @@ class AllocationMixin:
         names: set[str] = set()
 
         def walk(node: Any) -> None:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if (
                     node.get("kind") == "for_in"
                     and node.get("_vector_dynamic_i64_xor_sum")
@@ -55,7 +56,7 @@ class AllocationMixin:
                         names.add(name)
                 for child in node.values():
                     walk(child)
-            elif isinstance(node, (list, tuple)):
+            elif type(node) is list or type(node) is tuple:
                 for child in node:
                     walk(child)
 
@@ -65,7 +66,7 @@ class AllocationMixin:
 
     @staticmethod
     def _mark_dynamic_array_cache_preloaded(value: Any, name: str) -> None:
-        if isinstance(value, dict):
+        if type(value) is dict:
             if (
                 value.get("kind") == "for_in"
                 and value.get("iterable", {}).get("kind") == "var"
@@ -75,24 +76,27 @@ class AllocationMixin:
                 value["_dynamic_array_cache_preloaded"] = True
             for child in value.values():
                 FunctionCompiler._mark_dynamic_array_cache_preloaded(child, name)
-        elif isinstance(value, (list, tuple)):
+        elif type(value) is list or type(value) is tuple:
             for child in value:
                 FunctionCompiler._mark_dynamic_array_cache_preloaded(child, name)
 
 
     @staticmethod
     def _var_occurrences(value: Any) -> dict[str, int]:
+        native = accel.ast_var_counts(value)
+        if native is not None:
+            return native
         counts: dict[str, int] = {}
 
         def walk(node: Any) -> None:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if node.get("kind") == "var":
                     name = node.get("name")
                     if isinstance(name, str):
                         counts[name] = counts.get(name, 0) + 1
                 for child in node.values():
                     walk(child)
-            elif isinstance(node, (list, tuple)):
+            elif type(node) is list or type(node) is tuple:
                 for child in node:
                     walk(child)
 
@@ -212,6 +216,9 @@ class AllocationMixin:
     @staticmethod
     def _call_end_positions(value: Any) -> list[int]:
         """Return call positions in the same coordinate space as live intervals."""
+        native = accel.ast_call_end_positions(value)
+        if native is not None:
+            return native
         positions: list[int] = []
         position = 0
 
@@ -243,6 +250,9 @@ class AllocationMixin:
         independently repeats most of the same work. Propagate every discovered
         address-taken name to its enclosing list blocks instead.
         """
+        native = accel.ast_address_taken_by_block(value)
+        if native is not None:
+            return native
         result: dict[int, set[str]] = {}
         active_blocks: list[int] = []
 
@@ -281,6 +291,9 @@ class AllocationMixin:
         """Return address-taken locals from any AST subtree."""
         if isinstance(value, list):
             return FunctionCompiler._address_taken_by_block(value).get(id(value), set())
+        native = accel.ast_address_taken_names(value)
+        if native is not None:
+            return native
         names: set[str] = set()
 
         def walk(node: Any) -> None:
@@ -514,6 +527,10 @@ class AllocationMixin:
         # allocator may still give it a callee-saved register below, otherwise
         # the function keeps a frame slot for it.
         written_names: set[str] = set()
+        native_written = accel.ast_written_names(statements)
+        if native_written is not None:
+            self.written_names = native_written
+            written_names = native_written
 
         def collect_written(value: Any) -> None:
             if isinstance(value, dict):
@@ -536,8 +553,9 @@ class AllocationMixin:
                 for child in value:
                     collect_written(child)
 
-        collect_written(statements)
-        self.written_names = written_names
+        if native_written is None:
+            collect_written(statements)
+            self.written_names = written_names
         allocation_scores: dict[str, int] = {}
 
         # In call-free functions, immutable scalar parameters can remain in
@@ -1264,6 +1282,8 @@ class AllocationMixin:
             if isinstance(value, dict):
                 if value.get("kind") == "match":
                     for arm in value["arms"]:
+                        if arm.get("block") is not None:
+                            walk(arm["block"])
                         name = arm.get("_binding")
                         if name is not None:
                             typ = arm["_binding_type"]
@@ -1294,38 +1314,45 @@ class AllocationMixin:
         # site so `f(1..=5)` has a stable address throughout the call.
         range_temp_index = 0
 
+        def register_range_temp(argument: dict[str, Any]) -> None:
+            nonlocal range_temp_index
+            if not isinstance(argument.get("_type"), RangeType):
+                return
+            temp_name = f"__protea_range_arg_{range_temp_index}"
+            range_temp_index += 1
+            if temp_name in self.vars:
+                raise ProteaError(
+                    f"function {self.name}: reserved compiler temporary name {temp_name!r} is already in use"
+                )
+            self.vars[temp_name] = {
+                "type": argument["_type"],
+                "param": False,
+                "mutable": True,
+                "init": True,
+                "hidden": True,
+                "range_temp": True,
+            }
+            argument["_range_temp_name"] = temp_name
+
         def collect_range_call_temps(value: Any) -> None:
             nonlocal range_temp_index
             if isinstance(value, dict):
                 if value.get("kind") == "call":
                     for argument in value.get("args", []):
-                        if (
-                            isinstance(argument, dict)
-                            and argument.get("kind") == "range"
-                            and isinstance(argument.get("_type"), RangeType)
-                        ):
-                            temp_name = f"__protea_range_arg_{range_temp_index}"
-                            range_temp_index += 1
-                            if temp_name in self.vars:
-                                raise ProteaError(
-                                    f"function {self.name}: reserved compiler temporary name {temp_name!r} is already in use"
-                                )
-                            self.vars[temp_name] = {
-                                "type": argument["_type"],
-                                "param": False,
-                                "mutable": True,
-                                "init": True,
-                                "hidden": True,
-                                "range_temp": True,
-                            }
-                            argument["_range_temp_name"] = temp_name
+                        if isinstance(argument, dict) and argument.get("kind") == "range":
+                            register_range_temp(argument)
                 for child in value.values():
                     collect_range_call_temps(child)
             elif isinstance(value, (list, tuple)):
                 for child in value:
                     collect_range_call_temps(child)
 
-        collect_range_call_temps(stmts)
+        native_range_args = accel.ast_find_range_call_args(stmts)
+        if native_range_args is not None:
+            for argument in native_range_args:
+                register_range_temp(argument)
+        else:
+            collect_range_call_temps(stmts)
 
         # A named-field type or Range<T> descriptor used as a value (a literal
         # in expression position, or a call result consumed outside a local
@@ -1357,7 +1384,7 @@ class AllocationMixin:
                     # A literal or call initializer writes straight into the
                     # declared variable, so it needs no separate slot.
                     init = value["init"]
-                    if init.get("kind") == "struct_lit":
+                    if init.get("kind") in ("struct_lit", "tuple_lit"):
                         init["_struct_target_name"] = value.get("name")
                         for field_value in init.get("_field_values") or []:
                             collect_struct_temps(field_value, True)
@@ -1373,7 +1400,7 @@ class AllocationMixin:
                     and isinstance(value.get("target"), dict)
                     and value["target"].get("kind") == "var"
                     and isinstance(value.get("value"), dict)
-                    and value["value"].get("kind") in ("call", "struct_lit")
+                    and value["value"].get("kind") in ("call", "struct_lit", "tuple_lit")
                     and is_aggregate_return(value["value"].get("_type"))
                 ):
                     # `slot = literal` and `slot = call()` build the value in
@@ -1381,14 +1408,14 @@ class AllocationMixin:
                     # This applies to named-field values and Range<T> alike.
                     rhs = value["value"]
                     rhs["_struct_target_name"] = value["target"]["name"]
-                    if rhs["kind"] == "struct_lit":
+                    if rhs["kind"] in ("struct_lit", "tuple_lit"):
                         for field_value in rhs.get("_field_values") or []:
                             collect_struct_temps(field_value, True)
                         return
                     for child in rhs.values():
                         collect_struct_temps(child)
                     return
-                if value.get("kind") == "struct_lit" and isinstance(value.get("_type"), StructType):
+                if value.get("kind") in ("struct_lit", "tuple_lit") and isinstance(value.get("_type"), StructType):
                     if not in_literal:
                         value["_struct_temp_name"] = new_struct_temp(value["_type"])
                     # Nested literals are written in place by the initializer,
@@ -1410,6 +1437,65 @@ class AllocationMixin:
                     collect_struct_temps(child, in_literal)
 
         collect_struct_temps(stmts)
+
+        # `&[a, b, ...]` materializes its fixed array in a hidden frame slot.
+        slice_literal_index = 0
+
+        def collect_slice_literal_temps(value: Any) -> None:
+            nonlocal slice_literal_index
+            if isinstance(value, dict):
+                if (
+                    value.get("kind") == "unary"
+                    and value.get("op") == "&"
+                    and value.get("_slice_fixed")
+                    and isinstance(value.get("value"), dict)
+                    and value["value"].get("kind") == "arraylit"
+                ):
+                    array_type = value["value"].get("_type")
+                    if isinstance(array_type, ArrayType):
+                        temp_name = f"__protea_slice_lit_{slice_literal_index}"
+                        slice_literal_index += 1
+                        if temp_name in self.vars:
+                            raise ProteaError(
+                                f"function {self.name}: reserved compiler temporary name {temp_name!r} is already in use"
+                            )
+                        self.vars[temp_name] = {
+                            "type": array_type,
+                            "param": False,
+                            "mutable": True,
+                            "init": True,
+                            "hidden": True,
+                            "slice_temp": True,
+                        }
+                        value["_slice_temp_name"] = temp_name
+                for child in value.values():
+                    collect_slice_literal_temps(child)
+            elif isinstance(value, (list, tuple)):
+                for child in value:
+                    collect_slice_literal_temps(child)
+
+        native_slice_nodes = accel.ast_find_slice_literal_nodes(stmts)
+        if native_slice_nodes is not None:
+            for node in native_slice_nodes:
+                array_type = node["value"].get("_type")
+                if isinstance(array_type, ArrayType):
+                    temp_name = f"__protea_slice_lit_{slice_literal_index}"
+                    slice_literal_index += 1
+                    if temp_name in self.vars:
+                        raise ProteaError(
+                            f"function {self.name}: reserved compiler temporary name {temp_name!r} is already in use"
+                        )
+                    self.vars[temp_name] = {
+                        "type": array_type,
+                        "param": False,
+                        "mutable": True,
+                        "init": True,
+                        "hidden": True,
+                        "slice_temp": True,
+                    }
+                    node["_slice_temp_name"] = temp_name
+        else:
+            collect_slice_literal_temps(stmts)
 
         # Fixed-array display expressions need stable frame storage. Named
         # arrays and indexed subarrays only need a saved base pointer; an

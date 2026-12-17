@@ -1,0 +1,41 @@
+module:
+  name: std::bincode
+  description: Compact little-endian binary encoding with a Bincode-style derive.
+
+source: bincode.p
+
+derives:
+  - name: Bincode
+    template: templates/bincode.p
+    field_kinds:
+      - kind: int
+        tags: [number]
+        writer: "write_{type}"
+        reader: "read_{type}"
+        types:
+          i8: {number_type: i8}
+          i16: {number_type: i16}
+          i32: {number_type: i32}
+          i64: {number_type: i64}
+          u8: {number_type: u8}
+          u16: {number_type: u16}
+          u32: {number_type: u32}
+          u64: {number_type: u64}
+      - kind: float
+        tags: [number]
+        writer: "write_{type}"
+        reader: "read_{type}"
+        types:
+          f32: {number_type: f32}
+          f64: {number_type: f64}
+      - kind: bool
+        types: [bool]
+      - kind: string
+        types: [String]
+      - kind: nested
+        fallback: true
+    reject_types: [char, error, void, f16]
+    field_errors:
+      reference: "type {owner}: field {field!r} has type {type!r}, which @derive(Bincode) cannot read back; use an owned value"
+      aggregate: "type {owner}: field {field!r} has type {type}, which @derive(Bincode) does not support; supported field types are integers, f32/f64, bool, String, and named types that derive Bincode"
+      unsupported: "type {owner}: field {field!r} has type {type!r}, which @derive(Bincode) does not support"

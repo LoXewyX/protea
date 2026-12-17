@@ -1,3 +1,4 @@
+mod ast;
 mod lexer;
 mod literals;
 mod nasm;
@@ -5,6 +6,7 @@ mod optimizer;
 mod parallel;
 mod text;
 
+use ast::*;
 use lexer::*;
 use literals::*;
 use nasm::*;
@@ -37,6 +39,8 @@ fn protea_accel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(propagate_constants, m)?)?;
     m.add_function(wrap_pyfunction!(eliminate_dead_loop_accumulators, m)?)?;
     m.add_function(wrap_pyfunction!(expr_parity, m)?)?;
+    m.add_function(wrap_pyfunction!(licm_loop_writes, m)?)?;
+    m.add_function(wrap_pyfunction!(reassigned_to_unknown_sign, m)?)?;
     m.add_function(wrap_pyfunction!(pure_expr, m)?)?;
     m.add_function(wrap_pyfunction!(scan_nasm_file, m)?)?;
     m.add_function(wrap_pyfunction!(scan_nasm_files, m)?)?;
@@ -46,6 +50,23 @@ fn protea_accel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_bytes_literal, m)?)?;
     m.add_function(wrap_pyfunction!(decode_char_literal, m)?)?;
     m.add_function(wrap_pyfunction!(parse_integer_digits_py, m)?)?;
+    m.add_function(wrap_pyfunction!(set_intrinsic_names, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_var_counts, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_names, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_updated_var_names, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_call_count, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_contains_call, m)?)?;
+    m.add_function(wrap_pyfunction!(xmm_f64_loops_allowed, m)?)?;
+    m.add_function(wrap_pyfunction!(set_builtin_names, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_nonintrinsic_call_count, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_nested_call_staging_pressure, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_call_end_positions, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_written_names, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_find_range_call_args, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_find_slice_literal_nodes, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_address_taken_by_block, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_address_taken_names, m)?)?;
+    m.add_function(wrap_pyfunction!(ast_fill_locations, m)?)?;
     Ok(())
 }
 

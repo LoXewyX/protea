@@ -9,8 +9,7 @@
 // with the parent path), omits `.` and `..`, appends no trailing newline, and
 // returns an empty string when the directory cannot be opened.
 
-use std::fs_native;
-use std::string;
+use std::{fs_native, string};
 
 const PATH_CAPACITY: i64 = 4096;
 const STAT_BUFFER_SIZE: i64 = 144;
@@ -24,7 +23,7 @@ const DIRECTORY_ENTRY_HEADER: i64 = 19;
 fn c_path(path: &str) -> String {
     var buffer: String = string::from_str(path);
     buffer.push(0 as i8);
-    ret buffer;
+    buffer
 }
 
 fn kind(path: &str) -> i64 {
@@ -32,25 +31,22 @@ fn kind(path: &str) -> i64 {
     var info: i8[144];
     let status: i64 = fs_native::stat(&raw terminated[0], &raw info[0]);
     if status < 0 {
-        ret -1;
+        ret -1
     }
-    let mode: i64 = ((info[24] as i64) & 255)
-        | (((info[25] as i64) & 255) << 8)
-        | (((info[26] as i64) & 255) << 16)
-        | (((info[27] as i64) & 255) << 24);
-    ret mode;
+    let mode: i64 = info[24] as i64 & 255 | (info[25] as i64 & 255) << 8 | (info[26] as i64 & 255) << 16 | (info[27] as i64 & 255) << 24;
+    mode
 }
 
 pub fn exists(path: &str) -> bool {
-    ret kind(path) >= 0;
+    kind(path) >= 0
 }
 
 pub fn is_dir(path: &str) -> bool {
-    ret (kind(path) & S_IFMT) == S_IFDIR;
+    kind(path) & S_IFMT == S_IFDIR
 }
 
 pub fn is_file(path: &str) -> bool {
-    ret (kind(path) & S_IFMT) == S_IFREG;
+    kind(path) & S_IFMT == S_IFREG
 }
 
 pub fn size(path: &str) -> (i64, error?) {
@@ -58,106 +54,100 @@ pub fn size(path: &str) -> (i64, error?) {
     var info: i8[144];
     let status: i64 = fs_native::stat(&raw terminated[0], &raw info[0]);
     if status < 0 {
-        ret 0, error("fs: cannot stat path");
+        ret 0, error("fs: cannot stat path")
     }
-    var value: i64 = 0;
-    var index: i64 = 55;
+    var {value: i64 = 0, index: i64 = 55};
     while index >= 48 {
-        value = (value << 8) | ((info[index] as i64) & 255);
+        value = value << 8 | info[index] as i64 & 255;
         index -= 1;
     }
-    ret value, null;
+    value, null
 }
 
 pub fn mkdir(path: &str) -> error? {
     if path.byte_len() >= PATH_CAPACITY {
-        ret error("fs: path too long");
+        ret error("fs: path too long")
     }
-    let terminated: String = c_path(path);
-    let status: i64 = fs_native::mkdir(&raw terminated[0], DIRECTORY_MODE);
+    let {
+        terminated: String = c_path(path),
+        status: i64 = fs_native::mkdir(&raw terminated[0], DIRECTORY_MODE)
+    };
     if status < 0 {
-        ret error("fs: mkdir failed");
+        ret error("fs: mkdir failed")
     }
-    ret null;
 }
 
 pub fn create(path: &str) -> error? {
     if path.byte_len() >= PATH_CAPACITY {
-        ret error("fs: path too long");
+        ret error("fs: path too long")
     }
-    let terminated: String = c_path(path);
-    let status: i64 = fs_native::create(&raw terminated[0]);
+    let {terminated: String = c_path(path), status: i64 = fs_native::create(&raw terminated[0])};
     if status < 0 {
-        ret error("fs: create failed");
+        ret error("fs: create failed")
     }
-    ret null;
 }
 
 pub fn remove(path: &str) -> error? {
     if path.byte_len() >= PATH_CAPACITY {
-        ret error("fs: path too long");
+        ret error("fs: path too long")
     }
-    let terminated: String = c_path(path);
-    let status: i64 = fs_native::unlink(&raw terminated[0]);
+    let {terminated: String = c_path(path), status: i64 = fs_native::unlink(&raw terminated[0])};
     if status < 0 {
-        ret error("fs: remove failed");
+        ret error("fs: remove failed")
     }
-    ret null;
 }
 
 pub fn rmdir(path: &str) -> error? {
     if path.byte_len() >= PATH_CAPACITY {
-        ret error("fs: path too long");
+        ret error("fs: path too long")
     }
-    let terminated: String = c_path(path);
-    let status: i64 = fs_native::rmdir(&raw terminated[0]);
+    let {terminated: String = c_path(path), status: i64 = fs_native::rmdir(&raw terminated[0])};
     if status < 0 {
-        ret error("fs: rmdir failed");
+        ret error("fs: rmdir failed")
     }
-    ret null;
 }
 
 pub fn rename(old_path: &str, new_path: &str) -> error? {
     if old_path.byte_len() >= PATH_CAPACITY || new_path.byte_len() >= PATH_CAPACITY {
-        ret error("fs: path too long");
+        ret error("fs: path too long")
     }
-    let old_terminated: String = c_path(old_path);
-    let new_terminated: String = c_path(new_path);
-    let status: i64 = fs_native::rename(&raw old_terminated[0], &raw new_terminated[0]);
+    let {
+        old_terminated: String = c_path(old_path),
+        new_terminated: String = c_path(new_path),
+        status: i64 = fs_native::rename(&raw old_terminated[0], &raw new_terminated[0])
+    };
     if status < 0 {
-        ret error("fs: rename failed");
+        ret error("fs: rename failed")
     }
-    ret null;
 }
 
 pub fn read_dir(path: &str) -> String {
     if path.byte_len() >= PATH_CAPACITY {
-        ret string::new(0);
+        ret string::new(0)
     }
-    let terminated: String = c_path(path);
-    let fd: i64 = fs_native::open_dir(&raw terminated[0]);
+    let {terminated: String = c_path(path), fd: i64 = fs_native::open_dir(&raw terminated[0])};
     if fd < 0 {
-        ret string::new(0);
+        ret string::new(0)
     }
 
     var result: String = string::new(0);
     var buffer: i8[8192];
-    var first: bool = true;
-    var running: bool = true;
+    var {first: bool = true, running: bool = true};
     while running {
         let count: i64 = fs_native::getdents(fd, &raw buffer[0], DIR_BUFFER_SIZE);
         if count <= 0 {
-            running = false;
+            running = false
         } else {
             var offset: i64 = 0;
             while offset < count {
-                let record: i64 = ((buffer[offset + 16] as i64) & 255)
-                    | (((buffer[offset + 17] as i64) & 255) << 8);
+                let record: i64 = buffer[offset + 16] as i64 & 255 | (buffer[offset + 17] as i64 & 255) << 8;
                 if record <= 0 {
-                    offset = count;
+                    offset = count
                 } else {
-                    let record_end: i64 = offset + record;
-                    let name_start: i64 = offset + DIRECTORY_ENTRY_HEADER;
+                    let {
+                        record_end: i64 = offset + record,
+                        name_start: i64 = offset + DIRECTORY_ENTRY_HEADER
+                    };
                     var name_end: i64 = name_start;
                     while name_end < record_end && buffer[name_end] != 0 as i8 {
                         name_end += 1;
@@ -165,10 +155,9 @@ pub fn read_dir(path: &str) -> String {
                     let name_length: i64 = name_end - name_start;
                     var skip_entry: bool = false;
                     if name_length == 1 && buffer[name_start] == 46 as i8 {
-                        skip_entry = true;
+                        skip_entry = true
                     }
-                    if name_length == 2 && buffer[name_start] == 46 as i8
-                        && buffer[name_start + 1] == 46 as i8
+                    if name_length == 2 && buffer[name_start] == 46 as i8 && buffer[name_start + 1] == 46 as i8;
                     {
                         skip_entry = true;
                     }
@@ -190,42 +179,36 @@ pub fn read_dir(path: &str) -> String {
     }
 
     fs_native::close(fd);
-    ret result;
+    result
 }
 
-use std::io;
-use std::path;
+use std::{io, path};
 
 const S_IFLNK: i64 = 40960;
 
 @unsafe
 inline fn mode_from_stat(info: *i8) -> i64 {
-    ret ((info[24] as i64) & 255)
-        | (((info[25] as i64) & 255) << 8)
-        | (((info[26] as i64) & 255) << 16)
-        | (((info[27] as i64) & 255) << 24);
+    info[24] as i64 & 255 | (info[25] as i64 & 255) << 8 | (info[26] as i64 & 255) << 16 | (info[27] as i64 & 255) << 24
 }
 
 @unsafe
 inline fn size_from_stat(info: *i8) -> i64 {
-    var value: i64 = 0;
-    var index: i64 = 55;
+    var {value: i64 = 0, index: i64 = 55};
     while index >= 48 {
-        value = (value << 8) | ((info[index] as i64) & 255);
+        value = value << 8 | info[index] as i64 & 255;
         index -= 1;
     }
-    ret value;
+    value
 }
 
 @unsafe
 inline fn mtime_from_stat(info: *i8) -> i64 {
-    var value: i64 = 0;
-    var index: i64 = 95;
+    var {value: i64 = 0, index: i64 = 95};
     while index >= 88 {
-        value = (value << 8) | ((info[index] as i64) & 255);
+        value = value << 8 | info[index] as i64 & 255;
         index -= 1;
     }
-    ret value;
+    value
 }
 
 pub fn mode(path: &str) -> (i64, error?) {
@@ -233,9 +216,9 @@ pub fn mode(path: &str) -> (i64, error?) {
     var info: i8[144];
     let status: i64 = fs_native::stat(&raw terminated[0], &raw info[0]);
     if status < 0 {
-        ret -1, error("fs: cannot stat path");
+        ret -1, error("fs: cannot stat path")
     }
-    ret mode_from_stat(&raw info[0]), null;
+    mode_from_stat(&raw info[0]), null
 }
 
 pub fn mtime(path: &str) -> (i64, error?) {
@@ -243,21 +226,22 @@ pub fn mtime(path: &str) -> (i64, error?) {
     var info: i8[144];
     let status: i64 = fs_native::stat(&raw terminated[0], &raw info[0]);
     if status < 0 {
-        ret 0, error("fs: cannot stat path");
+        ret 0, error("fs: cannot stat path")
     }
-    ret mtime_from_stat(&raw info[0]), null;
+    mtime_from_stat(&raw info[0]), null
 }
 
 pub fn chmod(path: &str, new_mode: i64) -> error? {
     if path.byte_len() >= PATH_CAPACITY {
-        ret error("fs: path too long");
+        ret error("fs: path too long")
     }
-    let terminated: String = c_path(path);
-    let status: i64 = fs_native::chmod(&raw terminated[0], new_mode);
+    let {
+        terminated: String = c_path(path),
+        status: i64 = fs_native::chmod(&raw terminated[0], new_mode)
+    };
     if status < 0 {
-        ret error("fs: chmod failed");
+        ret error("fs: chmod failed")
     }
-    ret null;
 }
 
 pub fn is_symlink(path: &str) -> bool {
@@ -265,85 +249,82 @@ pub fn is_symlink(path: &str) -> bool {
     var info: i8[144];
     let status: i64 = fs_native::lstat(&raw terminated[0], &raw info[0]);
     if status < 0 {
-        ret false;
+        ret false
     }
-    ret (mode_from_stat(&raw info[0]) & S_IFMT) == S_IFLNK;
+    mode_from_stat(&raw info[0]) & S_IFMT == S_IFLNK
 }
 
 pub fn symlink(target: &str, link_path: &str) -> error? {
     if target.byte_len() >= PATH_CAPACITY || link_path.byte_len() >= PATH_CAPACITY {
-        ret error("fs: path too long");
+        ret error("fs: path too long")
     }
-    let target_terminated: String = c_path(target);
-    let link_terminated: String = c_path(link_path);
-    let status: i64 = fs_native::symlink(&raw target_terminated[0], &raw link_terminated[0]);
+    let {
+        target_terminated: String = c_path(target),
+        link_terminated: String = c_path(link_path),
+        status: i64 = fs_native::symlink(&raw target_terminated[0], &raw link_terminated[0])
+    };
     if status < 0 {
-        ret error("fs: symlink failed");
+        ret error("fs: symlink failed")
     }
-    ret null;
 }
 
 pub fn read_link(path: &str) -> String {
     if path.byte_len() >= PATH_CAPACITY {
-        ret string::new(0);
+        ret string::new(0)
     }
     let terminated: String = c_path(path);
     var buffer: i8[4096];
     let count: i64 = fs_native::readlink(&raw terminated[0], &raw buffer[0], 4095);
     if count < 0 {
-        ret string::new(0);
+        ret string::new(0)
     }
-    var result: String = string::new(0);
-    var index: i64 = 0;
+    var {result: String = string::new(0), index: i64 = 0};
     while index < count {
         result.push(buffer[index]);
         index += 1;
     }
-    ret result;
+    result
 }
 
 pub fn copy(src: &str, dst: &str) -> error? {
     if !is_file(src) {
-        ret error("fs: source is not a regular file");
+        ret error("fs: source is not a regular file")
     }
     let created: error? = create(dst);
     if created != null {
-        ret created;
+        ret created
     }
-    let data: i8[] = io::read_file(src);
-    let data_len: i64 = data.len();
+    let {data: i8[] = io::read_file(src), data_len: i64 = data.len()};
     if data_len > 0 {
         var written: i64;
         var write_error: error?;
         written, write_error = io::write_file_bytes(dst, &raw data[0], data_len);
         data.free();
         if write_error != null {
-            ret write_error;
+            ret write_error
         }
         if written != data_len {
-            ret error("fs: short write");
+            ret error("fs: short write")
         }
     } else {
         data.free();
     }
-    ret null;
 }
 
 @unsafe
 fn resolve_absolute(path: &str) -> String {
     let length: i64 = path.byte_len();
     if length == 0 {
-        ret string::from_str("/");
+        ret string::from_str("/")
     }
     if length == 1 {
         let source: *u8 = path.as_ptr() as *u8;
         if source[0] == 47 {
-            ret string::from_str("/");
+            ret string::from_str("/")
         }
     }
 
-    let parent_string: String = path::dirname(path);
-    let name_string: String = path::basename(path);
+    let {parent_string: String = path::dirname(path), name_string: String = path::basename(path)};
 
     var parent_canonical: String = resolve_absolute(parent_string.as_str());
     if parent_canonical.byte_len() == 0 {
@@ -353,9 +334,8 @@ fn resolve_absolute(path: &str) -> String {
         ret string::new(0);
     }
 
-    let name_len: i64 = name_string.byte_len();
-    let name_source: *u8 = name_string.as_ptr() as *u8;
-    if name_len == 0 || (name_len == 1 && name_source[0] == 46) {
+    let {name_len: i64 = name_string.byte_len(), name_source: *u8 = name_string.as_ptr() as *u8};
+    if name_len == 0 || name_len == 1 && name_source[0] == 46 {
         parent_string.free();
         name_string.free();
         ret parent_canonical;
@@ -363,12 +343,11 @@ fn resolve_absolute(path: &str) -> String {
     if name_len == 2 && name_source[0] == 46 && name_source[1] == 46 {
         let pc_len: i64 = parent_canonical.byte_len();
         if pc_len > 1 {
-            var last_slash: i64 = -1;
-            var idx: i64 = 0;
+            var {last_slash: i64 = -1, idx: i64 = 0};
             let pc_source: *u8 = parent_canonical.as_ptr() as *u8;
             while idx < pc_len {
                 if pc_source[idx] == 47 {
-                    last_slash = idx;
+                    last_slash = idx
                 }
                 idx += 1;
             }
@@ -409,12 +388,11 @@ fn resolve_absolute(path: &str) -> String {
     parent_string.free();
     name_string.free();
     parent_canonical.free();
-    ret candidate;
+    candidate
 }
 
 pub fn canonicalize(path: &str) -> String {
-    let source: *u8 = path.as_ptr() as *u8;
-    let length: i64 = path.byte_len();
+    let {source: *u8 = path.as_ptr() as *u8, length: i64 = path.byte_len()};
     var absolute: String = string::new(0);
     if length == 0 || source[0] != 47 {
         var cwd_buffer: i8[4096];
@@ -444,36 +422,40 @@ pub fn canonicalize(path: &str) -> String {
 
     var result: String = resolve_absolute(absolute.as_str());
     absolute.free();
-    ret result;
+    result
 }
 
 @unsafe
 fn walk_dir(root: &str, current: &str, prefix: &str) -> String {
     var result: String = string::new(0);
-    let entries: String = read_dir(current);
-    let entries_source: *u8 = entries.as_ptr() as *u8;
-    let entries_len: i64 = entries.byte_len();
-    var start: i64 = 0;
-    var i: i64 = 0;
+    let {
+        entries: String = read_dir(current),
+        entries_source: *u8 = entries.as_ptr() as *u8,
+        entries_len: i64 = entries.byte_len()
+    };
+    var {start: i64 = 0, i: i64 = 0};
     while i <= entries_len {
         if i == entries_len || entries_source[i] == 10 {
             let name_len: i64 = i - start;
             if name_len > 0 {
-                var name: String = string::new(0);
-                var k: i64 = start;
+                var {name: String = string::new(0), k: i64 = start};
                 while k < i {
                     name.push(entries_source[k] as i8);
                     k += 1;
                 }
 
-                var full: String = path::join(current, name.as_str());
-                var rel: String = string::new(0);
+                var {
+                    full: String = path::join(current, name.as_str()),
+                    rel: String = string::new(0)
+                };
                 if prefix.byte_len() == 0 {
                     rel.append_str(name.as_str());
                 } else {
-                    rel.append_str(prefix);
-                    rel.append_str("/");
-                    rel.append_str(name.as_str());
+                    rel.{
+                        append_str(prefix);
+                        append_str("/");
+                        append_str(name.as_str());
+                    }
                 }
 
                 if result.byte_len() > 0 {
@@ -501,26 +483,24 @@ fn walk_dir(root: &str, current: &str, prefix: &str) -> String {
         i += 1;
     }
     entries.free();
-    ret result;
+    result
 }
 
 pub fn walk(path: &str) -> String {
     if !is_dir(path) || is_symlink(path) {
-        ret string::new(0);
+        ret string::new(0)
     }
-    ret walk_dir(path, path, "");
+    walk_dir(path, path, "")
 }
 
 pub fn mkdir_all(path: &str) -> error? {
-    let source: *u8 = path.as_ptr() as *u8;
-    let length: i64 = path.byte_len();
+    let {source: *u8 = path.as_ptr() as *u8, length: i64 = path.byte_len()};
     if length == 0 {
-        ret null;
+        ret null
     }
-    var absolute: bool = source[0] == 47;
-    var start: i64 = 0;
+    var {absolute: bool = source[0] == 47, start: i64 = 0};
     if absolute {
-        start = 1;
+        start = 1
     }
     var index: i64 = start;
     while index <= length {
@@ -551,28 +531,35 @@ pub fn mkdir_all(path: &str) -> error? {
         }
         tail_part.free();
     }
-    ret null;
 }
 
 pub fn remove_all(path: &str) -> error? {
-    if !exists(path) {
-        ret null;
+    // Check for a symlink first: exists/is_file/is_dir follow links, so a
+    // dangling link (for example one whose target was already removed earlier
+    // in this walk) would otherwise be skipped and left behind, making the
+    // final rmdir fail with ENOTEMPTY. is_symlink uses lstat and does not
+    // follow.
+    if is_symlink(path) {
+        ret remove(path)
     }
-    if is_file(path) || is_symlink(path) {
-        ret remove(path);
+    if !exists(path) {
+        ret null
+    }
+    if is_file(path) {
+        ret remove(path)
     }
     if is_dir(path) {
-        let entries: String = read_dir(path);
-        let entries_source: *u8 = entries.as_ptr() as *u8;
-        let entries_len: i64 = entries.byte_len();
-        var start: i64 = 0;
-        var i: i64 = 0;
+        let {
+            entries: String = read_dir(path),
+            entries_source: *u8 = entries.as_ptr() as *u8,
+            entries_len: i64 = entries.byte_len()
+        };
+        var {start: i64 = 0, i: i64 = 0};
         while i <= entries_len {
             if i == entries_len || entries_source[i] == 10 {
                 let name_len: i64 = i - start;
                 if name_len > 0 {
-                    var name: String = string::new(0);
-                    var k: i64 = start;
+                    var {name: String = string::new(0), k: i64 = start};
                     while k < i {
                         name.push(entries_source[k] as i8);
                         k += 1;
@@ -593,5 +580,5 @@ pub fn remove_all(path: &str) -> error? {
         entries.free();
         ret rmdir(path);
     }
-    ret remove(path);
+    remove(path)
 }

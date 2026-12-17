@@ -3,7 +3,8 @@ use std::array;
 fn main() {
     var signed: i8[] = array::new<i8>(1);
     assert(signed.push(-7));
-    assert(signed.push(12)); // Forces a width-aware growth/copy.
+    assert(signed.push(12));
+    // Forces a width-aware growth/copy.
     var signed_copy: i8[] = signed.clone();
     var signed_value: i8;
     var err: error?;
@@ -28,7 +29,8 @@ fn main() {
 
     var fractions: f32[] = array::new<f32>(1);
     assert(fractions.push(-0.0));
-    assert(fractions.contains(0.0)); // IEEE equality, not bitwise equality.
+    assert(fractions.contains(0.0));
+    // IEEE equality, not bitwise equality.
     var fraction: f32;
     fraction, err = fractions.get(0);
     assert(err == null);

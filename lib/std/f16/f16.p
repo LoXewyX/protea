@@ -7,6 +7,9 @@ pub const MAX: f16 = 65504.0;
 @experimental_f16
 pub const MIN: f16 = -65504.0;
 
+@experimental_f16
+pub const BITS: i64 = 16;
+
 // Smallest normal value (2^-14), and its negation.
 @experimental_f16
 pub const MIN_POS: f16 = 6.103515625e-5;

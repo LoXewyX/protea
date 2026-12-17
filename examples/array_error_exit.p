@@ -5,19 +5,19 @@ use std::io;
 fn main() -> error? {
     var values: i64[] = array::new<i64>(1);
     if values == null {
-        ret error("array allocation failed");
+        ret error("array allocation failed")
     }
     if !values.push(42) {
         values.free();
         ret error("array push failed");
     }
 
-    var value: i64 = 0;
-    var err: error? = null;
-    value, err = values.get(7); // Deliberately out of bounds.
+    var {value: i64 = 0, err: error? = null};
+    value, err = values.get(7);
+    // Deliberately out of bounds.
     values.free();
     if err != null {
-        ret err;
+        ret err
     }
     io::println(value);
 }

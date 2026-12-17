@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -664,6 +665,48 @@ class GoStyleErrorTests(unittest.TestCase):
         """)
         encoded = ", ".join(str(byte) for byte in "falló".encode())
         self.assertIn(f"db {encoded}, 0", asm)
+
+
+class RuntimeDiagnosticTests(unittest.TestCase):
+    """Runtime checks name their cause on stderr instead of exiting silently."""
+
+    def run_program(self, source_text: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="protea-runtime-") as temp:
+            source = Path(temp) / "case.p"
+            executable = Path(temp) / "case"
+            source.write_text(source_text, encoding="utf-8")
+            compiled = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O1", "--cpu", "baseline",
+                 "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True,
+            )
+            if compiled.returncode:
+                raise AssertionError(compiled.stderr)
+            return subprocess.run([str(executable)], check=False, text=True, capture_output=True)
+
+    def test_out_of_bounds_exit_reports_the_reason(self):
+        result = self.run_program("""
+            use std::io;
+            fn main() {
+                var table: i64[2] = [1, 2];
+                var index: i64 = 7;
+                io::println(table[index]);
+            }
+        """)
+        self.assertEqual(result.returncode, 101)
+        self.assertIn("index out of bounds", result.stderr)
+
+    def test_null_dereference_exit_reports_the_reason(self):
+        result = self.run_program("""
+            use std::io;
+            @unsafe
+            fn main() {
+                var maybe: *i64 = null;
+                io::println(*maybe);
+            }
+        """)
+        self.assertEqual(result.returncode, 102)
+        self.assertIn("null pointer dereference", result.stderr)
 
 
 if __name__ == "__main__":

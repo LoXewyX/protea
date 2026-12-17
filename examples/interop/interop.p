@@ -42,12 +42,14 @@ use "native/preprocessed.S" {
 // buffers it hands out.
 @unsafe
 fn main() {
-    io::println("rust  add(20, 22)    = ", interop_rust::rust_add(20, 22));
-    io::println("rust  scale(2.5, 4)  = ", interop_rust::rust_scale(2.5, 4.0));
-    io::println("c     add(19, 23)    = ", interop_c::c_add(19, 23));
-    io::println("c++   scale(1.5, 4)  = ", interop_cpp::cpp_scale(1.5, 4.0));
-    io::println("c++   mix(21, 2.0)   = ", interop_cpp::cpp_mix(21, 2.0));
-    io::println("asm   tag()          = ", preprocessed::asm_tag());
+    io::{
+        println("rust  add(20, 22)    = ", interop_rust::rust_add(20, 22));
+        println("rust  scale(2.5, 4)  = ", interop_rust::rust_scale(2.5, 4.0));
+        println("c     add(19, 23)    = ", interop_c::c_add(19, 23));
+        println("c++   scale(1.5, 4)  = ", interop_cpp::cpp_scale(1.5, 4.0));
+        println("c++   mix(21, 2.0)   = ", interop_cpp::cpp_mix(21, 2.0));
+        println("asm   tag()          = ", preprocessed::asm_tag());
+    }
 
     // A Protea-owned array passed as a raw pointer to Rust.
     var numbers: i64[4];
@@ -60,10 +62,14 @@ fn main() {
     // Caller-owned buffers written by the foreign side.
     var rust_buffer: u8[8];
     var c_buffer: u8[8];
-    let rust_written: i64 = interop_rust::rust_fill(&raw rust_buffer[0], 8);
-    let c_written: i64 = interop_c::c_fill(&raw c_buffer[0], 8);
-    io::println("buffers              = ", rust_written, " and ", c_written, " bytes");
-    io::println("buffer[0]            = ", rust_buffer[0], " and ", c_buffer[0]);
+    let {
+        rust_written: i64 = interop_rust::rust_fill(&raw rust_buffer[0], 8),
+        c_written: i64 = interop_c::c_fill(&raw c_buffer[0], 8)
+    };
+    io::{
+        println("buffers              = ", rust_written, " and ", c_written, " bytes");
+        println("buffer[0]            = ", rust_buffer[0], " and ", c_buffer[0]);
+    }
 
     // A `@repr(C)` struct passed by pointer: Rust edits Protea's storage...
     var point: Point = Point { x: 3, y: 2.5 };

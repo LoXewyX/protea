@@ -12,3 +12,13 @@ under another name, so there is no separate lint pass to enable.
 paths and file extensions keep their quotes) and turns a function's final
 `ret expr;` into an implicit tail value. A `ret` inside an `if` stays explicit,
 because it would otherwise change which value the block yields.
+
+Formatter options live in `[format]` in `Protea.toml`. Besides
+`use-semicolons`/`semicolons`, `explicit-returns`, and `explicit-null`, the
+boolean `use-pipes` option chooses the call style: `false` rewrites every
+`|>` and `<|` pipeline into ordinary function calls, while `true` rewrites
+calls such as `double(inc(3))` or `add(double(inc(3)), 4)` into pipelines
+(`3 |> inc() |> double()` and `3 |> inc() |> double() |> add(4)`). The
+`pipe-direction` option (`"right"` by default, or `"left"`) selects the
+emitted operator: `"right"` writes `3 |> inc() |> double()` and `"left"`
+writes `double() <| inc() <| 3`.

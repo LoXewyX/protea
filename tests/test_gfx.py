@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 import zlib
 from pathlib import Path
@@ -13,6 +16,111 @@ from pathlib import Path
 from protea.driver import compile_source
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class _FakeX11Server:
+    """Minimal X11 server: accepts the setup handshake and InternAtom.
+
+    Only the setup reply and the two InternAtom round trips of a window open
+    are implemented; every other request is drained without a reply, which is
+    exactly how the asynchronous X11 request stream behaves.
+    """
+
+    def __init__(self, socket_path: Path):
+        self.socket_path = socket_path
+        self.atoms: list[str] = []
+        self.errors: list[str] = []
+        self._listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._listener.bind(str(socket_path))
+        self._listener.listen(1)
+        self._listener.settimeout(120)
+        self._thread = threading.Thread(target=self._accept, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        try:
+            self._listener.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=5)
+        try:
+            self.socket_path.unlink()
+        except FileNotFoundError:
+            pass
+
+    def _accept(self) -> None:
+        try:
+            connection, _address = self._listener.accept()
+            with connection:
+                connection.settimeout(30)
+                self._serve(connection)
+        except Exception as exc:  # surfaced by the test as a failure
+            self.errors.append(repr(exc))
+
+    @staticmethod
+    def _recv_exact(connection: socket.socket, count: int) -> bytes:
+        data = b""
+        while len(data) < count:
+            chunk = connection.recv(count - len(data))
+            if not chunk:
+                raise ConnectionError("client closed the display connection")
+            data += chunk
+        return data
+
+    def _serve(self, connection: socket.socket) -> None:
+        header = self._recv_exact(connection, 12)
+        name_length, data_length = struct.unpack("<HH", header[6:10])
+        self._recv_exact(connection, (name_length + 3) // 4 * 4)
+        if data_length:
+            self._recv_exact(connection, (data_length + 3) // 4 * 4)
+
+        # Keep the vendor length a multiple of four: the client locates the
+        # format list right after `vendor_length`, without skipping padding.
+        vendor = b"FakeXOrg"
+        pixel_format = bytes([24, 32, 32, 0, 0, 0, 0, 0])
+        screen = struct.pack(
+            "<IIIIIHHHHHHIBBBB",
+            0x42, 0x20, 0xFFFFFF, 0, 0,
+            640, 480, 300, 200, 1, 1,
+            0x21, 0, 0, 24, 0,
+        )
+        body = (
+            struct.pack(
+                "<IIIIHHBBBBBBBB",
+                1, 0x200000, 0x1FFFFF, 0,
+                len(vendor), 65535, 1, 1, 0, 0, 32, 32, 8, 255,
+            )
+            + b"\0" * 4
+            + vendor
+            + b"\0" * ((-len(vendor)) % 4)
+            + pixel_format
+            + screen
+        )
+        connection.sendall(struct.pack("<BBHHH", 1, 0, 11, 0, len(body) // 4) + body)
+
+        while True:
+            request_header = connection.recv(4)
+            if not request_header:
+                return
+            while len(request_header) < 4:
+                request_header += connection.recv(4 - len(request_header))
+            opcode = request_header[0]
+            length = struct.unpack("<H", request_header[2:4])[0]
+            payload = (
+                self._recv_exact(connection, (length - 1) * 4) if length > 1 else b""
+            )
+            if opcode != 16:  # InternAtom is the only synchronous request here
+                continue
+            name_length = struct.unpack("<H", payload[:2])[0]
+            self.atoms.append(payload[4 : 4 + name_length].decode("ascii", "replace"))
+            atom = 100 + len(self.atoms)
+            connection.sendall(
+                struct.pack("<BBHI", 1, 0, 0, 0)
+                + struct.pack("<I", atom)
+                + b"\0" * 20
+            )
 
 
 class GfxCompileTests(unittest.TestCase):
@@ -26,13 +134,182 @@ class GfxCompileTests(unittest.TestCase):
         self.assertIn("gfx__save_png", assembly)
         self.assertIn("gfx__present", assembly)
 
-    def test_fractal_window_example_compiles_through_x11(self):
+    def test_fractal_window_example_compiles_through_display_backends(self):
         assembly, _imports, _ir = compile_source(
             ROOT / "examples" / "fractal_window.p", optimize_level=2
         )
-        self.assertIn("x11__put_image", assembly)
-        self.assertIn("x11__wait_event", assembly)
+        # The example goes through the runtime backend selector and links
+        # both clients, so either session works from one binary.
+        self.assertIn("display__window__wait_event", assembly)
+        self.assertIn("display__window__put_image", assembly)
+        self.assertIn("x11__open", assembly)
+        self.assertIn("wayland__open", assembly)
+        self.assertIn("wl_recv", assembly)
         self.assertIn("net_unix_connect", assembly)
+
+
+@unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
+class WaylandKeySymbolTests(unittest.TestCase):
+    def test_evdev_keysyms_match_x11_values(self):
+        program = """
+            use std::display::wayland;
+            use std::io;
+
+            fn main() {
+                io::println(wayland::key_symbol(17));  // w
+                io::println(wayland::key_symbol(30));  // a
+                io::println(wayland::key_symbol(31));  // s
+                io::println(wayland::key_symbol(32));  // d
+                io::println(wayland::key_symbol(50));  // m
+                io::println(wayland::key_symbol(25));  // p
+                io::println(wayland::key_symbol(1));   // Escape
+                io::println(wayland::key_symbol(28));  // Return
+                io::println(wayland::key_symbol(57));  // Space
+                io::println(wayland::key_symbol(103)); // Up
+                io::println(wayland::key_symbol(105)); // Left
+                io::println(wayland::key_symbol(106)); // Right
+                io::println(wayland::key_symbol(108)); // Down
+                io::println(wayland::key_symbol(2));   // 1
+                io::println(wayland::key_symbol(10));  // 9
+                io::println(wayland::key_symbol(11));  // 0
+                io::println(wayland::key_symbol(999)); // unmapped
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-wayland-keys-") as temp:
+            directory = Path(temp)
+            source = directory / "main.p"
+            executable = directory / "main"
+            source.write_text(program, encoding="utf-8")
+            built = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O1", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run(
+                [str(executable)], cwd=directory, check=False, text=True,
+                capture_output=True, timeout=60,
+            )
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            expected = [
+                119, 97, 115, 100, 109, 112,
+                0xff1b, 0xff0d, 32,
+                0xff52, 0xff51, 0xff53, 0xff54,
+                49, 57, 48, 0,
+            ]
+            self.assertEqual(
+                ran.stdout.strip(), "\n".join(str(value) for value in expected)
+            )
+
+
+@unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
+class DisplayBackendSelectionTests(unittest.TestCase):
+    def test_forced_backends_report_missing_display(self):
+        # Point both protocols at sockets that do not exist. An explicit
+        # backend must report its own failure instead of silently trying the
+        # other one; automatic selection fails too when neither is available.
+        program = """
+            use std::display::window;
+            use std::io;
+
+            fn main() {
+                var wayland_surface: Surface = window::empty_window();
+                let wayland_error: error? = window::open_backend(
+                    &mut wayland_surface, 64, 48, "test", window::BACKEND_WAYLAND
+                );
+                io::println(wayland_error != null);
+                window::close(&mut wayland_surface);
+
+                var x11_surface: Surface = window::empty_window();
+                let x11_error: error? = window::open_backend(
+                    &mut x11_surface, 64, 48, "test", window::BACKEND_X11
+                );
+                io::println(x11_error != null);
+                window::close(&mut x11_surface);
+
+                var auto_surface: Surface = window::empty_window();
+                let auto_error: error? = window::open(
+                    &mut auto_surface, 64, 48, "test"
+                );
+                io::println(auto_error != null);
+                window::close(&mut auto_surface);
+            }
+        """
+        with tempfile.TemporaryDirectory(prefix="protea-backend-") as temp:
+            directory = Path(temp)
+            source = directory / "main.p"
+            executable = directory / "main"
+            source.write_text(program, encoding="utf-8")
+            built = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O1", "-o", str(executable)],
+                cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+            )
+            self.assertEqual(built.returncode, 0, built.stderr)
+            environment = dict(os.environ)
+            environment["XDG_RUNTIME_DIR"] = str(directory)
+            environment["WAYLAND_DISPLAY"] = "missing-wayland"
+            environment["DISPLAY"] = ":999"
+            environment.pop("XAUTHORITY", None)
+            ran = subprocess.run(
+                [str(executable)], cwd=directory, env=environment, check=False,
+                text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout.strip(), "true\ntrue\ntrue")
+
+    def test_forced_x11_backend_opens_against_test_server(self):
+        socket_directory = Path("/tmp/.X11-unix")
+        try:
+            socket_directory.mkdir(exist_ok=True)
+        except OSError as exc:
+            self.skipTest(f"cannot create {socket_directory}: {exc}")
+        display = 300 + os.getpid() % 500
+        socket_path = socket_directory / f"X{display}"
+        while socket_path.exists():
+            display += 1
+            socket_path = socket_directory / f"X{display}"
+        server = _FakeX11Server(socket_path)
+        server.start()
+        try:
+            program = """
+                use std::display::window;
+                use std::io;
+
+                fn main() {
+                    var surface: Surface = window::empty_window();
+                    let failure: error? = window::open_backend(
+                        &mut surface, 64, 48, "test", window::BACKEND_X11
+                    );
+                    io::println(failure == null);
+                    window::close(&mut surface);
+                }
+            """
+            with tempfile.TemporaryDirectory(prefix="protea-x11-") as temp:
+                directory = Path(temp)
+                source = directory / "main.p"
+                executable = directory / "main"
+                source.write_text(program, encoding="utf-8")
+                built = subprocess.run(
+                    [str(ROOT / "proteac.py"), str(source), "-O1", "-o", str(executable)],
+                    cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+                )
+                self.assertEqual(built.returncode, 0, built.stderr)
+                environment = dict(os.environ)
+                environment["DISPLAY"] = f":{display}"
+                environment["XAUTHORITY"] = str(directory / "missing-Xauthority")
+                environment.pop("WAYLAND_DISPLAY", None)
+                environment.pop("XDG_RUNTIME_DIR", None)
+                ran = subprocess.run(
+                    [str(executable)], cwd=directory, env=environment, check=False,
+                    text=True, capture_output=True, timeout=60,
+                )
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(ran.stdout.strip(), "true", ran.stderr)
+                self.assertEqual(
+                    server.atoms, ["WM_PROTOCOLS", "WM_DELETE_WINDOW"]
+                )
+                self.assertEqual(server.errors, [])
+        finally:
+            server.stop()
 
 
 @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
@@ -289,7 +566,7 @@ class X11WindowTests(unittest.TestCase):
     PROGRAM = """
         use std::gfx;
         use std::io;
-        use std::x11;
+        use std::display::x11;
 
         fn main() -> error? {
             var window: Window = x11::empty_window();
@@ -332,7 +609,7 @@ class X11WindowTests(unittest.TestCase):
         program = """
             use std::gfx;
             use std::io;
-            use std::x11;
+            use std::display::x11;
 
             fn main() -> error? {
                 var window: Window = x11::empty_window();

@@ -11,8 +11,7 @@ class Guard: Drop {
 }
 
 fn main() {
-    var source: Guard = Guard { id: 1 };
-    var destination: Guard = Guard { id: 2 };
+    var {source: Guard = Guard { id: 1 }, destination: Guard = Guard { id: 2 }};
 
     // Assignment drops the old destination (2), then moves source into it.
     destination = source;

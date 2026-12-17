@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import functools
 import os
 import re
@@ -839,6 +840,9 @@ def fold_dead_copy_xor(text: str) -> str:
     per unrolled half of a reduction whose mixed term is consumed twice.
     """
     source = text.splitlines()
+    # Each line is inspected again inside every three-line window, so split it
+    # once instead of re-tokenizing the same text up to three times.
+    parts = [_split_assembly(line) for line in source]
     output: list[str] = []
     i = 0
     while i < len(source):
@@ -847,8 +851,8 @@ def fold_dead_copy_xor(text: str) -> str:
         # round trip back to XMM can go. It appears whenever an f64 expression
         # is canonicalised into RAX and then placed in an XMM argument or home.
         if i + 1 < len(source):
-            first = _split_assembly(source[i])
-            second = _split_assembly(source[i + 1])
+            first = parts[i]
+            second = parts[i + 1]
             if (
                 first is not None
                 and second is not None
@@ -865,9 +869,9 @@ def fold_dead_copy_xor(text: str) -> str:
                 continue
         window = source[i : i + 3]
         if len(window) == 3:
-            first = _split_assembly(window[0])
-            second = _split_assembly(window[1])
-            third = _split_assembly(window[2])
+            first = parts[i]
+            second = parts[i + 1]
+            third = parts[i + 2]
             if (
                 first is not None
                 and second is not None
@@ -954,6 +958,101 @@ def drop_unused_frames(text: str) -> str:
 _FUNCTION_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*:$")
 
 
+_ASM_LABEL_LINE_RE = re.compile(r"^([A-Za-z_.$][A-Za-z0-9_.$]*):")
+_ASM_TOKEN_RE = re.compile(r"[A-Za-z_.$][A-Za-z0-9_.$]*")
+
+
+def _asm_label_counts(lines: list[str]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for line in lines:
+        for token in _ASM_TOKEN_RE.findall(line):
+            counts[token] = counts.get(token, 0) + 1
+    return counts
+
+
+def _strip_unreachable_instructions(lines: list[str]) -> list[str]:
+    """Drop code between a terminator and the next label.
+
+    Labels stay in place even when nothing branches to them: they are cheap
+    (zero bytes in the object file) and useful landmarks in the listing.
+    """
+    output: list[str] = []
+    in_text = False
+    dead = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("section "):
+            in_text = stripped.startswith("section .text")
+            dead = False
+            output.append(line)
+            continue
+        if not in_text:
+            output.append(line)
+            continue
+        # Declarations belong to the next function, not to the dead run after
+        # the previous `ret`; dropping `global` here leaves an undefined
+        # symbol for helpers emitted after a function body (such as the f16
+        # conversion routines).
+        if stripped.startswith(("global ", "extern ", "bits ", "default ")):
+            dead = False
+            output.append(line)
+            continue
+        if _ASM_LABEL_LINE_RE.match(line) is not None:
+            dead = False
+            output.append(line)
+            continue
+        if dead:
+            if not stripped or stripped.startswith(";"):
+                output.append(line)
+                continue
+            # Directives can define data addressed by an earlier label; keep
+            # them and let the next label decide reachability.
+            if stripped.startswith(("db ", "dw ", "dd ", "dq ", "align ")):
+                dead = False
+                output.append(line)
+                continue
+            continue
+        output.append(line)
+        if stripped == "ret" or stripped == "ud2" or stripped.startswith("jmp "):
+            dead = True
+    return output
+
+
+def _strip_unused_rodata(lines: list[str], counts: dict[str, int]) -> list[str]:
+    """Remove string blobs that no instruction references."""
+    output: list[str] = []
+    for line in lines:
+        match = _ASM_LABEL_LINE_RE.match(line)
+        if match is not None:
+            name = match.group(1)
+            removable = name.startswith(("__protea_string_", "__protea_output_"))
+            if removable and counts.get(name, 0) <= 1:
+                continue
+        output.append(line)
+    return output
+
+
+def strip_dead_assembly(text: str) -> str:
+    """Remove unreachable instructions, dead labels and unused .rodata strings.
+
+    Peepholes work on one instruction window at a time, so a function can keep
+    an unused `*_ret` label or a run of instructions after its final `ret`.
+    The linker discards those bytes, but the textual assembly stays large and
+    misleading. Removing a label can make the instruction that targeted it
+    unreachable in turn, so the two passes run to a fixed point.
+    """
+    lines = text.splitlines()
+    for _ in range(4):
+        counts = _asm_label_counts(lines)
+        trimmed = _strip_unreachable_instructions(lines)
+        counts = _asm_label_counts(trimmed)
+        cleaned = _strip_unused_rodata(trimmed, counts)
+        if cleaned == lines:
+            break
+        lines = cleaned
+    return "\n".join(lines)
+
+
 def align_function_entries(text: str) -> str:
     """Start every generated function on a 16-byte boundary.
 
@@ -995,7 +1094,45 @@ def _peephole_jobs() -> int:
             return max(1, int(raw))
         except ValueError:
             return 1
-    return min(4, os.cpu_count() or 1)
+    return min(8, os.cpu_count() or 1)
+
+
+# Reuse the peephole worker processes across the fixed-point passes (and
+# across compilations in the same process) instead of paying fork/import cost
+# on every pass.
+_PEEPHOLE_POOL: ProcessPoolExecutor | None = None
+_PEEPHOLE_POOL_WORKERS = 0
+
+
+def _shutdown_peephole_pool() -> None:
+    global _PEEPHOLE_POOL, _PEEPHOLE_POOL_WORKERS
+    pool = _PEEPHOLE_POOL
+    _PEEPHOLE_POOL = None
+    _PEEPHOLE_POOL_WORKERS = 0
+    if pool is not None:
+        try:
+            pool.shutdown(wait=True, cancel_futures=True)
+        except Exception:
+            pass
+
+
+def _get_peephole_pool(workers: int) -> ProcessPoolExecutor:
+    global _PEEPHOLE_POOL, _PEEPHOLE_POOL_WORKERS
+    if _PEEPHOLE_POOL is not None and _PEEPHOLE_POOL_WORKERS >= workers:
+        return _PEEPHOLE_POOL
+    if _PEEPHOLE_POOL is not None:
+        _shutdown_peephole_pool()
+    # Python 3.14 defaults to forkserver, which re-imports the caller's
+    # `__main__` in every worker and fails when Protea is embedded in a REPL or
+    # a script without a main guard. `fork` also starts faster.
+    try:
+        context = get_context("fork")
+    except ValueError:
+        context = None
+    _PEEPHOLE_POOL = ProcessPoolExecutor(max_workers=workers, mp_context=context)
+    _PEEPHOLE_POOL_WORKERS = workers
+    atexit.register(_shutdown_peephole_pool)
+    return _PEEPHOLE_POOL
 
 
 def _split_function_chunks(source: list[str]) -> list[list[str]]:
@@ -1979,16 +2116,10 @@ def peephole_assembly(text: str) -> str:
     jobs = _peephole_jobs()
     if jobs > 1 and len(chunks) > 1 and len(source) >= 2000:
         try:
-            # Python 3.14 defaults to forkserver, which re-imports the caller's
-            # `__main__` in every worker and fails when Protea is embedded in a
-            # REPL or a script without a main guard. `fork` also starts faster.
-            try:
-                context = get_context("fork")
-            except ValueError:
-                context = None
-            with ProcessPoolExecutor(max_workers=min(jobs, len(chunks)), mp_context=context) as pool:
-                processed = list(pool.map(_peephole_chunk, chunks, repeat(slot_mentions), chunksize=1))
+            pool = _get_peephole_pool(min(jobs, len(chunks)))
+            processed = list(pool.map(_peephole_chunk, chunks, repeat(slot_mentions), chunksize=1))
         except (BrokenProcessPool, OSError, RuntimeError):
+            _shutdown_peephole_pool()
             processed = [_peephole_chunk(chunk, slot_mentions) for chunk in chunks]
     else:
         processed = [_peephole_chunk(chunk, slot_mentions) for chunk in chunks]

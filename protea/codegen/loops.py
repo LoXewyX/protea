@@ -1988,7 +1988,12 @@ class LoopsMixin:
                 self.emit(f"mov rax, qword [rbp - {index_info['offset']}]")
             if array_type.step != 1:
                 self.emit(f"imul rax, {array_type.step}")
-            if width == 1:
+            if is_str_type(array_type.element):
+                self.emit("shl rax, 4")
+                self.emit("add rax, r11")
+                self.emit("mov rdx, qword [rax + 8]")
+                self.emit("mov rax, qword [rax]")
+            elif width == 1:
                 self.emit(
                     f"{'movsx rax, byte' if is_signed_integer(array_type.element) else 'movzx eax, byte'} [r11 + rax]"
                 )

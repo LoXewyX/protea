@@ -1,10 +1,10 @@
 use std::io;
 fn is_even(value: i64) -> bool {
-    (value & 1) == 0
+    value & 1 == 0
 }
 
 fn integer_power(base: i64, exponent: i64) -> i64 {
-    base ** exponent
+    base **exponent
 }
 
 fn divide_by_eight(value: i64) -> i64 {
@@ -28,8 +28,10 @@ fn main() {
         total += value;
     }
 
-    io::print("sum: ");
-    io::println(total);
+    io::{
+        print("sum: ");
+        println(total);
+    }
 
     // Python-style membership over a fixed array::
     if 8 in numbers {
@@ -50,24 +52,26 @@ fn main() {
 
     // Go-style three-part for loop, including skip and break.
     var counter: i64 = 0;
-    for i = 0; i < 5; i++ {
+    for i = 0;
+    i < 5;
+    i++{
         if i == 1 {
-            skip;
+            skip
         }
         if i == 4 {
-            break;
+            break
         }
         counter += i;
-    }
+    };
     io::println(counter);
 
     // Short-circuit boolean operators and an if expression.
     let result: i64 = if is_even(total) && total > 0 {
-        total ** 2
+        total **2
     } else if !is_even(total) || total == 0 {
-        total * 2
+        total * 2;
     } else {
-        0
+        0;
     };
     io::println(result);
 
@@ -83,14 +87,16 @@ fn main() {
     for {
         ticks++;
         if ticks >= 3 {
-            break;
+            break
         }
     }
     io::println(ticks);
 
     // Runtime exponentiation and signed power-of-two division/remainder.
-    io::println(integer_power(3, 5));
-    io::println(divide_by_eight(-9));
-    io::println(remainder_by_eight(-9));
-    io::println(logical_shift_right(-1));
+    io::{
+        println(integer_power(3, 5));
+        println(divide_by_eight(-9));
+        println(remainder_by_eight(-9));
+        println(logical_shift_right(-1));
+    }
 }

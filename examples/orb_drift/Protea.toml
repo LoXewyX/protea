@@ -1,7 +1,30 @@
 [package]
 name = "orb_drift"
 version = "0.1.0"
+edition = "2025"
+
+[profile.dev]
+opt-level = 1
+cpu = "auto"
+
+[profile.release]
+opt-level = 3
+cpu = "auto"
 
 [format]
+# Terminate statements with `;`. Set to false for newline-separated style.
 use-semicolons = true
+# Rewrite a function's final expression as an explicit `ret`.
 explicit-returns = false
+# Write the explicit null return (`ret null;`) instead of leaving it implicit.
+explicit-null = false
+# Write calls as pipelines when true, or pipelines as calls when false.
+use-pipes = true
+# Direction of emitted pipelines: "right" writes `x |> f()`, "left" writes `f() <| x`.
+pipe-direction = "right"
+
+[lint]
+# An unused declaration without @unused fails the linter.
+require-unused = true
+# `@unused` on an item that is actually used warns.
+unused-warning = true

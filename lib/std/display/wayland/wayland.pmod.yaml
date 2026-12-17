@@ -1,0 +1,8 @@
+module:
+  name: std::display::wayland
+  description: Dependency-free Wayland client over the compositor socket with an SHM-backed window and pointer events.
+
+assembly:
+  - wayland.asm
+
+source: wayland.p

@@ -9,6 +9,7 @@ from typing import (
 if TYPE_CHECKING:
     from .compiler import FunctionCompiler
 
+from .. import accel
 from ..errors import (
     ProteaError,
 )
@@ -574,6 +575,10 @@ class XmmMixin:
         its GPR home.
         """
 
+        native = accel.xmm_f64_loops_allowed(statements, XMM_HOME_BLOCKERS)
+        if native is not None:
+            return native
+
         def walk(value: Any) -> bool:
             if isinstance(value, dict):
                 if any(value.get(marker) for marker in XMM_HOME_BLOCKERS):
@@ -606,7 +611,10 @@ class XmmMixin:
 
 
     def _xmm_home_stats(
-        self, body: list[dict[str, Any]], names: set[str]
+        self,
+        body: list[dict[str, Any]],
+        names: set[str],
+        call_cache: dict[int, int] | None = None,
     ) -> dict[str, tuple[int, bool, int, bool]]:
         """Writes, validity, weighted uses and call safety for many locals at once.
 
@@ -621,25 +629,27 @@ class XmmMixin:
         dead_before_call = dict.fromkeys(names, True)
         seen_call = False
 
+        # AST containers are always plain dict/list/tuple built by the parser;
+        # exact type checks avoid millions of isinstance dispatch calls.
         def all_names(value: Any, found: set[str]) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "var" and isinstance(value.get("name"), str):
                     found.add(value["name"])
                 for child in value.values():
                     all_names(child, found)
-            elif isinstance(value, (list, tuple)):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     all_names(child, found)
 
         def updated_names(value: Any, found: set[str]) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") in ("postfix", "prefix"):
                     target = value.get("target", {})
                     if target.get("kind") == "var" and isinstance(target.get("name"), str):
                         found.add(target["name"])
                 for child in value.values():
                     updated_names(child, found)
-            elif isinstance(value, (list, tuple)):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     updated_names(child, found)
 
@@ -647,29 +657,46 @@ class XmmMixin:
             for candidate in present:
                 ok[candidate] = False
 
+        def native_counts(value: Any) -> dict[str, int] | None:
+            return accel.ast_var_counts(value)
+
+        def counts_of(value: Any) -> dict[str, int]:
+            native = native_counts(value)
+            if native is not None:
+                return native
+            found: set[str] = set()
+            all_names(value, found)
+            return {
+                name: self._count_name_uses(value, name)
+                for name in found & names
+            }
+
+        def updates_of(value: Any) -> set[str]:
+            native = accel.ast_updated_var_names(value)
+            if native is not None:
+                return native
+            found: set[str] = set()
+            updated_names(value, found)
+            return found
+
         def walk(statements_here: list[dict[str, Any]]) -> None:
             nonlocal seen_call
             for statement in statements_here:
-                present: set[str] = set()
-                all_names(statement, present)
-                present.intersection_update(names)
+                statement_counts = counts_of(statement)
+                present = set(statement_counts) & names
                 if not present and not seen_call:
                     # No candidate can be affected, but a call still has to
                     # poison the read-only values that follow it.
-                    if self._count_calls_in(statement):
+                    if self._count_calls_in(statement, call_cache):
                         seen_call = True
                     continue
                 kind = statement.get("kind")
                 target = statement.get("target", {})
-                target_names: set[str] = set()
-                if isinstance(target, dict):
-                    all_names(target, target_names)
-                target_names.intersection_update(names)
-                updates: set[str] = set()
-                updated_names(statement, updates)
-                updates.intersection_update(names)
+                target_counts = counts_of(target) if isinstance(target, dict) else {}
+                target_names = set(target_counts) & names
+                updates = updates_of(statement) & names
                 calls = self._statement_contains_call(statement)
-                real_calls = self._count_calls_in(statement) > 0
+                real_calls = self._count_calls_in(statement, call_cache) > 0
                 if seen_call or real_calls:
                     # A value mentioned in a call, or after one, would need a
                     # reload: the call clobbers its XMM home.
@@ -716,19 +743,17 @@ class XmmMixin:
                         if self._is_statement_node(child):
                             nested.append(child)
                         else:
-                            own: set[str] = set()
-                            all_names(child, own)
-                            for candidate in own & names:
-                                uses[candidate] += self._count_name_uses(child, candidate) * weight
+                            own_counts = counts_of(child)
+                            for candidate in set(own_counts) & names:
+                                uses[candidate] += own_counts[candidate] * weight
                     elif isinstance(child, list):
                         for item in child:
                             if isinstance(item, dict) and self._is_statement_node(item):
                                 nested.append(item)
                             else:
-                                own = set()
-                                all_names(item, own)
-                                for candidate in own & names:
-                                    uses[candidate] += self._count_name_uses(item, candidate) * weight
+                                own_counts = counts_of(item)
+                                for candidate in set(own_counts) & names:
+                                    uses[candidate] += own_counts[candidate] * weight
                 if nested:
                     walk(nested)
 
@@ -744,15 +769,17 @@ class XmmMixin:
         """
         info = self.lookup(local_name)
         mirror = self._xmm_home_mirror_operand(info)
-        # A mirror register that no other local uses is the cheapest parking
-        # spot: `movq` between two registers, no memory traffic. A shared one
-        # (the allocator reuses registers for disjoint live ranges) would swap
-        # the values of two locals, so those go through the frame.
-        if mirror.startswith("[") or mirror in self._exclusive_mirror_regs or self.frameless:
+        # A frame slot is private to this local, so it is always safe.
+        if mirror.startswith("["):
             return mirror.removeprefix("qword ")
-        if not self.xmm_home_spill_top:
-            return mirror.removeprefix("qword ")
-        return self._xmm_home_spill_operand(xmm)
+        # A mirror register can hold another local or an expression temporary
+        # whose live range covers the call (the allocator reuses registers
+        # freely), so a call must park in the dedicated spill slot when one
+        # exists. Only frameless functions, which have no frame slots, fall
+        # back to the mirror register.
+        if self.xmm_home_spill_top:
+            return self._xmm_home_spill_operand(xmm)
+        return mirror.removeprefix("qword ")
 
 
     def _emit_xmm_home_park(self, local_name: str, xmm: str) -> None:
@@ -797,7 +824,13 @@ class XmmMixin:
             and name not in active
             and name not in address_taken
         }
-        stats = self._xmm_home_stats(body, candidate_names)
+        # Both questions below are about the whole body, not about one local, but
+        # the candidate loop used to re-walk it for every name. One counted
+        # subtree per plan is enough; the cache also shares work with the
+        # per-statement queries inside `_xmm_home_stats`.
+        call_cache: dict[int, int] = {}
+        stats = self._xmm_home_stats(body, candidate_names, call_cache)
+        body_calls: int = self._count_calls_in(body, call_cache)
         scored: list[tuple[int, str, int]] = []
         for name, info in self.vars.items():
             if info.get("type") != "f64" or info.get("xmm_reg") or info.get("external_global"):
@@ -837,7 +870,7 @@ class XmmMixin:
                 continue
             if uses == 0:
                 continue
-            if writes == 0 and not self._count_calls_in(body) and uses < 2:
+            if writes == 0 and body_calls == 0 and uses < 2:
                 # Homing a parameter that is read once would make a tiny leaf
                 # touch XMM8-XMM15, and that is what stops every caller from
                 # skipping its park across the call. The copy the home saves is
@@ -860,7 +893,7 @@ class XmmMixin:
             # staging for, the plan costs more than it earns (this is what made
             # `sin`/`cos` 8% slower, while call-light bodies like `exp` gained
             # 40%), so leave that function on its GPR homes.
-            call_sites = self._count_calls_in(body)
+            call_sites = body_calls
             uses = sum(use_count for use_count, _name, _writes in chosen)
             if uses < 4 * len(chosen) * call_sites:
                 return {}, set()

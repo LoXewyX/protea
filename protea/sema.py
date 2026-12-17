@@ -14,6 +14,7 @@ from .intrinsics import (
     ROUNDING_INTRINSICS,
     SIMD_INTRINSICS,
 )
+from . import accel
 from .typesys import (
     FLOAT_TYPES,
     INTEGER_TYPES,
@@ -27,6 +28,9 @@ from .typesys import (
     ReferenceType,
     SliceType,
     StructType,
+    TupleType,
+    TupleTypeSpec,
+    make_tuple_type,
     UnionType,
     can_coerce,
     integer_bits,
@@ -154,6 +158,9 @@ class SemanticAnalyzer:
 
     def __init__(self, program: dict[str, Any]):
         self.program = program
+        # `--allow-unused` (lint mode): a declaration without `@unused` is not
+        # an error. Items explicitly marked `@unused` that are used still warn.
+        self.allow_unused = bool(program.get("_allow_unused"))
         self.native_call_specs: dict[str, dict[str, Any]] = program.get(
             "_native_call_specs", {}
         )
@@ -382,10 +389,12 @@ class SemanticAnalyzer:
         if isinstance(typ, SliceType):
             element = self._resolve_type(typ.element, self_type)
             if not isinstance(element, str) or not (
-                is_numeric(element) or element in ("bool", "char", "error")
+                is_numeric(element) or element in ("bool", "char", "error", "&str")
             ):
-                raise ProteaError("slices require a supported scalar element type")
+                raise ProteaError("slices require a supported scalar or &str element type")
             return SliceType(element, typ.mutable, typ.step)
+        if isinstance(typ, TupleTypeSpec):
+            return make_tuple_type(tuple(self._resolve_type(item, self_type) for item in typ.items))
         if isinstance(typ, MultiReturnType):
             items = tuple(self._resolve_type(item, self_type) for item in typ.items)
             if any(_has_unsupported_range_return(item) for item in items):
@@ -1135,7 +1144,7 @@ class SemanticAnalyzer:
                         code="W0101",
                     )
                 continue
-            if marked:
+            if marked or self.allow_unused:
                 continue
             raise ProteaError(
                 f"type {name}: is never used; mark it @unused to keep an unused type",
@@ -1165,7 +1174,7 @@ class SemanticAnalyzer:
                             code="W0101",
                         )
                     continue
-                if marked:
+                if marked or self.allow_unused:
                     continue
                 raise ProteaError(
                     f"{kind} {name}: is never used; mark it @unused to keep an unused {kind}",
@@ -1180,7 +1189,7 @@ class SemanticAnalyzer:
         an unused import a hard error unless it is marked `@unused`.
         """
         unused = self.program.get("_unused_imports", [])
-        if not unused:
+        if not unused or self.allow_unused:
             return
         record = unused[0]
         raise ProteaError(
@@ -1241,7 +1250,7 @@ class SemanticAnalyzer:
                         code="W0101",
                     )
                 continue
-            if "unused" in attributes:
+            if "unused" in attributes or self.allow_unused:
                 continue
             raise ProteaError(
                 f"function {name}: is never used; mark it @unused to keep an "
@@ -1370,18 +1379,49 @@ class FunctionSemantics:
                     f"function {self.name}: duplicate parameter/local {name}"
                 )
             self.symbols[name] = {"type": typ, "mutable": False, "reassignable": False, "param": True}
-        self.ref_bindings: dict[str, dict[str, Any]] = {}
         self.match_binding_types: dict[str, Any] = {}
         self.active_loop_headers: set[str] = set()
         self.loop_depth = 0
         self.loop_labels: list[str | None] = []
         self._unsafe_depth = 0
         self._f16_allowed = "experimental_f16" in (fn.get("attributes") or [])
+        self._destructure_counter = 0
 
     def _collect_symbols(self, statements: list[dict[str, Any]]) -> None:
         def walk(items: list[dict[str, Any]]) -> None:
             for st in items:
-                if st["kind"] == "var_multi":
+                if st["kind"] == "var_pattern":
+                    if st["pattern_kind"] == "struct":
+                        bindings = [binding for _field, binding in st["fields"]]
+                    else:
+                        bindings = [item for item in st["items"] if item != ".."]
+                    for name in bindings:
+                        if name == "_":
+                            continue
+                        if name in self.symbols:
+                            raise ProteaError(
+                                f"function {self.name}: duplicate variable {name}; shadowing is not supported"
+                            )
+                        self.symbols[name] = {
+                            "type": "infer",
+                            "mutable": st.get("mutable", True),
+                            "reassignable": st.get("mutable", True),
+                            "param": False,
+                        }
+                    if st["init"].get("kind") != "var":
+                        while True:
+                            temp = f"__destructure_{self._destructure_counter}"
+                            self._destructure_counter += 1
+                            if temp not in self.symbols:
+                                break
+                        self.symbols[temp] = {
+                            "type": "infer",
+                            "mutable": False,
+                            "reassignable": False,
+                            "param": False,
+                        }
+                        st["_temp"] = temp
+                elif st["kind"] == "var_multi":
                     for name in st["names"]:
                         if name == "_":
                             continue
@@ -1472,6 +1512,22 @@ class FunctionSemantics:
 
         walk(statements)
 
+        # Statements nested inside an expression (currently match block arms)
+        # declare locals too; collect them so type checking can resolve them.
+        def scan_expressions(value: Any) -> None:
+            if isinstance(value, dict):
+                if value.get("kind") == "match":
+                    for arm in value.get("arms", []):
+                        if arm.get("block") is not None:
+                            walk(arm["block"])
+                for child in value.values():
+                    scan_expressions(child)
+            elif isinstance(value, list):
+                for child in value:
+                    scan_expressions(child)
+
+        scan_expressions(statements)
+
     def _lower_destructuring(
         self, statements: list[dict[str, Any]], unsafe_depth: int = 0
     ) -> None:
@@ -1483,13 +1539,215 @@ class FunctionSemantics:
         lowered: list[dict[str, Any]] = []
         try:
             for st in statements:
+                if (
+                    st["kind"] == "var"
+                    and st.get("type") in ("infer", None)
+                    and st.get("init") is not None
+                    and (
+                        st["init"].get("kind") == "tuple_lit"
+                        or (
+                            st["init"].get("kind") == "var"
+                            and self.symbols.get(st["init"].get("name"), {}).get("type")
+                            is not None
+                            and isinstance(
+                                self.symbols[st["init"]["name"]]["type"], TupleType
+                            )
+                        )
+                    )
+                ):
+                    inferred_tuple = self.expr_type(st["init"])
+                    if isinstance(inferred_tuple, TupleType):
+                        st["type"] = inferred_tuple
+                        self.symbols[st["name"]]["type"] = inferred_tuple
+                if st["kind"] == "var_pattern":
+                    if st["init"].get("kind") == "var":
+                        base = deepcopy(st["init"])
+                    else:
+                        temp_name = st["_temp"]
+                        temp_location = {
+                            key: st[key]
+                            for key in ("_line", "_col", "_path")
+                            if key in st
+                        }
+                        lowered.append(
+                            {
+                                "kind": "var",
+                                "name": temp_name,
+                                "type": "infer",
+                                "init": st["init"],
+                                "mutable": False,
+                                **temp_location,
+                            }
+                        )
+                        base = {"kind": "var", "name": temp_name}
+                    location = {
+                        key: st[key]
+                        for key in ("_line", "_col", "_path")
+                        if key in st
+                    }
+                    metadata_attached = False
+                    if st["pattern_kind"] == "struct":
+                        bound_fields = [field for field, _binding in st["fields"]]
+                        for field, binding in st["fields"]:
+                            if binding == "_":
+                                continue
+                            var_statement: dict[str, Any] = {
+                                "kind": "var",
+                                "name": binding,
+                                "type": "infer",
+                                "init": {
+                                    "kind": "member",
+                                    "base": deepcopy(base),
+                                    "name": field,
+                                },
+                                "mutable": st.get("mutable", True),
+                                **location,
+                            }
+                            if not metadata_attached:
+                                var_statement["_destructure_type"] = st["type_name"]
+                                var_statement["_destructure_base"] = deepcopy(base)
+                                var_statement["_destructure_fields"] = bound_fields
+                                var_statement["_destructure_rest"] = st["has_rest"]
+                                metadata_attached = True
+                            lowered.append(var_statement)
+                    else:
+                        items = st["items"]
+                        rest_index = st["rest_index"]
+                        bindings_count = len([item for item in items if item != ".."])
+                        for index, binding in enumerate(items):
+                            if binding in ("..", "_"):
+                                continue
+                            if rest_index >= 0 and index > rest_index:
+                                offset = len(items) - index
+                                index_expr: dict[str, Any] = {
+                                    "kind": "binary",
+                                    "op": "-",
+                                    "left": {
+                                        "kind": "call",
+                                        "name": "len",
+                                        "args": [deepcopy(base)],
+                                    },
+                                    "right": {"kind": "int", "value": offset},
+                                }
+                            else:
+                                index_expr = {"kind": "int", "value": index}
+                            var_statement = {
+                                "kind": "var",
+                                "name": binding,
+                                "type": "infer",
+                                "init": {
+                                    "kind": "index",
+                                    "base": deepcopy(base),
+                                    "index": index_expr,
+                                },
+                                "mutable": st.get("mutable", True),
+                                **location,
+                            }
+                            if not metadata_attached:
+                                var_statement["_destructure_array"] = True
+                                var_statement["_destructure_base"] = deepcopy(base)
+                                var_statement["_destructure_bindings"] = bindings_count
+                                var_statement["_destructure_rest"] = rest_index >= 0
+                                metadata_attached = True
+                            lowered.append(var_statement)
+                    continue
                 if st["kind"] == "var_multi":
                     value_type = self.expr_type(st["init"])
+                    pattern = st.get("pattern") or st["names"]
                     names = st["names"]
+                    if isinstance(value_type, TupleType):
+                        if ".." in pattern:
+                            rest_index = pattern.index("..")
+                            prefix = pattern[:rest_index]
+                            suffix = pattern[rest_index + 1:]
+                            if len(prefix) + len(suffix) > len(value_type.fields):
+                                raise ProteaError(
+                                    f"function {self.name}: tuple pattern binds {len(prefix) + len(suffix)} values but the tuple has {len(value_type.fields)}"
+                                )
+                            skipped = len(value_type.fields) - len(prefix) - len(suffix)
+                            names = prefix + ["_"] * skipped + suffix
+                        if len(names) != len(value_type.fields):
+                            raise ProteaError(
+                                f"function {self.name}: tuple pattern has {len(names)} names but the tuple has {len(value_type.fields)} values"
+                            )
+                        declared = st.get("types")
+                        if declared is not None and len(declared) != len(names):
+                            raise ProteaError(
+                                f"function {self.name}: declaration annotates {len(declared)} type(s) for {len(names)} names"
+                            )
+                        location = {
+                            key: st[key]
+                            for key in ("_line", "_col", "_path")
+                            if key in st
+                        }
+                        if st["init"].get("kind") == "var":
+                            base = deepcopy(st["init"])
+                        else:
+                            while True:
+                                temp_name = f"__destructure_{self._destructure_counter}"
+                                self._destructure_counter += 1
+                                if temp_name not in self.symbols:
+                                    break
+                            self.symbols[temp_name] = {
+                                "type": "infer",
+                                "mutable": False,
+                                "reassignable": False,
+                                "param": False,
+                            }
+                            lowered.append(
+                                {
+                                    "kind": "var",
+                                    "name": temp_name,
+                                    "type": "infer",
+                                    "init": st["init"],
+                                    "mutable": False,
+                                    **location,
+                                }
+                            )
+                            base = {"kind": "var", "name": temp_name}
+                        for index, name in enumerate(names):
+                            field_name, field_type, _offset = value_type.fields[index]
+                            if declared is not None:
+                                wanted = self.owner._resolve_type(declared[index])
+                                if type_name(wanted) != type_name(field_type):
+                                    raise ProteaError(
+                                        f"function {self.name}: {name!r} is declared {type_name(wanted)} "
+                                        f"but the tuple element is {type_name(field_type)}"
+                                    )
+                                field_type = wanted
+                            if name == "_":
+                                continue
+                            self.symbols[name]["type"] = field_type
+                            lowered.append(
+                                {
+                                    "kind": "var",
+                                    "name": name,
+                                    "type": field_type,
+                                    "init": {
+                                        "kind": "member",
+                                        "base": deepcopy(base),
+                                        "name": field_name,
+                                    },
+                                    "mutable": st.get("mutable", True),
+                                    "_destructured": True,
+                                    **location,
+                                }
+                            )
+                        continue
                     if not isinstance(value_type, MultiReturnType):
                         raise ProteaError(
-                            f"function {self.name}: destructuring declaration requires a function returning multiple values"
+                            f"function {self.name}: destructuring declaration requires a function returning multiple values or tuple"
                         )
+                    if ".." in pattern:
+                        rest_index = pattern.index("..")
+                        prefix = pattern[:rest_index]
+                        suffix = pattern[rest_index + 1:]
+                        if len(prefix) + len(suffix) > len(value_type.items):
+                            raise ProteaError(
+                                f"function {self.name}: destructuring pattern binds {len(prefix) + len(suffix)} values but the call returns {len(value_type.items)}"
+                            )
+                        skipped = len(value_type.items) - len(prefix) - len(suffix)
+                        names = prefix + ["_"] * skipped + suffix
                     if len(value_type.items) != len(names):
                         raise ProteaError(
                             f"function {self.name}: destructuring declaration has {len(names)} names but the call returns {len(value_type.items)} values"
@@ -1630,6 +1888,33 @@ class FunctionSemantics:
         self._resource_scope_check()
         self._borrow_check()
         self._check_non_optional_error_return()
+        self._check_return_coverage()
+
+    def _check_return_coverage(self) -> None:
+        """Reject a non-void function that can fall off the end of its body.
+
+        The backend used to answer a fallthrough with zero, which silently
+        turned a missing return into a null `&str`, array, or struct pointer.
+        Every path of a value-returning function must end in `ret` or a tail
+        expression.
+        """
+        ret = self.fn["ret"]
+        if isinstance(ret, str) and ret in ("void", "infer"):
+            return
+        # A nullable result represents absence as null, so reaching the end is
+        # a valid `null` return (the long-standing `error?` convention).
+        if isinstance(ret, NullableType):
+            return
+        if isinstance(ret, MultiReturnType):
+            if not ret.items or all(isinstance(item, NullableType) for item in ret.items):
+                return
+        if _statements_terminate(self.fn["body"]):
+            return
+        raise ProteaError(
+            f"function {self.name}: control can reach the end without returning "
+            f"a `{type_name(ret)}` value",
+            hint="end the function with a tail expression (no `;`) or a `ret` on every path",
+        )
 
     def _check_non_optional_error_return(self) -> None:
         """A plain `error` return must reach a value on every path.
@@ -1737,7 +2022,7 @@ class FunctionSemantics:
                         code="W0101",
                     )
                 continue
-            if marked:
+            if marked or self.owner.allow_unused:
                 continue
             raise ProteaError(
                 f"function {self.name}: local variable {name!r} is never used; "
@@ -2470,6 +2755,18 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: range-to-fixed-array cast requires a range literal or named Range<T> value"
                         )
+                elif isinstance(source_type, SliceType) and isinstance(target_type, SliceType):
+                    if target_type.mutable and not source_type.mutable:
+                        raise ProteaError(
+                            f"function {self.name}: cannot cast {type_name(source_type)} to {type_name(target_type)}"
+                        )
+                    if source_type.element != target_type.element or source_type.step != target_type.step:
+                        raise ProteaError(
+                            f"function {self.name}: `as` cast between slices requires the same element type, "
+                            f"got {type_name(source_type)} as {type_name(target_type)}"
+                        )
+                    node["_source_type"] = source_type
+                    typ = target_type
                 elif is_raw_pointer_type(source_type) and is_raw_pointer_type(target_type):
                     # Raw-pointer casts only reinterpret the address; creating and
                     # copying pointers is safe, so no `@unsafe` is required.
@@ -2577,6 +2874,20 @@ class FunctionSemantics:
                         f"function {self.name}: `?` requires the enclosing function to return `error` or `error?`"
                     )
                 typ = inner
+            elif isinstance(inner, NullableType):
+                # Rust's `?` on Option<T>: a null value leaves the enclosing
+                # function early with null, otherwise the payload is yielded.
+                declared = self.fn["ret"]
+                if not (
+                    isinstance(declared, NullableType)
+                    and declared.element == inner.element
+                ):
+                    raise ProteaError(
+                        f"function {self.name}: `?` on a {type_name(inner)} value requires "
+                        f"the enclosing function to return {type_name(inner)}"
+                    )
+                node["_propagates_null"] = True
+                typ = inner.element
             else:
                 raise ProteaError(
                     f"function {self.name}: `?` requires an `error` or (T, error) expression, got {type_name(inner)}"
@@ -2704,6 +3015,19 @@ class FunctionSemantics:
                     typ = info["type"]
                     if info.get("external_global"):
                         node["_external_global"] = True
+        elif kind == "tuple_lit":
+            if "_type" in node and "_field_values" in node:
+                typ = node["_type"]
+            else:
+                items = node.get("items", [])
+                if len(items) < 2:
+                    raise ProteaError(
+                        f"function {self.name}: a tuple literal needs at least two elements"
+                    )
+                item_types = tuple(self.expr_type(item) for item in items)
+                typ = make_tuple_type(item_types)
+                node["_type"] = typ
+                node["_field_values"] = items
         elif kind == "arraylit":
             typ = node.get("_type")
             if typ is None:
@@ -2842,7 +3166,7 @@ class FunctionSemantics:
                     )
                 element = base_type.element
                 if not isinstance(element, str) or not (
-                    is_numeric(element) or element in ("bool", "char", "error")
+                    is_numeric(element) or element in ("bool", "char", "error", "&str")
                 ):
                     raise ProteaError(
                         f"function {self.name}: slice element type {type_name(element)} is not a supported scalar"
@@ -2983,7 +3307,12 @@ class FunctionSemantics:
                     and place.get("kind") == "call"
                     and isinstance(inner, StructType)
                 )
-                if not self.is_lvalue(place) and not aggregate_call_place:
+                array_literal_slice = (
+                    op == "&"
+                    and place.get("kind") == "arraylit"
+                    and isinstance(inner, ArrayType)
+                )
+                if not self.is_lvalue(place) and not aggregate_call_place and not array_literal_slice:
                     raise ProteaError(
                         f"function {self.name}: {op} requires an assignable variable or array element"
                     )
@@ -3010,7 +3339,7 @@ class FunctionSemantics:
                         )
                     element = inner.element
                     if not isinstance(element, str) or not (
-                        is_numeric(element) or element in ("bool", "char", "error")
+                        is_numeric(element) or element in ("bool", "char", "error", "&str")
                     ):
                         raise ProteaError(
                             f"function {self.name}: slice element type {type_name(element)} is not a supported scalar"
@@ -3856,6 +4185,26 @@ class FunctionSemantics:
                         and nullable_element(right) == "error"
                         and (is_error_type(left) or left == "null")
                     )
+                    # A nullable value and its payload share the same ABI, so
+                    # `x == null` checks absence and `x == 0` compares the
+                    # stored value. For scalars absence is the zero value; for
+                    # pointers and structs it is the null pointer.
+                    or (
+                        op in ("==", "!=")
+                        and is_nullable_type(left)
+                        and (right == "null" or right == nullable_element(left))
+                    )
+                    or (
+                        op in ("==", "!=")
+                        and is_nullable_type(right)
+                        and (left == "null" or left == nullable_element(right))
+                    )
+                    or (
+                        op in ("==", "!=")
+                        and is_nullable_type(left)
+                        and is_nullable_type(right)
+                        and left == right
+                    )
                 )
                 if (
                     left == DynamicArrayType("i8")
@@ -3950,6 +4299,7 @@ class FunctionSemantics:
                 is_integer_type(value_type)
                 or is_integer_union(value_type)
                 or value_type == "bool"
+                or isinstance(value_type, NullableType)
                 or isinstance(value_type, EnumType)
                 or (
                     isinstance(value_type, UnionType)
@@ -3989,22 +4339,32 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: match binding {binding_name!r} conflicts with an existing variable"
                         )
+                    # A binding on a nullable value names the unwrapped payload;
+                    # the `null` arm is what catches absence.
+                    binding_type = (
+                        nullable_element(value_type)
+                        if isinstance(value_type, NullableType)
+                        else value_type
+                    )
                     previous_type = self.match_binding_types.get(binding_name)
-                    if previous_type is not None and previous_type != value_type:
+                    if previous_type is not None and previous_type != binding_type:
                         raise ProteaError(
                             f"function {self.name}: match binding {binding_name!r} is reused with a different type"
                         )
-                    self.match_binding_types[binding_name] = value_type
+                    self.match_binding_types[binding_name] = binding_type
                     self.symbols[binding_name] = {
-                        "type": value_type,
+                        "type": binding_type,
                         "mutable": False,
                         "param": False,
                         "match_binding": True,
                     }
                     arm["_binding"] = binding_name
-                    arm["_binding_type"] = value_type
-                    binding_patterns[0]["_type"] = value_type
+                    arm["_binding_type"] = binding_type
+                    binding_patterns[0]["_type"] = binding_type
 
+                # Literal and range patterns on `T?` match the unwrapped
+                # payload; the `null` pattern handles absence.
+                pattern_type = nullable_element(value_type)
                 try:
                     for pattern in patterns:
                         pk = pattern["pattern_kind"]
@@ -4015,6 +4375,18 @@ class FunctionSemantics:
                                         f"function {self.name}: duplicate wildcard/binding match arm"
                                     )
                                 wildcard = True
+                        elif pk == "null":
+                            if not isinstance(value_type, NullableType):
+                                raise ProteaError(
+                                    f"function {self.name}: null pattern used with non-optional value {type_name(value_type)}"
+                                )
+                            key = ("null", 0)
+                            if arm.get("guard") is None:
+                                if key in seen_literals:
+                                    raise ProteaError(
+                                        f"function {self.name}: duplicate null match pattern"
+                                    )
+                                seen_literals.add(key)
                         elif pk == "type":
                             if not isinstance(value_type, UnionType):
                                 raise ProteaError(
@@ -4069,7 +4441,10 @@ class FunctionSemantics:
                                     )
                                 seen_literals.add(key)
                         elif pk == "range":
-                            if not (is_integer_type(value_type) or is_integer_union(value_type)):
+                            if not (
+                                is_integer_type(pattern_type)
+                                or is_integer_union(pattern_type)
+                            ):
                                 raise ProteaError(
                                     f"function {self.name}: ranges are supported only for integer and char matches"
                                 )
@@ -4077,7 +4452,7 @@ class FunctionSemantics:
                                 raise ProteaError(
                                     f"function {self.name}: match range end precedes its start"
                                 )
-                            if value_type == "char" and (
+                            if pattern_type == "char" and (
                                 pattern["start"] < 0
                                 or pattern["end"] > 0x10FFFF
                                 or 0xD800 <= pattern["start"] <= 0xDFFF
@@ -4086,11 +4461,11 @@ class FunctionSemantics:
                                 raise ProteaError(
                                     f"function {self.name}: char match range must contain Unicode scalar values"
                                 )
-                        elif is_integer_type(value_type) or is_integer_union(value_type):
+                        elif is_integer_type(pattern_type) or is_integer_union(pattern_type):
                             _match_int_type = (
-                                max(value_type.members, key=lambda m: integer_bits(m))
-                                if isinstance(value_type, UnionType)
-                                else value_type
+                                max(pattern_type.members, key=lambda m: integer_bits(m))
+                                if isinstance(pattern_type, UnionType)
+                                else pattern_type
                             )
                             bits = integer_bits(_match_int_type)
                             low = (
@@ -4105,10 +4480,10 @@ class FunctionSemantics:
                             )
                             if not low <= pattern["value"] <= high:
                                 raise ProteaError(
-                                    f"function {self.name}: {type_name(value_type)} match pattern is out of range"
+                                    f"function {self.name}: {type_name(pattern_type)} match pattern is out of range"
                                 )
                         else:
-                            expected_kind = "bool" if value_type == "bool" else "char"
+                            expected_kind = "bool" if pattern_type == "bool" else "char"
                             if pk != expected_kind:
                                 raise ProteaError(
                                     f"function {self.name}: match pattern type does not match {type_name(value_type)}"
@@ -4129,7 +4504,14 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: match guard must have type bool"
                         )
-                    arm_types.append(self.expr_type(arm["value"]))
+                    if arm.get("block") is not None:
+                        arm_types.append(
+                            self._check_value_block(
+                                arm["block"], "match arm block", allow_void=True
+                            )
+                        )
+                    else:
+                        arm_types.append(self.expr_type(arm["value"]))
                 finally:
                     if binding_name is not None:
                         self.symbols.pop(binding_name, None)
@@ -4192,11 +4574,17 @@ class FunctionSemantics:
         node["_type"] = typ
         return typ
 
-    def _check_value_block(self, block: list[dict[str, Any]], where: str) -> Any:
+    def _check_value_block(
+        self, block: list[dict[str, Any]], where: str, *, allow_void: bool = False
+    ) -> Any:
         if not block or block[-1]["kind"] != "tail":
-            raise ProteaError(
-                f"function {self.name}: {where} must end with a value expression"
-            )
+            if not allow_void:
+                raise ProteaError(
+                    f"function {self.name}: {where} must end with a value expression"
+                )
+            for st in block:
+                self._check_stmt_types(st)
+            return "void"
         for st in block[:-1]:
             self._check_stmt_types(st)
         tail = block[-1]
@@ -4217,6 +4605,28 @@ class FunctionSemantics:
     def check_expected(
         self, got: Any, expected: Any, where: str, node: dict[str, Any] | None = None
     ) -> None:
+        if (
+            node is not None
+            and node.get("kind") == "tuple_lit"
+            and isinstance(expected, TupleType)
+        ):
+            items = node.get("items", [])
+            if len(items) != len(expected.fields):
+                raise ProteaError(
+                    f"function {self.name}: {where} expects {type_name(expected)}, got a {len(items)}-element tuple"
+                )
+            for index, (item, (_name, field_type, _offset)) in enumerate(
+                zip(items, expected.fields, strict=False)
+            ):
+                self.check_expected(
+                    self.expr_type(item),
+                    field_type,
+                    f"element {index} of {where}",
+                    item,
+                )
+            node["_type"] = expected
+            node["_field_values"] = items
+            return
         if node is not None and node.get("kind") == "arraylit" and isinstance(expected, ArrayType):
             items = node.get("items", [])
             repeat = node.get("repeat_count")
@@ -4471,6 +4881,65 @@ class FunctionSemantics:
     def _check_stmt_types_impl(self, st: dict[str, Any]) -> None:
         kind = st["kind"]
         if kind == "var":
+            if st.get("_destructure_type") is not None:
+                base_type = self.expr_type(st["_destructure_base"])
+                resolved_base = base_type
+                if is_ref_type(resolved_base) or is_raw_pointer_type(resolved_base):
+                    resolved_base = self.owner.struct_types.get(
+                        pointee_type(resolved_base), resolved_base
+                    )
+                expected = self.owner._resolve_type(st["_destructure_type"])
+                if not isinstance(expected, StructType):
+                    raise ProteaError(
+                        f"function {self.name}: struct pattern requires a named-field type, got {type_name(expected)}"
+                    )
+                if not isinstance(resolved_base, StructType):
+                    raise ProteaError(
+                        f"function {self.name}: cannot destructure {type_name(base_type)} as {expected.name}"
+                    )
+                if resolved_base.name != expected.name:
+                    raise ProteaError(
+                        f"function {self.name}: cannot destructure {resolved_base.name} with pattern {expected.name}"
+                    )
+                bound_fields = st["_destructure_fields"]
+                for field_name in bound_fields:
+                    if resolved_base.field(field_name) is None:
+                        raise ProteaError(
+                            f"function {self.name}: type {resolved_base.name} has no field {field_name!r}",
+                            hint=suggest_name(
+                                field_name,
+                                [field[0] for field in resolved_base.fields],
+                            ),
+                        )
+                if not st["_destructure_rest"]:
+                    missing = [
+                        field[0]
+                        for field in resolved_base.fields
+                        if field[0] not in bound_fields
+                    ]
+                    if missing:
+                        raise ProteaError(
+                            f"function {self.name}: struct pattern for {resolved_base.name} is missing field(s): {', '.join(missing)}",
+                            hint="bind every field or add '..' to ignore the rest",
+                        )
+            if st.get("_destructure_array"):
+                base_type = self.expr_type(st["_destructure_base"])
+                if not isinstance(base_type, ArrayType):
+                    raise ProteaError(
+                        f"function {self.name}: array destructuring requires a fixed-size array, got {type_name(base_type)}"
+                    )
+                count = base_type.count
+                bindings = st["_destructure_bindings"]
+                if st["_destructure_rest"]:
+                    if count < bindings:
+                        raise ProteaError(
+                            f"function {self.name}: array pattern binds {bindings} elements from an array of {count}"
+                        )
+                elif count != bindings:
+                    raise ProteaError(
+                        f"function {self.name}: array pattern binds {bindings} elements but the array has {count}",
+                        hint="use '..' to ignore the remaining elements",
+                    )
             typ, init = st["type"], st["init"]
             if typ == "infer":
                 if init is None:
@@ -4674,6 +5143,14 @@ class FunctionSemantics:
                     )
             else:
                 binary_op = op[:-1]
+                if (
+                    target_type != value_type
+                    and is_numeric(target_type)
+                    and can_coerce(value_type, target_type, st["value"])
+                    and not isinstance(value_type, (ArrayType, SliceType, StructType, DynamicArrayType))
+                ):
+                    st["value"]["_coerce_to"] = target_type
+                    value_type = target_type
                 if (
                     target_type != value_type
                     or not is_numeric(target_type)
@@ -5040,7 +5517,10 @@ class FunctionSemantics:
                     arm_state.add(arm["_binding"])
                 if arm.get("guard") is not None:
                     self._read_expr(arm["guard"], arm_state)
-                self._read_expr(arm["value"], arm_state)
+                if arm.get("block") is not None:
+                    arm_state, _ = self._definite_init_block(arm["block"], arm_state)
+                else:
+                    self._read_expr(arm["value"], arm_state)
         elif kind == "compare_chain":
             for operand in node["operands"]:
                 self._read_expr(operand, initialized)
@@ -5070,6 +5550,9 @@ class FunctionSemantics:
         elif kind == "struct_lit":
             for _name, value in node["fields"]:
                 self._read_expr(value, initialized)
+        elif kind == "tuple_lit":
+            for item in node.get("items", []):
+                self._read_expr(item, initialized)
         elif kind == "arraylit":
             for item in node["items"]:
                 self._read_expr(item, initialized)
@@ -5388,7 +5871,7 @@ class FunctionSemantics:
                 for index, arg in enumerate(node.get("args", [])):
                     visit_expr(arg, state, consume=index in consumed)
                 return
-            if kind == "struct_lit":
+            if kind in ("struct_lit", "tuple_lit"):
                 struct_type = self.expr_type(node)
                 if not isinstance(struct_type, StructType):
                     raise ProteaError(
@@ -5905,6 +6388,66 @@ class FunctionSemantics:
                         owner = source_name
                 if owner is not None:
                     decls[st["name"]] = (idx, owner, False, None, (owner, ()))
+                    continue
+            if st["kind"] == "var" and isinstance(st["type"], SliceType):
+                # A slice is a borrowed (pointer, length) view. Track its loan
+                # like a reference so growing or freeing the owner while the
+                # view is still live is rejected instead of dangling. This is
+                # a purely static analysis: generated code is unchanged.
+                init = st.get("init")
+                source_owner: str | None = None
+                source_mutable = False
+                source_place: tuple[str, tuple[tuple[str, str], ...]] | None = None
+                if isinstance(init, dict):
+                    if init.get("kind") == "call" and init.get("_slice_from_array"):
+                        args = init.get("args", [])
+                        if args:
+                            argument = args[0]
+                            if (
+                                argument.get("kind") == "unary"
+                                and argument.get("op") in ("&", "&mut")
+                            ):
+                                source_mutable = argument["op"] == "&mut"
+                                target = argument.get("value", {})
+                                if target.get("kind") == "var" and target["name"] in decls:
+                                    record = decls[target["name"]]
+                                    source_owner = record[1]
+                                    source_place = record[4]
+                                else:
+                                    source_place = self._borrow_place(target)
+                                    if source_place is not None:
+                                        source_owner = source_place[0]
+                            elif argument.get("kind") == "var":
+                                name = argument["name"]
+                                if name in decls:
+                                    record = decls[name]
+                                    source_owner = record[1]
+                                    source_mutable = record[2]
+                                    source_place = record[4]
+                                else:
+                                    info = self.symbols.get(name, {})
+                                    if is_ref_type(info.get("type")):
+                                        source_owner = f"@reference:{name}"
+                                        source_mutable = is_mut_ref_type(info.get("type"))
+                                        source_place = (source_owner, ())
+                    elif init.get("kind") == "slice_expr":
+                        target = init.get("base", {})
+                        if target.get("kind") == "var" and target["name"] in decls:
+                            record = decls[target["name"]]
+                            source_owner = record[1]
+                            source_place = record[4]
+                        else:
+                            source_place = self._borrow_place(target)
+                            if source_place is not None:
+                                source_owner = source_place[0]
+                if source_owner is not None and source_place is not None:
+                    decls[st["name"]] = (
+                        idx,
+                        source_owner,
+                        source_mutable,
+                        None,
+                        source_place,
+                    )
                     continue
             if st["kind"] == "var" and is_ref_type(st["type"]):
                 init = st["init"]
@@ -6815,6 +7358,10 @@ def _move_out_nodes(value: Any):
 
 
 def _names_used(st: dict[str, Any]) -> set[str]:
+    native = accel.ast_names(st)
+    if native is not None:
+        native.discard("_")
+        return native
     result: set[str] = set()
 
     def visit(value: Any) -> None:
@@ -6830,20 +7377,6 @@ def _names_used(st: dict[str, Any]) -> set[str]:
 
     visit(st)
     return result
-
-
-def _read_names(st: dict[str, Any]) -> set[str]:
-    # Exclude the direct variable l-value but retain reads of the same variable
-    # on the right-hand side (e.g. `x = x + 1`).
-    if st.get("kind") == "assign":
-        result = _names_used(st["value"])
-        target = st["target"]
-        if target.get("kind") != "var":
-            result |= _names_used(target)
-        return result
-    if st.get("kind") == "assign_multi":
-        return _names_used(st["value"])
-    return _names_used(st)
 
 
 def _check_suffixed_literal(
@@ -7084,7 +7617,13 @@ def _rough_expr_type(
             else "i64"
         )
     if kind == "match":
-        return _rough_expr_type(node["arms"][0]["value"], funcs, externs)
+        first = node["arms"][0]
+        if first.get("block") is not None:
+            for stmt in reversed(first["block"]):
+                if stmt["kind"] == "tail" and stmt.get("values") is None:
+                    return _rough_expr_type(stmt["value"], funcs, externs)
+            return "void"
+        return _rough_expr_type(first["value"], funcs, externs)
     if kind == "var":
         return "i64"
     if kind == "index":

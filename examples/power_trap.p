@@ -1,5 +1,5 @@
 fn integer_power(base: i64, exponent: i64) -> i64 {
-    base ** exponent
+    base **exponent
 }
 
 fn main() {

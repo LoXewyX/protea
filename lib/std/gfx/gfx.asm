@@ -215,3 +215,165 @@ gfx_fill_words:
     jmp .fill_tail
 .fill_done:
     ret
+
+; Copy one same-sized canvas shifted by (offset_x, offset_y) into another
+; canvas, clipping at the destination edges.
+; void gfx_blit_shifted(u32 *dst, const u32 *src,
+;                       i64 width, i64 height, i64 offset_x, i64 offset_y)
+;   RDI = dst, RSI = src, RDX = width, RCX = height, R8 = offset_x, R9 = offset_y
+global gfx_blit_shifted
+section .text
+gfx_blit_shifted:
+    test rdx, rdx
+    jle .blit_done
+    test rcx, rcx
+    jle .blit_done
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                    ; dst
+    mov r13, rsi                    ; src
+    mov r14, rdx                    ; width
+    mov r15, rcx                    ; height
+    mov rbx, r8                     ; offset_x
+    mov rbp, r9                     ; offset_y
+    ; x_start = max(0, -offset_x)
+    xor r10, r10
+    test rbx, rbx
+    jns .blit_xstart_ok
+    mov r10, rbx
+    neg r10
+.blit_xstart_ok:
+    ; x_end = min(width, width - offset_x)
+    mov r11, r14
+    test rbx, rbx
+    jle .blit_xend_ok
+    sub r11, rbx
+.blit_xend_ok:
+    ; y_start = max(0, -offset_y)
+    xor r8, r8
+    test rbp, rbp
+    jns .blit_ystart_ok
+    mov r8, rbp
+    neg r8
+.blit_ystart_ok:
+    ; y_end = min(height, height - offset_y)
+    mov r9, r15
+    test rbp, rbp
+    jle .blit_yend_ok
+    sub r9, rbp
+.blit_yend_ok:
+    cmp r10, r11
+    jge .blit_finish
+    cmp r8, r9
+    jge .blit_finish
+    mov rcx, r11
+    sub rcx, r10                    ; pixel count per row
+.blit_row:
+    mov rax, r8
+    imul rax, r14
+    add rax, r10
+    lea rsi, [r13 + rax * 4]         ; source row start
+    mov rax, r8
+    add rax, rbp
+    imul rax, r14
+    mov rdx, r10
+    add rdx, rbx
+    add rax, rdx
+    lea rdi, [r12 + rax * 4]         ; destination row start
+    mov rdx, rcx                     ; keep count across rep movsd
+    rep movsd
+    mov rcx, rdx
+    inc r8
+    cmp r8, r9
+    jb .blit_row
+.blit_finish:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+.blit_done:
+    ret
+
+; Nearest-neighbor image scaler.
+; void gfx_scale_nearest(const u32 *source, u32 *target,
+;                        i64 sw, i64 sh, i64 tw, i64 th)
+;   RDI = source, RSI = target, RDX = sw, RCX = sh, R8 = tw, R9 = th.
+; Uses 32-bit fractional accumulators so there is one divide per image and
+; no divide in the pixel loop.
+global gfx_scale_nearest
+section .text
+gfx_scale_nearest:
+    test r8, r8
+    jle .scale_done
+    test r9, r9
+    jle .scale_done
+    test rdx, rdx
+    jle .scale_done
+    test rcx, rcx
+    jle .scale_done
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                    ; source base
+    mov r13, rsi                    ; target base
+    mov r14, rdx                    ; source width
+    mov r15, rcx                    ; source height
+    ; step_x = (source_width << 32) / target_width
+    mov rax, r14
+    shl rax, 32
+    xor rdx, rdx
+    mov rcx, r8
+    div rcx
+    mov rbx, rax
+    ; step_y = (source_height << 32) / target_height
+    mov rax, r15
+    shl rax, 32
+    xor rdx, rdx
+    mov rcx, r9
+    div rcx
+    mov rbp, rax
+    xor r10, r10                    ; target row
+    xor r11, r11                    ; y fractional accumulator
+.scale_row:
+    mov rax, r11
+    shr rax, 32                     ; source row
+    imul rax, r14
+    shl rax, 2
+    lea rsi, [r12 + rax]            ; source row pointer
+    mov rax, r10
+    imul rax, r8
+    shl rax, 2
+    lea rdi, [r13 + rax]            ; target row pointer
+    xor rdx, rdx                    ; x fractional accumulator
+    xor rcx, rcx                    ; target column
+.scale_col:
+    mov rax, rdx
+    shr rax, 32                     ; source column
+    mov eax, dword [rsi + rax * 4]
+    mov dword [rdi + rcx * 4], eax
+    add rdx, rbx
+    inc rcx
+    cmp rcx, r8
+    jb .scale_col
+    add r11, rbp
+    inc r10
+    cmp r10, r9
+    jb .scale_row
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+.scale_done:
+    xor eax, eax
+    ret

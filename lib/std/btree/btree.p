@@ -32,8 +32,7 @@
 // This is the ordered-map counterpart of `std::hashmap`, not a JSON container.
 // Use `std::map` when the map itself has to be a JSON document.
 
-use std::arena;
-use std::string;
+use std::{arena, string};
 
 // Order 8: at most seven keys and eight children per node. A split moves the
 // middle key up, leaving three keys on each side.
@@ -86,60 +85,60 @@ fn empty_tree() -> BTree {
 }
 
 pub fn new() -> BTree {
-    ret empty_tree();
+    empty_tree()
 }
 
 pub fn len(target: &BTree) -> i64 {
-    ret target.count;
+    target.count
 }
 
 @unsafe
 fn words_of(node: *u8) -> *i64 {
-    ret node as *i64;
+    node as *i64
 }
 
 @unsafe
 fn is_leaf(node: *u8) -> bool {
-    ret (node as *i64)[0] != 0;
+    (node as *i64)[0] != 0
 }
 
 @unsafe
 fn node_count(node: *u8) -> i64 {
-    ret (node as *i64)[1];
+    (node as *i64)[1]
 }
 
 @unsafe
 fn key_pointer(node: *u8, index: i64) -> *u8 {
-    ret (node as *i64)[KEY_POINTERS + index] as *u8;
+    (node as *i64)[KEY_POINTERS + index] as *u8
 }
 
 @unsafe
 fn key_length(node: *u8, index: i64) -> i64 {
-    ret (node as *i64)[KEY_LENGTHS + index];
+    (node as *i64)[KEY_LENGTHS + index]
 }
 
 @unsafe
 fn node_value(node: *u8, index: i64) -> i64 {
-    ret (node as *i64)[VALUES + index];
+    (node as *i64)[VALUES + index]
 }
 
 @unsafe
 fn key_deleted(node: *u8, index: i64) -> bool {
-    ret (node as *i64)[DELETED + index] != 0;
+    (node as *i64)[DELETED + index] != 0
 }
 
 @unsafe
 fn mark_deleted(node: *u8, index: i64, deleted: bool) {
     var flag: i64 = 0;
     if deleted {
-        flag = 1;
+        flag = 1
     }
     (node as *i64)[DELETED + index] = flag;
 }
 
 @unsafe
 fn child_at(node: *u8, index: i64) -> *u8 {
-    ret (node as *i64)[CHILDREN + index] as *u8;
+    (node as *i64)[CHILDREN + index] as *u8
 }
 
 @unsafe
@@ -150,33 +149,34 @@ fn set_child(node: *u8, index: i64, child: *u8) {
 // Lexicographic comparison of the stored key at `index` with `key`: -1, 0, 1.
 @unsafe
 fn compare_key(node: *u8, index: i64, key: &str) -> i64 {
-    let left: *u8 = key_pointer(node, index);
-    let left_length: i64 = key_length(node, index);
-    let right: *u8 = key.as_ptr() as *u8;
-    let right_length: i64 = key.byte_len();
+    let {
+        left: *u8 = key_pointer(node, index),
+        left_length: i64 = key_length(node, index),
+        right: *u8 = key.as_ptr() as *u8,
+        right_length: i64 = key.byte_len()
+    };
     var limit: i64 = left_length;
     if right_length < limit {
-        limit = right_length;
+        limit = right_length
     }
     var position: i64 = 0;
     while position < limit {
-        let a: i64 = left[position] as i64;
-        let b: i64 = right[position] as i64;
+        let {a: i64 = left[position] as i64, b: i64 = right[position] as i64};
         if a < b {
-            ret -1;
+            ret -1
         }
         if a > b {
-            ret 1;
+            ret 1
         }
         position += 1;
     }
     if left_length < right_length {
-        ret -1;
+        ret -1
     }
     if left_length > right_length {
-        ret 1;
+        ret 1
     }
-    ret 0;
+    0
 }
 
 // Lexicographic comparison of the first `limit` bytes of two non-null keys.
@@ -185,17 +185,16 @@ fn compare_key(node: *u8, index: i64, key: &str) -> i64 {
 fn compare_prefix(left: *u8, right: *u8, limit: i64) -> i64 {
     var position: i64 = 0;
     while position < limit {
-        let a: i64 = left[position] as i64;
-        let b: i64 = right[position] as i64;
+        let {a: i64 = left[position] as i64, b: i64 = right[position] as i64};
         if a < b {
-            ret -1;
+            ret -1
         }
         if a > b {
-            ret 1;
+            ret 1
         }
         position += 1;
     }
-    ret 0;
+    0
 }
 
 // First key greater than or equal to `key`, and whether it equals `key`.
@@ -206,51 +205,49 @@ fn compare_prefix(left: *u8, right: *u8, limit: i64) -> i64 {
 // per level from `get`, `set` and `remove`, which is a call plus a byte loop.
 @unsafe
 fn lower_bound(node: *u8, key: &str) -> (i64, bool) {
-    let right: *u8 = key.as_ptr() as *u8;
-    let right_length: i64 = key.byte_len();
-    var low: i64 = 0;
-    var high: i64 = node_count(node);
-    var equal: bool = false;
+    let {right: *u8 = key.as_ptr() as *u8, right_length: i64 = key.byte_len()};
+    var {low: i64 = 0, high: i64 = node_count(node), equal: bool = false};
     while low < high {
-        let middle: i64 = (low + high) / 2;
-        let left: *u8 = key_pointer(node, middle);
-        let left_length: i64 = key_length(node, middle);
+        let {
+            middle: i64 = (low + high) / 2,
+            left: *u8 = key_pointer(node, middle),
+            left_length: i64 = key_length(node, middle)
+        };
         var limit: i64 = left_length;
         if right_length < limit {
-            limit = right_length;
+            limit = right_length
         }
         var order: i64 = compare_prefix(left, right, limit);
         if order == 0 {
             if left_length < right_length {
-                order = -1;
+                order = -1
             } else if left_length > right_length {
-                order = 1;
+                order = 1
             }
         }
         if order < 0 {
-            low = middle + 1;
+            low = middle + 1
         } else {
             high = middle;
             equal = order == 0;
         }
     }
-    ret low, equal;
+    low, equal
 }
 
 // First key strictly greater than `key`.
 @unsafe
 fn upper_bound(node: *u8, key: &str) -> i64 {
-    var low: i64 = 0;
-    var high: i64 = node_count(node);
+    var {low: i64 = 0, high: i64 = node_count(node)};
     while low < high {
         let middle: i64 = (low + high) / 2;
         if compare_key(node, middle, key) <= 0 {
-            low = middle + 1;
+            low = middle + 1
         } else {
-            high = middle;
+            high = middle
         }
     }
-    ret low;
+    low
 }
 
 // Allocate `size` bytes from the current chunk, linking a fresh chunk when the
@@ -260,12 +257,12 @@ fn upper_bound(node: *u8, key: &str) -> i64 {
 fn allocate(target: &mut BTree, size: i64, alignment: i64) -> *u8 {
     var amount: i64 = size;
     if amount < 1 {
-        amount = 1;
+        amount = 1
     }
     if target.arena == null {
         let chunk: *u8 = arena::new(CHUNK_BYTES);
         if chunk == null {
-            ret null;
+            ret null
         }
         let header: *i64 = arena::alloc(chunk, 8, 8) as *i64;
         if header == null {
@@ -277,17 +274,17 @@ fn allocate(target: &mut BTree, size: i64, alignment: i64) -> *u8 {
     }
     let first: *u8 = arena::alloc(target.arena, amount, alignment);
     if first != null {
-        ret first;
+        ret first
     }
 
     let previous: *u8 = target.arena;
     var capacity: i64 = CHUNK_BYTES;
     if amount + 16 > capacity {
-        capacity = amount + 16;
+        capacity = amount + 16
     }
     let next: *u8 = arena::new(capacity);
     if next == null {
-        ret null;
+        ret null
     }
     let next_header: *i64 = arena::alloc(next, 8, 8) as *i64;
     if next_header == null {
@@ -301,31 +298,30 @@ fn allocate(target: &mut BTree, size: i64, alignment: i64) -> *u8 {
         ret null;
     }
     target.arena = next;
-    ret allocated;
+    allocated
 }
 
 @unsafe
 fn new_node(target: &mut BTree, leaf: bool) -> *u8 {
     let node: *u8 = allocate(target, NODE_BYTES, 8);
     if node == null {
-        ret null;
+        ret null
     }
     var flag: i64 = 0;
     if leaf {
-        flag = 1;
+        flag = 1
     }
     let words: *i64 = node as *i64;
     words[0] = flag;
     words[1] = 0;
-    ret node;
+    node
 }
 
 @unsafe
 fn store_key(target: &mut BTree, key: &str) -> *u8 {
-    let length: i64 = key.byte_len();
-    let destination: *u8 = allocate(target, length, 1);
+    let {length: i64 = key.byte_len(), destination: *u8 = allocate(target, length, 1)};
     if destination == null {
-        ret null;
+        ret null
     }
     let source: *u8 = key.as_ptr() as *u8;
     var position: i64 = 0;
@@ -333,7 +329,7 @@ fn store_key(target: &mut BTree, key: &str) -> *u8 {
         destination[position] = source[position];
         position += 1;
     }
-    ret destination;
+    destination
 }
 
 // Insert into a leaf that has room. The key bytes are allocated before the
@@ -342,10 +338,9 @@ fn store_key(target: &mut BTree, key: &str) -> *u8 {
 fn insert_leaf(target: &mut BTree, node: *u8, index: i64, key: &str, value: i64) -> bool {
     let stored: *u8 = store_key(target, key);
     if stored == null {
-        ret false;
+        ret false
     }
-    let words: *i64 = node as *i64;
-    let count: i64 = words[1];
+    let {words: *i64 = node as *i64, count: i64 = words[1]};
     var position: i64 = count;
     while position > index {
         words[KEY_POINTERS + position] = words[KEY_POINTERS + position - 1];
@@ -359,25 +354,28 @@ fn insert_leaf(target: &mut BTree, node: *u8, index: i64, key: &str, value: i64)
     words[VALUES + index] = value;
     words[DELETED + index] = 0;
     words[1] = count + 1;
-    ret true;
+    true
 }
 
 // Split the full child at `parent[index]`, moving its middle key into the
 // parent. The parent must have room for one more key.
 @unsafe
 fn split_child(target: &mut BTree, parent: *u8, index: i64) -> bool {
-    let child: *u8 = child_at(parent, index);
-    let leaf: bool = is_leaf(child);
-    let right: *u8 = new_node(target, leaf);
+    let {
+        child: *u8 = child_at(parent, index),
+        leaf: bool = is_leaf(child),
+        right: *u8 = new_node(target, leaf)
+    };
     if right == null {
-        ret false;
+        ret false
     }
-    let left_words: *i64 = child as *i64;
-    let right_words: *i64 = right as *i64;
-    let child_count: i64 = left_words[1];
+    let {
+        left_words: *i64 = child as *i64,
+        right_words: *i64 = right as *i64,
+        child_count: i64 = left_words[1]
+    };
 
-    var source: i64 = MIDDLE + 1;
-    var destination: i64 = 0;
+    var {source: i64 = MIDDLE + 1, destination: i64 = 0};
     while source < child_count {
         right_words[KEY_POINTERS + destination] = left_words[KEY_POINTERS + source];
         right_words[KEY_LENGTHS + destination] = left_words[KEY_LENGTHS + source];
@@ -397,11 +395,13 @@ fn split_child(target: &mut BTree, parent: *u8, index: i64) -> bool {
     }
 
     // Save the middle before the parent slots move.
-    let middle_pointer: i64 = left_words[KEY_POINTERS + MIDDLE];
-    let middle_length: i64 = left_words[KEY_LENGTHS + MIDDLE];
-    let middle_value: i64 = left_words[VALUES + MIDDLE];
-    let middle_deleted: i64 = left_words[DELETED + MIDDLE];
-    let right_count: i64 = child_count - MIDDLE - 1;
+    let {
+        middle_pointer: i64 = left_words[KEY_POINTERS + MIDDLE],
+        middle_length: i64 = left_words[KEY_LENGTHS + MIDDLE],
+        middle_value: i64 = left_words[VALUES + MIDDLE],
+        middle_deleted: i64 = left_words[DELETED + MIDDLE],
+        right_count: i64 = child_count - MIDDLE - 1
+    };
     left_words[1] = MIDDLE;
     right_words[1] = right_count;
 
@@ -425,7 +425,7 @@ fn split_child(target: &mut BTree, parent: *u8, index: i64) -> bool {
     (parent as *i64)[DELETED + index] = middle_deleted;
     set_child(parent, index + 1, right);
     (parent as *i64)[1] = parent_count + 1;
-    ret true;
+    true
 }
 
 @unsafe
@@ -433,18 +433,18 @@ pub fn set(target: &mut BTree, key: &str, value: i64) -> error? {
     if target.root == null {
         let root: *u8 = new_node(target, true);
         if root == null {
-            ret error("btree: out of memory");
+            ret error("btree: out of memory")
         }
         target.root = root;
     }
     if node_count(target.root) == MAX_KEYS {
         let new_root: *u8 = new_node(target, false);
         if new_root == null {
-            ret error("btree: out of memory");
+            ret error("btree: out of memory")
         }
         set_child(new_root, 0, target.root);
         if split_child(target, new_root, 0) == false {
-            ret error("btree: out of memory");
+            ret error("btree: out of memory")
         }
         target.root = new_root;
     }
@@ -462,7 +462,7 @@ pub fn set(target: &mut BTree, key: &str, value: i64) -> error? {
         }
         if is_leaf(node) {
             if insert_leaf(target, node, index, key, value) == false {
-                ret error("btree: out of memory");
+                ret error("btree: out of memory")
             }
             target.count += 1;
             ret null;
@@ -470,7 +470,7 @@ pub fn set(target: &mut BTree, key: &str, value: i64) -> error? {
         let child: *u8 = child_at(node, index);
         if node_count(child) == MAX_KEYS {
             if split_child(target, node, index) == false {
-                ret error("btree: out of memory");
+                ret error("btree: out of memory")
             }
             // The middle key moved into this node: search it again before
             // choosing a child.
@@ -478,7 +478,6 @@ pub fn set(target: &mut BTree, key: &str, value: i64) -> error? {
         }
         node = child;
     }
-    ret null;
 }
 
 // Value for `key`, or 0 and an error when absent.
@@ -489,31 +488,31 @@ pub fn get(target: &BTree, key: &str) -> (i64, error?) {
         let (index, found) = lower_bound(node, key);
         if found {
             if key_deleted(node, index) {
-                ret 0, error("btree: missing key");
+                ret 0, error("btree: missing key")
             }
             ret node_value(node, index), null;
         }
         if is_leaf(node) {
-            break;
+            break
         }
         node = child_at(node, index);
     }
-    ret 0, error("btree: missing key");
+    0, error("btree: missing key")
 }
 
 @unsafe
 pub fn get_or(target: &BTree, key: &str, fallback: i64) -> i64 {
     let (value, failure) = get(target, key);
     if failure == null {
-        ret value;
+        ret value
     }
-    ret fallback;
+    fallback
 }
 
 @unsafe
 pub fn has(target: &BTree, key: &str) -> bool {
     let (value, failure) = get(target, key);
-    ret failure == null;
+    failure == null
 }
 
 @unsafe
@@ -523,34 +522,34 @@ pub fn remove(target: &mut BTree, key: &str) -> error? {
         let (index, found) = lower_bound(node, key);
         if found {
             if key_deleted(node, index) {
-                ret error("btree: missing key");
+                ret error("btree: missing key")
             }
             mark_deleted(node, index, true);
             target.count -= 1;
             ret null;
         }
         if is_leaf(node) {
-            break;
+            break
         }
         node = child_at(node, index);
     }
-    ret error("btree: missing key");
+    error("btree: missing key")
 }
 
 // Smallest key in the tree, as a raw slot that may be a tombstone.
 @unsafe
 fn first_slot(root: *u8) -> (*u8, i64, bool) {
     if root == null {
-        ret null, 0, false;
+        ret null, 0, false
     }
     var node: *u8 = root;
     while is_leaf(node) == false {
         node = child_at(node, 0);
     }
     if node_count(node) == 0 {
-        ret null, 0, false;
+        ret null, 0, false
     }
-    ret node, 0, true;
+    node, 0, true
 }
 
 // Smallest key strictly greater than `key`, descended from `root`.
@@ -560,10 +559,7 @@ fn first_slot(root: *u8) -> (*u8, i64, bool) {
 // slot may be a tombstone.
 @unsafe
 fn successor_slot(root: *u8, key: &str) -> (*u8, i64, bool) {
-    var node: *u8 = root;
-    var best_node: *u8 = null;
-    var best_index: i64 = 0;
-    var found: bool = false;
+    var {node: *u8 = root, best_node: *u8 = null, best_index: i64 = 0, found: bool = false};
     while node != null {
         let index: i64 = upper_bound(node, key);
         if index < node_count(node) {
@@ -572,29 +568,29 @@ fn successor_slot(root: *u8, key: &str) -> (*u8, i64, bool) {
             found = true;
         }
         if is_leaf(node) {
-            break;
+            break
         }
         node = child_at(node, index);
     }
-    ret best_node, best_index, found;
+    best_node, best_index, found
 }
 
 // Turn a raw slot into a cursor, skipping tombstones by taking successors.
 @unsafe
 fn live_cursor(root: *u8, slot: *u8, slot_index: i64, slot_found: bool) -> Cursor {
-    var node: *u8 = slot;
-    var index: i64 = slot_index;
-    var found: bool = slot_found;
+    var {node: *u8 = slot, index: i64 = slot_index, found: bool = slot_found};
     while found {
         if key_deleted(node, index) == false {
-            let key: &str = string::from_parts(key_pointer(node, index) as *i8, key_length(node, index));
+            let key: &str = string::from_parts(key_pointer(node, index) as *i8,
+                key_length(node, index));
             ret Cursor {
                 key: key,
                 value: node_value(node, index),
                 valid: true,
             };
         }
-        let stored: &str = string::from_parts(key_pointer(node, index) as *i8, key_length(node, index));
+        let stored: &str = string::from_parts(key_pointer(node, index) as *i8,
+            key_length(node, index));
         let (next_node, next_index, next_found) = successor_slot(root, stored);
         node = next_node;
         index = next_index;
@@ -610,16 +606,16 @@ fn live_cursor(root: *u8, slot: *u8, slot_index: i64, slot_found: bool) -> Curso
 @unsafe
 pub fn first(target: &BTree) -> Cursor {
     let (node, index, found) = first_slot(target.root);
-    ret live_cursor(target.root, node, index, found);
+    live_cursor(target.root, node, index, found)
 }
 
 @unsafe
 pub fn advance(target: &BTree, cursor: &mut Cursor) {
     if cursor.valid == false {
-        ret;
+        ret
     }
     let (node, index, found) = successor_slot(target.root, cursor.key);
-    (*cursor) = live_cursor(target.root, node, index, found);
+    *cursor = live_cursor(target.root, node, index, found);
 }
 
 @unsafe
@@ -634,10 +630,10 @@ fn free_chunks(target: &BTree) {
 
 pub fn clear(target: &mut BTree) {
     free_chunks(target);
-    (*target) = empty_tree();
+    *target = empty_tree();
 }
 
 pub fn free(target: &mut BTree) {
     free_chunks(target);
-    (*target) = empty_tree();
+    *target = empty_tree();
 }

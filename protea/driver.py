@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+from concurrent.futures import ThreadPoolExecutor
+import os
 import re
 import shutil
 import subprocess
@@ -9,7 +12,7 @@ import tempfile
 from pathlib import Path
 
 from . import __version__
-from .accel import fnv1a_64, scan_nasm_files, split_lines
+from .accel import scan_nasm_files
 from .async_lower import (
     lower_async_await,
 )
@@ -56,27 +59,6 @@ def _nasm_symbols_from_declaration(line: str, directive: str) -> set[str]:
         symbol = token.split(":", 1)[0]
         if symbol:
             symbols.add(symbol)
-    return symbols
-
-
-_NASM_SYMBOLS_CACHE: dict[tuple[str, str, int, int], set[str]] = {}
-
-
-def _nasm_declared_symbols(path: Path, directive: str) -> set[str]:
-    """Read simple NASM ``global``/``extern`` declarations from a module."""
-    try:
-        stat = path.stat()
-        source = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return set()
-    cache_key = (str(path), directive, stat.st_size, fnv1a_64(source))
-    cached = _NASM_SYMBOLS_CACHE.get(cache_key)
-    if cached is not None:
-        return set(cached)
-    symbols: set[str] = set()
-    for line in split_lines(source):
-        symbols.update(_nasm_symbols_from_declaration(line, directive))
-    _NASM_SYMBOLS_CACHE[cache_key] = set(symbols)
     return symbols
 
 
@@ -156,6 +138,7 @@ def compile_source(
     deny_warnings: bool = False,
     warn_levels: dict[str, str] | None = None,
     check_only: bool = False,
+    allow_unused: bool = False,
 ) -> tuple[str, list[Path], str | None]:
     if source_path.suffix != ".p":
         raise ProteaError("Protea source files must use the .p extension")
@@ -210,6 +193,10 @@ def compile_source(
         parsed = synthesize_attributes(parsed)
         parsed = prune_unused_module_functions(parsed)
         parsed["_source_path"] = str(source_path)
+        if allow_unused:
+            # Lint mode: an unused declaration is not an error. Explicit
+            # `@unused` attributes on used items still produce W0101.
+            parsed["_allow_unused"] = True
         clear_warnings()
         checked = SemanticAnalyzer(parsed).run()
         checked = prune_unused_module_declarations(checked)
@@ -295,10 +282,13 @@ def split_asm_sections(text: str) -> str:
                 globals_.add(part)
     if not globals_:
         return text
+    # Build the label set once: rebuilding it per line was quadratic in the
+    # number of generated functions.
+    labels = {f"{g}:" for g in globals_}
     out = []
     for line in text.splitlines():
         # Match a top-level function label such as "foo:".
-        if line in {f"{g}:" for g in globals_}:
+        if line in labels:
             out.append(f"section .text.{line[:-1]} progbits alloc exec")
         out.append(line)
     return "\n".join(out) + ("\n" if text.endswith("\n") else "")
@@ -322,6 +312,13 @@ def validate_static_imports(imports: list[Path]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # `proteac.py fmt|lint` mirrors the project CLI so formatting and linting
+    # work without a Protea.toml.
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in ("fmt", "lint"):
+        from .cli import main as project_main
+
+        return project_main(raw_argv)
     ap = argparse.ArgumentParser(description="Compile Protea source to Linux x86-64 NASM assembly")
     ap.add_argument("source", help="source .p file")
     ap.add_argument("-o", "--output", default="a.out", help="output executable (default: a.out)")
@@ -354,6 +351,11 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         metavar="CODE=LEVEL",
         help="set a diagnostic code to allow, warn, or deny; repeat per code",
+    )
+    ap.add_argument(
+        "--allow-unused",
+        action="store_true",
+        help="do not require @unused on unreferenced declarations (lint mode)",
     )
     ap.add_argument(
         "--dump-ir",
@@ -457,6 +459,7 @@ def main(argv: list[str] | None = None) -> int:
             deny_warnings=args.deny_warnings,
             warn_levels=warn_levels,
             check_only=args.check,
+            allow_unused=args.allow_unused,
         )
         validate_static_imports(imports)
         if ir_text is not None:
@@ -482,18 +485,43 @@ def main(argv: list[str] | None = None) -> int:
 
         with tempfile.TemporaryDirectory(prefix="protea-") as temp:
             tempdir = Path(temp)
-            objects: list[str] = []
-            nasm_flags = ["-f", "elf64"]
+            # NASM's default -O0 spends most of its time resolving label sizes
+            # for the multi-megabyte generated file; -O1 emits the same program
+            # (it only chooses shorter jump encodings) about ten times faster.
+            nasm_flags = ["-f", "elf64", "-O1"]
             generated_obj = tempdir / "program.o"
             generated_asm = tempdir / "program.asm"
             generated_asm.write_text(split_asm_sections(asm_text), encoding="utf-8")
-            subprocess.run(
-                [nasm, *nasm_flags, str(generated_asm), "-o", str(generated_obj)],
-                check=True,
-            )
-            objects.append(str(generated_obj))
             cc = shutil.which("cc") or shutil.which("gcc")
+            object_cache = output_path.parent / ".protea-cache" / "objects"
+            object_cache.mkdir(parents=True, exist_ok=True)
+            objects: list[str] = []
+            # (command, temporary object path, final cached path); only tools
+            # that actually need to run are launched, all in parallel below.
+            pending: list[tuple[list[str], Path, Path | None]] = [
+                (
+                    # The synthesized program initializes a few .bss slots;
+                    # NASM's generic warning is noise here, so keep it quiet.
+                    [nasm, *nasm_flags, "-w-other", str(generated_asm), "-o", str(generated_obj)],
+                    generated_obj,
+                    None,
+                )
+            ]
+            objects.append(str(generated_obj))
+            scheduled_digests: dict[str, Path] = {}
             for index, imported in enumerate(imports):
+                digest = hashlib.sha256()
+                digest.update(imported.suffix.encode())
+                digest.update(b"\0")
+                digest.update(imported.read_bytes())
+                digest_hex = digest.hexdigest()[:32]
+                cached_obj = object_cache / f"{digest_hex}.o"
+                objects.append(str(cached_obj))
+                if cached_obj.is_file() and not os.environ.get("PROTEA_NO_OBJECT_CACHE"):
+                    continue
+                if digest_hex in scheduled_digests:
+                    continue
+                scheduled_digests[digest_hex] = cached_obj
                 obj = tempdir / f"import_{index}.o"
                 if imported.suffix == ".asm":
                     split_path = tempdir / f"import_{index}.asm"
@@ -501,17 +529,33 @@ def main(argv: list[str] | None = None) -> int:
                         split_asm_sections(imported.read_text(encoding="utf-8")),
                         encoding="utf-8",
                     )
-                    subprocess.run(
-                        [nasm, *nasm_flags, str(split_path), "-o", str(obj)],
-                        check=True,
-                    )
+                    command = [nasm, *nasm_flags, str(split_path), "-o", str(obj)]
                 else:
                     if not cc:
                         raise ProteaError(f"GNU Assembly source {imported} requires a C compiler driver (cc or gcc)")
                     # The compiler driver assembles .s directly and preprocesses
                     # .S before assembly, matching the conventional GNU toolchain.
-                    subprocess.run([cc, "-c", str(imported), "-o", str(obj)], check=True)
-                objects.append(str(obj))
+                    command = [cc, "-c", str(imported), "-o", str(obj)]
+                pending.append((command, obj, cached_obj))
+
+            def run_assembler(command: list[str]) -> None:
+                subprocess.run(command, check=True)
+
+            raw_jobs = os.environ.get("PROTEA_ASM_JOBS")
+            try:
+                wanted_jobs = max(1, int(raw_jobs)) if raw_jobs else min(8, os.cpu_count() or 1)
+            except ValueError:
+                wanted_jobs = 1
+            worker_count = min(wanted_jobs, len(pending))
+            if worker_count > 1:
+                with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                    list(pool.map(run_assembler, [command for command, _obj, _cached in pending]))
+            else:
+                for command, _obj, _cached in pending:
+                    run_assembler(command)
+            for _command, obj, cached_obj in pending:
+                if cached_obj is not None:
+                    shutil.move(str(obj), str(cached_obj))
             subprocess.run([linker, "--gc-sections", "-o", str(output_path), *objects], check=True)
 
         print(f"Built {output_path}")

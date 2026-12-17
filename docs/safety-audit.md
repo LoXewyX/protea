@@ -349,3 +349,31 @@ run-to-run noise. The HTTP benchmark was not rerun; its generated server code
 is not touched by either compile-time check.
 
 See [`unsafe.md`](unsafe.md) for the complete `@unsafe` boundary rules.
+
+## Actualización 2026-12-15: préstamos de slices
+
+El checker de préstamos ignoraba las vistas `&[T]`/`&mut [T]`: un slice
+obtenido con `values[0:2]` o `as_mut_slice(&mut values)` no impedía hacer
+`push()` (que puede reasignar el buffer) ni `free()` antes del último uso del
+slice, permitiendo un use-after-free en código sin `@unsafe`:
+
+```protea
+use std::array;
+fn main() {
+    var values: u8[] = array::new<u8>(1);
+    let view = as_slice(&values);
+    values.push(2);      // reasigna; `view` quedaría colgante
+    let first = view[0];
+    values.free();
+}
+```
+
+`protea/sema.py` registra ahora toda variable de tipo slice como un préstamo
+del mismo lugar raíz que su array o slice de origen, con mutabilidad heredada
+de `as_mut_slice` y análisis de última utilización existente. El rechazo es
+puramente estático: no añade comprobaciones ni código generado. Las regresiones
+están en
+`tests/test_builtins.py::BuiltinCompileTests::test_slices_borrow_their_owner_until_last_use`.
+Los punteros crudos, `std::arena`, el ensamblado importado y los módulos
+internos de la librería estándar siguen siendo las fronteras de confianza
+documentadas; no son memoria segura demostrada.

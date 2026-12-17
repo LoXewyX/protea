@@ -1,0 +1,5 @@
+module:
+  name: std::display::window
+  description: Runtime display backend for windows and input that prefers Wayland and falls back to X11.
+
+source: window.p

@@ -1,8 +1,8 @@
 module:
-  name: std::x11
+  name: std::display::x11
   description: Dependency-free X11 client over the Unix socket with window creation, PutImage uploads, and an event loop subset.
 
 assembly:
-  - x11_fast.asm
+  - x11.asm
 
 source: x11.p

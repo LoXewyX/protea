@@ -1,4 +1,4 @@
-# Protea 0.12.0 — a small systems language
+# Protea 0.0.1 — a small systems language
 
 Protea is a deliberately small, statically typed teaching language that compiles to Linux x86-64 assembly in NASM Intel syntax. It is designed for learning how variables, fixed arrays, pointers, references, function calls, and assembly modules map to machine code.
 
@@ -6,7 +6,7 @@ Scalar locals and fixed-size arrays live in function stack frames; string litera
 
 > Protea is an experimental teaching compiler, not a production-safe language. Its safe-reference checker intentionally implements a limited subset of Rust's borrowing rules. Raw pointers and imported assembly remain unsafe escape hatches.
 
-## Performance and memory-safety improvements through 0.12.0
+## Performance and memory-safety improvements through 0.0.1
 
 - Ownership now covers pool-backed dynamic arrays and named-field types with user-defined `Drop`. Drop-managed values can move between local bindings and be reassigned; the source drop flag is cleared, the destination flag is activated, and an old destination is destroyed before replacement. Partial moves from fields are rejected.
 - `Drop` runs deterministically in reverse local declaration order at function and nested lexical-scope exits, including loop-body exits caused by `break` and `skip`. Nested Drop-managed fields are also destroyed. Dead-store elimination preserves locals with observable destructors, and tail-call lowering is disabled when it would skip resource cleanup.
@@ -195,19 +195,40 @@ The old global `print` and `println` built-ins have been removed. Import `std::i
 
 `io::write(data: &[u8])`, `io::write_all(data: &[u8])`, `io::write_i64`, `io::write_char`, `io::write_newline`, and `io::flush` expose fallible operations returning `(bytes_written, error?)`; both write functions accept a `b"..."` literal or any other `&[u8]` view. `io::read_line()`, `io::read_to_end()`, and `io::read_to_string()` return owned byte arrays, and `io::eprint` mirrors `io::print` on stderr. `io::read_exact(buffer, count)` fills a byte buffer exactly or reports an unexpected end of file, and `io::copy()` streams standard input to standard output until EOF, returning the byte count. `io::read_line()` (also `io::input()`) returns one owned line without its trailing newline; `io::read_all()` reads the remaining standard input. Both return owned `i8[]` byte arrays. `io::read_file(path)` reads a whole file into an owned byte array and returns `null` on failure. `io::write_file(path, text)` creates or truncates a file, and `io::append_file(path, text)` creates or appends; both return `(bytes_written, error?)`. `io::write_file_bytes(path, pointer, count)` writes a raw byte slice, so a builder can be saved without making a second copy. File paths may contain at most 4095 bytes and cannot contain NUL. Call `io::flush()` when output must reach the file descriptor before continuing or when you need to handle a write error explicitly. `io::eprintln(error)` flushes pending stdout output before writing the error to stderr. `io::print`/`io::println` are convenience formatting functions and do not return I/O errors.
 
-### `std::x11`, audio and the 2D game engine
+### `std::display::x11`, `std::display::wayland`, audio and the 2D game engine
 
-`std::x11` is a dependency-free X11 client. Besides windows and `PutImage`, it
-reports input one event at a time with `x11::next_event` (key press/release,
-mouse buttons, pointer motion, Enter/Leave) and turns keycodes into X11 keysyms
-with `x11::load_keymap`/`x11::key_symbol`. `std::io` exposes raw ALSA PCM output
-(`audio_open`, `audio_write`, `audio_close`), implemented in assembly without
-libc or libasound. `lib/game` builds a small non-std 2D engine on top of both:
+`std::display::x11` and `std::display::wayland` are dependency-free display
+backends: the X11 client authenticates with the MIT cookie, the Wayland client
+binds `wl_compositor`/`wl_shm`/`xdg_wm_base`/`wl_seat`, and both present frames
+from a `std::gfx` canvas without libc, Xlib or libwayland. Both report input one
+event at a time with `next_event` (key press/release, mouse buttons, pointer
+motion, Enter/Leave) and turn keycodes into X11 keysyms with
+`load_keymap`/`key_symbol`. `std::display::window` wraps them and opens a
+Wayland window when a compositor is available, falling back to X11 otherwise.
+The default is enough for most programs; to force one backend, use
+`window::open_backend` with `window::BACKEND_WAYLAND` or
+`window::BACKEND_X11` (an explicit backend does not fall back, so a missing
+server is reported as an error):
+
+```protea
+use std::display::window;
+
+var surface: Surface = window::empty_window();
+// Wayland only:
+let failure: error? = window::open_backend(
+    &mut surface, 640, 400, "hello", window::BACKEND_WAYLAND
+);
+// X11 only: window::BACKEND_X11 does the same on X11.
+// Automatic (the default in window::open): window::BACKEND_AUTO.
+```
+`std::io` exposes raw ALSA PCM output (`audio_open`, `audio_write`,
+`audio_close`), implemented in assembly without libc or libasound. `lib/game`
+builds a small non-std 2D engine on top of both:
 window and 60 Hz loop, action-based input, scene fades, drawing primitives, a
 bitmap font, hover/button helpers and synthesized sound effects. A project
 imports it through a path alias (`"game" = ["../lib/game/game.p"]`) and
 `use game;`; `examples/orb_drift` is a complete game project and
-`lib/game/templates/game.p` a starter. See the [X11 and game-engine
+`lib/game/templates/game.p` a starter. See the [X11, Wayland and game-engine
 section](docs/stdlib-modules.md#x11-windows) of the module guide.
 
 ### `std::string`
@@ -1516,7 +1537,7 @@ Bundled standard-library modules use YAML 1.2 manifests (`lib/std/*.pmod.yaml`) 
 Each module's `<module>.pmod.yaml` manifest also carries its non-ABI `module` description plus any `attributes`/`derives` definitions it contributes. The compiler merges every `lib/std/**/*.pmod.yaml`, so `@route(...)` lives in `http.pmod.yaml`, `@derive(Json)` in `json.pmod.yaml`, and shared derives in `core.pmod.yaml`.
 
 
-Current release: **0.12.0**. Ownership covers move-only dynamic arrays and local named-field types with custom `Drop`, deterministic cleanup at nested lexical-scope exits, whole-value moves, and last-use-based shared/exclusive local borrowing. Named-field type parameters and return values are passed by value (copied into the callee and into caller-provided storage on return) unless the type needs `Drop`, where a reference is still required. The checker is conservative and intentionally does not claim Rust-equivalent path-sensitive lifetime or alias analysis.
+Current release: **0.0.1**. Ownership covers move-only dynamic arrays and local named-field types with custom `Drop`, deterministic cleanup at nested lexical-scope exits, whole-value moves, and last-use-based shared/exclusive local borrowing. Named-field type parameters and return values are passed by value (copied into the callee and into caller-provided storage on return) unless the type needs `Drop`, where a reference is still required. The checker is conservative and intentionally does not claim Rust-equivalent path-sensitive lifetime or alias analysis.
 
 ### Call-overhead optimization
 

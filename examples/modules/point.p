@@ -17,7 +17,7 @@ pub class Point: Magnitude {
 
 pub class Point {
     pub fn translate(self: &mut Point, dx: distance, dy: distance) {
-        self.x = self.x + dx;
-        self.y = self.y + dy;
+        self.x += dx;
+        self.y += dy;
     }
 }

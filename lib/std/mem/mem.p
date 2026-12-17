@@ -22,7 +22,7 @@ pub fn replace<T>(target: &mut T, value: T) -> T {
 }
 
 pub fn take<T>(target: &mut T) -> T {
-    ret replace<T>(target, 0);
+    replace<T>(target, 0)
 }
 
 pub fn fill<T>(values: &mut T[], value: T) {
@@ -37,7 +37,7 @@ pub fn fill<T>(values: &mut T[], value: T) {
 pub fn copy<T>(destination: &mut T[], source: &T[]) -> bool {
     let count: i64 = len(*source);
     if len(*destination) < count {
-        ret false;
+        ret false
     }
     var index: i64 = 0;
     while index < count {
@@ -59,7 +59,7 @@ pub fn fill_slice(values: &mut [u8], value: u8) {
 pub fn copy_slice(destination: &mut [u8], source: &[u8]) -> bool {
     let count: i64 = len(source);
     if len(destination) < count {
-        ret false;
+        ret false
     }
     var index: i64 = 0;
     while index < count {

@@ -35,8 +35,10 @@ from .assembly import (
     drop_unused_frames,
     eliminate_redundant_xmm_parking,
     peephole_assembly,
+    strip_dead_assembly,
 )
 from .common import (
+    RUNTIME_CHECK_MESSAGES,
     asm_symbol_needs_escape,
     struct_display_strings,
     struct_display_symbols,
@@ -44,6 +46,11 @@ from .common import (
 from .function import (
     FunctionCompiler,
 )
+
+# Assembly symbols are maximal runs of these characters; scanning the emitted
+# text once with this pattern matches the whole-token boundary semantics used
+# when pruning `extern` declarations.
+_ASM_TOKEN = re.compile(r"[A-Za-z0-9_.$?@]+")
 
 
 class Compiler:
@@ -1290,6 +1297,9 @@ class Compiler:
             or main_returns_error
             or main_has_args
             or has_hook_error
+            # The runtime check stubs reference their messages from any
+            # function, so this section always exists.
+            or RUNTIME_CHECK_MESSAGES
         ):
             lines += ["section .rodata"]
             for value, label in self.string_labels.items():
@@ -1307,6 +1317,9 @@ class Compiler:
                 else:
                     # A zero-length write still needs a valid address operand.
                     lines.append(f"{label}: db 0")
+            for kind, message in RUNTIME_CHECK_MESSAGES.items():
+                raw = list(message.encode("utf-8")) + [0]
+                lines.append(f"__protea_runtime_{kind}_msg: db " + ", ".join(str(byte) for byte in raw))
             if main_returns_error or has_hook_error:
                 lines += [
                     "__protea_main_error_prefix: db 69, 114, 114, 111, 114, 58, 32",
@@ -1708,6 +1721,10 @@ class Compiler:
         if declaration_lines:
             code_lines = [line.split(";", 1)[0] for line in assembly_lines if not line.lstrip().startswith("extern ")]
             code_text = "\n".join(code_lines)
+            # Tokenize the code once instead of running a lookaround regex for
+            # every declared external: the generated text is several megabytes
+            # and a large std import list made that scan the build's hot spot.
+            code_tokens = set(_ASM_TOKEN.findall(code_text))
             used_externals: set[str] = set()
             external_names_by_line: dict[int, list[str]] = {}
             for index, declaration in enumerate(assembly_lines):
@@ -1723,11 +1740,16 @@ class Compiler:
                             names.append(symbol)
                 external_names_by_line[index] = names
                 for symbol in names:
-                    if re.search(
-                        rf"(?<![A-Za-z0-9_.$?@]){re.escape(symbol)}(?![A-Za-z0-9_.$?@])",
-                        code_text,
-                    ):
+                    if symbol in code_tokens:
                         used_externals.add(symbol)
+                    elif _ASM_TOKEN.fullmatch(symbol) is None:
+                        # A symbol with characters outside the identifier class
+                        # cannot be tokenized; keep the exact boundary search.
+                        if re.search(
+                            rf"(?<![A-Za-z0-9_.$?@]){re.escape(symbol)}(?![A-Za-z0-9_.$?@])",
+                            code_text,
+                        ):
+                            used_externals.add(symbol)
             assembly = (
                 "\n".join(
                     line
@@ -1746,4 +1768,4 @@ class Compiler:
             if optimized == assembly:
                 break
             assembly = optimized
-        return align_function_entries(drop_unused_frames(assembly))
+        return align_function_entries(drop_unused_frames(strip_dead_assembly(assembly)))

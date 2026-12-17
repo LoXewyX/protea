@@ -1,5 +1,8 @@
 module:
   name: std::random
-  description: Deterministic pseudo-random number generators.
+  description: Deterministic pseudo-random number generators plus secure kernel entropy.
+
+assembly:
+  - random.asm
 
 source: random.p

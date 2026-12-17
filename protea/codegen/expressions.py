@@ -692,7 +692,7 @@ class ExpressionsMixin:
             self.gen_expr_slice(node, tail_call=tail_call)
         elif k == "index" or k == "member":
             self.gen_expr_index_or_member(node, tail_call=tail_call)
-        elif k == "struct_lit":
+        elif k in ("struct_lit", "tuple_lit"):
             self.gen_expr_struct_lit(node, tail_call=tail_call)
         elif k == "call":
             self.gen_expr_call(node, tail_call=tail_call)
@@ -719,6 +719,11 @@ class ExpressionsMixin:
                         self.emit("mov rax, rdx")
                 self.emit(f"jmp {self.return_label}")
                 self.emit(ok_label + ":")
+            elif node.get("_propagates_null"):
+                # Nullable payload: absent (zero) leaves the function early;
+                # otherwise RAX already holds the unwrapped value.
+                self.emit("test rax, rax")
+                self.emit(f"jz {self.return_label}")
             else:
                 self.emit("test rax, rax")
                 self.emit(f"jnz {self.return_label}")
@@ -901,7 +906,21 @@ class ExpressionsMixin:
     def gen_expr_unary(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         op = node["op"]
         if op in ("&", "&mut", "&raw"):
-            self.gen_addr(node["value"])
+            temp_name = node.get("_slice_temp_name")
+            place = node["value"]
+            if temp_name is not None:
+                temp_info = self.lookup(temp_name)
+                array_type = self.expr_type(place)
+                self._emit_fixed_array_literal(
+                    place.get("items", []),
+                    array_type,
+                    temp_info["offset"],
+                    where="slice literal",
+                    repeat_count=place.get("_repeat_count"),
+                )
+                self.emit(f"lea rax, [rbp - {temp_info['offset']}]")
+            else:
+                self.gen_addr(place)
             if node.get("_slice_fixed"):
                 self.emit(f"mov rdx, {node['_slice_count']}")
         elif op == "*":

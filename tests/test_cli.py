@@ -57,8 +57,9 @@ class ProteaProjectFormatTests(unittest.TestCase):
             )
             manifest = root / "Protea.toml"
             manifest.write_text(
-                manifest.read_text(encoding="utf-8")
-                + '\n[format]\nexplicit-returns = false\n',
+                manifest.read_text(encoding="utf-8").replace(
+                    "explicit-returns = true", "explicit-returns = false"
+                ),
                 encoding="utf-8",
             )
             with contextlib.redirect_stdout(io.StringIO()):
@@ -67,6 +68,325 @@ class ProteaProjectFormatTests(unittest.TestCase):
                 source.read_text(encoding="utf-8"),
                 "use std::io;\n\nfn value() -> i64 {\n    42\n}\n",
             )
+
+    def test_fmt_use_pipes_rewrites_nested_calls(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-pipes-") as temp:
+            root = Path(temp) / "fmt-pipes"
+            self.assertEqual(main(["new", str(root)]), 0)
+            source = root / "src" / "main.p"
+            source.write_text(
+                "use std::io;\n\n"
+                "fn inc(value: i64) -> i64 { value + 1 }\n\n"
+                "fn double(value: i64) -> i64 { value * 2 }\n\n"
+                "fn main() {\n"
+                "    let value = double(inc(3));\n"
+                "    io::println(value);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            manifest = root / "Protea.toml"
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8").replace(
+                    "use-pipes = false",
+                    "use-pipes = true",
+                ),
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", "--manifest-path", str(manifest)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn("    let value = 3 |> inc() |> double();\n", formatted)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", "--check", "--manifest-path", str(manifest)]), 0)
+
+    def test_fmt_keeps_a_string_tail_after_an_if_block(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                "fn title(card: i64) -> &str {\n"
+                "    if card == 0 {\n"
+                "        ret \"ZERO\";\n"
+                "    }\n"
+                "    if card == 1 {\n"
+                "        ret \"ONE\";\n"
+                "    }\n"
+                "    \"FALLBACK\"\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with contextlib.chdir(temp), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+                # The formatted result must be stable: a second run changes
+                # nothing and never turns the tail into a discarded statement.
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn('    "FALLBACK"\n}', formatted)
+            self.assertNotIn('"FALLBACK";', formatted)
+
+    def test_fmt_import_group_strips_stray_semicolons(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                "use game::{    App,;\n"
+                "    empty_app,;\n"
+                "    ACTION_LEFT,;\n"
+                "};\n\n"
+                "type Point {\n"
+                "    pub x: i64,\n"
+                "    pub y: i64,\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with contextlib.chdir(temp), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn("use game::{App, empty_app, ACTION_LEFT};", formatted)
+            self.assertNotIn(",;", formatted)
+            self.assertNotIn("ret pub", formatted)
+
+    def test_fmt_rewrites_augmented_assignments(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                "fn update() {\n"
+                "    x = x + y * z;\n"
+                "    x = (y * z) + x;\n"
+                "    x = (x + y) * z;\n"
+                "    hash = hash ^ (source[index] as u64);\n"
+                "    x = y - x;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn("    x += y * z;", formatted)
+            self.assertEqual(formatted.count("x += y * z;"), 2)
+            self.assertIn("    x = (x + y) * z;", formatted)
+            self.assertIn("    hash ^= (source[index] as u64);", formatted)
+            self.assertIn("    x = y - x;", formatted)
+            # Formatting again must not change the rewritten operators.
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            self.assertEqual(source.read_text(encoding="utf-8"), formatted)
+
+    def test_fmt_leaves_template_placeholders_untouched(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "partial_eq.p"
+            template = (
+                "pub class {{type}} {\n"
+                "    pub fn eq(self: &{{type}}, other: &{{type}}) -> bool {\n"
+                "        ret {{eq_expr}};\n"
+                "    }\n"
+                "}\n"
+            )
+            source.write_text(template, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            self.assertEqual(source.read_text(encoding="utf-8"), template)
+
+    def test_fmt_removes_redundant_parentheses(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                "fn value(a: i64, b: i64, c: i64) -> i64 {\n"
+                "    if (a) && (b || c) {\n"
+                "        ret (a + b) * c;\n"
+                "    }\n"
+                "    while (a < b) {\n"
+                "        a = (a + b);\n"
+                "    }\n"
+                "    let total: i64 = (a * b) + (c);\n"
+                "    let guard: bool = (a & b) != 0;\n"
+                "    let cast: u64 = (a as u64) + 1;\n"
+                "    let pair: (i64, i64) = (a, b);\n"
+                "    apply((a), (b + c));\n"
+                "    if (a > b) {\n"
+                "        ret (total) + (guard as i64) + (cast as i64) + (pair.0);\n"
+                "    }\n"
+                "    ret 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn("    if a && (b || c) {", formatted)
+            self.assertIn("        ret (a + b) * c\n", formatted)
+            self.assertIn("    while a < b {", formatted)
+            self.assertIn("        a += b;", formatted)
+            self.assertIn("        total: i64 = a * b + c,", formatted)
+            self.assertIn("        guard: bool = a & b != 0,", formatted)
+            self.assertIn("        cast: u64 = (a as u64) + 1,", formatted)
+            self.assertIn("        pair: (i64, i64) = (a, b)", formatted)
+            self.assertIn("    apply(a, b + c);", formatted)
+            self.assertIn(
+                "        ret total + (guard as i64) + (cast as i64) + pair.0\n",
+                formatted,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            self.assertEqual(source.read_text(encoding="utf-8"), formatted)
+
+    def test_fmt_keeps_parens_around_dereferenced_index(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                "fn read(ptr: &f64[], at: i64) -> f64 {\n"
+                "    ret (*ptr)[at] + (*ptr)[at + 1];\n"
+                "}\n"
+                "\n"
+                "fn bump(ptr: &mut i64[], at: i64) {\n"
+                "    (*ptr)[at] = 5;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn("    (*ptr)[at] + (*ptr)[at + 1]", formatted)
+            self.assertIn("    (*ptr)[at] = 5;", formatted)
+
+    def test_fmt_keeps_ret_before_struct_literals(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                "type Pair {\n"
+                "    pub a: i64,\n"
+                "}\n"
+                "\n"
+                "fn make() -> Pair {\n"
+                "    ret Pair { a: 1 };\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn("ret Pair", formatted)
+
+    def test_fmt_keeps_exponent_signs_in_float_literals(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                "fn tiny() -> f64 {\n"
+                "    ret 2.2250738585072014e-308;\n"
+                "}\n"
+                "\n"
+                "fn big() -> f64 {\n"
+                "    ret 1.0e+12;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn("2.2250738585072014e-308", formatted)
+            self.assertIn("1.0e+12", formatted)
+
+    def test_fmt_joins_multiline_conditions(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                "fn ready(event: i64, other: i64) -> bool {\n"
+                "    ret event == 1 && event == 2\n"
+                "        && other == 3 || other == 4;\n"
+                "}\n"
+                "\n"
+                "fn pointer(event: i64) {\n"
+                "    if event == 1 || event == 2\n"
+                "        || event == 3 {\n"
+                "        ret;\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn(
+                "    event == 1 && event == 2 && other == 3 || other == 4",
+                formatted,
+            )
+            self.assertIn("    if event == 1 || event == 2 || event == 3 {", formatted)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            self.assertEqual(source.read_text(encoding="utf-8"), formatted)
+
+    def test_fmt_joins_multiline_arithmetic_conditions(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            source = Path(temp) / "main.p"
+            source.write_text(
+                "fn limit(value: i64, other: i64) -> bool {\n"
+                "    ret value * 2\n"
+                "        + other > 10;\n"
+                "}\n"
+                "\n"
+                "fn scaled(value: i64, other: i64, scale: i64) -> i64 {\n"
+                "    ret value\n"
+                "        * other + scale;\n"
+                "}\n"
+                "\n"
+                "fn positive(value: i64, other: i64) -> i64 {\n"
+                "    if value\n"
+                "        - other > 0 {\n"
+                "        ret 1;\n"
+                "    }\n"
+                "    ret 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            self.assertIn("    value * 2 + other > 10", formatted)
+            self.assertIn("    value * other + scale", formatted)
+            self.assertIn("    if value - other > 0 {", formatted)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", str(source)]), 0)
+            self.assertEqual(source.read_text(encoding="utf-8"), formatted)
+
+    def test_fmt_keeps_bare_ret_in_void_functions(self):
+        with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
+            root = Path(temp) / "fmt-null"
+            (root / "src").mkdir(parents=True)
+            source = root / "src" / "main.p"
+            source.write_text(
+                "fn early(scene: i64) {\n"
+                "    if scene == 0 {\n"
+                "        ret;\n"
+                "    }\n"
+                "    scene = 1;\n"
+                "}\n"
+                "\n"
+                "fn later() {\n"
+                "    x = 1;\n"
+                "}\n"
+                "\n"
+                "fn inline() { ret; }\n",
+                encoding="utf-8",
+            )
+            manifest = root / "Protea.toml"
+            manifest.write_text(
+                "[package]\n"
+                'name = "fmt-null"\n'
+                'version = "0.1.0"\n'
+                'edition = "2025"\n'
+                "\n"
+                "[format]\n"
+                "explicit-returns = true\n"
+                "explicit-null = true\n",
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", "--manifest-path", str(manifest)]), 0)
+            formatted = source.read_text(encoding="utf-8")
+            early, later = formatted.split("fn later")
+            later, inline = later.split("fn inline")
+            self.assertIn("        ret\n", early)
+            self.assertNotIn("ret null", early)
+            self.assertIn("    ret null;", later)
+            self.assertNotIn("ret null", inline)
 
     def test_fmt_keeps_path_imports_quoted(self):
         with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
@@ -85,8 +405,15 @@ class ProteaProjectCliTests(unittest.TestCase):
             root = Path(temp) / "hello-project"
             result = main(["new", str(root)])
             self.assertEqual(result, 0)
-            self.assertTrue((root / "Protea.toml").is_file())
+            manifest = root / "Protea.toml"
+            self.assertTrue(manifest.is_file())
             self.assertTrue((root / "src" / "main.p").is_file())
+            self.assertFalse((root / "Protea.defaults.toml").exists())
+            text = manifest.read_text(encoding="utf-8")
+            self.assertIn("[format]", text)
+            self.assertIn("use-semicolons = true", text)
+            self.assertIn("[lint]", text)
+            self.assertIn("require-unused = true", text)
 
     def test_init_preserves_existing_directory_content(self):
         with tempfile.TemporaryDirectory(prefix="protea-cli-init-") as temp:
@@ -96,8 +423,11 @@ class ProteaProjectCliTests(unittest.TestCase):
             note.write_text("existing content", encoding="utf-8")
             self.assertEqual(main(["init", str(root)]), 0)
             self.assertEqual(note.read_text(encoding="utf-8"), "existing content")
-            self.assertTrue((root / "Protea.toml").is_file())
+            manifest = root / "Protea.toml"
+            self.assertTrue(manifest.is_file())
             self.assertTrue((root / "src" / "main.p").is_file())
+            self.assertFalse((root / "Protea.defaults.toml").exists())
+            self.assertIn("[format]", manifest.read_text(encoding="utf-8"))
 
     def test_run_builds_and_executes_project(self):
         with tempfile.TemporaryDirectory(prefix="protea-cli-run-") as temp:

@@ -141,7 +141,7 @@ class StatementsMixin:
             else:
                 self._emit_range_initializer(info["offset"], init)
         elif isinstance(typ, StructType):
-            if init is not None and init.get("kind") == "struct_lit":
+            if init is not None and init.get("kind") in ("struct_lit", "tuple_lit"):
                 self._emit_struct_initializer(typ, info["offset"], init["_field_values"])
             elif (
                 init is not None
@@ -835,7 +835,7 @@ class StatementsMixin:
                 return
             if isinstance(self.fn["ret"], StructType):
                 value = st["value"]
-                if value.get("kind") == "struct_lit":
+                if value.get("kind") in ("struct_lit", "tuple_lit"):
                     # A literal returned by value is materialized once and
                     # copied straight into the caller's buffer; the temporary
                     # is never registered as an owner, so the returned bytes

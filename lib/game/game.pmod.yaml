@@ -1,5 +1,5 @@
 module:
   name: game
-  description: Small non-std 2D game engine on top of std::x11, std::gfx and std::io.
+  description: Small non-std 2D game engine on top of std::display::window (Wayland first, X11 fallback), std::gfx and std::io.
 
 source: game.p

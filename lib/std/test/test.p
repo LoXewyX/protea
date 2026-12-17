@@ -3,8 +3,7 @@
 // Import with `use std::test;`. Failed assertions print a message and
 // terminate the process with status 1.
 
-use std::io;
-use std::os;
+use std::{io, os};
 
 @unsafe
 pub fn assert_true(condition: bool, message: &str) -> void {

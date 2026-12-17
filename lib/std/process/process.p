@@ -4,30 +4,27 @@
 // shell syntax is supported. `spawn` returns a pid, `wait` returns the exit
 // status, and `kill` sends a signal.
 
-use std::process_native;
-use std::string;
+use std::{process_native, string};
 
 pub fn spawn(command: &str) -> i64 {
-    ret process_native::spawn(command.as_ptr() as *u8, command.byte_len());
+    process_native::spawn(command.as_ptr() as *u8, command.byte_len())
 }
 
 pub fn wait(pid: i64) -> i64 {
-    ret process_native::wait(pid);
+    process_native::wait(pid)
 }
 
 pub fn kill(pid: i64, signal: i64) -> error? {
     let result: i64 = process_native::kill(pid, signal);
     if result < 0 {
-        ret error("process: kill failed");
+        ret error("process: kill failed")
     }
-    ret null;
 }
 
 pub fn exec(command: &str) -> error? {
     let result: i64 = process_native::exec(command.as_ptr() as *u8, command.byte_len());
     if result < 0 {
-        ret error("process: exec failed");
+        ret error("process: exec failed")
     }
-    ret error("process: exec returned unexpectedly");
+    error("process: exec returned unexpectedly")
 }
-

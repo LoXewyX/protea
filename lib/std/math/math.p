@@ -51,12 +51,10 @@ pub fn cube<T>(value: T) -> T {
 }
 
 pub fn pow(base: i64, exponent: i64) -> i64 {
-    if exponent < 0 { ret 0; }
-    var result: i64 = 1;
-    var b: i64 = base;
-    var e: i64 = exponent;
+    if exponent < 0 { ret 0 }
+    var {result: i64 = 1, b: i64 = base, e: i64 = exponent};
     while e > 0 {
-        if e % 2 == 1 { result = result * b; }
+        if e % 2 == 1 { result = result * b }
         b *= b;
         e /= 2;
     }
@@ -64,8 +62,7 @@ pub fn pow(base: i64, exponent: i64) -> i64 {
 }
 
 pub fn gcd(a: i64, b: i64) -> i64 {
-    var x: i64 = abs(a);
-    var y: i64 = abs(b);
+    var {x: i64 = abs(a), y: i64 = abs(b)};
     while y != 0 {
         let t: i64 = y;
         y = x % y;
@@ -75,14 +72,13 @@ pub fn gcd(a: i64, b: i64) -> i64 {
 }
 
 pub fn lcm(a: i64, b: i64) -> i64 {
-    if a == 0 || b == 0 { ret 0; }
+    if a == 0 || b == 0 { ret 0 }
     abs(a / gcd(a, b) * b)
 }
 
 pub fn factorial(n: i64) -> i64 {
-    if n < 0 { ret 0; }
-    var result: i64 = 1;
-    var i: i64 = 2;
+    if n < 0 { ret 0 }
+    var {result: i64 = 1, i: i64 = 2};
     while i <= n {
         result *= i;
         i += 1;
@@ -91,11 +87,9 @@ pub fn factorial(n: i64) -> i64 {
 }
 
 pub fn fibonacci(n: i64) -> i64 {
-    if n <= 0 { ret 0; }
-    if n == 1 { ret 1; }
-    var a: i64 = 0;
-    var b: i64 = 1;
-    var i: i64 = 2;
+    if n <= 0 { ret 0 }
+    if n == 1 { ret 1 }
+    var {a: i64 = 0, b: i64 = 1, i: i64 = 2};
     while i <= n {
         let next: i64 = a + b;
         a = b;
@@ -114,9 +108,8 @@ pub fn is_odd(value: i64) -> bool {
 }
 
 pub fn isqrt(value: i64) -> i64 {
-    if value <= 0 { ret 0; }
-    var x: i64 = value;
-    var y: i64 = (x + 1) / 2;
+    if value <= 0 { ret 0 }
+    var {x: i64 = value, y: i64 = (x + 1) / 2};
     while y < x {
         x = y;
         y = (x + value / x) / 2;
@@ -125,7 +118,7 @@ pub fn isqrt(value: i64) -> i64 {
 }
 
 pub fn div_ceil(a: i64, b: i64) -> i64 {
-    if b == 0 { ret 0; }
+    if b == 0 { ret 0 }
     if b > 0 {
         if a >= 0 { (a + b - 1) / b } else { a / b }
     } else {
@@ -134,7 +127,7 @@ pub fn div_ceil(a: i64, b: i64) -> i64 {
 }
 
 pub fn div_floor(a: i64, b: i64) -> i64 {
-    if b == 0 { ret 0; }
+    if b == 0 { ret 0 }
     if b > 0 {
         if a >= 0 { a / b } else { (a - b + 1) / b }
     } else {
@@ -257,51 +250,48 @@ pub fn fsqrt(value: f64) -> f64 {
 // deep underflow still rounds once, in the last multiply.
 fn _scale_by_power_of_two(value: f64, k: i64) -> f64 {
     if k > 1023 or k < -1022 {
-        let half: i64 = k / 2;
-        let rest: i64 = k - half;
+        let {half: i64 = k / 2, rest: i64 = k - half};
         ret value * from_bits_f64(((1023 + half) as u64) << 52) * from_bits_f64(((1023 + rest) as u64) << 52);
     }
-    ret value * from_bits_f64(((1023 + k) as u64) << 52);
+    value * from_bits_f64(((1023 + k) as u64) << 52)
 }
 
 pub fn cbrt(value: f64) -> f64 {
-    if value != value { ret value; }
-    if value == 0.0 { ret value; }
+    if value != value { ret value }
+    if value == 0.0 { ret value }
     let negative: bool = value < 0.0;
-    var a: f64 = abs_f64(value);
-    var scaled: f64 = 1.0;
+    var {a: f64 = abs_f64(value), scaled: f64 = 1.0};
     if a < 2.2250738585072014e-308 {
         // Subnormal: normalize with exact powers of two, 2^600 and 2^-200.
-        a = a * from_bits_f64(0x6570000000000000);
+        a *= from_bits_f64(0x6570000000000000);
         scaled = from_bits_f64(0x3370000000000000);
     }
     // The seed is inlined: as a function it was two nested calls (it also
     // called the power-of-two scaler) for four bit operations and a quadratic.
     // The cube-root exponent `third` is at most 341, so the scale never needs
     // the split factors.
-    let bits: u64 = to_bits_f64(a);
-    let exponent: i64 = ((bits >> 52) & 2047) as i64 - 1023;
+    let {bits: u64 = to_bits_f64(a), exponent: i64 = (bits >> 52 & 2047) as i64 - 1023};
     // One division by three instead of two: `%` and `/` each cost a
     // multiply-by-inverse sequence, and the quotient alone gives the rest back.
-    var third: i64 = exponent / 3;
-    var remainder: i64 = exponent - third * 3;
+    var {third: i64 = exponent / 3, remainder: i64 = exponent - third * 3};
     if remainder < 0 {
         third -= 1;
         remainder += 3;
     }
-    let mantissa: f64 = from_bits_f64((bits & 4503599627370495) | (((1023 + remainder) as u64) << 52));
-    let fit: f64 = ((0.001627495338033093 * mantissa - 0.03402605365290486) * mantissa
-        + 0.3288364544631474) * mantissa + 0.7167346418604423;
+    let {
+        mantissa: f64 = from_bits_f64(bits & 4503599627370495 | (((1023 + remainder) as u64) << 52)),
+        fit: f64 = ((0.001627495338033093 * mantissa - 0.03402605365290486) * mantissa + 0.3288364544631474) * mantissa + 0.7167346418604423
+    };
     var x: f64 = fit * from_bits_f64(((1023 + third) as u64) << 52);
     // Two Halley steps, written out: the loop counter and its branch cost more
     // than the body, and the cube converges from the 1.3e-2 seed in two.
     let cube0: f64 = x * x * x;
-    x = x * ((cube0 + 2.0 * a) / (2.0 * cube0 + a));
+    x *= (cube0 + 2.0 * a) / (2.0 * cube0 + a);
     let cube1: f64 = x * x * x;
-    x = x * ((cube1 + 2.0 * a) / (2.0 * cube1 + a));
+    x *= (cube1 + 2.0 * a) / (2.0 * cube1 + a);
     let result: f64 = x * scaled;
-    if negative { ret -result; }
-    ret result;
+    if negative { ret -result }
+    result
 }
 
 // The naive x*x + y*y overflows once either input passes about 1e154, which
@@ -310,17 +300,15 @@ pub fn cbrt(value: f64) -> f64 {
 // quotient cancels the scale exactly (it is a power of two, not an
 // approximation).
 pub fn hypot(x: f64, y: f64) -> f64 {
-    if x != x or y != y { ret x + y; }
-    let a: f64 = abs_f64(x);
-    let b: f64 = abs_f64(y);
+    if x != x or y != y { ret x + y }
+    let {a: f64 = abs_f64(x), b: f64 = abs_f64(y)};
     var big: f64 = a;
-    if b > big { big = b; }
-    if big == 0.0 { ret 0.0; }
+    if b > big { big = b }
+    if big == 0.0 { ret 0.0 }
     // Scaling by 2^+-600 (written as the raw bit patterns, so they are exact
     // powers of two) keeps the squares between 2^-1200 and 2^601: finite, and
     // far enough from both ends that neither the square nor the sum overflows.
-    var up: f64 = 1.0;
-    var down: f64 = 1.0;
+    var {up: f64 = 1.0, down: f64 = 1.0};
     if big > 1.0e150 {
         up = from_bits_f64(0x1A70000000000000);
         down = from_bits_f64(0x6570000000000000);
@@ -328,9 +316,8 @@ pub fn hypot(x: f64, y: f64) -> f64 {
         up = from_bits_f64(0x6570000000000000);
         down = from_bits_f64(0x1A70000000000000);
     }
-    let scaled_x: f64 = x * up;
-    let scaled_y: f64 = y * up;
-    ret down * sqrt(scaled_x * scaled_x + scaled_y * scaled_y);
+    let {scaled_x: f64 = x * up, scaled_y: f64 = y * up};
+    down * sqrt(scaled_x * scaled_x + scaled_y * scaled_y)
 }
 
 // 1.5 * 2^52: adding it to a value at most 2^51 in magnitude rounds to the
@@ -345,16 +332,18 @@ const MAGIC_BITS: u64 = 0x4338000000000000;
 // the reduced argument to half of ln2 instead of the whole thing, so thirteen
 // Taylor terms cover it. Worst error against libm over [-700, 700]: 1 ulp.
 pub fn exp(value: f64) -> f64 {
-    if value != value { ret value; }
-    if value > 709.782712893384 { ret 1.7976931348623157e308 * 2.0; }
-    if value < -745.1332191019411 { ret 0.0; }
+    if value != value { ret value }
+    if value > 709.782712893384 { ret 1.7976931348623157e308 * 2.0 }
+    if value < -745.1332191019411 { ret 0.0 }
     // Adding 1.5 * 2^52 rounds the product to the nearest integer in place: the
     // result is exact, `shifted - MAGIC` is that integer as an f64 (no integer
     // conversion on the hot path) and the bits of `shifted` carry it as an
     // integer too, since the addition only moves the low mantissa bits.
-    let shifted: f64 = value * 1.4426950408889634 + 6755399441055744.0;
-    let scaled: f64 = shifted - 6755399441055744.0;
-    let r: f64 = value - scaled * 0.693147180369123816490 - scaled * 1.90821492927058770002e-10;
+    let {
+        shifted: f64 = value * 1.4426950408889634 + 6755399441055744.0,
+        scaled: f64 = shifted - 6755399441055744.0,
+        r: f64 = value - scaled * 0.693147180369123816490 - scaled * 1.90821492927058770002e-10
+    };
     // exp(r) = E(r^2) + r*O(r^2), the even and odd terms of the series split
     // into two Horner chains that run side by side: six steps each instead of
     // one chain of thirteen. Four chains over r^4 shorten each chain but add a
@@ -375,14 +364,13 @@ pub fn exp(value: f64) -> f64 {
     odd = fma_f64(odd, squared, 0.16666666666666666);
     odd = fma_f64(odd, squared, 1.0);
     let k: i64 = (to_bits_f64(shifted) - MAGIC_BITS) as i64;
-    ret _scale_by_power_of_two(fma_f64(r, odd, even), k);
+    _scale_by_power_of_two(fma_f64(r, odd, even), k)
 }
 
 pub fn ln(value: f64) -> f64 {
-    if value != value { ret value; }
-    if value <= 0.0 { ret 0.0; }
-    var x: f64 = value;
-    var k: i64 = 0;
+    if value != value { ret value }
+    if value <= 0.0 { ret 0.0 }
+    var {x: f64 = value, k: i64 = 0};
     // The binary exponent says how many factors of two to take out, so the
     // reduction is a shift instead of one halving or doubling per turn: a
     // value like 1e-300 used to need a thousand iterations. Subnormals have no
@@ -391,14 +379,14 @@ pub fn ln(value: f64) -> f64 {
     // as m in [1, 2). Keeping `x` inside [1/sqrt(2), sqrt(2)] halves |u|, and
     // |u| sets how many series terms are needed.
     if x < 2.2250738585072014e-308 {
-        x = x * from_bits_f64(0x6570000000000000);
+        x *= from_bits_f64(0x6570000000000000);
         k = -600;
     }
     let bits: u64 = to_bits_f64(x);
-    k += ((bits >> 52) & 2047) as i64 - 1023;
-    x = from_bits_f64((bits & 4503599627370495) | 0x3FF0000000000000);
+    k += (bits >> 52 & 2047) as i64 - 1023;
+    x = from_bits_f64(bits & 4503599627370495 | 0x3FF0000000000000);
     if x > 1.4142135623730951 {
-        x = x * 0.5;
+        x *= 0.5;
         k += 1;
     }
     let u: f64 = (x - 1.0) / (x + 1.0);
@@ -407,8 +395,7 @@ pub fn ln(value: f64) -> f64 {
     // the series, even and odd powers of u^2, step by u^4 each: both Horner
     // chains are half as long and they run side by side. The coefficients are
     // literals, so no term needs a division; the denominators are 1/(2j+1).
-    let squared: f64 = u * u;
-    let fourth: f64 = squared * squared;
+    let {squared: f64 = u * u, fourth: f64 = squared * squared};
     var even: f64 = 0.04;
     even = fma_f64(even, fourth, 0.047619047619047616);
     even = fma_f64(even, fourth, 0.058823529411764705);
@@ -434,25 +421,26 @@ pub fn ln(value: f64) -> f64 {
 // absolute (5e-10 relative except right next to 1, where an absolute error
 // cannot be relative) instead of 1 ulp. Roughly twice as fast as `ln`.
 pub fn log2_fast(value: f64) -> f64 {
-    if value != value { ret value; }
-    if value <= 0.0 { ret 0.0; }
-    var x: f64 = value;
-    var k: i64 = 0;
+    if value != value { ret value }
+    if value <= 0.0 { ret 0.0 }
+    var {x: f64 = value, k: i64 = 0};
     if x < 2.2250738585072014e-308 {
-        x = x * from_bits_f64(0x6570000000000000);
+        x *= from_bits_f64(0x6570000000000000);
         k = -600;
     }
     let bits: u64 = to_bits_f64(x);
-    k += ((bits >> 52) & 2047) as i64 - 1023;
-    var m: f64 = from_bits_f64((bits & 4503599627370495) | 0x3FF0000000000000);
+    k += (bits >> 52 & 2047) as i64 - 1023;
+    var m: f64 = from_bits_f64(bits & 4503599627370495 | 0x3FF0000000000000);
     if m > 1.4142135623730951 {
-        m = m * 0.5;
+        m *= 0.5;
         k += 1;
     }
-    let u: f64 = (m - 1.0) / (m + 1.0);
-    let squared: f64 = u * u;
-    let p: f64 = 1.0 + squared * (0.3333333333333333 + squared * (0.2 + squared * (0.14285714285714285 + squared * 0.1111111111111111)));
-    ret (k as f64) + 2.8853900817779268 * u * p;
+    let {
+        u: f64 = (m - 1.0) / (m + 1.0),
+        squared: f64 = u * u,
+        p: f64 = 1.0 + squared * (0.3333333333333333 + squared * (0.2 + squared * (0.14285714285714285 + squared * 0.1111111111111111)))
+    };
+    (k as f64) + 2.8853900817779268 * u * p
 }
 
 pub fn ln_fast(value: f64) -> f64 {
@@ -473,16 +461,13 @@ pub fn log10(value: f64) -> f64 {
 
 pub fn pow_f64(base: f64, exponent: f64) -> f64 {
     if base == 0.0 {
-        if exponent > 0.0 { ret 0.0; }
+        if exponent > 0.0 { ret 0.0 }
         ret 1.0;
     }
-    if exponent == 0.0 { ret 1.0; }
-    let exp_int: i64 = exponent as i64;
-    let exp_is_int: bool = (exp_int as f64) == exponent;
+    if exponent == 0.0 { ret 1.0 }
+    let {exp_int: i64 = exponent as i64, exp_is_int: bool = (exp_int as f64) == exponent};
     if exp_is_int {
-        var result: f64 = 1.0;
-        var b: f64 = base;
-        var e: i64 = exp_int;
+        var {result: f64 = 1.0, b: f64 = base, e: i64 = exp_int};
         if e < 0 {
             b = 1.0 / b;
             e = -e;
@@ -491,13 +476,13 @@ pub fn pow_f64(base: f64, exponent: f64) -> f64 {
         // which costs about twenty cycles each and dominated the integer path.
         while e > 0 {
             let odd_bit: i64 = e & 1;
-            if odd_bit == 1 { result = result * b; }
+            if odd_bit == 1 { result = result * b }
             b *= b;
             e >>= 1;
         }
         ret result;
     }
-    if base < 0.0 { ret 0.0; }
+    if base < 0.0 { ret 0.0 }
     exp(exponent * ln(base))
 }
 
@@ -531,14 +516,13 @@ fn _reduced(value: f64, shifted: f64) -> f64 {
 }
 
 fn _quadrant(shifted: f64) -> i64 {
-    ret ((to_bits_f64(shifted) - MAGIC_BITS) & 3) as i64;
+    (to_bits_f64(shifted) - MAGIC_BITS & 3) as i64
 }
 
 // sin(r) for |r| <= pi/4, from r - r^3/3! + ... + r^17/17! (1/19! is below half
 // an ulp of the result on that interval).
 fn _sin_series(r: f64) -> f64 {
-    let squared: f64 = r * r;
-    let fourth: f64 = squared * squared;
+    let {squared: f64 = r * r, fourth: f64 = squared * squared};
     var even: f64 = 2.8114572543455206e-15;
     even = even * fourth + 1.6059043836821613e-10;
     even = even * fourth + 2.7557319223985893e-6;
@@ -553,8 +537,7 @@ fn _sin_series(r: f64) -> f64 {
 
 // cos(r) for |r| <= pi/4, from 1 - r^2/2! + ... + r^18/18!.
 fn _cos_series(r: f64) -> f64 {
-    let squared: f64 = r * r;
-    let fourth: f64 = squared * squared;
+    let {squared: f64 = r * r, fourth: f64 = squared * squared};
     var even: f64 = 4.779477332387385e-14;
     even = even * fourth + 2.08767569878681e-9;
     even = even * fourth + 2.48015873015873e-5;
@@ -569,25 +552,29 @@ fn _cos_series(r: f64) -> f64 {
 }
 
 pub fn sin(value: f64) -> f64 {
-    if value != value { ret value; }
-    let shifted: f64 = _shifted(value);
-    let r: f64 = _reduced(value, shifted);
-    let quadrant: i64 = _quadrant(shifted);
-    if quadrant == 0 { ret _sin_series(r); }
-    if quadrant == 1 { ret _cos_series(r); }
-    if quadrant == 2 { ret -_sin_series(r); }
-    ret -_cos_series(r);
+    if value != value { ret value }
+    let {
+        shifted: f64 = _shifted(value),
+        r: f64 = _reduced(value, shifted),
+        quadrant: i64 = _quadrant(shifted)
+    };
+    if quadrant == 0 { ret _sin_series(r) }
+    if quadrant == 1 { ret _cos_series(r) }
+    if quadrant == 2 { ret -_sin_series(r) }
+    -_cos_series(r)
 }
 
 pub fn cos(value: f64) -> f64 {
-    if value != value { ret value; }
-    let shifted: f64 = _shifted(value);
-    let r: f64 = _reduced(value, shifted);
-    let quadrant: i64 = _quadrant(shifted);
-    if quadrant == 0 { ret _cos_series(r); }
-    if quadrant == 1 { ret -_sin_series(r); }
-    if quadrant == 2 { ret -_cos_series(r); }
-    ret _sin_series(r);
+    if value != value { ret value }
+    let {
+        shifted: f64 = _shifted(value),
+        r: f64 = _reduced(value, shifted),
+        quadrant: i64 = _quadrant(shifted)
+    };
+    if quadrant == 0 { ret _cos_series(r) }
+    if quadrant == 1 { ret -_sin_series(r) }
+    if quadrant == 2 { ret -_cos_series(r) }
+    _sin_series(r)
 }
 
 // tan on |r| <= pi/4 from a rational minimax kernel instead of a sine and a
@@ -598,14 +585,16 @@ pub fn cos(value: f64) -> f64 {
 // libm on the reduced interval where the old sine/cosine pair cost two series
 // and three calls.
 pub fn tan(value: f64) -> f64 {
-    if value != value { ret value; }
+    if value != value { ret value }
     let shifted: f64 = _shifted(value);
     // `rounded` is computed here instead of inside `_reduced`, because the
     // quadrant below needs it as an integer anyway: the low bits of `shifted`
     // hold it, so one subtraction serves both.
-    let rounded: f64 = shifted - 6755399441055744.0;
-    let r: f64 = value - rounded * 1.5707963267341256 - rounded * 6.077100506303966e-11 - rounded * 2.0222662487959506e-21;
-    let t: f64 = r * r;
+    let {
+        rounded: f64 = shifted - 6755399441055744.0,
+        r: f64 = value - rounded * 1.5707963267341256 - rounded * 6.077100506303966e-11 - rounded * 2.0222662487959506e-21,
+        t: f64 = r * r
+    };
     var s: f64 = -4.982934610447234e-07;
     s = fma_f64(s, t, 0.00029397212698973273);
     s = fma_f64(s, t, -0.022239283015501807);
@@ -615,12 +604,12 @@ pub fn tan(value: f64) -> f64 {
     q = fma_f64(q, t, 0.025664294094806378);
     q = fma_f64(q, t, -0.46671784904650517);
     q = fma_f64(q, t, 1.0);
-    let base: f64 = r + (r * t) * (s / q);
+    let base: f64 = r + r * t * (s / q);
     // tan(r + k*pi/2) is tan(r) on even k and -1/tan(r) on odd k.
-    let odd: bool = ((to_bits_f64(shifted) - MAGIC_BITS) & 1) == 1;
-    if !odd { ret base; }
-    if base == 0.0 { ret 0.0; }
-    ret -1.0 / base;
+    let odd: bool = to_bits_f64(shifted) - MAGIC_BITS & 1 == 1;
+    if !odd { ret base }
+    if base == 0.0 { ret 0.0 }
+    -1.0 / base
 }
 
 // asin(v) for |v| <= 0.5: v + v*t*S(t)/Q(t) with t = v*v, from a [5/5] rational
@@ -639,42 +628,42 @@ fn _asin_core(v: f64) -> f64 {
     q = q * t + 2.32544171306143536;
     q = q * t - 2.5402950198702743;
     q = q * t + 1.0;
-    v + (v * t) * (s / q)
+    v + v * t * (s / q)
 }
 
 // Outside |x| <= 0.5 the half-angle identity asin(x) = pi/2 - 2*asin(sqrt((1-x)/2))
 // brings the argument back into the core's range, where the old form divided by
 // sqrt(1 - x*x) and lost its digits to the cancellation in the square.
 pub fn asin(value: f64) -> f64 {
-    if value != value { ret value; }
+    if value != value { ret value }
     let a: f64 = abs_f64(value);
     if a >= 1.0 {
-        if value < 0.0 { ret -PI / 2.0; }
+        if value < 0.0 { ret -PI / 2.0 }
         ret PI / 2.0;
     }
     var result: f64 = 0.0;
     if a <= 0.5 {
-        result = _asin_core(a);
+        result = _asin_core(a)
     } else {
-        result = 1.5707963267948966 - 2.0 * _asin_core(sqrt((1.0 - a) * 0.5));
+        result = 1.5707963267948966 - 2.0 * _asin_core(sqrt((1.0 - a) * 0.5))
     }
-    if value < 0.0 { ret -result; }
-    ret result;
+    if value < 0.0 { ret -result }
+    result
 }
 
 // acos uses the same core: 2*asin_core(sqrt((1-x)/2)) next to 1 (where the old
 // `PI/2 - asin(x)` subtracted two nearly equal numbers and lost every digit),
 // its mirror next to -1, and the plain complement in the middle.
 pub fn acos(value: f64) -> f64 {
-    if value != value { ret value; }
-    if value >= 1.0 { ret 0.0; }
-    if value <= -1.0 { ret PI; }
-    if value > 0.5 { ret 2.0 * _asin_core(sqrt((1.0 - value) * 0.5)); }
-    if value < -0.5 { ret 3.141592653589793 - 2.0 * _asin_core(sqrt((1.0 + value) * 0.5)); }
+    if value != value { ret value }
+    if value >= 1.0 { ret 0.0 }
+    if value <= -1.0 { ret PI }
+    if value > 0.5 { ret 2.0 * _asin_core(sqrt((1.0 - value) * 0.5)) }
+    if value < -0.5 { ret 3.141592653589793 - 2.0 * _asin_core(sqrt((1.0 + value) * 0.5)) }
     // The middle band is `PI/2 - asin(value)` without the trip through `asin`:
     // `value` is already inside the core's range and the core is odd, so this
     // is the same value bit for bit, minus one call.
-    ret 1.5707963267948966 - _asin_core(value);
+    1.5707963267948966 - _asin_core(value)
 }
 
 // atan(x) from a rational kernel on |v| <= tan(pi/12) = 0.268. Two identities
@@ -683,10 +672,10 @@ pub fn acos(value: f64) -> f64 {
 // there was replaced by a [3/4] minimax fit, which is three and four steps plus
 // one division: 60.6 -> 51.6 cycles per call, and still 2 ulp against libm.
 pub fn atan(value: f64) -> f64 {
-    if value != value { ret value; }
+    if value != value { ret value }
     var v: f64 = abs_f64(value);
     let inverted: bool = v > 1.0;
-    if inverted { v = 1.0 / v; }
+    if inverted { v = 1.0 / v }
     var offset: f64 = 0.0;
     if v > 0.2679491924311227 {
         v = (v - 0.5773502691896257) / (1.0 + 0.5773502691896257 * v);
@@ -710,15 +699,15 @@ pub fn atan(value: f64) -> f64 {
     q = fma_f64(q, u, 1.053191784018305);
     q = fma_f64(q, u, 1.8491717934854982);
     q = fma_f64(q, u, 1.0);
-    var result: f64 = offset + v + (v * u) * (s / q);
-    if inverted { result = 1.5707963267948966 - result; }
-    if value < 0.0 { ret -result; }
-    ret result;
+    var result: f64 = offset + v + v * u * (s / q);
+    if inverted { result = 1.5707963267948966 - result }
+    if value < 0.0 { ret -result }
+    result
 }
 
 pub fn atan2(y: f64, x: f64) -> f64 {
     if x > 0.0 {
-        atan(y / x)
+        atan(y / x);
     } else {
         if x < 0.0 {
             if y >= 0.0 { atan(y / x) + PI } else { atan(y / x) - PI }
@@ -737,7 +726,7 @@ pub fn atan2(y: f64, x: f64) -> f64 {
 const SINH_OVERFLOW_EXPONENT: f64 = 709.782712893384;
 
 pub fn sinh(value: f64) -> f64 {
-    if value != value { ret value; }
+    if value != value { ret value }
     let a: f64 = abs_f64(value);
     var result: f64 = 0.0;
     if a < 0.5 {
@@ -756,18 +745,18 @@ pub fn sinh(value: f64) -> f64 {
             // the exponent by one keeps the finite range, and `a - 1.0` is
             // exact (subtracting ln2 instead rounds at 1e-13 of the argument
             // and costs 250 ulp). exp(a - 1) * e / 2 is exp(a) / 2.
-            result = exp(a - 1.0) * 1.3591409142295225;
+            result = exp(a - 1.0) * 1.3591409142295225
         } else {
             let e: f64 = exp(a);
             result = (e - 1.0 / e) * 0.5;
         }
     }
-    if value < 0.0 { ret -result; }
-    ret result;
+    if value < 0.0 { ret -result }
+    result
 }
 
 pub fn cosh(value: f64) -> f64 {
-    if value != value { ret value; }
+    if value != value { ret value }
     let a: f64 = abs_f64(value);
     if a < 0.5 {
         // cosh has no cancellation, so the even Taylor terms in x^2 to x^14
@@ -783,9 +772,9 @@ pub fn cosh(value: f64) -> f64 {
         c = c * t + 1.0;
         ret c;
     }
-    if a > SINH_OVERFLOW_EXPONENT { ret exp(a - 1.0) * 1.3591409142295225; }
+    if a > SINH_OVERFLOW_EXPONENT { ret exp(a - 1.0) * 1.3591409142295225 }
     let e: f64 = exp(a);
-    ret (e + 1.0 / e) * 0.5;
+    (e + 1.0 / e) * 0.5
 }
 
 // tanh on |x| < 0.5 from a rational minimax [3/3] in x^2 (2.5e-20), and beyond
@@ -795,7 +784,7 @@ pub fn cosh(value: f64) -> f64 {
 const TANH_RATIONAL_LIMIT: f64 = 0.5;
 
 pub fn tanh(value: f64) -> f64 {
-    if value != value { ret value; }
+    if value != value { ret value }
     let a: f64 = abs_f64(value);
     var result: f64 = 0.0;
     if a < TANH_RATIONAL_LIMIT {
@@ -813,6 +802,6 @@ pub fn tanh(value: f64) -> f64 {
         let decay: f64 = exp(-2.0 * a);
         result = (1.0 - decay) / (1.0 + decay);
     }
-    if value < 0.0 { ret -result; }
-    ret result;
+    if value < 0.0 { ret -result }
+    result
 }
