@@ -344,7 +344,7 @@ def constant_int_value(node: Any) -> int | None:
         except Exception:
             pass
     # pure-python fallback
-    if not isinstance(node, dict):
+    if not type(node) is dict:
         return None
     kind = node.get("kind")
     if kind in ("int", "char"):
@@ -387,7 +387,7 @@ def expr_names(node: Any) -> set[str]:
             pass
     # pure-python fallback
     names = set()
-    if isinstance(node, dict):
+    if type(node) is dict:
         if node.get("kind") == "var":
             names.add(node["name"])
         if node.get("kind") == "call" and node.get("_indirect"):
@@ -395,7 +395,7 @@ def expr_names(node: Any) -> set[str]:
         for key, value in node.items():
             if key not in ("name", "_type", "type", "mutable"):
                 names |= expr_names(value)
-    elif isinstance(node, list):
+    elif type(node) is list:
         for item in node:
             names |= expr_names(item)
     return names
@@ -411,16 +411,16 @@ def address_taken(statements: Any) -> set[str]:
     result = set()
 
     def walk(value: Any) -> None:
-        if isinstance(value, dict):
+        if type(value) is dict:
             if value.get("kind") == "unary" and value.get("op") in ("&", "&mut", "&raw"):
                 target = value.get("value", {})
-                while isinstance(target, dict) and target.get("kind") == "index":
+                while type(target) is dict and target.get("kind") == "index":
                     target = target.get("base", {})
-                if isinstance(target, dict) and target.get("kind") == "var":
+                if type(target) is dict and target.get("kind") == "var":
                     result.add(target["name"])
             for child in value.values():
                 walk(child)
-        elif isinstance(value, (list, tuple)):
+        elif (type(value) is list or type(value) is tuple):
             for child in value:
                 walk(child)
 
@@ -435,9 +435,9 @@ def replace_constants(node: Any, constants: dict[str, Any]) -> Any:
         except Exception:
             pass
     # pure-python fallback
-    if isinstance(node, list):
+    if type(node) is list:
         return [replace_constants(item, constants) for item in node]
-    if not isinstance(node, dict):
+    if not type(node) is dict:
         return node
     kind = node.get("kind")
     if kind == "var" and node.get("name") in constants:
@@ -466,7 +466,7 @@ def is_literal(node: Any) -> bool:
         except Exception:
             pass
     # pure-python fallback
-    if not isinstance(node, dict):
+    if not type(node) is dict:
         return False
     if node.get("kind") in ("int", "bool", "char", "null", "string", "bytes"):
         return True
@@ -484,7 +484,7 @@ def is_non_negative_expr(node: Any, non_negative: set[str]) -> bool:
         except Exception:
             pass
     # pure-python fallback
-    if not isinstance(node, dict):
+    if not type(node) is dict:
         return False
     kind = node.get("kind")
     if kind == "int":
@@ -501,8 +501,8 @@ def is_non_negative_expr(node: Any, non_negative: set[str]) -> bool:
     if op == "+":
         return is_non_negative_expr(left, non_negative) and is_non_negative_expr(right, non_negative)
     if op == "&":
-        return (isinstance(right, dict) and right.get("kind") == "int" and right.get("value", -1) >= 0) or (
-            isinstance(left, dict) and left.get("kind") == "int" and left.get("value", -1) >= 0
+        return (type(right) is dict and right.get("kind") == "int" and right.get("value", -1) >= 0) or (
+            type(left) is dict and left.get("kind") == "int" and left.get("value", -1) >= 0
         )
     if op == ">>":
         return is_non_negative_expr(left, non_negative)
@@ -518,7 +518,7 @@ def try_fold_binary(op: str, left: Any, right: Any, type_hint: str) -> dict[str,
         except Exception:
             pass
     # pure-python fallback: only basic constant folding
-    if isinstance(left, dict) and isinstance(right, dict):
+    if type(left) is dict and type(right) is dict:
         lk, rk = left.get("kind"), right.get("kind")
         if lk == "int" and rk == "int":
             try:
@@ -574,7 +574,7 @@ def try_fold_unary(op: str, inner: Any, type_hint: str) -> dict[str, Any] | None
         except Exception:
             pass
     # pure-python fallback
-    if not isinstance(inner, dict):
+    if not type(inner) is dict:
         return None
     kind = inner.get("kind")
     if kind == "int" and op in ("-", "+", "~"):

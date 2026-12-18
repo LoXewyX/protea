@@ -46,7 +46,7 @@ class ExpressionsMixin:
         registers across the index evaluation would be silently replaced, so
         such subscripts stage the base on the stack instead.
         """
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return False
         if node.get("kind") == "call":
             return True
@@ -230,13 +230,13 @@ class ExpressionsMixin:
                 # register is already normalized to 64 bits; using it directly
                 # saves the materialization MOV before the scaled LEA.
                 if (
-                    isinstance(candidate, dict)
+                    type(candidate) is dict
                     and candidate.get("kind") == "cast"
                     and candidate.get("target") == "i64"
                     and isinstance(candidate.get("value"), dict)
                 ):
                     candidate = candidate["value"]
-                if isinstance(candidate, dict) and candidate.get("kind") == "var":
+                if type(candidate) is dict and candidate.get("kind") == "var":
                     candidate_info = self.lookup(candidate["name"])
                     candidate_type = candidate_info.get("type")
                     if (
@@ -250,7 +250,7 @@ class ExpressionsMixin:
                 index_reg is None
                 and isinstance(base_type, DynamicArrayType)
                 and self._index_non_negative(node)
-                and isinstance(node["index"], dict)
+                and type(node['index']) is dict
                 and node["index"].get("kind") == "var"
                 and scale in (1, 2, 4, 8)
             ):
@@ -267,7 +267,7 @@ class ExpressionsMixin:
             if (
                 index_reg is None
                 and is_raw_pointer_type(base_type)
-                and isinstance(node["index"], dict)
+                and type(node['index']) is dict
                 and node["index"].get("kind") == "int"
                 and isinstance(scale, int)
                 and -(1 << 31) <= node["index"]["value"] * scale < (1 << 31)
@@ -285,11 +285,11 @@ class ExpressionsMixin:
                     rf_name, rf_end, rf_non_negative = self.range_for_in_bounds[-1]
                     index_var_name = None
                     idx_node = node["index"]
-                    if isinstance(idx_node, dict) and idx_node.get("kind") == "var":
+                    if type(idx_node) is dict and idx_node.get("kind") == "var":
                         index_var_name = idx_node.get("name")
                     if index_var_name == rf_name and rf_non_negative:
                         end_val = None
-                        if isinstance(rf_end, dict) and rf_end.get("kind") == "int":
+                        if type(rf_end) is dict and rf_end.get("kind") == "int":
                             end_val = rf_end.get("value")
                         # The index is in [0, end) on every iteration, so any
                         # constant end up to the array length is in range.
@@ -548,7 +548,7 @@ class ExpressionsMixin:
         ):
             return False
         base = node.get("base")
-        if not isinstance(base, dict) or base.get("kind") != "var":
+        if not type(base) is dict or base.get("kind") != "var":
             return False
         base_type = self.expr_type(base)
         if is_raw_pointer_type(base_type):
@@ -611,7 +611,7 @@ class ExpressionsMixin:
             return
         k = node["kind"]
         affine_step = node.get("_affine_state_step_expr")
-        if isinstance(affine_step, dict):
+        if type(affine_step) is dict:
             source = self._direct_i64_operand({"kind": "var", "name": affine_step["state"], "_type": "i64"})
             index = self._direct_i64_operand({"kind": "var", "name": affine_step["index"], "_type": "i64"})
             factor = int(affine_step["factor"])
@@ -1697,11 +1697,11 @@ class ExpressionsMixin:
             and direct_lhs in (self.local_regs + list(self.loop_constant_regs.values()))
         ):
             def _contains_call(value: Any) -> bool:
-                if isinstance(value, dict):
+                if type(value) is dict:
                     if value.get("kind") == "call":
                         return True
                     return any(_contains_call(child) for child in value.values())
-                if isinstance(value, (list, tuple)):
+                if (type(value) is list or type(value) is tuple):
                     return any(_contains_call(child) for child in value)
                 return False
             if _contains_call(right):

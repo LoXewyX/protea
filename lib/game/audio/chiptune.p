@@ -49,15 +49,17 @@ pub const {
 //   [step_us, steps, sections, flags,
 //    masks[sections], chords[sections], chord_thirds[sections],
 //    notes[CHANNEL_COUNT * steps], lengths[CHANNEL_COUNT * steps],
-//    note_fx[CHANNEL_COUNT * steps],
-//    config[CHANNEL_COUNT * 3]]
+//    note_fx[CHANNEL_COUNT * steps], note_waves[CHANNEL_COUNT * steps],
+//    config[CHANNEL_COUNT * 3 + 3]]
 // Channels are ordered CH_LEAD, CH_BASS, CH_PADS, CH_ARP, CH_DRUMS,
 // CH_COUNTER. Notes are channel-major (channel * steps + step). Lead, pads,
 // arp and counter notes are absolute semitones; bass notes are offsets from
 // the section chord root; drum notes are DRUM_KICK / DRUM_SNARE / DRUM_HAT
 // bit flags. Note length is a step count from 1 to MAX_NOTE_LEN. note_fx is
 // NOTE_FX_INHERIT (0) to use the channel effect mask, or mask + 1 for a
-// per-note override. Config holds waves[6], effect masks[6] and enable[6].
+// per-note override. note_waves is NOTE_WAVE_INHERIT (0) to use the channel
+// wave, or wave + 1 for a per-note waveform override. Config holds waves[6],
+// effect masks[6], enable[6] and drum waves[3] (kick, snare, hat).
 // No song lives in the engine. Register one with request_score before
 // requesting that track.
 pub const {
@@ -97,10 +99,12 @@ pub const {
     DRUM_KICK: i64 = 1,
     DRUM_SNARE: i64 = 2,
     DRUM_HAT: i64 = 4,
+    NOTE_WAVE_INHERIT: i64 = 0,
     SCORE_CONFIG_WAVES: i64 = 0,
     SCORE_CONFIG_FX: i64 = 6,
     SCORE_CONFIG_ENABLE: i64 = 12,
-    SCORE_CONFIG_SIZE: i64 = 18,
+    SCORE_CONFIG_DRUM_WAVES: i64 = 18,
+    SCORE_CONFIG_SIZE: i64 = 21,
     STYLE_SOFT_PADS: i64 = 1,
     STYLE_BACKBEAT_KICK: i64 = 2,
     STYLE_DRIVE_KICK: i64 = 4,
@@ -593,6 +597,13 @@ fn score_note_fx(raw: i64, channel_fx: i64) -> i64 {
     channel_fx
 }
 
+fn score_note_wave(raw: i64, channel_wave: i64) -> i64 {
+    if raw > NOTE_WAVE_INHERIT {
+        ret raw - 1
+    }
+    channel_wave
+}
+
 @unsafe
 fn spawn_step(music: &mut Music, step: i64) {
     if music.score == null || music.steps <= 0 || music.score_sections <= 0 {
@@ -617,7 +628,8 @@ fn spawn_step(music: &mut Music, step: i64) {
         notes_at: i64 = thirds_at + sections,
         lengths_at: i64 = notes_at + steps * CHANNEL_COUNT,
         note_fx_at: i64 = lengths_at + steps * CHANNEL_COUNT,
-        config_at: i64 = note_fx_at + steps * CHANNEL_COUNT,
+        note_waves_at: i64 = note_fx_at + steps * CHANNEL_COUNT,
+        config_at: i64 = note_waves_at + steps * CHANNEL_COUNT,
         mask: i64 = data[masks_at + section],
         chord: i64 = data[chords_at + section],
         third: i64 = data[thirds_at + section],
@@ -625,8 +637,10 @@ fn spawn_step(music: &mut Music, step: i64) {
         wave_bass: i64 = data[config_at + SCORE_CONFIG_WAVES + CH_BASS],
         wave_pads: i64 = data[config_at + SCORE_CONFIG_WAVES + CH_PADS],
         wave_arp: i64 = data[config_at + SCORE_CONFIG_WAVES + CH_ARP],
-        wave_drums: i64 = data[config_at + SCORE_CONFIG_WAVES + CH_DRUMS],
         wave_counter: i64 = data[config_at + SCORE_CONFIG_WAVES + CH_COUNTER],
+        wave_kick: i64 = data[config_at + SCORE_CONFIG_DRUM_WAVES + 0],
+        wave_snare: i64 = data[config_at + SCORE_CONFIG_DRUM_WAVES + 1],
+        wave_hat: i64 = data[config_at + SCORE_CONFIG_DRUM_WAVES + 2],
         fx_lead: i64 = data[config_at + SCORE_CONFIG_FX + CH_LEAD],
         fx_bass: i64 = data[config_at + SCORE_CONFIG_FX + CH_BASS],
         fx_pads: i64 = data[config_at + SCORE_CONFIG_FX + CH_PADS],
@@ -657,7 +671,13 @@ fn spawn_step(music: &mut Music, step: i64) {
         pads_note_fx: i64 = 0,
         arp_note_fx: i64 = 0,
         counter_note_fx: i64 = 0,
-        drum_note_fx: i64 = 0
+        drum_note_fx: i64 = 0,
+        lead_note_wave: i64 = 0,
+        bass_note_wave: i64 = 0,
+        pads_note_wave: i64 = 0,
+        arp_note_wave: i64 = 0,
+        counter_note_wave: i64 = 0,
+        drum_note_wave: i64 = 0
     };
     if step < steps {
         lead_value = data[notes_at + CH_LEAD * steps + step];
@@ -677,6 +697,12 @@ fn spawn_step(music: &mut Music, step: i64) {
         arp_note_fx = data[note_fx_at + CH_ARP * steps + step];
         counter_note_fx = data[note_fx_at + CH_COUNTER * steps + step];
         drum_note_fx = data[note_fx_at + CH_DRUMS * steps + step];
+        lead_note_wave = data[note_waves_at + CH_LEAD * steps + step];
+        bass_note_wave = data[note_waves_at + CH_BASS * steps + step];
+        pads_note_wave = data[note_waves_at + CH_PADS * steps + step];
+        arp_note_wave = data[note_waves_at + CH_ARP * steps + step];
+        counter_note_wave = data[note_waves_at + CH_COUNTER * steps + step];
+        drum_note_wave = data[note_waves_at + CH_DRUMS * steps + step];
     }
     let {
         lead_len_now: i64 = score_note_len(lead_len),
@@ -689,7 +715,15 @@ fn spawn_step(music: &mut Music, step: i64) {
         fx_pads_now: i64 = score_note_fx(pads_note_fx, fx_pads),
         fx_arp_now: i64 = score_note_fx(arp_note_fx, fx_arp),
         fx_drums_now: i64 = score_note_fx(drum_note_fx, fx_drums),
-        fx_counter_now: i64 = score_note_fx(counter_note_fx, fx_counter)
+        fx_counter_now: i64 = score_note_fx(counter_note_fx, fx_counter),
+        lead_wave_now: i64 = score_note_wave(lead_note_wave, wave_lead),
+        bass_wave_now: i64 = score_note_wave(bass_note_wave, wave_bass),
+        pads_wave_now: i64 = score_note_wave(pads_note_wave, wave_pads),
+        arp_wave_now: i64 = score_note_wave(arp_note_wave, wave_arp),
+        counter_wave_now: i64 = score_note_wave(counter_note_wave, wave_counter),
+        kick_wave_now: i64 = if drum_note_wave > NOTE_WAVE_INHERIT { drum_note_wave - 1 } else { wave_kick },
+        snare_wave_now: i64 = if drum_note_wave > NOTE_WAVE_INHERIT { drum_note_wave - 1 } else { wave_snare },
+        hat_wave_now: i64 = if drum_note_wave > NOTE_WAVE_INHERIT { drum_note_wave - 1 } else { wave_hat }
     };
     let {
         has_bass: bool = mask & LAYER_BASS != 0 && enabled_bass != 0,
@@ -706,7 +740,7 @@ fn spawn_step(music: &mut Music, step: i64) {
     if has_bass && music.bass_hold == 0 && bass_rel > -50 {
         music.bass_hold = bass_len_now - 1;
         let bass_total: f64 = if bass_len_now <= 1 { step_time * 1.7 } else { step_time * (bass_len_now as f64) * 0.98 };
-        init(&mut music.bass, wave_bass, note_hz(-24 + chord + bass_rel), 0.070, bass_total);
+        init(&mut music.bass, bass_wave_now, note_hz(-24 + chord + bass_rel), 0.070, bass_total);
         if fx_bass_now & FX_PLUCK != 0 {
             with_pluck(&mut music.bass, step_time * 0.9);
         }
@@ -740,7 +774,7 @@ fn spawn_step(music: &mut Music, step: i64) {
     if has_lead && music.lead_hold == 0 && lead_value > -50 {
         music.lead_hold = lead_len_now - 1;
         let lead_total: f64 = if lead_len_now <= 1 { step_time * 2.2 } else { step_time * (lead_len_now as f64) * 0.98 };
-        init(&mut music.lead, wave_lead, note_hz(lead_value), 0.040, lead_total);
+        init(&mut music.lead, lead_wave_now, note_hz(lead_value), 0.040, lead_total);
         music.lead.duty = 0.25;
         if fx_lead_now & FX_UNISON != 0 {
             with_unison(&mut music.lead, 6.0);
@@ -769,7 +803,7 @@ fn spawn_step(music: &mut Music, step: i64) {
     if has_counter && music.counter_hold == 0 && counter_value > -50 {
         music.counter_hold = counter_len_now - 1;
         let counter_total: f64 = if counter_len_now <= 1 { step_time * 1.6 } else { step_time * (counter_len_now as f64) * 0.98 };
-        init(&mut music.counter, wave_counter, note_hz(counter_value), 0.022, counter_total);
+        init(&mut music.counter, counter_wave_now, note_hz(counter_value), 0.022, counter_total);
         music.counter.release = step_time;
         if fx_counter_now & FX_UNISON != 0 {
             with_unison(&mut music.counter, 8.0);
@@ -800,7 +834,7 @@ fn spawn_step(music: &mut Music, step: i64) {
             pad_total: f64 = if soft { step_time * pad_lenf * 1.08 } else { step_time * pad_lenf * 0.55 }
         };
         if soft {
-            init(&mut music.pad_low, wave_pads, note_hz(pads_value), 0.028, pad_total);
+            init(&mut music.pad_low, pads_wave_now, note_hz(pads_value), 0.028, pad_total);
             music.pad_low.attack = step_time * pad_lenf * 0.30;
             music.pad_low.release = step_time * pad_lenf * 0.40;
             if fx_pads_now & FX_PHASER != 0 {
@@ -818,7 +852,7 @@ fn spawn_step(music: &mut Music, step: i64) {
             if fx_pads_now & FX_BEND != 0 {
                 with_bend(&mut music.pad_low, 2.0, 0.08);
             }
-            init(&mut music.pad_high, wave_pads, note_hz(pads_value + third), 0.022, pad_total);
+            init(&mut music.pad_high, pads_wave_now, note_hz(pads_value + third), 0.022, pad_total);
             music.pad_high.attack = step_time * pad_lenf * 0.35;
             music.pad_high.release = step_time * pad_lenf * 0.40;
             if fx_pads_now & FX_PHASER != 0 {
@@ -837,7 +871,7 @@ fn spawn_step(music: &mut Music, step: i64) {
                 with_bend(&mut music.pad_high, 2.0, 0.08);
             }
         } else {
-            init(&mut music.pad_low, wave_pads, note_hz(pads_value), 0.026, pad_total);
+            init(&mut music.pad_low, pads_wave_now, note_hz(pads_value), 0.026, pad_total);
             if fx_pads_now & FX_PLUCK != 0 {
                 with_pluck(&mut music.pad_low, step_time * 0.8);
             }
@@ -854,7 +888,7 @@ fn spawn_step(music: &mut Music, step: i64) {
             if fx_pads_now & FX_BEND != 0 {
                 with_bend(&mut music.pad_low, 2.0, 0.08);
             }
-            init(&mut music.pad_high, wave_pads, note_hz(pads_value + third), 0.020, pad_total);
+            init(&mut music.pad_high, pads_wave_now, note_hz(pads_value + third), 0.020, pad_total);
             if fx_pads_now & FX_PLUCK != 0 {
                 with_pluck(&mut music.pad_high, step_time * 0.75);
             }
@@ -880,7 +914,7 @@ fn spawn_step(music: &mut Music, step: i64) {
     if has_arp && music.arp_hold == 0 && arp_value > -50 {
         music.arp_hold = arp_len_now - 1;
         let arp_total: f64 = if arp_len_now <= 1 { step_time * 0.9 } else { step_time * (arp_len_now as f64) * 0.95 };
-        init(&mut music.arp, wave_arp, note_hz(arp_value), 0.018, arp_total);
+        init(&mut music.arp, arp_wave_now, note_hz(arp_value), 0.018, arp_total);
         music.arp.duty = 0.125;
         music.arp.release = step_time * 0.5;
         if fx_arp_now & FX_PLUCK != 0 {
@@ -903,7 +937,7 @@ fn spawn_step(music: &mut Music, step: i64) {
     // Percussion: explicit per-step bit flags for kick, snare and hat.
     if has_drums && drum_code != 0 {
         if drum_code & DRUM_KICK != 0 {
-            init(&mut music.kick, wave_drums, 110.0, 0.14, 0.10);
+            init(&mut music.kick, kick_wave_now, 110.0, 0.14, 0.10);
             if fx_drums_now & FX_PLUCK != 0 {
                 with_pluck(&mut music.kick, 0.08);
             }
@@ -921,7 +955,7 @@ fn spawn_step(music: &mut Music, step: i64) {
             }
         }
         if drum_code & DRUM_SNARE != 0 {
-            init(&mut music.snare, WAVE_NOISE, 7000.0, 0.045, 0.10);
+            init(&mut music.snare, snare_wave_now, 7000.0, 0.045, 0.10);
             with_pluck(&mut music.snare, 0.07);
             if fx_drums_now & FX_BEND != 0 {
                 with_bend(&mut music.snare, -8.0, 0.04);
@@ -937,7 +971,7 @@ fn spawn_step(music: &mut Music, step: i64) {
             }
         }
         if drum_code & DRUM_HAT != 0 {
-            init(&mut music.hat, WAVE_NOISE, 9000.0, 0.012, 0.035);
+            init(&mut music.hat, hat_wave_now, 9000.0, 0.012, 0.035);
             with_pluck(&mut music.hat, 0.03);
             if fx_drums_now & FX_BEND != 0 {
                 with_bend(&mut music.hat, 3.0, 0.02);

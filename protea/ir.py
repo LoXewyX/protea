@@ -112,7 +112,7 @@ def lower_to_ir(program: dict[str, Any], *, take_ownership: bool = False) -> IRP
 
 def _expressions(statements: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     def walk(value: Any) -> Iterator[dict[str, Any]]:
-        if isinstance(value, dict):
+        if type(value) is dict:
             is_expr = value.get("kind") in {
                 "int",
                 "bool",
@@ -141,7 +141,7 @@ def _expressions(statements: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
             for key, child in value.items():
                 if key != "_type":
                     yield from walk(child)
-        elif isinstance(value, list):
+        elif type(value) is list:
             for child in value:
                 yield from walk(child)
 

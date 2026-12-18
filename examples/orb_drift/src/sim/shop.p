@@ -35,7 +35,7 @@ pub fn shop_line(index: i64) -> &str {
 // The high-tier pool behind a chest and the shop's third card: epic,
 // legendary or mythic, never anything cheaper.
 fn roll_epic_card(w: &mut World) -> i64 {
-    let roll: i64 = &mut w.rng |> random::next_range(3);
+    let roll: i64 = random::next_range(&mut w.rng, 3);
     match roll {
         0 => 9,
         1 => 10,
@@ -44,7 +44,7 @@ fn roll_epic_card(w: &mut World) -> i64 {
 }
 
 fn roll_legendary_card(w: &mut World) -> i64 {
-    let roll: i64 = &mut w.rng |> random::next_range(4);
+    let roll: i64 = random::next_range(&mut w.rng, 4);
     match roll {
         0 => 8,
         1 => 11,
@@ -54,10 +54,10 @@ fn roll_legendary_card(w: &mut World) -> i64 {
 }
 
 pub fn roll_high_card(w: &mut World) -> i64 {
-    let roll: i64 = &mut w.rng |> random::next_range(100);
+    let roll: i64 = random::next_range(&mut w.rng, 100);
     match roll {
-        0..=44 => w |> roll_epic_card(),
-        45..=84 => w |> roll_legendary_card(),
+        0..=44 => roll_epic_card(w),
+        45..=84 => roll_legendary_card(w),
         _ => 14,
     }
 }
@@ -66,7 +66,7 @@ pub fn roll_high_card(w: &mut World) -> i64 {
 fn roll_shop_card_in(w: &mut World, slot: i64, low: i64, high: i64) -> i64 {
     var {value: i64 = 0, tries: i64 = 0};
     while tries < 64 {
-        value = low + (&mut w.rng |> random::next_range(high - low + 1));
+        value = low + random::next_range(&mut w.rng, high - low + 1);
         var {clash: bool = false, check: i64 = 0};
         while check < slot {
             if w.shop_card[check] == value {
@@ -84,9 +84,9 @@ fn roll_shop_card_in(w: &mut World, slot: i64, low: i64, high: i64) -> i64 {
 
 // Two lower-tier cards and one from the high pool, rolled once per run.
 pub fn roll_shop_stock(w: &mut World) {
-    w.shop_card[0] = w |> roll_shop_card_in(0, 0, 7);
-    w.shop_card[1] = w |> roll_shop_card_in(1, 0, 7);
-    w.shop_card[2] = w |> roll_high_card();
+    w.shop_card[0] = roll_shop_card_in(w, 0, 0, 7);
+    w.shop_card[1] = roll_shop_card_in(w, 1, 0, 7);
+    w.shop_card[2] = roll_high_card(w);
 }
 
 fn add_ammo(w: &mut World, slot: i64, amount: i64) {
@@ -110,7 +110,7 @@ pub fn buy_ware(w: &mut World, ware: i64) -> i64 {
     if ware < 0 || ware >= SHOP_WARES || w.shop_sold[ware] {
         ret 1
     }
-    let price: i64 = w |> ware_price(ware);
+    let price: i64 = ware_price(w, ware);
     if w.coins < price {
         ret 2
     }
@@ -126,11 +126,11 @@ pub fn buy_ware(w: &mut World, ware: i64) -> i64 {
             // The light gun reloads for free, so the pack just tops it up now.
             w.mag[0] = w.mag_size[0];
         },
-        2 => w |> add_ammo(2, 4),
+        2 => add_ammo(w, 2, 4),
         _ => {
             let card: i64 = w.shop_card[ware - 3];
-            w |> apply_card(card);
-            w |> record_owned_card(card);
+            apply_card(w, card);
+            record_owned_card(w, card);
         },
     }
     w.shop_sold[ware] = true;
@@ -144,13 +144,13 @@ pub fn sell_card(w: &mut World, slot: i64) -> i64 {
         ret 1
     }
     let card: i64 = w.owned_cards[slot];
-    w.coins += card |> card_sell_price();
+    w.coins += card_sell_price(card);
     var shift: i64 = slot;
     while shift + 1 < w.owned_count {
         w.owned_cards[shift] = w.owned_cards[shift + 1];
         shift += 1;
     }
     w.owned_count -= 1;
-    w |> remove_card(card);
+    remove_card(w, card);
     0
 }

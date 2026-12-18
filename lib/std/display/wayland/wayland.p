@@ -102,7 +102,8 @@ const {
     BUFFER_DESTROY: i64 = 0,
     SHM_POOL_DESTROY: i64 = 1,
     SEAT_GET_POINTER: i64 = 0,
-    SEAT_GET_KEYBOARD: i64 = 1
+    SEAT_GET_KEYBOARD: i64 = 1,
+    POINTER_SET_CURSOR: i64 = 0
 };
 
 // wl_shm pixel formats.
@@ -143,6 +144,12 @@ pub type WaylandWindow {
         decoration: i64,
         seat: i64,
         pointer: i64,
+        pointer_serial: i64,
+        cursor_hidden: bool,
+        cursor_surface: i64,
+        cursor_pool: i64,
+        cursor_buffer: i64,
+        cursor_fd: i64,
         keyboard: i64,
         surface: i64,
         xdg_surface: i64,
@@ -209,6 +216,12 @@ pub fn empty_window() -> WaylandWindow {
         decoration: 0,
         seat: 0,
         pointer: 0,
+        pointer_serial: 0,
+        cursor_hidden: false,
+        cursor_surface: 0,
+        cursor_pool: 0,
+        cursor_buffer: 0,
+        cursor_fd: -1,
         keyboard: 0,
         surface: 0,
         xdg_surface: 0,
@@ -783,6 +796,168 @@ fn get_keyboard(window: &mut WaylandWindow) -> error? {
     window.keyboard = keyboard_id;
 }
 
+fn pointer_set_cursor(
+    window: &WaylandWindow,
+    surface: i64,
+    hotspot_x: i64,
+    hotspot_y: i64) -> error? {
+    if window.pointer == 0 || window.pointer_serial == 0 {
+        ret null
+    }
+    var request: u8[] = begin_request();
+    push_u32(&mut request, window.pointer_serial);
+    push_u32(&mut request, surface);
+    push_u32(&mut request, hotspot_x);
+    push_u32(&mut request, hotspot_y);
+    finish_request(&mut request, window.pointer, POINTER_SET_CURSOR);
+    let failure: error? = send_request(window.socket, &request);
+    request.free();
+    failure
+}
+
+// Build a small arrow cursor surface with its own shm pool. The buffer is
+// ARGB8888: transparent outside, a white arrow with a dark outline.
+fn ensure_cursor_surface(window: &mut WaylandWindow) -> error? {
+    if window.cursor_surface != 0 {
+        ret null
+    }
+    let {size: i64 = 24, stride: i64 = 96, byte_count: i64 = 2304};
+    let fd: i64 = wayland::wl_create_shm_fd(byte_count);
+    if fd < 0 {
+        ret error("wayland: cannot create the cursor shared-memory buffer")
+    }
+    var pixels: u32[576] = [0; 576];
+    var row: i64 = 0;
+    while row < size {
+        var col: i64 = 0;
+        while col < size {
+            var color: u32 = 0;
+            if row < 12 {
+                if col <= row {
+                    if row == 0 || col == 0 || col == row {
+                        color = 0xFF181818
+                    } else {
+                        color = 0xFFF6F6F6
+                    }
+                }
+            } else if row < 20 {
+                if col >= 5 && col <= 9 {
+                    if col == 5 || col == 9 || row == 19 {
+                        color = 0xFF181818
+                    } else {
+                        color = 0xFFF6F6F6
+                    }
+                }
+            }
+            pixels[row * size + col] = color;
+            col += 1;
+        }
+        row += 1;
+    }
+    let pixel_address: *u32 = &raw pixels[0];
+    let written: i64 = wayland::wl_pwrite(fd, pixel_address as *u8, byte_count, 0);
+    if written != byte_count {
+        net::close(fd);
+        ret error("wayland: cannot write the cursor shared-memory buffer")
+    }
+
+    let pool_id: i64 = alloc_id(window);
+    var request: u8[] = begin_request();
+    push_u32(&mut request, pool_id);
+    push_u32(&mut request, byte_count);
+    finish_request(&mut request, window.shm, SHM_CREATE_POOL);
+    var failure: error? = send_request_with_fd(window.socket, &request, fd);
+    request.free();
+    if failure != null {
+        net::close(fd);
+        ret failure
+    }
+
+    let buffer_id: i64 = alloc_id(window);
+    request = begin_request();
+    push_u32(&mut request, buffer_id);
+    push_u32(&mut request, 0);
+    push_u32(&mut request, size);
+    push_u32(&mut request, size);
+    push_u32(&mut request, stride);
+    // ARGB8888
+    push_u32(&mut request, 0);
+    finish_request(&mut request, pool_id, SHM_POOL_CREATE_BUFFER);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        net::close(fd);
+        ret failure
+    }
+
+    let surface_id: i64 = alloc_id(window);
+    request = begin_request();
+    push_u32(&mut request, surface_id);
+    finish_request(&mut request, window.compositor, COMPOSITOR_CREATE_SURFACE);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        net::close(fd);
+        ret failure
+    }
+
+    request = begin_request();
+    push_u32(&mut request, buffer_id);
+    push_u32(&mut request, 0);
+    push_u32(&mut request, 0);
+    finish_request(&mut request, surface_id, SURFACE_ATTACH);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        net::close(fd);
+        ret failure
+    }
+
+    request = begin_request();
+    push_u32(&mut request, 0);
+    push_u32(&mut request, 0);
+    push_u32(&mut request, size);
+    push_u32(&mut request, size);
+    finish_request(&mut request, surface_id, SURFACE_DAMAGE);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        net::close(fd);
+        ret failure
+    }
+
+    request = begin_request();
+    finish_request(&mut request, surface_id, SURFACE_COMMIT);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        net::close(fd);
+        ret failure
+    }
+
+    window.cursor_fd = fd;
+    window.cursor_pool = pool_id;
+    window.cursor_buffer = buffer_id;
+    window.cursor_surface = surface_id;
+}
+
+// Show or hide the pointer over the window. Hiding sets a null cursor surface;
+// showing restores a small arrow cursor surface built by this client.
+pub fn set_cursor_visible(window: &mut WaylandWindow, visible: bool) -> error? {
+    if !window.open {
+        ret error("wayland: the window is closed")
+    }
+    window.cursor_hidden = !visible;
+    if !visible {
+        ret pointer_set_cursor(window, 0, 0, 0)
+    }
+    let failure: error? = ensure_cursor_surface(window);
+    if failure != null {
+        ret failure
+    }
+    pointer_set_cursor(window, window.cursor_surface, 0, 0)
+}
+
 // Translate a Linux evdev keycode (what Wayland delivers) into the X11 keysym
 // the shared backend API returns. Only the keys the engine and examples use
 // are mapped; everything else reports 0.
@@ -1254,6 +1429,7 @@ fn dispatch(
     if object == window.pointer {
         if opcode == 0 {
             // enter: serial, surface, surface_x, surface_y
+            window.pointer_serial = u32_at(base, 0);
             window.inside = true;
             window.mouse_x = signed_at(base, 12) / 256;
             window.mouse_y = signed_at(base, 16) / 256;
@@ -1267,6 +1443,20 @@ fn dispatch(
             event.kind = EVENT_ENTER;
             event.x = window.mouse_x;
             event.y = window.mouse_y;
+            if window.cursor_hidden {
+                let hide_failure: error? = pointer_set_cursor(window, 0, 0, 0);
+                if hide_failure != null {
+                    ret hide_failure
+                }
+            } else if window.cursor_surface != 0 {
+                let show_failure: error? = pointer_set_cursor(window,
+                    window.cursor_surface,
+                    0,
+                    0);
+                if show_failure != null {
+                    ret show_failure
+                }
+            }
             ret null;
         }
         if opcode == 1 {
@@ -1352,6 +1542,18 @@ fn dispatch(
                     event.kind = EVENT_MOUSE_UP
                 }
                 event.button = 3;
+            }
+            ret null;
+        }
+        if opcode == 4 {
+            // axis: serial, time, axis (0 vertical, 1 horizontal), fixed value.
+            let {axis: i64 = u32_at(base, 8), value: i64 = signed_at(base, 12) / 256};
+            if axis == 0 && value != 0 && !window.in_titlebar {
+                event.kind = EVENT_MOUSE_DOWN;
+                event.pressed = true;
+                event.button = if value < 0 { 4 } else { 5 };
+                event.x = window.mouse_x;
+                event.y = window.mouse_y;
             }
             ret null;
         }
@@ -1747,8 +1949,12 @@ pub fn close(window: &mut WaylandWindow) {
     if window.fd >= 0 {
         net::close(window.fd);
     }
+    if window.cursor_fd >= 0 {
+        net::close(window.cursor_fd);
+    }
     window.socket = -1;
     window.fd = -1;
+    window.cursor_fd = -1;
     window.open = false;
     window.running = false;
     window.configured = false;

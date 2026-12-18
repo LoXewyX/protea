@@ -580,11 +580,11 @@ class XmmMixin:
             return native
 
         def walk(value: Any) -> bool:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if any(value.get(marker) for marker in XMM_HOME_BLOCKERS):
                     return False
                 return all(walk(child) for child in value.values())
-            if isinstance(value, (list, tuple)):
+            if (type(value) is list or type(value) is tuple):
                 return all(walk(child) for child in value)
             return True
 
@@ -692,7 +692,7 @@ class XmmMixin:
                     continue
                 kind = statement.get("kind")
                 target = statement.get("target", {})
-                target_counts = counts_of(target) if isinstance(target, dict) else {}
+                target_counts = counts_of(target) if type(target) is dict else {}
                 target_names = set(target_counts) & names
                 updates = updates_of(statement) & names
                 calls = self._statement_contains_call(statement)
@@ -739,16 +739,16 @@ class XmmMixin:
                 for key, child in statement.items():
                     if key == "target":
                         continue
-                    if isinstance(child, dict):
+                    if type(child) is dict:
                         if self._is_statement_node(child):
                             nested.append(child)
                         else:
                             own_counts = counts_of(child)
                             for candidate in set(own_counts) & names:
                                 uses[candidate] += own_counts[candidate] * weight
-                    elif isinstance(child, list):
+                    elif type(child) is list:
                         for item in child:
-                            if isinstance(item, dict) and self._is_statement_node(item):
+                            if type(item) is dict and self._is_statement_node(item):
                                 nested.append(item)
                             else:
                                 own_counts = counts_of(item)
@@ -916,7 +916,7 @@ class XmmMixin:
         if (
             node.get("kind") == "unary"
             and node.get("op") in ("+", "-")
-            and isinstance(value, dict)
+            and type(value) is dict
             and value.get("kind") == "float"
         ):
             number = float(value["value"])
@@ -958,7 +958,7 @@ class XmmMixin:
         Intrinsic calls count here because `to_bits_f64` and friends move data
         through XMM registers, which is exactly what a cast leaf cannot share.
         """
-        if isinstance(node, dict):
+        if type(node) is dict:
             kind = node.get("kind")
             if kind == "call" or kind in ("float", "f16", "f32", "f64"):
                 return True
@@ -967,7 +967,7 @@ class XmmMixin:
             ):
                 return True
             return any(FunctionCompiler._tree_mentions_call_or_float(value) for value in node.values())
-        if isinstance(node, list):
+        if type(node) is list:
             return any(FunctionCompiler._tree_mentions_call_or_float(item) for item in node)
         return False
 
@@ -984,21 +984,21 @@ class XmmMixin:
         if node.get("kind") != "call" or node.get("name") != "from_bits_f64":
             return None
         args = node.get("args")
-        if not isinstance(args, list) or len(args) != 1:
+        if not type(args) is list or len(args) != 1:
             return None
         masked = args[0]
-        if not isinstance(masked, dict) or masked.get("kind") != "binary" or masked.get("op") != "&":
+        if not type(masked) is dict or masked.get("kind") != "binary" or masked.get("op") != "&":
             return None
         operands = [masked.get("left"), masked.get("right")]
         for index, operand in enumerate(operands):
             mask = operands[1 - index]
             if (
-                isinstance(operand, dict)
+                type(operand) is dict
                 and operand.get("kind") == "call"
                 and operand.get("name") == "to_bits_f64"
                 and isinstance(operand.get("args"), list)
                 and len(operand["args"]) == 1
-                and isinstance(mask, dict)
+                and type(mask) is dict
                 and mask.get("kind") == "int"
                 and mask.get("value") == 0x7FFFFFFFFFFFFFFF
                 and self.expr_type(operand["args"][0]) == "f64"
@@ -1021,15 +1021,15 @@ class XmmMixin:
         if node.get("kind") != "if_expr" or self.expr_type(node) != "f64":
             return None
         cond = node.get("cond")
-        if not isinstance(cond, dict) or cond.get("kind") != "compare_chain":
+        if not type(cond) is dict or cond.get("kind") != "compare_chain":
             return None
         operands, ops = cond.get("operands"), cond.get("ops")
-        if not isinstance(operands, list) or len(operands) != 2 or ops not in ([">"], ["<"]):
+        if not type(operands) is list or len(operands) != 2 or ops not in ([">"], ["<"]):
             return None
         mnemonic = "max" if ops == [">"] else "min"
         arms = []
         for branch in (node.get("yes"), node.get("no")):
-            if not isinstance(branch, list) or len(branch) != 1:
+            if not type(branch) is list or len(branch) != 1:
                 return None
             statement = branch[0]
             if statement.get("kind") != "tail" or statement.get("values") is not None:

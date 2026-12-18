@@ -87,8 +87,8 @@ class ProteaProjectFormatTests(unittest.TestCase):
             manifest = root / "Protea.toml"
             manifest.write_text(
                 manifest.read_text(encoding="utf-8").replace(
-                    "use-pipes = false",
-                    "use-pipes = true",
+                    'use-pipes = "none"',
+                    'use-pipes = "strict"',
                 ),
                 encoding="utf-8",
             )
@@ -98,6 +98,54 @@ class ProteaProjectFormatTests(unittest.TestCase):
             self.assertIn("    let value = 3 |> inc() |> double();\n", formatted)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["fmt", "--check", "--manifest-path", str(manifest)]), 0)
+
+    def _format_pipes_with_manifest(self, use_pipes: str, direction: str) -> str:
+        with tempfile.TemporaryDirectory(prefix="protea-cli-pipe-modes-") as temp:
+            root = Path(temp) / "pipe-modes"
+            self.assertEqual(main(["new", str(root)]), 0)
+            source = root / "src" / "main.p"
+            source.write_text(
+                "fn inc(value: i64) -> i64 { value + 1 }\n\n"
+                "fn double(value: i64) -> i64 { value * 2 }\n\n"
+                "fn main() {\n"
+                "    let call = double(inc(3));\n"
+                "    let right = 1 |> inc() |> double();\n"
+                "    let left = double() <| inc() <| 2;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            manifest = root / "Protea.toml"
+            text = manifest.read_text(encoding="utf-8")
+            text = text.replace('use-pipes = "none"', f'use-pipes = "{use_pipes}"')
+            text = text.replace(
+                'pipe-direction = "right"', f'pipe-direction = "{direction}"'
+            )
+            manifest.write_text(text, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["fmt", "--manifest-path", str(manifest)]), 0)
+                self.assertEqual(main(["fmt", "--check", "--manifest-path", str(manifest)]), 0)
+            return source.read_text(encoding="utf-8")
+
+    def test_fmt_pipe_modes(self):
+        optional = self._format_pipes_with_manifest("optional", "optional")
+        self.assertIn("call = double(inc(3))", optional)
+        self.assertIn("right = 1 |> inc() |> double()", optional)
+        self.assertIn("left = double() <| inc() <| 2", optional)
+        optional_left = self._format_pipes_with_manifest("optional", "left")
+        self.assertIn("call = double(inc(3))", optional_left)
+        self.assertIn("right = double() <| inc() <| 1", optional_left)
+        self.assertIn("left = double() <| inc() <| 2", optional_left)
+        strict_optional = self._format_pipes_with_manifest("strict", "optional")
+        self.assertIn("call = 3 |> inc() |> double()", strict_optional)
+        self.assertIn("right = 1 |> inc() |> double()", strict_optional)
+        self.assertIn("left = double() <| inc() <| 2", strict_optional)
+        strict_left = self._format_pipes_with_manifest("strict", "left")
+        self.assertIn("call = double() <| inc() <| 3", strict_left)
+        self.assertIn("right = double() <| inc() <| 1", strict_left)
+        none = self._format_pipes_with_manifest("none", "left")
+        self.assertIn("call = double(inc(3))", none)
+        self.assertIn("right = double(inc(1))", none)
+        self.assertIn("left = double(inc(2))", none)
 
     def test_fmt_keeps_a_string_tail_after_an_if_block(self):
         with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:

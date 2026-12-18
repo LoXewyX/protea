@@ -84,9 +84,13 @@ const {
     OP_INTERN_ATOM: i64 = 16,
     OP_CHANGE_PROPERTY: i64 = 18,
     OP_SEND_EVENT: i64 = 25,
+    OP_CHANGE_WINDOW_ATTRIBUTES: i64 = 2,
+    OP_CREATE_PIXMAP: i64 = 53,
     OP_CREATE_GC: i64 = 55,
     OP_FREE_GC: i64 = 60,
-    OP_PUT_IMAGE: i64 = 72
+    OP_POLY_FILL_RECTANGLE: i64 = 70,
+    OP_PUT_IMAGE: i64 = 72,
+    OP_CREATE_CURSOR: i64 = 93
 };
 
 // Event codes on the wire.
@@ -114,7 +118,7 @@ const OP_GET_KEYBOARD_MAPPING: i64 = 101;
 // Event mask selected on the window: key and button press/release, pointer
 // motion, enter/leave, expose and structure changes. Without CwEventMask the
 // server would only deliver Expose and ClientMessage.
-const {WINDOW_EVENT_MASK: i64 = 163967, CW_EVENT_MASK: i64 = 2048};
+const {WINDOW_EVENT_MASK: i64 = 163967, CW_EVENT_MASK: i64 = 2048, CW_CURSOR: i64 = 16384};
 
 // Predefined atoms and property types.
 const {
@@ -154,6 +158,7 @@ pub type Window {
         fullscreen: bool,
         windowed_width: i64,
         windowed_height: i64,
+        blank_cursor: i64,
         open: bool,
     },
 }
@@ -202,6 +207,7 @@ pub fn empty_window() -> Window {
         fullscreen: false,
         windowed_width: 0,
         windowed_height: 0,
+        blank_cursor: 0,
         open: false,
     };
 }
@@ -903,6 +909,153 @@ fn open_mode(
     }
 }
 
+// Create a 1x1 transparent cursor and keep its id in the window. Both the
+// source and mask pixmaps are cleared to zero, so every pixel is transparent.
+fn ensure_blank_cursor(window: &mut Window) -> error? {
+    if window.blank_cursor != 0 {
+        ret null
+    }
+    let source: i64 = allocate_id(window);
+    let mask: i64 = allocate_id(window);
+    let clear_gc: i64 = allocate_id(window);
+    let cursor: i64 = allocate_id(window);
+
+    var request: u8[] = array::new<u8>(16);
+    push_byte(&mut request, OP_CREATE_PIXMAP as u8);
+    push_byte(&mut request, 1);
+    // depth 1
+    push_u16(&mut request, 4);
+    push_u32(&mut request, source);
+    push_u32(&mut request, window.id);
+    push_u16(&mut request, 1);
+    push_u16(&mut request, 1);
+    var failure: error? = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        ret failure
+    }
+
+    request = array::new<u8>(16);
+    push_byte(&mut request, OP_CREATE_PIXMAP as u8);
+    push_byte(&mut request, 1);
+    push_u16(&mut request, 4);
+    push_u32(&mut request, mask);
+    push_u32(&mut request, window.id);
+    push_u16(&mut request, 1);
+    push_u16(&mut request, 1);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        ret failure
+    }
+
+    request = array::new<u8>(16);
+    push_byte(&mut request, OP_CREATE_GC as u8);
+    push_byte(&mut request, 0);
+    push_u16(&mut request, 4);
+    push_u32(&mut request, clear_gc);
+    // The GC depth must match the depth-1 pixmap it draws into.
+    push_u32(&mut request, source);
+    // no value mask: the default foreground is 0
+    push_u32(&mut request, 0);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        ret failure
+    }
+
+    request = array::new<u8>(20);
+    push_byte(&mut request, OP_POLY_FILL_RECTANGLE as u8);
+    push_byte(&mut request, 0);
+    push_u16(&mut request, 5);
+    push_u32(&mut request, source);
+    push_u32(&mut request, clear_gc);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 1);
+    push_u16(&mut request, 1);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        ret failure
+    }
+
+    request = array::new<u8>(20);
+    push_byte(&mut request, OP_POLY_FILL_RECTANGLE as u8);
+    push_byte(&mut request, 0);
+    push_u16(&mut request, 5);
+    push_u32(&mut request, mask);
+    push_u32(&mut request, clear_gc);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 1);
+    push_u16(&mut request, 1);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        ret failure
+    }
+
+    request = array::new<u8>(8);
+    push_byte(&mut request, OP_FREE_GC as u8);
+    push_byte(&mut request, 0);
+    push_u16(&mut request, 2);
+    push_u32(&mut request, clear_gc);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        ret failure
+    }
+
+    request = array::new<u8>(32);
+    push_byte(&mut request, OP_CREATE_CURSOR as u8);
+    push_byte(&mut request, 0);
+    push_u16(&mut request, 8);
+    push_u32(&mut request, cursor);
+    push_u32(&mut request, source);
+    push_u32(&mut request, mask);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 0);
+    push_u16(&mut request, 0);
+    failure = send_request(window.socket, &request);
+    request.free();
+    if failure != null {
+        ret failure
+    }
+    window.blank_cursor = cursor;
+}
+
+// Show or hide the pointer while it is over the window. Hiding sets a 1x1
+// transparent cursor; showing sets the cursor back to None (the parent default).
+pub fn set_cursor_visible(window: &mut Window, visible: bool) -> error? {
+    if !window.open {
+        ret error("x11: the window is closed")
+    }
+    var cursor: i64 = 0;
+    if !visible {
+        let cursor_failure: error? = ensure_blank_cursor(window);
+        if cursor_failure != null {
+            ret cursor_failure
+        }
+        cursor = window.blank_cursor;
+    }
+    var request: u8[] = array::new<u8>(16);
+    push_byte(&mut request, OP_CHANGE_WINDOW_ATTRIBUTES as u8);
+    push_byte(&mut request, 0);
+    push_u16(&mut request, 4);
+    push_u32(&mut request, window.id);
+    push_u32(&mut request, CW_CURSOR);
+    push_u32(&mut request, cursor);
+    let failure: error? = send_request(window.socket, &request);
+    request.free();
+    failure
+}
+
 // Toggle fullscreen at runtime. The window manager sends ConfigureNotify for
 // the new geometry; callers receive it as EVENT_RESIZE.
 pub fn set_fullscreen(window: &mut Window, enabled: bool) -> error? {
@@ -1229,4 +1382,5 @@ pub fn close(window: &mut Window) {
     window.open = false;
     window.id = 0;
     window.gc = 0;
+    window.blank_cursor = 0;
 }

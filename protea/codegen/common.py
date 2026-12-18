@@ -183,7 +183,7 @@ def _trace_errors(method):
         try:
             return method(self, node, *args, **kwargs)
         except ProteaError as exc:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 exc.add_location(
                     path=node.get("_path") or self.fn.get("path"),
                     line=node.get("_line") or self.fn.get("line"),

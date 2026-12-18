@@ -208,7 +208,10 @@ def compile_source(
         optimize_level = 1 if optimize_ir else 0
     if optimize_level not in (0, 1, 2, 3):
         raise ProteaError("optimization level must be between 0 and 3")
-    optimize(ir, optimize_level)
+    # `check` only needs the typed IR; optimizing is the expensive part and
+    # its result is discarded unless the IR itself is requested.
+    if not check_only or dump_ir:
+        optimize(ir, optimize_level)
     ir_text = format_ir(ir) if dump_ir else None
     imports = resolve_imports(ir.imports, source_path)
     if check_only:

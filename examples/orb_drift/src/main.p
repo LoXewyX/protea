@@ -44,9 +44,8 @@ use orb_drift::{
     framework::audio,
     music,
     progress::{
-        load_progress,
-        progress_record,
-        save_progress,
+        load_into,
+        save_from,
     },
     sim::combat::update_play,
     sim::render::draw_play,
@@ -64,22 +63,25 @@ use orb_drift::{
 
 fn main() -> error? {
     var {
-        menu_score: i64[] = arr<i64>(5000),
-        combat_score: i64[] = arr<i64>(5000),
-        boss_score: i64[] = arr<i64>(5000)
+        menu_score: i64[] = arr<i64>(12800),
+        combat_score: i64[] = arr<i64>(12800),
+        boss_score: i64[] = arr<i64>(12800)
     };
-    &mut menu_score |> music::install(&mut combat_score, &mut boss_score);
+    music::load_or_install(&mut menu_score, &mut combat_score, &mut boss_score);
     var app: App = empty_app();
-    app.scene = SCENE_MUSIC;
-    app.next_scene = SCENE_MUSIC;
     let failure: error? = app.open_fullscreen(WIDTH, HEIGHT, "Protea Orb Drift");
     if failure != null {
         ret failure
     }
+    app.scene = SCENE_MUSIC;
+    app.next_scene = SCENE_MUSIC;
     var w: World = World {
         rng: random::seed_from_time(),
         best: 0.0,
+        best_kills: 0,
         survived: 0.0,
+        kills: 0,
+        run_active: false,
         fps_smooth: 60.0,
         player_x: 480.0,
         player_y: 320.0,
@@ -263,7 +265,7 @@ fn main() -> error? {
         editor_section: 0,
         editor_playing: false,
         editor_col: 0,
-        editor_row: 0,
+        editor_row: 60,
         editor_play_start: 0.0,
         editor_sel_on: false,
         editor_sel_dragging: false,
@@ -276,28 +278,35 @@ fn main() -> error? {
         editor_saved_enabled_mask: 0,
         editor_last_channel: -1,
         editor_last_channel_time: 0.0,
-        editor_hist: arr<i64>(12 * 5000),
+        editor_scroll: 36,
+        editor_scroll_drag: false,
+        editor_repeat_code: 0,
+        editor_repeat_at: 0.0,
+        editor_sel_cells: arr<bool>(16 * 109),
+        editor_save_requested: false,
+        editor_save_flash: -100.0,
+        resume_pending: false,
+        editor_hist: arr<i64>(12 * 12800),
         editor_hist_count: 0,
         editor_hist_pos: 0,
         editor_clip_on: false,
         editor_clip_drum: false,
         editor_clip_w: 0,
         editor_clip_h: 0,
-        editor_clip_code: arr<i64>(16 * 49),
-        editor_clip_len: arr<i64>(16 * 49),
-        editor_clip_fx: arr<i64>(16 * 49),
+        editor_clip_code: arr<i64>(16 * 109),
+        editor_clip_len: arr<i64>(16 * 109),
+        editor_clip_fx: arr<i64>(16 * 109),
+        editor_clip_wave: arr<i64>(16 * 109),
         editor_grid_focus: false,
+        editor_help: false,
         room_transition: 0.0,
         transition_dx: 0,
         transition_dy: 0,
         codex_scroll: 0.0,
         codex_drag: false,
     };
-    &mut w |> init_world();
-    let saved = load_progress();
-    w.best = saved.best_time;
-    w.runs = saved.runs as i64;
-    w.wins = saved.victories as i64;
+    init_world(&mut w);
+    load_into(&mut w);
 
     while app.is_running() {
         app.begin_frame();
@@ -310,17 +319,18 @@ fn main() -> error? {
                         // Coming back from the codex keeps the run in place.
                         w.resume_codex = false
                     } else {
-                        &mut w |> start_run(&mut app);
+                        start_run(&mut w, &mut app);
                     }
                 },
                 SCENE_OVER => {
                     if w.survived > w.best { w.best = w.survived }
+                    if w.kills > w.best_kills { w.best_kills = w.kills }
                     if w.over_reason == 1 { w.wins += 1 }
-                    let saved_progress = w.best |> progress_record(w.runs as u64, w.wins as u64);
-                    let _ = &saved_progress |> save_progress();
+                    w.run_active = false;
+                    let _ = save_from(&w);
                     w.menu_focus = 0;
                     w.menu_hot = -1;
-                    &mut app |> audio::sfx(audio::GAME_OVER_TITLE);
+                    audio::sfx(&mut app, audio::GAME_OVER_TITLE);
                 },
                 _ => {},
             };
@@ -330,34 +340,40 @@ fn main() -> error? {
         // set_music is idempotent: the worker only restarts when the track
         // changes, so asking every frame is cheap.
         match app.scene {
-            SCENE_PLAY => &mut app |> audio::run_music(&w |> current_room_type() == ROOM_BOSS),
+            SCENE_PLAY => audio::run_music(&mut app, current_room_type(&w) == ROOM_BOSS),
             SCENE_MUSIC => {},
-            _ => &mut app |> audio::menu_music(),
+            _ => audio::menu_music(&mut app),
         }
         let {
             music_level: i64 = if w.music_muted { 0 } else { w.music_volume },
             sfx_level: i64 = if w.sfx_muted { 0 } else { w.sfx_volume }
         };
-        music_level |> audio::apply_volumes(sfx_level);
+        audio::apply_volumes(music_level, sfx_level);
 
         // --- Scenes ---------------------------------------------------------
         match app.scene {
-            SCENE_MENU => &mut app |> draw_menu(&mut w),
-            SCENE_CODEX => &mut app |> draw_codex(&mut w),
-            SCENE_MUSIC => &mut app |> draw_music_editor(&mut w,
+            SCENE_MENU => draw_menu(&mut app, &mut w),
+            SCENE_CODEX => draw_codex(&mut app, &mut w),
+            SCENE_MUSIC => draw_music_editor(&mut app,
+                &mut w,
                 &mut menu_score,
                 &mut combat_score,
                 &mut boss_score),
             SCENE_PLAY => {
-                &mut w |> update_play(&mut app);
-                &mut w |> draw_play(&mut app);
+                update_play(&mut w, &mut app);
+                draw_play(&mut w, &mut app);
             },
-            SCENE_OVER => &mut app |> draw_victory(&mut w),
+            SCENE_OVER => draw_victory(&mut app, &mut w),
             _ => {},
         }
 
-        app.end_frame();
+        let cursor_visible: bool = app.scene != SCENE_PLAY || w.mouse_aim;
+        app.{
+            set_cursor_visible(cursor_visible),
+            end_frame(),
+        }
     }
 
+    let _ = save_from(&w);
     app.close();
 }

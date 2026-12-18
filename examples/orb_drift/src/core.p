@@ -117,7 +117,10 @@ pub type World {
     pub {
         rng: u64,
         best: f64,
+        best_kills: i64,
         survived: f64,
+        kills: i64,
+        run_active: bool,
         fps_smooth: f64,
         player_x: f64,
         player_y: f64,
@@ -359,6 +362,14 @@ pub type World {
         editor_saved_enabled_mask: i64,
         editor_last_channel: i64,
         editor_last_channel_time: f64,
+        editor_scroll: i64,
+        editor_scroll_drag: bool,
+        editor_repeat_code: i64,
+        editor_repeat_at: f64,
+        editor_sel_cells: bool[],
+        editor_save_requested: bool,
+        editor_save_flash: f64,
+        resume_pending: bool,
         editor_hist: i64[],
         editor_hist_count: i64,
         editor_hist_pos: i64,
@@ -369,7 +380,9 @@ pub type World {
         editor_clip_code: i64[],
         editor_clip_len: i64[],
         editor_clip_fx: i64[],
+        editor_clip_wave: i64[],
         editor_grid_focus: bool,
+        editor_help: bool,
         room_transition: f64,
         transition_dx: i64,
         transition_dy: i64,
@@ -387,15 +400,21 @@ pub fn invulnerable_time(w: &World) -> f64 {
 
 pub fn init_world(w: &mut World) {
     var history_index: i64 = 0;
-    while history_index < 12 * 5000 {
+    while history_index < 12 * 12800 {
         w.editor_hist.push(0);
         history_index += 1;
     }
+    var sel_index: i64 = 0;
+    while sel_index < 16 * 109 {
+        w.editor_sel_cells.push(false);
+        sel_index += 1;
+    }
     var clip_index: i64 = 0;
-    while clip_index < 16 * 49 {
+    while clip_index < 16 * 109 {
         w.editor_clip_code.push(0);
         w.editor_clip_len.push(1);
         w.editor_clip_fx.push(0);
+        w.editor_clip_wave.push(0);
         clip_index += 1;
     }
 
@@ -573,7 +592,7 @@ pub fn init_world(w: &mut World) {
     while star_index < STAR_COUNT {
         w.star_x.push(rand_float(&mut w.rng, WIDTH) as f64);
         w.star_y.push(rand_float(&mut w.rng, HEIGHT) as f64);
-        w.star_phase.push(rand_float(&mut w.rng, 628) / 100.0);
+        rand_float(&mut w.rng, 628) / w.star_phase.push(100.0);
         star_index += 1;
     }
 }
@@ -620,7 +639,7 @@ pub fn orb_stats(kind: i64) -> OrbStats {
 }
 
 pub fn random_orb_kind(state: &mut u64) -> i64 {
-    let roll: i64 = state |> random::next_range(100);
+    let roll: i64 = random::next_range(state, 100);
     match roll {
         0..=54 => 0,
         55..=84 => 1,
@@ -757,7 +776,7 @@ pub fn rand_float(state: &mut u64, bound: i64) -> f64 {
 
 pub fn clear_spot(orb_x: &f64[], orb_y: &f64[], skip: i64, x: f64, y: f64) -> bool {
     var index: i64 = 0;
-    while index < *orb_x |> len() {
+    while index < len(*orb_x) {
         let {dx: f64 = (*orb_x)[index] - x, dy: f64 = (*orb_y)[index] - y};
         if index != skip && dx * dx + dy * dy < ORB_MIN_GAP * ORB_MIN_GAP {
             ret false
@@ -769,16 +788,16 @@ pub fn clear_spot(orb_x: &f64[], orb_y: &f64[], skip: i64, x: f64, y: f64) -> bo
 
 pub fn place_orb(world: &mut World, skip: i64) -> (f64, f64) {
     var {
-        x: f64 = 70.0 + (&mut world.rng |> rand_float(WIDTH - 140)),
-        y: f64 = 90.0 + (&mut world.rng |> rand_float(HEIGHT - 170)),
+        x: f64 = 70.0 + rand_float(&mut world.rng, WIDTH - 140),
+        y: f64 = 90.0 + rand_float(&mut world.rng, HEIGHT - 170),
         attempts: i64 = 0
     };
     while attempts < 24 {
-        if &world.orb_x |> clear_spot(&world.orb_y, skip, x, y) {
+        if clear_spot(&world.orb_x, &world.orb_y, skip, x, y) {
             ret x, y
         }
-        x = 70.0 + (&mut world.rng |> rand_float(WIDTH - 140));
-        y = 90.0 + (&mut world.rng |> rand_float(HEIGHT - 170));
+        x = 70.0 + rand_float(&mut world.rng, WIDTH - 140);
+        y = 90.0 + rand_float(&mut world.rng, HEIGHT - 170);
         attempts += 1;
     }
     x, y
@@ -786,7 +805,7 @@ pub fn place_orb(world: &mut World, skip: i64) -> (f64, f64) {
 
 pub fn free_slot(life: &f64[]) -> i64 {
     var index: i64 = 0;
-    while index < *life |> len() {
+    while index < len(*life) {
         let slot_life: f64 = (*life)[index];
         if slot_life <= 0.0 {
             ret index
@@ -797,7 +816,7 @@ pub fn free_slot(life: &f64[]) -> i64 {
 
 pub fn free_enemy_slot(alive: &bool[]) -> i64 {
     var index: i64 = 0;
-    while index < *alive |> len() {
+    while index < len(*alive) {
         let slot_alive: bool = (*alive)[index];
         if !slot_alive {
             ret index
@@ -808,12 +827,12 @@ pub fn free_enemy_slot(alive: &bool[]) -> i64 {
 
 pub fn respawn_orbs(world: &mut World) {
     var index: i64 = 0;
-    while index < world.orb_x |> len() {
-        let new_x, new_y = world |> place_orb(index);
+    while index < len(world.orb_x) {
+        let new_x, new_y = place_orb(world, index);
         world.orb_x[index] = new_x;
         world.orb_y[index] = new_y;
-        world.orb_phase[index] = (&mut world.rng |> rand_float(628)) / 100.0;
-        let kind: i64 = &mut world.rng |> random_orb_kind();
+        world.orb_phase[index] = rand_float(&mut world.rng, 628) / 100.0;
+        let kind: i64 = random_orb_kind(&mut world.rng);
         world.orb_kind[index] = kind;
         world.orb_amount[index] = if kind == 2 { 1 + random::next_range(&mut world.rng, 3) } else { 1 + random::next_range(&mut world.rng, 6) };
         index += 1;
@@ -839,7 +858,7 @@ pub fn ammo_is_infinite(slot: i64) -> bool {
 pub const AMMO_RESERVE_MAX: i64 = 999;
 
 pub fn gun_stats(world: &World, slot: i64) -> WeaponStats {
-    var stats: WeaponStats = slot |> weapon_stats();
+    var stats: WeaponStats = weapon_stats(slot);
     stats.damage += world.damage_bonus;
     stats.radius += world.bullet_size_bonus;
     stats.speed *= 1.0 + world.bullet_speed_bonus;
@@ -864,7 +883,7 @@ pub fn start_reload(world: &mut World) -> bool {
         ret false
     }
     // The light gun always has ammo; the others need rounds in reserve.
-    if !ammo_is_infinite(slot) && world.reserve[slot] <= 0 {
+    if !(ammo_is_infinite(slot)) && world.reserve[slot] <= 0 {
         ret false
     }
     world.reload_slot = slot;
@@ -874,7 +893,7 @@ pub fn start_reload(world: &mut World) -> bool {
 
 pub fn complete_reload(world: &mut World) {
     let slot: i64 = world.reload_slot;
-    if slot |> ammo_is_infinite() {
+    if ammo_is_infinite(slot) {
         world.mag[slot] = world.mag_size[slot];
         ret;
     }
@@ -1058,8 +1077,8 @@ pub fn remove_card(world: &mut World, card: i64) {
     match card {
         0 => {
             world.mag_size[0] -= 4;
-            if world.mag_size[0] < 0 |> base_magazine() {
-                world.mag_size[0] = 0 |> base_magazine();
+            if world.mag_size[0] < base_magazine(0) {
+                world.mag_size[0] = base_magazine(0)
             }
         },
         1 => {
@@ -1083,8 +1102,8 @@ pub fn remove_card(world: &mut World, card: i64) {
         },
         4 => {
             world.mag_size[1] -= 2;
-            if world.mag_size[1] < 1 |> base_magazine() {
-                world.mag_size[1] = 1 |> base_magazine();
+            if world.mag_size[1] < base_magazine(1) {
+                world.mag_size[1] = base_magazine(1)
             }
         },
         5 => {
@@ -1110,12 +1129,12 @@ pub fn remove_card(world: &mut World, card: i64) {
             }
         },
         8 => {
-            if !owned_has(world, 8) {
+            if !(owned_has(world, 8)) {
                 world.double_shot = false
             }
         },
         9 => {
-            if !owned_has(world, 9) {
+            if !(owned_has(world, 9)) {
                 world.magnet = false
             }
         },
@@ -1126,7 +1145,7 @@ pub fn remove_card(world: &mut World, card: i64) {
             }
         },
         11 => {
-            if !owned_has(world, 11) && !owned_has(world, 14) {
+            if !(owned_has(world, 11)) && !(owned_has(world, 14)) {
                 world.homing = false
             }
         },
@@ -1153,7 +1172,7 @@ pub fn remove_card(world: &mut World, card: i64) {
             if world.pierce_bonus < 0 {
                 world.pierce_bonus = 0
             }
-            if !owned_has(world, 14) && !owned_has(world, 11) {
+            if !(owned_has(world, 14)) && !(owned_has(world, 11)) {
                 world.homing = false
             }
         },
@@ -1162,7 +1181,7 @@ pub fn remove_card(world: &mut World, card: i64) {
             if world.range_bonus < 0.0 {
                 world.range_bonus = 0.0
             }
-            if !owned_has(world, 15) {
+            if !(owned_has(world, 15)) {
                 world.wrap_bullets = false
             }
         },
@@ -1174,7 +1193,7 @@ pub fn remove_card(world: &mut World, card: i64) {
 // Wares 0..2 are the counter's gear; 3..5 are its three cards. A card's price
 // follows its rarity, and selling one back pays a fraction of that price.
 pub fn card_buy_price(card: i64) -> i64 {
-    let rarity: i64 = card |> card_rarity();
+    let rarity: i64 = card_rarity(card);
     match rarity {
         RARITY_COMMON => 6,
         RARITY_RARE => 10,
@@ -1185,7 +1204,7 @@ pub fn card_buy_price(card: i64) -> i64 {
 }
 
 pub fn card_sell_price(card: i64) -> i64 {
-    let price: i64 = (card |> card_buy_price()) * 2 / 5;
+    let price: i64 = card_buy_price(card) * 2 / 5;
     if price < 1 {
         ret 1
     }
@@ -1197,7 +1216,7 @@ pub fn ware_price(w: &World, ware: i64) -> i64 {
         0 => 8,
         1 => 4,
         2 => 9,
-        _ if ware >= 3 && ware < SHOP_WARES => w.shop_card[ware - 3] |> card_buy_price(),
+        _ if ware >= 3 && ware < SHOP_WARES => card_buy_price(w.shop_card[ware - 3]),
         _ => 0,
     }
 }
@@ -1205,16 +1224,16 @@ pub fn ware_price(w: &World, ware: i64) -> i64 {
 // The counter hugs a wall without a door, so the shopkeeper always stands
 // behind it facing the room: 0 top, 1 bottom, 2 left, 3 right.
 pub fn shop_wall(w: &World) -> i64 {
-    if !room_has_door(w, 0, -1) {
+    if !(room_has_door(w, 0, -1)) {
         ret 0
     }
-    if !room_has_door(w, 0, 1) {
+    if !(room_has_door(w, 0, 1)) {
         ret 1
     }
-    if !room_has_door(w, -1, 0) {
+    if !(room_has_door(w, -1, 0)) {
         ret 2
     }
-    if !room_has_door(w, 1, 0) {
+    if !(room_has_door(w, 1, 0)) {
         ret 3
     }
     0
@@ -1224,7 +1243,7 @@ pub fn shop_wall(w: &World) -> i64 {
 // against the left or right wall, flush with the inner wall faces.
 pub fn shop_table_rect(w: &World) -> (f64, f64, f64, f64) {
     let {
-        wall: i64 = shop_wall() <| w,
+        wall: i64 = shop_wall(w),
         half: f64 = SHOP_COUNTER_THICK / 2.0,
         span_w: f64 = (WIDTH - ROOM_WALL * 2) as f64,
         span_h: f64 = (HEIGHT - ROOM_WALL * 2) as f64
@@ -1251,12 +1270,12 @@ pub fn shop_table_rect(w: &World) -> (f64, f64, f64, f64) {
 }
 
 pub fn shop_counter_pos(w: &World) -> (f64, f64) {
-    let rx, ry, rw, rh = w |> shop_table_rect();
+    let rx, ry, rw, rh = shop_table_rect(w);
     rx + rw / 2.0, ry + rh / 2.0
 }
 
 pub fn near_shop(w: &World) -> bool {
-    let pos_x, pos_y = w |> shop_counter_pos();
+    let pos_x, pos_y = shop_counter_pos(w);
     let {dx: f64 = w.player_x - pos_x, dy: f64 = w.player_y - pos_y};
     dx * dx + dy * dy < SHOP_REACH * SHOP_REACH
 }
@@ -1269,7 +1288,7 @@ pub fn room_at(world: &World, x: i64, y: i64) -> i64 {
 }
 
 pub fn room_has_door(world: &World, dx: i64, dy: i64) -> bool {
-    world |> room_at(world.room_x + dx, world.room_y + dy) != ROOM_NONE
+    room_at(world, world.room_x + dx, world.room_y + dy) != ROOM_NONE
 }
 
 pub fn clear_drops(world: &mut World) {
@@ -1343,7 +1362,7 @@ pub fn restore_room_items(world: &mut World) {
 
 pub fn clear_room_items(world: &mut World) {
     var index: i64 = 0;
-    while index < world.room_orb_on |> len() {
+    while index < len(world.room_orb_on) {
         world.room_orb_on[index] = false;
         world.room_orb_x[index] = 0.0;
         world.room_orb_y[index] = 0.0;
@@ -1356,7 +1375,7 @@ pub fn clear_room_items(world: &mut World) {
         index += 1;
     }
     index = 0;
-    while index < world.room_heart_on |> len() {
+    while index < len(world.room_heart_on) {
         world.room_heart_on[index] = false;
         world.room_heart_x[index] = 0.0;
         world.room_heart_y[index] = 0.0;
@@ -1385,11 +1404,11 @@ pub fn drop_coins(world: &mut World, enemy: i64) {
     if world.enemy_minion[enemy] {
         ret
     }
-    let base: i64 = world.enemy_kind[enemy] |> coin_base_for();
+    let base: i64 = coin_base_for(world.enemy_kind[enemy]);
     if base <= 0 {
         ret
     }
-    let roll: i64 = 50 + (&mut world.rng |> random::next_range(101));
+    let roll: i64 = 50 + random::next_range(&mut world.rng, 101);
     var amount: i64 = base * roll / 100;
     if amount < 1 {
         amount = 1
@@ -1424,16 +1443,16 @@ pub fn drop_ammo(world: &mut World, x: f64, y: f64, kind: i64) {
     world.orb_life[slot] = 16.0;
     world.orb_x[slot] = x;
     world.orb_y[slot] = y;
-    world.orb_phase[slot] = (&mut world.rng |> rand_float(628)) / 100.0;
+    world.orb_phase[slot] = rand_float(&mut world.rng, 628) / 100.0;
     world.orb_kind[slot] = kind;
     world.orb_amount[slot] = match kind {
-        2 => 1 + (&mut world.rng |> random::next_range(3)),
-        _ => 1 + (&mut world.rng |> random::next_range(6)),
+        2 => 1 + random::next_range(&mut world.rng, 3),
+        _ => 1 + random::next_range(&mut world.rng, 6),
     };
 }
 
 pub fn generate_map(world: &mut World) {
-    world |> clear_room_items();
+    clear_room_items(world);
     var clear_index: i64 = 0;
     while clear_index < MAP_SIZE * MAP_SIZE {
         world.map_room[clear_index] = ROOM_NONE;
@@ -1450,7 +1469,7 @@ pub fn generate_map(world: &mut World) {
         py[0] = 2;
         var {cx: i64 = 2, cy: i64 = 2, step: i64 = 1, stuck: bool = false};
         while step < 10 && !stuck {
-            let first_dir: i64 = &mut world.rng |> random::next_range(4);
+            let first_dir: i64 = random::next_range(&mut world.rng, 4);
             var {chosen: i64 = -1, tries: i64 = 0};
             while tries < 4 && chosen < 0 {
                 let dir: i64 = (first_dir + tries) % 4;
@@ -1562,34 +1581,34 @@ pub fn generate_map(world: &mut World) {
 
 pub fn clear_hazards(world: &mut World) {
     var index: i64 = 0;
-    while index < world.laser_phase |> len() {
+    while index < len(world.laser_phase) {
         world.laser_phase[index] = 0;
         world.laser_timer[index] = 0.0;
         index += 1;
     }
     index = 0;
-    while index < world.bullet_life |> len() {
+    while index < len(world.bullet_life) {
         world.bullet_life[index] = 0.0;
         index += 1;
     }
     index = 0;
-    while index < world.eb_life |> len() {
+    while index < len(world.eb_life) {
         world.eb_life[index] = 0.0;
         index += 1;
     }
     index = 0;
-    while index < world.enemy_beam_charge |> len() {
+    while index < len(world.enemy_beam_charge) {
         world.enemy_beam_charge[index] = 0.0;
         world.enemy_beam_life[index] = 0.0;
         index += 1;
     }
     index = 0;
-    while index < world.meteor_active |> len() {
+    while index < len(world.meteor_active) {
         world.meteor_active[index] = false;
         index += 1;
     }
     index = 0;
-    while index < world.wall_life |> len() {
+    while index < len(world.wall_life) {
         world.wall_life[index] = 0.0;
         world.wall_health[index] = 0;
         index += 1;
@@ -1600,7 +1619,7 @@ pub fn clear_hazards(world: &mut World) {
 // right-side gun hand and -1 is the left-side akimbo hand.
 pub fn player_muzzle(w: &World, hand: i64) -> (f64, f64) {
     let {
-        aim_raw: f64 = sqrt() <| w.aim_dx * w.aim_dx + w.aim_dy * w.aim_dy,
+        aim_raw: f64 = sqrt(w.aim_dx * w.aim_dx + w.aim_dy * w.aim_dy),
         aim_x: f64 = if aim_raw > 0.001 { w.aim_dx / aim_raw } else { 1.0 },
         aim_y: f64 = if aim_raw > 0.001 { w.aim_dy / aim_raw } else { 0.0 }
     };

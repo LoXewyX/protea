@@ -5,7 +5,6 @@ use std::{gfx::rgb, math::{clamp_f64, cos, sin, sqrt}, random};
 
 use game::{
     ACTION_ACCEPT,
-    ACTION_AKIMBO,
     ACTION_CANCEL,
     ACTION_DOWN,
     ACTION_FIRE_DOWN,
@@ -150,7 +149,7 @@ pub fn update_play(w: &mut World, app: &mut App) {
             w.reset_hold += app.dt;
             if w.reset_hold >= RESET_HOLD_TIME {
                 w.reset_hold = 0.0;
-                w |> start_run(app);
+                start_run(w, app);
                 ret;
             }
         } else if w.reset_hold > 0.0 {
@@ -166,14 +165,14 @@ pub fn update_play(w: &mut World, app: &mut App) {
             }
             ret;
         }
-        w |> update_player(app);
-        w |> update_enemies(app);
-        w |> update_boss(app);
-        w |> update_hazards(app);
-        w |> update_combat(app);
-        w |> update_shock(app);
-        w |> update_round(app);
-        w |> update_doors(app);
+        update_player(w, app);
+        update_enemies(w, app);
+        update_boss(w, app);
+        update_hazards(w, app);
+        update_combat(w, app);
+        update_shock(w, app);
+        update_round(w, app);
+        update_doors(w, app);
     }
 }
 
@@ -202,12 +201,12 @@ pub fn update_player(w: &mut World, app: &mut App) {
         w.reload_timer -= app.dt;
         if w.reload_timer <= 0.0 {
             w.reload_timer = 0.0;
-            w |> complete_reload();
+            complete_reload(w);
             audio::sfx(app, audio::RELOAD_DONE);
         }
     } else if w.mag[w.weapon] <= 0 {
         // An empty magazine reloads itself as soon as the reserve allows it.
-        w |> start_reload();
+        start_reload(w);
     }
 
     // Movement.
@@ -236,7 +235,7 @@ pub fn update_player(w: &mut World, app: &mut App) {
         dir_y *= 0.7071;
     }
     let {
-        blend: f64 = app.dt * 12.0 |> clamp_f64(0.0, 1.0),
+        blend: f64 = clamp_f64(app.dt * 12.0, 0.0, 1.0),
         move_speed: f64 = PLAYER_SPEED + w.move_bonus
     };
     w.velocity_x += (dir_x * move_speed - w.velocity_x) * blend;
@@ -244,11 +243,11 @@ pub fn update_player(w: &mut World, app: &mut App) {
     w.player_x += w.velocity_x * app.dt;
     w.player_y += w.velocity_y * app.dt;
     let edge: f64 = (ROOM_WALL + 8) as f64;
-    w.player_x = w.player_x |> clamp_f64(edge, WIDTH as f64 - edge);
-    w.player_y = w.player_y |> clamp_f64(edge, HEIGHT as f64 - edge);
+    w.player_x = clamp_f64(w.player_x, edge, WIDTH as f64 - edge);
+    w.player_y = clamp_f64(w.player_y, edge, HEIGHT as f64 - edge);
     // The shop counter is solid: keep the player's body outside it.
-    if w |> current_room_type() == ROOM_SHOP {
-        let rx, ry, rw, rh = w |> shop_table_rect();
+    if current_room_type(w) == ROOM_SHOP {
+        let rx, ry, rw, rh = shop_table_rect(w);
         let {
             radius: f64 = 15.0,
             near_x: f64 = clamp_f64(w.player_x, rx, rx + rw),
@@ -261,7 +260,7 @@ pub fn update_player(w: &mut World, app: &mut App) {
         };
         if gap_sq < radius * radius {
             if gap_sq > 0.0001 {
-                let gap_len: f64 = gap_sq |> sqrt();
+                let gap_len: f64 = sqrt(gap_sq);
                 w.player_x = near_x + gap_x / gap_len * radius;
                 w.player_y = near_y + gap_y / gap_len * radius;
             } else {
@@ -297,7 +296,7 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
             let {
                 chase_x: f64 = w.player_x - w.enemy_x[move_index],
                 chase_y: f64 = w.player_y - w.enemy_y[move_index],
-                chase_distance: f64 = chase_x * chase_x + chase_y * chase_y |> sqrt()
+                chase_distance: f64 = sqrt(chase_x * chase_x + chase_y * chase_y)
             };
             let pushing: bool = w.enemy_push_life[move_index] > 0.0;
             if w.enemy_stun[move_index] > 0.0 {
@@ -313,12 +312,12 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                 w.enemy_x[move_index] += w.enemy_push_x[move_index] * decay * app.dt;
                 w.enemy_y[move_index] += w.enemy_push_y[move_index] * decay * app.dt;
             } else if w.enemy_stun[move_index] <= 0.0 && chase_distance > 0.001 {
-                var step_speed: f64 = enemy_speed * (w.enemy_kind[move_index] |> enemy_speed_scale());
+                var step_speed: f64 = enemy_speed * enemy_speed_scale(w.enemy_kind[move_index]);
                 // Chargers lunge once they have a clean close shot.
                 if w.enemy_kind[move_index] == KIND_CHARGER && chase_distance < 170.0 {
                     step_speed *= 1.35
                 }
-                let keep_away: f64 = w.enemy_kind[move_index] |> enemy_keep_away();
+                let keep_away: f64 = enemy_keep_away(w.enemy_kind[move_index]);
                 if chase_distance > keep_away + 6.0 {
                     w.enemy_x[move_index] += chase_x / chase_distance * step_speed * app.dt;
                     w.enemy_y[move_index] += chase_y / chase_distance * step_speed * app.dt;
@@ -329,15 +328,17 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                 }
             }
             let enemy_edge: f64 = (ROOM_WALL + 8) as f64;
-            w.enemy_x[move_index] = w.enemy_x[move_index] |> clamp_f64(enemy_edge,
+            w.enemy_x[move_index] = clamp_f64(w.enemy_x[move_index],
+                enemy_edge,
                 WIDTH as f64 - enemy_edge);
-            w.enemy_y[move_index] = w.enemy_y[move_index] |> clamp_f64(enemy_edge,
+            w.enemy_y[move_index] = clamp_f64(w.enemy_y[move_index],
+                enemy_edge,
                 HEIGHT as f64 - enemy_edge);
             if w.enemy_fire[move_index] > 0.0 {
                 w.enemy_fire[move_index] -= app.dt
             }
             if w.enemy_kind[move_index] == KIND_SHOOTER && w.wave_active && w.enemy_fire[move_index] <= 0.0 && chase_distance < 430.0 && chase_distance > 0.001 {
-                let shot: i64 = &w.eb_life |> free_slot();
+                let shot: i64 = free_slot(&w.eb_life);
                 if shot >= 0 {
                     let shot_speed: f64 = 150.0 + w.wave as f64 * 6.0;
                     w.eb_x[shot] = w.enemy_x[move_index];
@@ -346,7 +347,7 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                     w.eb_vy[shot] = chase_y / chase_distance * shot_speed;
                     w.eb_life[shot] = 5.0;
                     w.eb_bounce[shot] = 0;
-                    w.enemy_fire[move_index] = 1.7 + (&mut w.rng |> rand_float(70)) / 100.0;
+                    w.enemy_fire[move_index] = 1.7 + rand_float(&mut w.rng, 70) / 100.0;
                 }
             }
             let kind_now: i64 = w.enemy_kind[move_index];
@@ -357,34 +358,38 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                     w.enemy_warp_timer[move_index] = 0.0;
                     w.enemy_x[move_index] = w.enemy_warp_x[move_index];
                     w.enemy_y[move_index] = w.enemy_warp_y[move_index];
-                    w |> mage_cast(app, move_index);
+                    mage_cast(w, app, move_index);
                     w.enemy_fire[move_index] = 3.4;
                 }
             }
             // A wisp strafes sideways, which makes it hard to lead.
             if kind_now == KIND_WISP && chase_distance > 0.001 {
-                let sway: f64 = ((app.time * 8.0 + move_index as f64) |> sin()) * 60.0 * app.dt;
+                let sway: f64 = (sin((app.time * 8.0 + move_index as f64))) * 60.0 * app.dt;
                 w.enemy_x[move_index] += -chase_y / chase_distance * sway;
                 w.enemy_y[move_index] += chase_x / chase_distance * sway;
             }
             if kind_now == KIND_CROSS && w.wave_active && w.enemy_fire[move_index] <= 0.0 {
                 let cross_speed: f64 = 130.0 + w.wave as f64 * 5.0;
-                w |> fire_enemy_bullet(w.enemy_x[move_index],
+                fire_enemy_bullet(w,
+                    w.enemy_x[move_index],
                     w.enemy_y[move_index],
                     cross_speed,
                     0.0,
                     5.0);
-                w |> fire_enemy_bullet(w.enemy_x[move_index],
+                fire_enemy_bullet(w,
+                    w.enemy_x[move_index],
                     w.enemy_y[move_index],
                     -cross_speed,
                     0.0,
                     5.0);
-                w |> fire_enemy_bullet(w.enemy_x[move_index],
+                fire_enemy_bullet(w,
+                    w.enemy_x[move_index],
                     w.enemy_y[move_index],
                     0.0,
                     cross_speed,
                     5.0);
-                w |> fire_enemy_bullet(w.enemy_x[move_index],
+                fire_enemy_bullet(w,
+                    w.enemy_x[move_index],
                     w.enemy_y[move_index],
                     0.0,
                     -cross_speed,
@@ -393,7 +398,8 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                 audio::sfx(app, audio::CROSS_FIRE);
             } else if kind_now == KIND_SNIPER && w.wave_active && w.enemy_fire[move_index] <= 0.0 && chase_distance < 700.0 && chase_distance > 180.0 {
                 let sniper_speed: f64 = 330.0 + w.wave as f64 * 7.0;
-                w |> fire_enemy_bullet(w.enemy_x[move_index],
+                fire_enemy_bullet(w,
+                    w.enemy_x[move_index],
                     w.enemy_y[move_index],
                     chase_x / chase_distance * sniper_speed,
                     chase_y / chase_distance * sniper_speed,
@@ -401,7 +407,7 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                 w.enemy_fire[move_index] = 2.9;
                 audio::sfx(app, audio::SNIPER_FIRE);
             } else if kind_now == KIND_SPAWNER && w.wave_active && w.enemy_fire[move_index] <= 0.0 {
-                let spawn_roll: i64 = &mut w.rng |> random::next_range(2);
+                let spawn_roll: i64 = random::next_range(&mut w.rng, 2);
                 var spawn_kind: i64 = KIND_PACK;
                 if spawn_roll == 0 {
                     spawn_kind = KIND_SUICIDE
@@ -416,9 +422,10 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                 var minion_step: i64 = 0;
                 // Stop feeding an already crowded room.
                 while minion_step < 2 && alive_now < 12 {
-                    let minion_slot: i64 = &w.enemy_alive |> free_enemy_slot();
+                    let minion_slot: i64 = free_enemy_slot(&w.enemy_alive);
                     if minion_slot >= 0 {
-                        w |> init_enemy(minion_slot,
+                        init_enemy(w,
+                            minion_slot,
                             spawn_kind,
                             w.enemy_x[move_index] + 26.0 - 52.0 * minion_step as f64,
                             w.enemy_y[move_index] + 30.0);
@@ -444,24 +451,27 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                 // Announce the arrival point first: the mage holds position
                 // while a bright ring marks where it will blink in.
                 let {
-                    mage_angle: f64 = (&mut w.rng |> rand_float(628)) / 100.0,
-                    mage_dist: f64 = 150.0 + (&mut w.rng |> rand_float(110))
+                    mage_angle: f64 = rand_float(&mut w.rng, 628) / 100.0,
+                    mage_dist: f64 = 150.0 + rand_float(&mut w.rng, 110)
                 };
-                w.enemy_warp_x[move_index] = w.player_x + (mage_angle |> cos()) * mage_dist |> clamp_f64(40.0,
+                w.enemy_warp_x[move_index] = clamp_f64(w.player_x + cos(mage_angle) * mage_dist,
+                    40.0,
                     (WIDTH - 30) as f64);
-                w.enemy_warp_y[move_index] = w.player_y + (mage_angle |> sin()) * mage_dist |> clamp_f64(40.0,
+                w.enemy_warp_y[move_index] = clamp_f64(w.player_y + sin(mage_angle) * mage_dist,
+                    40.0,
                     (HEIGHT - 40) as f64);
                 w.enemy_warp_timer[move_index] = 0.85;
                 w.enemy_fire[move_index] = 1.5;
                 audio::sfx(app, audio::MAGE_WARP);
             } else if kind_now == KIND_WISP && w.wave_active && w.enemy_fire[move_index] <= 0.0 && chase_distance > 0.001 {
                 let wisp_speed: f64 = 250.0 + w.wave as f64 * 4.0;
-                w |> fire_enemy_bullet(w.enemy_x[move_index],
+                fire_enemy_bullet(w,
+                    w.enemy_x[move_index],
                     w.enemy_y[move_index],
                     chase_x / chase_distance * wisp_speed,
                     chase_y / chase_distance * wisp_speed,
                     3.0);
-                w.enemy_fire[move_index] = 0.9 + (&mut w.rng |> rand_float(40)) / 100.0;
+                w.enemy_fire[move_index] = 0.9 + rand_float(&mut w.rng, 40) / 100.0;
             }
             if w.enemy_beam_charge[move_index] > 0.0 {
                 w.enemy_beam_charge[move_index] -= app.dt;
@@ -478,7 +488,7 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                     beam_low: bool = beam_gap > -15.0
                 };
                 if beam_close && beam_low && w.invulnerable <= 0.0 {
-                    w.invulnerable = w |> invulnerable_time();
+                    w.invulnerable = invulnerable_time(w);
                     w.lives -= 1;
                     audio::sfx(app, audio::BEAM_HIT);
                 }
@@ -495,7 +505,7 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
                     let {
                         apart_x: f64 = w.enemy_x[split_b] - w.enemy_x[split_a],
                         apart_y: f64 = w.enemy_y[split_b] - w.enemy_y[split_a],
-                        apart: f64 = apart_x * apart_x + apart_y * apart_y |> sqrt()
+                        apart: f64 = sqrt(apart_x * apart_x + apart_y * apart_y)
                     };
                     if apart > 0.001 && apart < 44.0 {
                         let push: f64 = (44.0 - apart) * 0.5;
@@ -516,15 +526,15 @@ pub fn update_enemies(w: &mut World, app: &mut App) {
 pub fn boss_laser(w: &mut World, index: i64, y: f64) {
     w.laser_phase[index] = 1;
     w.laser_timer[index] = 0.85;
-    w.laser_y[index] = y |> clamp_f64(64.0, (HEIGHT - 30) as f64);
+    w.laser_y[index] = clamp_f64(y, 64.0, (HEIGHT - 30) as f64);
 }
 
 pub fn boss_meteors(w: &mut World, count: i64) {
     var {spawned: i64 = 0, slot: i64 = 0};
     while slot < METEOR_COUNT && spawned < count {
         if !w.meteor_active[slot] {
-            w.meteor_x[slot] = 60.0 + (&mut w.rng |> rand_float(WIDTH - 120));
-            w.meteor_y[slot] = 80.0 + (&mut w.rng |> rand_float(HEIGHT - 160));
+            w.meteor_x[slot] = 60.0 + rand_float(&mut w.rng, WIDTH - 120);
+            w.meteor_y[slot] = 80.0 + rand_float(&mut w.rng, HEIGHT - 160);
             w.meteor_timer[slot] = 1.0;
             w.meteor_active[slot] = true;
             spawned += 1;
@@ -536,9 +546,10 @@ pub fn boss_meteors(w: &mut World, count: i64) {
 pub fn boss_summon(w: &mut World, kind: i64, count: i64) {
     var index: i64 = 0;
     while index < count {
-        let slot: i64 = &w.enemy_alive |> free_enemy_slot();
+        let slot: i64 = free_enemy_slot(&w.enemy_alive);
         if slot >= 0 {
-            w |> init_enemy(slot,
+            init_enemy(w,
+                slot,
                 kind,
                 w.enemy_x[w.boss_slot] + 40.0 - 80.0 * index as f64,
                 w.enemy_y[w.boss_slot] + 50.0);
@@ -556,13 +567,13 @@ pub fn update_boss(w: &mut World, app: &mut App) {
             if w.boss_step == 0 {
                 var ring_i: i64 = 0;
                 while ring_i < 14 {
-                    let ring_slot: i64 = &w.eb_life |> free_slot();
+                    let ring_slot: i64 = free_slot(&w.eb_life);
                     if ring_slot >= 0 {
                         let ring_angle: f64 = 6.283185307179586 * ring_i as f64 / 14.0 + app.time * 0.6;
                         w.eb_x[ring_slot] = w.enemy_x[w.boss_slot];
                         w.eb_y[ring_slot] = w.enemy_y[w.boss_slot];
-                        w.eb_vx[ring_slot] = (ring_angle |> cos()) * 110.0;
-                        w.eb_vy[ring_slot] = (ring_angle |> sin()) * 110.0;
+                        w.eb_vx[ring_slot] = cos(ring_angle) * 110.0;
+                        w.eb_vy[ring_slot] = sin(ring_angle) * 110.0;
                         w.eb_life[ring_slot] = 6.0;
                         w.eb_bounce[ring_slot] = 1;
                     }
@@ -570,42 +581,42 @@ pub fn update_boss(w: &mut World, app: &mut App) {
                 }
                 audio::sfx(app, audio::BOSS_RING);
             } else if w.boss_step == 1 {
-                w |> boss_meteors(3);
+                boss_meteors(w, 3);
                 audio::sfx(app, audio::BOSS_METEOR);
             } else if w.boss_step == 2 {
-                let summon_roll: i64 = &mut w.rng |> random::next_range(3);
+                let summon_roll: i64 = random::next_range(&mut w.rng, 3);
                 if summon_roll == 0 {
-                    w |> boss_summon(KIND_CHARGER, 2);
+                    boss_summon(w, KIND_CHARGER, 2);
                 } else if summon_roll == 1 {
-                    w |> boss_summon(KIND_CROSS, 2);
+                    boss_summon(w, KIND_CROSS, 2);
                 } else {
-                    w |> boss_summon(KIND_SNIPER, 2);
+                    boss_summon(w, KIND_SNIPER, 2);
                 }
                 audio::sfx(app, audio::BOSS_SUMMON);
             } else if w.boss_step == 3 {
-                w |> boss_laser(0, w.player_y - 62.0);
-                w |> boss_laser(1, w.player_y + 62.0);
+                boss_laser(w, 0, w.player_y - 62.0);
+                boss_laser(w, 1, w.player_y + 62.0);
                 audio::sfx(app, audio::BOSS_LASER);
             } else if w.boss_step == 4 {
                 // Beams plus ground explosives: move early or eat both.
-                w |> boss_meteors(3);
-                w |> boss_laser(0, w.player_y);
+                boss_meteors(w, 3);
+                boss_laser(w, 0, w.player_y);
                 audio::sfx(app, audio::BOSS_COMBO);
             } else if w.boss_step == 5 {
-                w |> boss_summon(KIND_CHARGER, 1);
-                w |> boss_summon(KIND_MAGE, 1);
+                boss_summon(w, KIND_CHARGER, 1);
+                boss_summon(w, KIND_MAGE, 1);
                 audio::sfx(app, audio::BOSS_GUARD);
             } else if w.boss_step == 6 {
-                w |> boss_laser(0, w.player_y - 100.0);
-                w |> boss_laser(1, w.player_y);
-                w |> boss_laser(2, w.player_y + 100.0);
+                boss_laser(w, 0, w.player_y - 100.0);
+                boss_laser(w, 1, w.player_y);
+                boss_laser(w, 2, w.player_y + 100.0);
                 audio::sfx(app, audio::BOSS_LASER);
             } else {
                 var wall_slot: i64 = 0;
                 while wall_slot < WALL_COUNT {
                     w.wall_orbit[wall_slot] = 6.283185307179586 * wall_slot as f64 / WALL_COUNT as f64;
-                    w.wall_x[wall_slot] = w.enemy_x[w.boss_slot] + (w.wall_orbit[wall_slot] |> cos()) * WALL_ORBIT;
-                    w.wall_y[wall_slot] = w.enemy_y[w.boss_slot] + (w.wall_orbit[wall_slot] |> sin()) * WALL_ORBIT;
+                    w.wall_x[wall_slot] = w.enemy_x[w.boss_slot] + cos(w.wall_orbit[wall_slot]) * WALL_ORBIT;
+                    w.wall_y[wall_slot] = w.enemy_y[w.boss_slot] + sin(w.wall_orbit[wall_slot]) * WALL_ORBIT;
                     w.wall_life[wall_slot] = 6.0;
                     w.wall_health[wall_slot] = WALL_HEALTH;
                     wall_slot += 1;
@@ -631,7 +642,7 @@ pub fn update_hazards(w: &mut World, app: &mut App) {
                     impact_dy: f64 = w.player_y - w.meteor_y[meteor_step]
                 };
                 if impact_dx * impact_dx + impact_dy * impact_dy < 46.0 * 46.0 && w.invulnerable <= 0.0 {
-                    w.invulnerable = w |> invulnerable_time();
+                    w.invulnerable = invulnerable_time(w);
                     w.lives -= 1;
                     audio::sfx(app, audio::METEOR_HIT);
                 }
@@ -643,8 +654,8 @@ pub fn update_hazards(w: &mut World, app: &mut App) {
                     };
                     w.particle_x[meteor_slot_particle] = w.meteor_x[meteor_step];
                     w.particle_y[meteor_slot_particle] = w.meteor_y[meteor_step];
-                    w.particle_vx[meteor_slot_particle] = (meteor_burst_angle |> cos()) * 180.0;
-                    w.particle_vy[meteor_slot_particle] = (meteor_burst_angle |> sin()) * 180.0;
+                    w.particle_vx[meteor_slot_particle] = cos(meteor_burst_angle) * 180.0;
+                    w.particle_vy[meteor_slot_particle] = sin(meteor_burst_angle) * 180.0;
                     w.particle_life[meteor_slot_particle] = 0.5;
                     w.particle_tint[meteor_slot_particle] = SUICIDE_COLOR;
                     impact_burst += 1;
@@ -670,7 +681,7 @@ pub fn update_hazards(w: &mut World, app: &mut App) {
                 beam_low: bool = beam_dy > -16.0
             };
             if beam_close && beam_low && w.invulnerable <= 0.0 {
-                w.invulnerable = w |> invulnerable_time();
+                w.invulnerable = invulnerable_time(w);
                 w.lives -= 1;
                 audio::sfx(app, audio::LASER_HIT);
             }
@@ -686,8 +697,8 @@ pub fn update_hazards(w: &mut World, app: &mut App) {
             w.wall_life[wall_step] -= app.dt;
             w.wall_orbit[wall_step] += app.dt * 0.9;
             if w.boss_slot >= 0 && w.enemy_alive[w.boss_slot] {
-                w.wall_x[wall_step] = w.enemy_x[w.boss_slot] + (w.wall_orbit[wall_step] |> cos()) * WALL_ORBIT;
-                w.wall_y[wall_step] = w.enemy_y[w.boss_slot] + (w.wall_orbit[wall_step] |> sin()) * WALL_ORBIT;
+                w.wall_x[wall_step] = w.enemy_x[w.boss_slot] + cos(w.wall_orbit[wall_step]) * WALL_ORBIT;
+                w.wall_y[wall_step] = w.enemy_y[w.boss_slot] + sin(w.wall_orbit[wall_step]) * WALL_ORBIT;
             }
             if w.wall_life[wall_step] <= 0.0 {
                 w.wall_health[wall_step] = 0
@@ -698,9 +709,9 @@ pub fn update_hazards(w: &mut World, app: &mut App) {
 }
 
 pub fn spawn_player_bullet(w: &mut World, ox: f64, oy: f64, dx: f64, dy: f64, slot: i64) {
-    let bullet: i64 = &w.bullet_life |> free_slot();
+    let bullet: i64 = free_slot(&w.bullet_life);
     if bullet >= 0 {
-        let stats: WeaponStats = w |> gun_stats(slot);
+        let stats: WeaponStats = gun_stats(w, slot);
         w.bullet_x[bullet] = ox;
         w.bullet_y[bullet] = oy;
         w.bullet_vx[bullet] = dx * stats.speed;
@@ -715,13 +726,13 @@ pub fn spawn_player_bullet(w: &mut World, ox: f64, oy: f64, dx: f64, dy: f64, sl
 // Fire from one hand's muzzle toward the target point, with an optional angle
 // offset for the spread of Double Shot.
 pub fn spawn_from_muzzle(w: &mut World, hand: i64, target_x: f64, target_y: f64, spread: f64) {
-    let mx, my = w |> player_muzzle(hand);
+    let mx, my = player_muzzle(w, hand);
     var {dir_x: f64 = target_x - mx, dir_y: f64 = target_y - my};
-    var length: f64 = dir_x * dir_x + dir_y * dir_y |> sqrt();
+    var length: f64 = sqrt(dir_x * dir_x + dir_y * dir_y);
     if length < 0.001 {
         dir_x = w.aim_dx;
         dir_y = w.aim_dy;
-        length = dir_x * dir_x + dir_y * dir_y |> sqrt();
+        length = sqrt(dir_x * dir_x + dir_y * dir_y);
     }
     if length < 0.001 {
         dir_x = 1.0;
@@ -731,12 +742,12 @@ pub fn spawn_from_muzzle(w: &mut World, hand: i64, target_x: f64, target_y: f64,
         dir_y /= length;
     }
     let {
-        cs: f64 = spread |> cos(),
-        sn: f64 = spread |> sin(),
+        cs: f64 = cos(spread),
+        sn: f64 = sin(spread),
         rx: f64 = dir_x * cs - dir_y * sn,
         ry: f64 = dir_x * sn + dir_y * cs
     };
-    w |> spawn_player_bullet(mx, my, rx, ry, w.weapon);
+    spawn_player_bullet(w, mx, my, rx, ry, w.weapon);
 }
 
 // Pick a card that differs from the ones already stored in the earlier slots.
@@ -747,7 +758,7 @@ pub fn spawn_from_muzzle(w: &mut World, hand: i64, target_x: f64, target_y: f64,
 pub fn roll_card(w: &mut World, slot: i64, low: i64, high: i64) -> i64 {
     var {value: i64 = 0, tries: i64 = 0};
     while tries < 64 {
-        value = low + (&mut w.rng |> random::next_range(high - low + 1));
+        value = low + random::next_range(&mut w.rng, high - low + 1);
         var {clashes: bool = false, check: i64 = 0};
         while check < slot {
             if w.card_choice[check] == value {
@@ -769,17 +780,17 @@ pub fn roll_card(w: &mut World, slot: i64, low: i64, high: i64) -> i64 {
 
 // Keep the offer ordered: common on the left, the most special on the right.
 pub fn sort_offer(w: &mut World) {
-    if w.card_choice[0] |> card_rarity() > w.card_choice[1] |> card_rarity() {
+    if card_rarity(w.card_choice[0]) > card_rarity(w.card_choice[1]) {
         let swap_left: i64 = w.card_choice[0];
         w.card_choice[0] = w.card_choice[1];
         w.card_choice[1] = swap_left;
     }
-    if w.card_choice[1] |> card_rarity() > w.card_choice[2] |> card_rarity() {
+    if card_rarity(w.card_choice[1]) > card_rarity(w.card_choice[2]) {
         let swap_right: i64 = w.card_choice[1];
         w.card_choice[1] = w.card_choice[2];
         w.card_choice[2] = swap_right;
     }
-    if w.card_choice[0] |> card_rarity() > w.card_choice[1] |> card_rarity() {
+    if card_rarity(w.card_choice[0]) > card_rarity(w.card_choice[1]) {
         let swap_again: i64 = w.card_choice[0];
         w.card_choice[0] = w.card_choice[1];
         w.card_choice[1] = swap_again;
@@ -789,16 +800,16 @@ pub fn sort_offer(w: &mut World) {
 // A level reward offers three cards, and every one of them is common or rare.
 pub fn roll_offer(w: &mut World) {
     w.card_notice = 0.0;
-    w.card_choice[0] = w |> roll_card(0, 0, 7);
-    w.card_choice[1] = w |> roll_card(1, 0, 7);
-    w.card_choice[2] = w |> roll_card(2, 0, 7);
-    w |> sort_offer();
+    w.card_choice[0] = roll_card(w, 0, 0, 7);
+    w.card_choice[1] = roll_card(w, 1, 0, 7);
+    w.card_choice[2] = roll_card(w, 2, 0, 7);
+    sort_offer(w);
 }
 
 // A chest gives one free card straight from the high-tier pool.
 pub fn open_chest(w: &mut World, app: &mut App) {
-    let card: i64 = w |> roll_high_card();
-    w |> grant_card(card);
+    let card: i64 = roll_high_card(w);
+    grant_card(w, card);
     w.chest_open = true;
     w.map_looted[w.room_y * MAP_SIZE + w.room_x] = true;
     audio::{
@@ -826,13 +837,14 @@ fn start_level_offer(w: &mut World, app: &mut App) {
     w.card_level_up = true;
     w.card_rerolls = 2;
     w.card_offer_ready = true;
-    w |> roll_offer();
+    roll_offer(w);
     audio::level_up(app);
 }
 
 // Shared enemy death: burst, splitter shards, loot, and the kill sound.
 pub fn defeat_enemy(w: &mut World, app: &mut App, index: i64) {
     w.enemy_alive[index] = false;
+    w.kills += 1;
     if !w.enemy_minion[index] {
         var xp_gain: i64 = 8 + w.wave * 2;
         if w.enemy_kind[index] == KIND_BOSS {
@@ -840,7 +852,7 @@ pub fn defeat_enemy(w: &mut World, app: &mut App, index: i64) {
         } else if w.enemy_kind[index] == KIND_SPAWNER {
             xp_gain += 8
         }
-        w |> grant_xp(xp_gain);
+        grant_xp(w, xp_gain);
     }
     var burst: i64 = 0;
     while burst < 8 {
@@ -850,8 +862,8 @@ pub fn defeat_enemy(w: &mut World, app: &mut App, index: i64) {
         };
         w.particle_x[burst_slot] = w.enemy_x[index];
         w.particle_y[burst_slot] = w.enemy_y[index];
-        w.particle_vx[burst_slot] = (burst_angle |> cos()) * 190.0;
-        w.particle_vy[burst_slot] = (burst_angle |> sin()) * 190.0;
+        w.particle_vx[burst_slot] = cos(burst_angle) * 190.0;
+        w.particle_vy[burst_slot] = sin(burst_angle) * 190.0;
         w.particle_life[burst_slot] = 0.7;
         w.particle_tint[burst_slot] = ENEMY_COLOR;
         burst += 1;
@@ -859,15 +871,17 @@ pub fn defeat_enemy(w: &mut World, app: &mut App, index: i64) {
     if w.enemy_kind[index] == KIND_SPLITTER {
         var shard: i64 = 0;
         while shard < 2 {
-            let shard_slot: i64 = &w.enemy_alive |> free_enemy_slot();
+            let shard_slot: i64 = free_enemy_slot(&w.enemy_alive);
             if shard_slot >= 0 {
-                w.enemy_x[shard_slot] = (w.enemy_x[index] + shard as f64 * 26.0 - 13.0) |> clamp_f64(40.0,
+                w.enemy_x[shard_slot] = clamp_f64((w.enemy_x[index] + shard as f64 * 26.0 - 13.0),
+                    40.0,
                     (WIDTH - 40) as f64);
-                w.enemy_y[shard_slot] = w.enemy_y[index] + 14.0 |> clamp_f64(40.0,
+                w.enemy_y[shard_slot] = clamp_f64(w.enemy_y[index] + 14.0,
+                    40.0,
                     (HEIGHT - 40) as f64);
                 w.enemy_kind[shard_slot] = KIND_SUICIDE;
                 w.enemy_minion[shard_slot] = false;
-                w.enemy_health[shard_slot] = KIND_SUICIDE |> enemy_health_for(w.wave);
+                w.enemy_health[shard_slot] = enemy_health_for(KIND_SUICIDE, w.wave);
                 w.enemy_max[shard_slot] = w.enemy_health[shard_slot];
                 w.enemy_flash[shard_slot] = 0.0;
                 w.enemy_stun[shard_slot] = 0.0;
@@ -886,33 +900,35 @@ pub fn defeat_enemy(w: &mut World, app: &mut App, index: i64) {
     }
     // Coins are the guaranteed part of a kill; weak enemies and summoned
     // brood skip this, and the amount scales with the enemy kind.
-    w |> drop_coins(index);
+    drop_coins(w, index);
     // Loot is a roll: half the kills drop nothing, medium ammo is the common
     // drop, and heavy ammo and a heart share the rest. Light ammo never drops
     // because the primary weapon is endless.
-    let loot_roll: i64 = &mut w.rng |> random::next_range(100);
+    let loot_roll: i64 = random::next_range(&mut w.rng, 100);
     if loot_roll >= 50 {
         if loot_roll < 80 {
-            w |> drop_ammo(w.enemy_x[index], w.enemy_y[index], 1);
+            drop_ammo(w, w.enemy_x[index], w.enemy_y[index], 1);
         } else if loot_roll < 90 {
-            w |> drop_ammo(w.enemy_x[index], w.enemy_y[index], 2);
+            drop_ammo(w, w.enemy_x[index], w.enemy_y[index], 2);
         } else if loot_roll < 100 && !w.heart_active {
             w.heart_active = true;
-            w.heart_x = w.enemy_x[index] |> clamp_f64(40.0, (WIDTH - 40) as f64);
-            w.heart_y = w.enemy_y[index] |> clamp_f64(60.0, (HEIGHT - 40) as f64);
+            w.heart_x = clamp_f64(w.enemy_x[index], 40.0, (WIDTH - 40) as f64);
+            w.heart_y = clamp_f64(w.enemy_y[index], 60.0, (HEIGHT - 40) as f64);
         }
     }
     if w.enemy_kind[index] == KIND_BOSS {
         var boss_drop: i64 = 0;
         while boss_drop < 4 {
-            w |> drop_ammo(w.enemy_x[index] + (boss_drop as f64 - 2.0) * 20.0,
+            drop_ammo(w,
+                w.enemy_x[index] + (boss_drop as f64 - 2.0) * 20.0,
                 w.enemy_y[index] + 20.0,
                 1);
             boss_drop += 1;
         }
         var boss_heavy: i64 = 0;
         while boss_heavy < 2 {
-            w |> drop_ammo(w.enemy_x[index] + (boss_heavy as f64 - 0.5) * 20.0,
+            drop_ammo(w,
+                w.enemy_x[index] + (boss_heavy as f64 - 0.5) * 20.0,
                 w.enemy_y[index] + 34.0,
                 2);
             boss_heavy += 1;
@@ -961,7 +977,7 @@ pub fn sonar_field(w: &mut World, dt: f64) {
                     dir_x = clear_dx / clear_distance;
                     dir_y = clear_dy / clear_distance;
                 } else {
-                    let shot_speed: f64 = w.eb_vx[bullet_index] * w.eb_vx[bullet_index] + w.eb_vy[bullet_index] * w.eb_vy[bullet_index] |> sqrt();
+                    let shot_speed: f64 = sqrt(w.eb_vx[bullet_index] * w.eb_vx[bullet_index] + w.eb_vy[bullet_index] * w.eb_vy[bullet_index]);
                     if shot_speed > 0.001 {
                         dir_x = -w.eb_vx[bullet_index] / shot_speed;
                         dir_y = -w.eb_vy[bullet_index] / shot_speed;
@@ -983,20 +999,20 @@ pub fn update_combat(w: &mut World, app: &mut App) {
     // A pending level reward takes priority over the chest: the player must
     // pick one of three cards before the room continues.
     if w.pending_levels > 0 && !w.card_active {
-        w |> start_level_offer(app);
+        start_level_offer(w, app);
         ret;
     }
     let held: i64 = app.down();
 
     if app.just_pressed(ACTION_USE) {
-        if w |> current_room_type() == ROOM_ARTILLERY {
+        if current_room_type(w) == ROOM_ARTILLERY {
             if !w.chest_open {
                 let {
                     chest_dx: f64 = w.player_x - w.chest_x,
                     chest_dy: f64 = w.player_y - w.chest_y
                 };
                 if chest_dx * chest_dx + chest_dy * chest_dy < 58.0 * 58.0 {
-                    w |> open_chest(app);
+                    open_chest(w, app);
                 }
             }
         } else if current_room_type(w) == ROOM_SHOP && near_shop(w) {
@@ -1013,18 +1029,18 @@ pub fn update_combat(w: &mut World, app: &mut App) {
     // projectiles and pushing enemies for as long as the pulse is alive.
     let sonar_pressed: bool = app.input.right_clicked || app.just_pressed(ACTION_ACCEPT);
     if sonar_pressed && w.cooldown <= 0.0 {
-        w.cooldown = w |> sonar_cooldown_for();
+        w.cooldown = sonar_cooldown_for(w);
         w.pulse_x = w.player_x;
         w.pulse_y = w.player_y;
         w.pulse_life = 0.5;
         audio::sfx(app, audio::SONAR);
     }
     if w.pulse_life > 0.0 {
-        w |> sonar_field(app.dt);
+        sonar_field(w, app.dt);
     }
 
     if app.just_pressed(ACTION_RETRY) {
-        if w |> start_reload() {
+        if start_reload(w) {
             audio::sfx(app, audio::RELOAD_START);
         }
     }
@@ -1051,17 +1067,17 @@ pub fn update_combat(w: &mut World, app: &mut App) {
         fire_up: bool = held & ACTION_FIRE_UP != 0,
         fire_down: bool = held & ACTION_FIRE_DOWN != 0
     };
+    let key_fire: bool = fire_left || fire_right || fire_up || fire_down;
     if app.just_pressed(ACTION_FIRE_LEFT) || app.just_pressed(ACTION_FIRE_RIGHT) || app.just_pressed(ACTION_FIRE_UP) || app.just_pressed(ACTION_FIRE_DOWN) {
         w.mouse_aim = false
     }
     if app.input.mouse_moved {
         w.mouse_aim = true
     }
-    var {
-        fire_dx: f64 = app.input.mouse_x as f64 - w.player_x,
-        fire_dy: f64 = app.input.mouse_y as f64 - w.player_y
-    };
-    if fire_left || fire_right || fire_up || fire_down {
+    // Keyboard aim keeps the last arrow direction; only a real mouse move (or
+    // mouse aim mode) points the gun at the cursor position.
+    var {fire_dx: f64 = w.aim_dx, fire_dy: f64 = w.aim_dy};
+    if key_fire {
         fire_dx = 0.0;
         fire_dy = 0.0;
         if fire_left {
@@ -1076,48 +1092,36 @@ pub fn update_combat(w: &mut World, app: &mut App) {
         if fire_down {
             fire_dy += 1.0
         }
+    } else if w.mouse_aim {
+        fire_dx = app.input.mouse_x as f64 - w.player_x;
+        fire_dy = app.input.mouse_y as f64 - w.player_y;
     }
-    var fire_length: f64 = fire_dx * fire_dx + fire_dy * fire_dy |> sqrt();
+    var fire_length: f64 = sqrt(fire_dx * fire_dx + fire_dy * fire_dy);
     if fire_length > 0.001 {
         fire_dx /= fire_length;
         fire_dy /= fire_length;
     } else {
-        fire_dx = w.aim_dx;
-        fire_dy = w.aim_dy;
-        fire_length = fire_dx * fire_dx + fire_dy * fire_dy |> sqrt();
-        if fire_length < 0.001 {
-            fire_dx = 1.0;
-            fire_dy = 0.0;
-            fire_length = 1.0;
-        }
+        fire_dx = 1.0;
+        fire_dy = 0.0;
+        fire_length = 1.0;
     }
     w.aim_dx = fire_dx;
     w.aim_dy = fire_dy;
+    let {weapon_stats_now: WeaponStats = gun_stats(w, w.weapon)};
     let {
-        key_fire: bool = fire_left || fire_right || fire_up || fire_down,
-        v_held: bool = held & ACTION_AKIMBO != 0,
-        weapon_stats_now: WeaponStats = w |> gun_stats(w.weapon)
-    };
-    let {
-        akimbo: bool = v_held && w.weapon == 0,
-        wants_fire: bool = key_fire || !w.fire_hold && app.input.mouse_down || akimbo,
-        target_x: f64 = if key_fire { w.player_x + fire_dx * 2000.0 } else { app.input.mouse_x as f64 },
-        target_y: f64 = if key_fire { w.player_y + fire_dy * 2000.0 } else { app.input.mouse_y as f64 }
+        wants_fire: bool = key_fire || !w.fire_hold && app.input.mouse_down,
+        target_x: f64 = if key_fire || !w.mouse_aim { w.player_x + fire_dx * 2000.0 } else { app.input.mouse_x as f64 },
+        target_y: f64 = if key_fire || !w.mouse_aim { w.player_y + fire_dy * 2000.0 } else { app.input.mouse_y as f64 }
     };
     if wants_fire && w.fire_cooldown <= 0.0 && w.reload_timer <= 0.0 && w.mag[w.weapon] > 0 {
-        let spent: i64 = if akimbo && w.mag[0] >= 2 { 2 } else { 1 };
+        let spent: i64 = 1;
         w.mag[w.weapon] -= spent;
         w.fire_cooldown = weapon_stats_now.cooldown;
-        if akimbo {
-            w |> spawn_from_muzzle(1, target_x, target_y, 0.0);
-            if spent >= 2 {
-                w |> spawn_from_muzzle(-1, target_x, target_y, 0.0);
-            }
-        } else if w.double_shot {
-            w |> spawn_from_muzzle(1, target_x, target_y, -0.11);
-            w |> spawn_from_muzzle(1, target_x, target_y, 0.11);
+        if w.double_shot {
+            spawn_from_muzzle(w, 1, target_x, target_y, -0.11);
+            spawn_from_muzzle(w, 1, target_x, target_y, 0.11);
         } else {
-            w |> spawn_from_muzzle(1, target_x, target_y, 0.0);
+            spawn_from_muzzle(w, 1, target_x, target_y, 0.0);
         }
         if w.weapon == 2 {
             audio::sfx(app, audio::SHOT_HEAVY);
@@ -1153,14 +1157,14 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                 }
             }
             if w.bullet_life[bullet_step] > 0.0 {
-                let shot_stats: WeaponStats = w |> gun_stats(w.bullet_weapon[bullet_step]);
+                let shot_stats: WeaponStats = gun_stats(w, w.bullet_weapon[bullet_step]);
                 if w.homing {
                     var {
                         homing_target: i64 = -1,
                         homing_score: f64 = 1.0e30,
                         homing_dist: f64 = 0.0
                     };
-                    let bullet_speed: f64 = w.bullet_vx[bullet_step] * w.bullet_vx[bullet_step] + w.bullet_vy[bullet_step] * w.bullet_vy[bullet_step] |> sqrt();
+                    let bullet_speed: f64 = sqrt(w.bullet_vx[bullet_step] * w.bullet_vx[bullet_step] + w.bullet_vy[bullet_step] * w.bullet_vy[bullet_step]);
                     var homing_probe: i64 = 0;
                     while homing_probe < ENEMY_COUNT {
                         if w.enemy_alive[homing_probe] {
@@ -1170,7 +1174,7 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                                 hd: f64 = hx * hx + hy * hy
                             };
                             if hd < HOMING_RANGE * HOMING_RANGE {
-                                let homing_len: f64 = hd |> sqrt();
+                                let homing_len: f64 = sqrt(hd);
                                 // Prefer targets in front without excluding a
                                 // close enemy just behind the round.
                                 var facing: f64 = 0.0;
@@ -1189,7 +1193,7 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                     }
                     if homing_target >= 0 && homing_dist > 0.001 {
                         let {
-                            aim_len: f64 = homing_dist |> sqrt(),
+                            aim_len: f64 = sqrt(homing_dist),
                             want_vx: f64 = (w.enemy_x[homing_target] - w.bullet_x[bullet_step]) / aim_len * bullet_speed,
                             want_vy: f64 = (w.enemy_y[homing_target] - w.bullet_y[bullet_step]) / aim_len * bullet_speed
                         };
@@ -1229,7 +1233,7 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                         w.particle_vx[wall_spark_slot] = (wall_sparks as f64 - 1.0) * 70.0;
                         w.particle_vy[wall_spark_slot] = -90.0;
                         w.particle_life[wall_spark_slot] = 0.3;
-                        w.particle_tint[wall_spark_slot] = 205 |> rgb(160, 255);
+                        w.particle_tint[wall_spark_slot] = rgb(205, 160, 255);
                         wall_sparks += 1;
                     }
                     if w.wall_health[wall_hit] <= 0 {
@@ -1268,8 +1272,8 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                         };
                         w.particle_x[spark_slot] = w.bullet_x[bullet_step];
                         w.particle_y[spark_slot] = w.bullet_y[bullet_step];
-                        w.particle_vx[spark_slot] = (spark_angle |> cos()) * 90.0;
-                        w.particle_vy[spark_slot] = (spark_angle |> sin()) * 90.0;
+                        w.particle_vx[spark_slot] = cos(spark_angle) * 90.0;
+                        w.particle_vy[spark_slot] = sin(spark_angle) * 90.0;
                         w.particle_life[spark_slot] = 0.35;
                         w.particle_tint[spark_slot] = shot_stats.color;
                         sparks += 1;
@@ -1291,7 +1295,7 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                         w.bullet_life[bullet_step] = 0.0
                     }
                     if w.enemy_health[hit_enemy] <= 0 {
-                        w |> defeat_enemy(app, hit_enemy);
+                        defeat_enemy(w, app, hit_enemy);
                     } else {
                         audio::sfx(app, audio::ENEMY_HURT);
                     }
@@ -1308,7 +1312,7 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                                     w.enemy_health[blast_index] -= w.bullet_damage[bullet_step] / 2;
                                     w.enemy_flash[blast_index] = 0.16;
                                     if w.enemy_health[blast_index] <= 0 {
-                                        w |> defeat_enemy(app, blast_index);
+                                        defeat_enemy(w, app, blast_index);
                                     }
                                 }
                             }
@@ -1322,10 +1326,10 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                             };
                             w.particle_x[blast_slot] = w.bullet_x[bullet_step];
                             w.particle_y[blast_slot] = w.bullet_y[bullet_step];
-                            w.particle_vx[blast_slot] = (blast_angle |> cos()) * 210.0;
-                            w.particle_vy[blast_slot] = (blast_angle |> sin()) * 210.0;
+                            w.particle_vx[blast_slot] = cos(blast_angle) * 210.0;
+                            w.particle_vy[blast_slot] = sin(blast_angle) * 210.0;
                             w.particle_life[blast_slot] = 0.4;
-                            w.particle_tint[blast_slot] = 255 |> rgb(150, 90);
+                            w.particle_tint[blast_slot] = rgb(255, 150, 90);
                             blast_spark += 1;
                         }
                     }
@@ -1349,7 +1353,7 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                     if w.eb_bounce[eb_step] > 0 {
                         w.eb_vx[eb_step] = -w.eb_vx[eb_step];
                         w.eb_bounce[eb_step] -= 1;
-                        w.eb_x[eb_step] = w.eb_x[eb_step] |> clamp_f64(10.0, (WIDTH - 10) as f64);
+                        w.eb_x[eb_step] = clamp_f64(w.eb_x[eb_step], 10.0, (WIDTH - 10) as f64);
                     } else {
                         w.eb_life[eb_step] = 0.0
                     }
@@ -1358,7 +1362,7 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                     if w.eb_bounce[eb_step] > 0 {
                         w.eb_vy[eb_step] = -w.eb_vy[eb_step];
                         w.eb_bounce[eb_step] -= 1;
-                        w.eb_y[eb_step] = w.eb_y[eb_step] |> clamp_f64(10.0, (HEIGHT - 10) as f64);
+                        w.eb_y[eb_step] = clamp_f64(w.eb_y[eb_step], 10.0, (HEIGHT - 10) as f64);
                     } else {
                         w.eb_life[eb_step] = 0.0
                     }
@@ -1369,7 +1373,7 @@ pub fn update_combat(w: &mut World, app: &mut App) {
                         eb_dy: f64 = w.player_y - w.eb_y[eb_step]
                     };
                     if eb_dx * eb_dx + eb_dy * eb_dy < 19.0 * 19.0 && w.invulnerable <= 0.0 {
-                        w.invulnerable = w |> invulnerable_time();
+                        w.invulnerable = invulnerable_time(w);
                         w.lives -= 1;
                         w.eb_life[eb_step] = 0.0;
                         audio::sfx(app, audio::PLAYER_HIT);
@@ -1388,11 +1392,11 @@ pub fn update_combat(w: &mut World, app: &mut App) {
             let {
                 touch_dx: f64 = w.enemy_x[touch_index] - w.player_x,
                 touch_dy: f64 = w.enemy_y[touch_index] - w.player_y,
-                touch_distance: f64 = touch_dx * touch_dx + touch_dy * touch_dy |> sqrt()
+                touch_distance: f64 = sqrt(touch_dx * touch_dx + touch_dy * touch_dy)
             };
             if touch_distance > 0.001 && touch_distance < 16.0 + enemy_radius_for(w.enemy_kind[touch_index]) as f64 {
                 if w.invulnerable <= 0.0 {
-                    w.invulnerable = w |> invulnerable_time();
+                    w.invulnerable = invulnerable_time(w);
                     w.lives -= 1;
                     audio::sfx(app, audio::PLAYER_HIT);
                 }
@@ -1427,7 +1431,7 @@ pub fn update_shock(w: &mut World, app: &mut App) {
                             w.enemy_flash[probe] = 0.12;
                             jumps += 1;
                             if w.enemy_health[probe] <= 0 {
-                                w |> defeat_enemy(app, probe);
+                                defeat_enemy(w, app, probe);
                             }
                         }
                     }

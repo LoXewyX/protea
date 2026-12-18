@@ -495,7 +495,7 @@ class StatementsMixin:
                 affine_step = st["value"].get("_affine_state_step_expr")
                 if (
                     target_type == "i64"
-                    and isinstance(affine_step, dict)
+                    and type(affine_step) is dict
                     and self.gen_affine_state_step_to_register(affine_step, target_reg)
                 ):
                     return
@@ -716,7 +716,7 @@ class StatementsMixin:
         Only literals are folded here: their evaluation order is observable to
         nothing, so they can be written straight into the result registers.
         """
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return None
         kind = node.get("kind")
         if kind == "int":

@@ -9,6 +9,8 @@
 // chord roots, chord thirds, lead and bass tables. The three buffers are owned
 // by main and live for the whole run.
 
+use std::{array, bincode, bincode::Reader, fs, io};
+
 use game::audio::chiptune::{
     CHANNEL_COUNT,
     DRUM_HAT,
@@ -25,12 +27,17 @@ use game::audio::chiptune::{
     LAYER_DRUMS,
     LAYER_LEAD,
     LAYER_PADS,
+    SCORE_CONFIG_SIZE,
+    SCORE_HEADER,
+    SCORE_SECTIONS,
+    SCORE_STEPS,
     STEPS_PER_SECTION,
     STYLE_BACKBEAT_KICK,
     STYLE_DRIVE_KICK,
     STYLE_FULL_HATS,
     STYLE_SOFT_PADS,
     STYLE_SUB_DOUBLE,
+    WAVE_NOISE,
     WAVE_PULSE,
     WAVE_SAW,
     WAVE_SINE,
@@ -115,10 +122,10 @@ fn append_phrases(dst: &mut i64[], bank: *i64, form: *i64) {
 @unsafe
 fn write_track_header(dst: &mut i64[], step_us: i64, flags: i64) {
     dst.{
-        step_us |> push(),
-        STEPS |> push(),
-        SECTIONS |> push(),
-        flags |> push(),
+        push(step_us),
+        push(STEPS),
+        push(SECTIONS),
+        push(flags),
     }
 }
 
@@ -130,8 +137,8 @@ fn append_sections(dst: &mut i64[], masks: *i64, chords: *i64, thirds: *i64) {
         dst.push(full_layers);
         index += 1;
     }
-    dst |> append_table(chords, SECTIONS);
-    dst |> append_table(thirds, SECTIONS);
+    append_table(dst, chords, SECTIONS);
+    append_table(dst, thirds, SECTIONS);
 }
 
 fn append_fill(dst: &mut i64[], value: i64, count: i64) {
@@ -151,24 +158,27 @@ fn write_config(dst: &mut i64[], pads_wave: i64, pads_fx: i64) {
         drum_fx: i64 = FX_PLUCK | FX_BEND
     };
     dst.{
-        WAVE_PULSE |> push(),
-        WAVE_SAW |> push(),
-        pads_wave |> push(),
-        WAVE_PULSE |> push(),
-        WAVE_SINE |> push(),
-        WAVE_SAW |> push(),
-        lead_fx |> push(),
-        bass_fx |> push(),
-        pads_fx |> push(),
-        0 |> push(),
-        drum_fx |> push(),
-        FX_UNISON |> push(),
-        1 |> push(),
-        1 |> push(),
-        1 |> push(),
-        1 |> push(),
-        1 |> push(),
-        1 |> push(),
+        push(WAVE_PULSE),
+        push(WAVE_SAW),
+        push(pads_wave),
+        push(WAVE_PULSE),
+        push(WAVE_SINE),
+        push(WAVE_SAW),
+        push(lead_fx),
+        push(bass_fx),
+        push(pads_fx),
+        push(0),
+        push(drum_fx),
+        push(FX_UNISON),
+        push(1),
+        push(1),
+        push(1),
+        push(1),
+        push(1),
+        push(1),
+        push(WAVE_SINE),
+        push(WAVE_NOISE),
+        push(WAVE_NOISE),
     }
 }
 
@@ -308,6 +318,9 @@ fn append_lengths(dst: &mut i64[]) {
 }
 
 pub fn install(menu: &mut i64[], combat: &mut i64[], boss: &mut i64[]) {
+    menu.clear();
+    combat.clear();
+    boss.clear();
     let lead_source: i64[128] = [A4,
         REST,
         C5,
@@ -719,50 +732,205 @@ pub fn install(menu: &mut i64[], combat: &mut i64[], boss: &mut i64[]) {
         boss_style: i64 = STYLE_DRIVE_KICK | STYLE_FULL_HATS | STYLE_SUB_DOUBLE
     };
 
-    menu |> write_track_header(MENU_STEP_US, menu_style);
-    menu |> append_sections(&raw menu_masks[0], &raw menu_chords[0], &raw menu_thirds[0]);
-    menu |> append_lead_bass_notes(&raw lead_source[0],
+    write_track_header(menu, MENU_STEP_US, menu_style);
+    append_sections(menu, &raw menu_masks[0], &raw menu_chords[0], &raw menu_thirds[0]);
+    append_lead_bass_notes(menu,
+        &raw lead_source[0],
         &raw bass_source[0],
         &raw menu_form[0],
         &raw menu_masks[0]);
-    menu |> append_generated_notes(&raw menu_chords[0],
+    append_generated_notes(menu,
+        &raw menu_chords[0],
         &raw menu_thirds[0],
         &raw menu_masks[0],
         menu_style);
-    menu |> append_counter_notes(&raw lead_source[0], &raw menu_form[0], &raw menu_masks[0]);
-    menu |> append_lengths();
-    menu |> append_fill(0, STEPS * CHANNEL_COUNT);
-    menu |> write_config(WAVE_TRIANGLE, FX_PHASER);
-    combat |> write_track_header(COMBAT_STEP_US, combat_style);
-    combat |> append_sections(&raw combat_masks[0], &raw combat_chords[0], &raw combat_thirds[0]);
-    combat |> append_lead_bass_notes(&raw lead_source[0],
+    append_counter_notes(menu, &raw lead_source[0], &raw menu_form[0], &raw menu_masks[0]);
+    append_lengths(menu);
+    append_fill(menu, 0, STEPS * CHANNEL_COUNT);
+    append_fill(menu, 0, STEPS * CHANNEL_COUNT);
+    write_config(menu, WAVE_TRIANGLE, FX_PHASER);
+    write_track_header(combat, COMBAT_STEP_US, combat_style);
+    append_sections(combat, &raw combat_masks[0], &raw combat_chords[0], &raw combat_thirds[0]);
+    append_lead_bass_notes(combat,
+        &raw lead_source[0],
         &raw bass_source[0],
         &raw combat_form[0],
         &raw combat_masks[0]);
-    combat |> append_generated_notes(&raw combat_chords[0],
+    append_generated_notes(combat,
+        &raw combat_chords[0],
         &raw combat_thirds[0],
         &raw combat_masks[0],
         combat_style);
-    combat |> append_counter_notes(&raw lead_source[0], &raw combat_form[0], &raw combat_masks[0]);
-    combat |> append_lengths();
-    combat |> append_fill(0, STEPS * CHANNEL_COUNT);
-    combat |> write_config(WAVE_SAW, FX_PLUCK | FX_UNISON);
-    boss |> write_track_header(BOSS_STEP_US, boss_style);
-    boss |> append_sections(&raw boss_masks[0], &raw boss_chords[0], &raw boss_thirds[0]);
-    boss |> append_lead_bass_notes(&raw lead_source[0],
+    append_counter_notes(combat, &raw lead_source[0], &raw combat_form[0], &raw combat_masks[0]);
+    append_lengths(combat);
+    append_fill(combat, 0, STEPS * CHANNEL_COUNT);
+    append_fill(combat, 0, STEPS * CHANNEL_COUNT);
+    write_config(combat, WAVE_SAW, FX_PLUCK | FX_UNISON);
+    write_track_header(boss, BOSS_STEP_US, boss_style);
+    append_sections(boss, &raw boss_masks[0], &raw boss_chords[0], &raw boss_thirds[0]);
+    append_lead_bass_notes(boss,
+        &raw lead_source[0],
         &raw bass_source[0],
         &raw boss_form[0],
         &raw boss_masks[0]);
-    boss |> append_generated_notes(&raw boss_chords[0],
+    append_generated_notes(boss,
+        &raw boss_chords[0],
         &raw boss_thirds[0],
         &raw boss_masks[0],
         boss_style);
-    boss |> append_counter_notes(&raw lead_source[0], &raw boss_form[0], &raw boss_masks[0]);
-    boss |> append_lengths();
-    boss |> append_fill(0, STEPS * CHANNEL_COUNT);
-    boss |> write_config(WAVE_SAW, FX_PLUCK | FX_UNISON);
+    append_counter_notes(boss, &raw lead_source[0], &raw boss_form[0], &raw boss_masks[0]);
+    append_lengths(boss);
+    append_fill(boss, 0, STEPS * CHANNEL_COUNT);
+    append_fill(boss, 0, STEPS * CHANNEL_COUNT);
+    write_config(boss, WAVE_SAW, FX_PLUCK | FX_UNISON);
 
-    0 |> request_score(menu.as_ptr(), STEPS);
-    1 |> request_score(combat.as_ptr(), STEPS);
-    2 |> request_score(boss.as_ptr(), STEPS);
+    request_score(0, menu.as_ptr(), STEPS);
+    request_score(1, combat.as_ptr(), STEPS);
+    request_score(2, boss.as_ptr(), STEPS);
+}
+
+pub const {SONGS_VERSION: u32 = 1, SONGS_CAPACITY: i64 = 12800};
+// Number of i64 entries a valid score needs for its header's sections and steps.
+fn score_used_len(score: &i64[]) -> i64 {
+    if score.len() <= SCORE_HEADER {
+        ret score.len()
+    }
+    let {steps: i64 = (*score)[SCORE_STEPS], sections: i64 = (*score)[SCORE_SECTIONS]};
+    if steps <= 0 || sections <= 0 {
+        ret score.len()
+    }
+    let needed: i64 = SCORE_HEADER + sections * 3 + steps * CHANNEL_COUNT * 4 + SCORE_CONFIG_SIZE;
+    if needed > score.len() { ret score.len() }
+    needed
+}
+pub fn songs_path() -> &str {
+    "orb_drift_songs.bin"
+}
+
+// Write the three edited score tables to the binary song file.
+pub fn save_songs(menu: &i64[], combat: &i64[], boss: &i64[]) -> error? {
+    var bytes: u8[] = bincode::new_bytes();
+    let {
+        len_menu: i64 = score_used_len(menu),
+        len_combat: i64 = score_used_len(combat),
+        len_boss: i64 = score_used_len(boss)
+    };
+    bincode::{
+        write_u32(&mut bytes, SONGS_VERSION),
+        write_u64(&mut bytes, len_menu as u64),
+        write_u64(&mut bytes, len_combat as u64),
+        write_u64(&mut bytes, len_boss as u64),
+    }
+    var i: i64 = 0;
+    while i < len_menu {
+        bincode::write_i64(&mut bytes, (*menu)[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < len_combat {
+        bincode::write_i64(&mut bytes, (*combat)[i]);
+        i += 1;
+    }
+    i = 0;
+    while i < len_boss {
+        bincode::write_i64(&mut bytes, (*boss)[i]);
+        i += 1;
+    }
+    let written, failure = io::write_file_slice(songs_path(), as_slice(&bytes));
+    bytes.free();
+    if failure != null {
+        ret failure
+    }
+    if written < 0 {
+        ret error("music: write failed")
+    }
+}
+
+fn read_score(reader: &mut Reader, dst: &mut i64[], count: i64) -> bool {
+    if count <= 0 || count > SONGS_CAPACITY || count > bincode::remaining(reader) / 8 {
+        ret false
+    }
+    dst.clear();
+    var index: i64 = 0;
+    while index < count {
+        let value, value_error = bincode::read_i64(reader);
+        if value_error != null {
+            ret false
+        }
+        let _ = dst.push(value);
+        index += 1;
+    }
+    if count <= SCORE_HEADER {
+        ret false
+    }
+    let {steps_value: i64 = (*dst)[SCORE_STEPS], sections_value: i64 = (*dst)[SCORE_SECTIONS]};
+    if steps_value <= 0 || sections_value <= 0 || steps_value % STEPS_PER_SECTION != 0 {
+        ret false
+    }
+    let expected: i64 = SCORE_HEADER + sections_value * 3 + steps_value * CHANNEL_COUNT * 4 + SCORE_CONFIG_SIZE;
+    expected == count && steps_value / STEPS_PER_SECTION == sections_value
+}
+
+// Load the saved score tables. Returns false when the file is missing or invalid.
+@unsafe
+pub fn load_songs(menu: &mut i64[], combat: &mut i64[], boss: &mut i64[]) -> bool {
+    let path: &str = songs_path();
+    if !(fs::exists(path)) {
+        ret false
+    }
+    let raw: i8[] = io::read_file(path);
+    if raw.len() <= 0 {
+        raw.free();
+        ret false;
+    }
+    // Raw bytes: read through a pointer, because i8[] indexing decodes UTF-8.
+    var bytes: u8[] = array::new<u8>(raw.len());
+    let base: *i8 = &raw raw[0];
+    var i: i64 = 0;
+    while i < raw.len() {
+        var byte: i64 = base[i] as i64;
+        if byte < 0 {
+            byte += 256
+        }
+        let _ = bytes.push(byte as u8);
+        i += 1;
+    }
+    raw.free();
+    var reader: Reader = bincode::new_reader(&bytes);
+    let version, version_error = bincode::read_u32(&mut reader);
+    let len_menu_u64, len_menu_error = bincode::read_u64(&mut reader);
+    let len_combat_u64, len_combat_error = bincode::read_u64(&mut reader);
+    let len_boss_u64, len_boss_error = bincode::read_u64(&mut reader);
+    let {
+        len_menu: i64 = len_menu_u64 as i64,
+        len_combat: i64 = len_combat_u64 as i64,
+        len_boss: i64 = len_boss_u64 as i64
+    };
+    var ok: bool = version_error == null && version == SONGS_VERSION && len_menu_error == null && len_combat_error == null && len_boss_error == null && len_menu > 0 && len_menu <= SONGS_CAPACITY && len_combat > 0 && len_combat <= SONGS_CAPACITY && len_boss > 0 && len_boss <= SONGS_CAPACITY;
+    if ok {
+        ok = read_score(&mut reader, menu, len_menu)
+    }
+    if ok {
+        ok = read_score(&mut reader, combat, len_combat)
+    }
+    if ok {
+        ok = read_score(&mut reader, boss, len_boss)
+    }
+    if ok {
+        ok = bincode::remaining(&reader) == 0
+    }
+    bytes.free();
+    ok
+}
+
+// Load from the song file, or build the default track once and save it.
+pub fn load_or_install(menu: &mut i64[], combat: &mut i64[], boss: &mut i64[]) {
+    if load_songs(menu, combat, boss) {
+        request_score(0, menu.as_ptr(), STEPS);
+        request_score(1, combat.as_ptr(), STEPS);
+        request_score(2, boss.as_ptr(), STEPS);
+        ret;
+    }
+    install(menu, combat, boss);
+    let _ = save_songs(menu, combat, boss);
 }

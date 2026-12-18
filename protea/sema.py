@@ -274,7 +274,7 @@ class SemanticAnalyzer:
         """Capture type references before aliases are resolved into ABI types."""
 
         def mark_type(typ: Any) -> None:
-            if typ is None or isinstance(typ, (dict, list, tuple)):
+            if typ is None or (type(typ) is dict or type(typ) is list or type(typ) is tuple):
                 return
             if isinstance(typ, str):
                 name = typ
@@ -302,7 +302,7 @@ class SemanticAnalyzer:
                 mark_type(item)
 
         def walk(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 for key in ("type", "ret", "target"):
                     if key in value:
                         mark_type(value[key])
@@ -315,18 +315,18 @@ class SemanticAnalyzer:
                 for child_key, child in value.items():
                     if child_key in ("type", "ret", "target"):
                         continue
-                    if child_key == "params" and isinstance(child, list):
+                    if child_key == "params" and type(child) is list:
                         for param in child:
-                            if isinstance(param, (list, tuple)) and len(param) == 2:
+                            if (type(param) is list or type(param) is tuple) and len(param) == 2:
                                 mark_type(param[1])
                         continue
-                    if child_key == "fields" and isinstance(child, list):
+                    if child_key == "fields" and type(child) is list:
                         for field in child:
-                            if isinstance(field, (list, tuple)) and len(field) == 2:
+                            if (type(field) is list or type(field) is tuple) and len(field) == 2:
                                 mark_type(field[1])
                         continue
                     walk(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     walk(child)
 
@@ -349,12 +349,12 @@ class SemanticAnalyzer:
             used.update(_explicit_lifetimes(fn.get("ret")))
 
             def visit(value: Any, used: set[str] = used) -> None:
-                if isinstance(value, dict):
+                if type(value) is dict:
                     if "type" in value:
                         used.update(_explicit_lifetimes(value["type"]))
                     for child in value.values():
                         visit(child)
-                elif isinstance(value, (list, tuple)):
+                elif (type(value) is list or type(value) is tuple):
                     for child in value:
                         visit(child)
 
@@ -564,7 +564,7 @@ class SemanticAnalyzer:
     def _substitute_generic_ast(
         self, value: Any, substitutions: dict[str, Any]
     ) -> None:
-        if isinstance(value, dict):
+        if type(value) is dict:
             for key, child in list(value.items()):
                 if key == "_type":
                     continue
@@ -575,11 +575,11 @@ class SemanticAnalyzer:
                         self._substitute_generic_type(item, substitutions)
                         for item in child
                     ]
-                elif key == "target" and not isinstance(child, dict):
+                elif key == "target" and not type(child) is dict:
                     value[key] = self._substitute_generic_type(child, substitutions)
                 else:
                     self._substitute_generic_ast(child, substitutions)
-        elif isinstance(value, list):
+        elif type(value) is list:
             for child in value:
                 self._substitute_generic_ast(child, substitutions)
 
@@ -914,10 +914,10 @@ class SemanticAnalyzer:
             if st.get("kind") == "for_in":
                 pass
             for value in st.values():
-                if isinstance(value, list):
-                    if value and isinstance(value[0], dict):
+                if type(value) is list:
+                    if value and type(value[0]) is dict:
                         self._resolve_statement_types(value, self_type)
-                elif isinstance(value, dict) and "kind" in value:
+                elif type(value) is dict and "kind" in value:
                     self._resolve_expression_types(value, self_type)
 
     def _resolve_expression_types(
@@ -926,13 +926,13 @@ class SemanticAnalyzer:
         for key, value in list(node.items()):
             if key in ("type", "_type", "_element_type"):
                 continue
-            if isinstance(value, dict) and "kind" in value:
+            if type(value) is dict and "kind" in value:
                 self._resolve_expression_types(value, self_type)
-            elif isinstance(value, list):
+            elif type(value) is list:
                 for item in value:
-                    if isinstance(item, tuple) and len(item) == 2:
+                    if type(item) is tuple and len(item) == 2:
                         continue
-                    if isinstance(item, dict) and "kind" in item:
+                    if type(item) is dict and "kind" in item:
                         self._resolve_expression_types(item, self_type)
         if node.get("kind") == "struct_lit":
             pass
@@ -962,9 +962,7 @@ class SemanticAnalyzer:
                     )
                 trait_associated = trait.get("associated_types", [])
                 impl_associated = implementation.get("associated_types", {})
-                if not isinstance(trait_associated, list) or not isinstance(
-                    impl_associated, dict
-                ):
+                if not type(trait_associated) is list or not type(impl_associated) is dict:
                     raise ProteaError(
                         f"trait {target_name}: {trait_name}: invalid associated type declarations"
                     )
@@ -1065,7 +1063,7 @@ class SemanticAnalyzer:
         names: set[str] = set(self._raw_declared_type_names)
 
         def mark_type(typ: Any) -> None:
-            if typ is None or isinstance(typ, (dict, list, tuple)):
+            if typ is None or (type(typ) is dict or type(typ) is list or type(typ) is tuple):
                 return
             if isinstance(typ, str):
                 name = typ
@@ -1093,7 +1091,7 @@ class SemanticAnalyzer:
                 mark_type(item)
 
         def walk(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 for key in ("type", "ret", "target"):
                     if key in value:
                         mark_type(value[key])
@@ -1106,18 +1104,18 @@ class SemanticAnalyzer:
                 for child_key, child in value.items():
                     if child_key in ("type", "ret", "target"):
                         continue
-                    if child_key == "params" and isinstance(child, list):
+                    if child_key == "params" and type(child) is list:
                         for param in child:
-                            if isinstance(param, (list, tuple)) and len(param) == 2:
+                            if (type(param) is list or type(param) is tuple) and len(param) == 2:
                                 mark_type(param[1])
                         continue
-                    if child_key == "fields" and isinstance(child, list):
+                    if child_key == "fields" and type(child) is list:
                         for field in child:
-                            if isinstance(field, (list, tuple)) and len(field) == 2:
+                            if (type(field) is list or type(field) is tuple) and len(field) == 2:
                                 mark_type(field[1])
                         continue
                     walk(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     walk(child)
 
@@ -1212,14 +1210,14 @@ class SemanticAnalyzer:
         referenced: set[str] = set()
 
         def walk(value: Any, owner: str) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") in ("call", "fn_ref"):
                     target = value.get("name")
                     if isinstance(target, str) and target != owner:
                         referenced.add(target)
                 for child in value.values():
                     walk(child, owner)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     walk(child, owner)
 
@@ -1515,14 +1513,14 @@ class FunctionSemantics:
         # Statements nested inside an expression (currently match block arms)
         # declare locals too; collect them so type checking can resolve them.
         def scan_expressions(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "match":
                     for arm in value.get("arms", []):
                         if arm.get("block") is not None:
                             walk(arm["block"])
                 for child in value.values():
                     scan_expressions(child)
-            elif isinstance(value, list):
+            elif type(value) is list:
                 for child in value:
                     scan_expressions(child)
 
@@ -1834,7 +1832,7 @@ class FunctionSemantics:
         """
 
         def reject_control(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("defer"):
                     raise ProteaError(
                         f"function {self.name}: nested defer is not supported"
@@ -1845,19 +1843,19 @@ class FunctionSemantics:
                     )
                 for child in value.values():
                     reject_control(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     reject_control(child)
 
         def reject_nested_defer(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("defer"):
                     raise ProteaError(
                         f"function {self.name}: defer must appear directly in the function body"
                     )
                 for child in value.values():
                     reject_nested_defer(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     reject_nested_defer(child)
 
@@ -1974,10 +1972,10 @@ class FunctionSemantics:
                     collect(st["body"])
 
         def collect_expr(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 for child in value.values():
                     collect_expr(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     collect_expr(child)
 
@@ -1989,7 +1987,7 @@ class FunctionSemantics:
         declared_names = {name for name, _ in declared}
 
         def walk(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 # Only expression references count; a declaration statement also
                 # has kind "var" but no resolved `_type` of its own. A later
                 # read or plain write both prove the binding is used.
@@ -2005,7 +2003,7 @@ class FunctionSemantics:
                         used.add(base)
                 for child in value.values():
                     walk(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     walk(child)
 
@@ -3289,7 +3287,7 @@ class FunctionSemantics:
             op = node["op"]
             if op in ("&", "&mut", "&raw"):
                 place = node["value"]
-                if isinstance(place, dict) and place.get("kind") == "index":
+                if type(place) is dict and place.get("kind") == "index":
                     # A borrow needs an address, so keep text indexing on the
                     # underlying i8 element: `&raw s[0]` stays a `*i8` pointer
                     # into the buffer instead of lowering to `char_at`.
@@ -3669,7 +3667,7 @@ class FunctionSemantics:
                         f"function {self.name}: panic expects &str, got {type_name(self.expr_type(node['args'][0]))}"
                     )
                 arg = node["args"][0]
-                if isinstance(arg, dict) and arg.get("kind") == "string":
+                if type(arg) is dict and arg.get("kind") == "string":
                     location = f"{self.owner.program.get('_source_path', '')}:{self.fn.get('line', node.get('line', 0))}"
                     arg = dict(arg)
                     arg["value"] = f"{location}: {arg.get('value', '')}"
@@ -3948,7 +3946,7 @@ class FunctionSemantics:
                 legacy_array_mutator = _is_array_mutating_symbol(external_link)
                 if native_spec.get("mutates_first_arg") or legacy_array_mutator:
                     target = node["args"][0] if node["args"] else None
-                    if isinstance(target, dict) and target.get("kind") == "var":
+                    if type(target) is dict and target.get("kind") == "var":
                         target_info = self.lookup(target["name"])
                         if (
                             not isinstance(target_info["type"], DynamicArrayType)
@@ -3958,7 +3956,7 @@ class FunctionSemantics:
                                 f"function {self.name}: {node['name']} requires a mutable dynamic array declared with var or an exclusive reference"
                             )
                     elif (
-                        isinstance(target, dict)
+                        type(target) is dict
                         and target.get("kind") == "unary"
                         and target.get("op") == "*"
                         and target.get("value", {}).get("kind") == "var"
@@ -3974,7 +3972,7 @@ class FunctionSemantics:
                                 f"function {self.name}: {node['name']} requires an exclusive reference to a dynamic array"
                             )
                     elif (
-                        isinstance(target, dict)
+                        type(target) is dict
                         and target.get("kind") == "member"
                         and isinstance(self.expr_type(target), DynamicArrayType)
                     ):
@@ -5044,7 +5042,7 @@ class FunctionSemantics:
                 # Remember the owner so `_borrow_check` can reject mutating it
                 # while the view is used. Map views already carry the field.
                 def text_argument_owner(value: Any) -> str | None:
-                    if not isinstance(value, dict):
+                    if not type(value) is dict:
                         return None
                     kind = value.get("kind")
                     if kind == "unary" and value.get("op") in ("&", "&mut"):
@@ -5108,7 +5106,7 @@ class FunctionSemantics:
             st["_type"] = got
         elif kind == "assign":
             if (
-                isinstance(st["target"], dict)
+                type(st['target']) is dict
                 and st["target"].get("kind") == "index"
             ):
                 # Assignment writes an element, so keep the underlying i8 byte
@@ -5857,7 +5855,7 @@ class FunctionSemantics:
             return set()
 
         def visit_expr(node: Any, state: set[str], *, consume: bool = False) -> None:
-            if not isinstance(node, dict) or "kind" not in node:
+            if not type(node) is dict or "kind" not in node:
                 return
             kind = node["kind"]
             if kind == "var":
@@ -5958,15 +5956,15 @@ class FunctionSemantics:
             for key, value in node.items():
                 if key.startswith("_") or key in ("name", "type", "op", "inclusive"):
                     continue
-                if isinstance(value, dict):
+                if type(value) is dict:
                     visit_expr(value, state)
-                elif isinstance(value, list):
+                elif type(value) is list:
                     for item in value:
-                        if isinstance(item, dict) and "kind" in item:
+                        if type(item) is dict and "kind" in item:
                             visit_expr(item, state)
-                        elif isinstance(item, tuple):
+                        elif type(item) is tuple:
                             for part in item:
-                                if isinstance(part, dict) and "kind" in part:
+                                if type(part) is dict and "kind" in part:
                                     visit_expr(part, state)
 
         def join_states(*states: set[str]) -> set[str]:
@@ -5979,7 +5977,7 @@ class FunctionSemantics:
             items: list[dict[str, Any]], owner_name: str
         ) -> bool:
             def inspect(value: Any) -> bool:
-                if isinstance(value, dict):
+                if type(value) is dict:
                     if value.get("kind") == "assign":
                         target = value.get("target", {})
                         if (
@@ -6026,18 +6024,15 @@ class FunctionSemantics:
                         for key, child in value.items()
                         if not key.startswith("_")
                     )
-                if isinstance(value, (list, tuple)):
+                if (type(value) is list or type(value) is tuple):
                     return any(inspect(child) for child in value)
                 return False
 
             return inspect(items)
 
-        loop_depth = 0
-
         def visit_block(
             items: list[dict[str, Any]], state: set[str]
         ) -> tuple[set[str], bool]:
-            nonlocal loop_depth
             state = set(state)
             reachable = True
             for st in items:
@@ -6160,21 +6155,13 @@ class FunctionSemantics:
                         iteration = set(body_state)
                         if st.get("cond") is not None:
                             visit_expr(st["cond"], iteration)
-                        loop_depth += 1
-                        try:
-                            iteration, _body_reachable = visit_block(
-                                st["body"], iteration
-                            )
-                        finally:
-                            loop_depth -= 1
+                        iteration, _body_reachable = visit_block(
+                            st["body"], iteration
+                        )
                         if kind == "for":
-                            loop_depth += 1
-                            try:
-                                iteration, _ = visit_block(
-                                    st.get("post", []), iteration
-                                )
-                            finally:
-                                loop_depth -= 1
+                            iteration, _ = visit_block(
+                                st.get("post", []), iteration
+                            )
                         merged = join_states(entry_state, iteration)
                         if merged == body_state:
                             break
@@ -6190,11 +6177,7 @@ class FunctionSemantics:
                     entry_state = set(state)
                     body_state = set(entry_state)
                     for _ in range(max(2, len(owned) + 2)):
-                        loop_depth += 1
-                        try:
-                            body_state, _ = visit_block(st["body"], set(body_state))
-                        finally:
-                            loop_depth -= 1
+                        body_state, _ = visit_block(st["body"], set(body_state))
                         if body_state == entry_state:
                             break
                         merged = join_states(entry_state, body_state)
@@ -6398,7 +6381,7 @@ class FunctionSemantics:
                 source_owner: str | None = None
                 source_mutable = False
                 source_place: tuple[str, tuple[tuple[str, str], ...]] | None = None
-                if isinstance(init, dict):
+                if type(init) is dict:
                     if init.get("kind") == "call" and init.get("_slice_from_array"):
                         args = init.get("args", [])
                         if args:
@@ -6567,12 +6550,12 @@ class FunctionSemantics:
             return [set(path) for path in unique]
 
         def expression_name_paths(expr: Any) -> list[set[str]]:
-            if isinstance(expr, (list, tuple)):
+            if (type(expr) is list or type(expr) is tuple):
                 paths = [set()]
                 for item in expr:
                     paths = combine_name_paths(paths, expression_name_paths(item))
                 return paths
-            if not isinstance(expr, dict):
+            if not type(expr) is dict:
                 return [set()]
 
             kind = expr.get("kind")
@@ -6612,7 +6595,7 @@ class FunctionSemantics:
             for key, child in expr.items():
                 if key in ("kind", "name", "type", "mutable", "op") or key.startswith("_"):
                     continue
-                if isinstance(child, (dict, list, tuple)):
+                if (type(child) is dict or type(child) is list or type(child) is tuple):
                     paths = combine_name_paths(paths, expression_name_paths(child))
             return paths
 
@@ -6640,14 +6623,14 @@ class FunctionSemantics:
             expr: Any,
         ) -> list[tuple[set[str], list[dict[str, Any]], set[str]]]:
             empty = [ (set(), [], set()) ]
-            if isinstance(expr, (list, tuple)):
+            if (type(expr) is list or type(expr) is tuple):
                 paths = empty
                 for item in expr:
                     paths = combine_effect_paths(
                         paths, expression_effect_paths(item)
                     )
                 return paths
-            if not isinstance(expr, dict):
+            if not type(expr) is dict:
                 return empty
 
             kind = expr.get("kind")
@@ -6689,7 +6672,7 @@ class FunctionSemantics:
             for key, child in expr.items():
                 if key in ("kind", "name", "type", "mutable", "op") or key.startswith("_"):
                     continue
-                if isinstance(child, (dict, list, tuple)):
+                if (type(child) is dict or type(child) is list or type(child) is tuple):
                     paths = combine_effect_paths(
                         paths, expression_effect_paths(child)
                     )
@@ -7058,7 +7041,7 @@ class FunctionSemantics:
         if index is None or index >= len(args):
             return
         target = args[index]
-        if not isinstance(target, dict) or target.get("kind") not in ("var", "fn_ref"):
+        if not type(target) is dict or target.get("kind") not in ("var", "fn_ref"):
             return
         target_name = target.get("name")
         target_type = self.expr_type(target)
@@ -7336,23 +7319,23 @@ def _is_array_mutating_symbol(name: str) -> bool:
 
 
 def _call_expressions(value: Any):
-    if isinstance(value, dict):
+    if type(value) is dict:
         if value.get("kind") == "call":
             yield value
         for child in value.values():
             yield from _call_expressions(child)
-    elif isinstance(value, list):
+    elif type(value) is list:
         for child in value:
             yield from _call_expressions(child)
 
 
 def _move_out_nodes(value: Any):
-    if isinstance(value, dict):
+    if type(value) is dict:
         if value.get("kind") == "var" and value.get("_move_out"):
             yield value
         for child in value.values():
             yield from _move_out_nodes(child)
-    elif isinstance(value, (list, tuple)):
+    elif (type(value) is list or type(value) is tuple):
         for child in value:
             yield from _move_out_nodes(child)
 
@@ -7365,13 +7348,13 @@ def _names_used(st: dict[str, Any]) -> set[str]:
     result: set[str] = set()
 
     def visit(value: Any) -> None:
-        if isinstance(value, dict):
+        if type(value) is dict:
             if value.get("kind") == "var" and value["name"] != "_":
                 result.add(value["name"])
             for key, child in value.items():
                 if key not in ("name", "type", "mutable"):
                     visit(child)
-        elif isinstance(value, list):
+        elif type(value) is list:
             for child in value:
                 visit(child)
 

@@ -74,11 +74,11 @@ pub fn card_rarity_name(rarity: i64) -> &str {
 
 pub fn rarity_color(rarity: i64) -> u32 {
     match rarity {
-        RARITY_COMMON => 166 |> rgb(176, 194),
-        RARITY_RARE => 96 |> rgb(176, 255),
-        RARITY_EPIC => 196 |> rgb(126, 255),
-        RARITY_LEGENDARY => 255 |> rgb(190, 76),
-        _ => 255 |> rgb(92, 128),
+        RARITY_COMMON => rgb(166, 176, 194),
+        RARITY_RARE => rgb(96, 176, 255),
+        RARITY_EPIC => rgb(196, 126, 255),
+        RARITY_LEGENDARY => rgb(255, 190, 76),
+        _ => rgb(255, 92, 128),
     }
 }
 
@@ -109,7 +109,7 @@ pub fn card_cost_text(card: i64) -> &str {
 }
 
 pub fn ammo_total(w: &World, slot: i64) -> i64 {
-    if slot |> ammo_is_infinite() {
+    if ammo_is_infinite(slot) {
         ret 999
     }
     w.mag[slot] + w.reserve[slot]
@@ -128,11 +128,11 @@ pub fn spend_ammo(w: &mut World, slot: i64, amount: i64) {
 }
 
 pub fn card_affordable(w: &World, card: i64) -> bool {
-    let kind: i64 = card |> card_cost_kind();
+    let kind: i64 = card_cost_kind(card);
     match kind {
-        1 => w |> ammo_total(1) >= card |> card_cost_amount(),
-        2 => w |> ammo_total(2) >= card |> card_cost_amount(),
-        3 => w.max_lives > card |> card_cost_amount(),
+        1 => ammo_total(w, 1) >= card_cost_amount(card),
+        2 => ammo_total(w, 2) >= card_cost_amount(card),
+        3 => w.max_lives > card_cost_amount(card),
         _ => true,
     }
 }
@@ -156,13 +156,13 @@ pub fn record_owned_card(w: &mut World, card: i64) {
 // Apply one card and play its feedback without touching the offer or chest.
 // Shared by the level reward pick and the chest's free card.
 pub fn grant_card(w: &mut World, card: i64) {
-    w |> apply_card(card);
-    w |> record_owned_card(card);
+    apply_card(w, card);
+    record_owned_card(w, card);
     // A brief flash: three quarters of a second of banner and ring, gone
     // before it can cover the room the player is about to re-enter.
     w.card_fx = 0.75;
     w.card_fx_card = card;
-    let spark_tint: u32 = card |> card_accent();
+    let spark_tint: u32 = card_accent(card);
     var spark: i64 = 0;
     while spark < 12 {
         let {
@@ -171,8 +171,8 @@ pub fn grant_card(w: &mut World, card: i64) {
         };
         w.particle_x[spark_slot] = w.player_x;
         w.particle_y[spark_slot] = w.player_y;
-        w.particle_vx[spark_slot] = (spark_angle |> cos()) * 190.0;
-        w.particle_vy[spark_slot] = (spark_angle |> sin()) * 190.0;
+        w.particle_vx[spark_slot] = cos(spark_angle) * 190.0;
+        w.particle_vy[spark_slot] = sin(spark_angle) * 190.0;
         w.particle_life[spark_slot] = 0.75;
         w.particle_tint[spark_slot] = spark_tint;
         spark += 1;
@@ -182,12 +182,12 @@ pub fn grant_card(w: &mut World, card: i64) {
 // Returns false when the card is locked behind its price (ammo or a heart).
 pub fn choose_card(w: &mut World, choice: i64) -> bool {
     let {
-        kind: i64 = w.card_choice[choice] |> card_cost_kind(),
-        amount: i64 = w.card_choice[choice] |> card_cost_amount()
+        kind: i64 = card_cost_kind(w.card_choice[choice]),
+        amount: i64 = card_cost_amount(w.card_choice[choice])
     };
     let can_pay: bool = match kind {
-        1 => w |> ammo_total(1) >= amount,
-        2 => w |> ammo_total(2) >= amount,
+        1 => ammo_total(w, 1) >= amount,
+        2 => ammo_total(w, 2) >= amount,
         // The mythic price is a heart slot, so one container always remains.
         3 => w.max_lives > amount,
         _ => true,
@@ -197,15 +197,15 @@ pub fn choose_card(w: &mut World, choice: i64) -> bool {
         ret false;
     }
     match kind {
-        1 => w |> spend_ammo(1, amount),
-        2 => w |> spend_ammo(2, amount),
+        1 => spend_ammo(w, 1, amount),
+        2 => spend_ammo(w, 2, amount),
         3 => {
             w.max_lives -= amount;
             w.lives = if w.lives > w.max_lives { w.max_lives } else { w.lives };
         },
         _ => {},
     }
-    w |> grant_card(w.card_choice[choice]);
+    grant_card(w, w.card_choice[choice]);
     w.card_active = false;
     w.card_offer_ready = false;
     w.card_notice = 0.0;
@@ -226,7 +226,7 @@ pub fn card_at(mx: i64, my: i64) -> i64 {
     }
     var row: i64 = 0;
     while row < 3 {
-        let x: i64 = row |> card_x_for();
+        let x: i64 = card_x_for(row);
         if mx >= x && mx < x + CARD_WIDTH {
             ret row
         }
@@ -237,196 +237,196 @@ pub fn card_at(mx: i64, my: i64) -> i64 {
 
 pub fn card_accent(card: i64) -> u32 {
     ret match card {
-        0 => 110 |> rgb(215, 255),
-        1 => 255 |> rgb(210, 90),
-        2 => 255 |> rgb(110, 100),
-        3 => 255 |> rgb(170, 90),
-        4 => 120 |> rgb(230, 255),
-        5 => 255 |> rgb(120, 200),
-        6 => 120 |> rgb(240, 190),
-        7 => 255 |> rgb(110, 140),
-        8 => 140 |> rgb(255, 150),
-        9 => 130 |> rgb(190, 255),
-        10 => 190 |> rgb(150, 255),
-        15 => 120 |> rgb(235, 220),
-        _ => 255 |> rgb(235, 150),
+        0 => rgb(110, 215, 255),
+        1 => rgb(255, 210, 90),
+        2 => rgb(255, 110, 100),
+        3 => rgb(255, 170, 90),
+        4 => rgb(120, 230, 255),
+        5 => rgb(255, 120, 200),
+        6 => rgb(120, 240, 190),
+        7 => rgb(255, 110, 140),
+        8 => rgb(140, 255, 150),
+        9 => rgb(130, 190, 255),
+        10 => rgb(190, 150, 255),
+        15 => rgb(120, 235, 220),
+        _ => rgb(255, 235, 150),
     };
 }
 
 // Small illustration per card, drawn with the same primitives as the HUD so a
 // card reads at a glance without adding art assets.
 pub fn draw_card_icon(app: &mut App, card: i64, cx: i64, cy: i64) {
-    let {color: u32 = card |> card_accent(), shade: u32 = color |> mix(0 |> rgb(0, 0), 0.4)};
+    let {color: u32 = card_accent(card), shade: u32 = mix(color, rgb(0, 0, 0), 0.4)};
     app.{
-        cx |> fill_circle(cy, 23, color |> mix(4 |> rgb(6, 20), 0.8)),
-        cx |> circle(cy, 23, shade),
+        fill_circle(cx, cy, 23, mix(color, rgb(4, 6, 20), 0.8)),
+        circle(cx, cy, 23, shade),
     }
     match card {
         0 => {
             // Small magazine: two upright cartridges with bright noses.
             app.{
-                cx - 7 |> fill_circle(cy - 7, 5, color),
-                cx - 12 |> fill_rect(cy - 7, 11, 18, color),
-                cx - 12 |> fill_rect(cy + 7, 11, 5, shade),
-                cx + 7 |> fill_circle(cy - 7, 5, color),
-                cx + 2 |> fill_rect(cy - 7, 11, 18, color),
-                cx + 2 |> fill_rect(cy + 7, 11, 5, shade),
-                cx - 10 |> fill_rect(cy - 6, 2, 8, color |> mix(255 |> rgb(255, 255), 0.5)),
-                cx + 4 |> fill_rect(cy - 6, 2, 8, color |> mix(255 |> rgb(255, 255), 0.5)),
+                fill_circle(cx - 7, cy - 7, 5, color),
+                fill_rect(cx - 12, cy - 7, 11, 18, color),
+                fill_rect(cx - 12, cy + 7, 11, 5, shade),
+                fill_circle(cx + 7, cy - 7, 5, color),
+                fill_rect(cx + 2, cy - 7, 11, 18, color),
+                fill_rect(cx + 2, cy + 7, 11, 5, shade),
+                fill_rect(cx - 10, cy - 6, 2, 8, mix(color, rgb(255, 255, 255), 0.5)),
+                fill_rect(cx + 4, cy - 6, 2, 8, mix(color, rgb(255, 255, 255), 0.5)),
             }
         },
         1 => {
             app.{
-                cx - 9 |> fill_circle(cy + 7, 4, shade),
-                cx |> fill_circle(cy + 1, 6, color),
-                cx + 9 |> fill_circle(cy - 6, 8, color),
-                cx + 9 |> fill_circle(cy - 6, 3, 255 |> rgb(255, 255)),
+                fill_circle(cx - 9, cy + 7, 4, shade),
+                fill_circle(cx, cy + 1, 6, color),
+                fill_circle(cx + 9, cy - 6, 8, color),
+                fill_circle(cx + 9, cy - 6, 3, rgb(255, 255, 255)),
             }
         },
         2 => {
             // Fast feet: a boot with speed streaks behind it.
             app.{
-                cx - 4 |> fill_rect(cy - 12, 7, 16, color),
-                cx - 4 |> fill_rect(cy + 4, 14, 6, color),
-                cx + 7 |> fill_circle(cy + 7, 3, color),
-                cx - 14 |> line(cy - 6, cx - 7, cy - 6, shade),
-                cx - 14 |> line(cy, cx - 6, cy, shade),
-                cx - 14 |> line(cy + 6, cx - 8, cy + 6, shade),
+                fill_rect(cx - 4, cy - 12, 7, 16, color),
+                fill_rect(cx - 4, cy + 4, 14, 6, color),
+                fill_circle(cx + 7, cy + 7, 3, color),
+                line(cx - 14, cy - 6, cx - 7, cy - 6, shade),
+                line(cx - 14, cy, cx - 6, cy, shade),
+                line(cx - 14, cy + 6, cx - 8, cy + 6, shade),
             }
         },
         3 => {
             app.{
-                cx - 13 |> fill_rect(cy - 5, 22, 10, color),
-                cx + 9 |> fill_rect(cy - 8, 6, 16, shade),
-                cx - 6 |> fill_circle(cy + 8, 6, shade),
-                cx - 6 |> fill_circle(cy + 8, 2, 255 |> rgb(255, 255)),
+                fill_rect(cx - 13, cy - 5, 22, 10, color),
+                fill_rect(cx + 9, cy - 8, 6, 16, shade),
+                fill_circle(cx - 6, cy + 8, 6, shade),
+                fill_circle(cx - 6, cy + 8, 2, rgb(255, 255, 255)),
             }
         },
         4 => {
             // Medium magazine: three upright cartridges.
             app.{
-                cx - 10 |> fill_circle(cy - 7, 4, color),
-                cx - 14 |> fill_rect(cy - 7, 9, 18, color),
-                cx - 14 |> fill_rect(cy + 7, 9, 5, shade),
-                cx |> fill_circle(cy - 8, 4, color),
-                cx - 4 |> fill_rect(cy - 8, 9, 19, color),
-                cx - 4 |> fill_rect(cy + 7, 9, 5, shade),
-                cx + 10 |> fill_circle(cy - 7, 4, color),
-                cx + 6 |> fill_rect(cy - 7, 9, 18, color),
-                cx + 6 |> fill_rect(cy + 7, 9, 5, shade),
+                fill_circle(cx - 10, cy - 7, 4, color),
+                fill_rect(cx - 14, cy - 7, 9, 18, color),
+                fill_rect(cx - 14, cy + 7, 9, 5, shade),
+                fill_circle(cx, cy - 8, 4, color),
+                fill_rect(cx - 4, cy - 8, 9, 19, color),
+                fill_rect(cx - 4, cy + 7, 9, 5, shade),
+                fill_circle(cx + 10, cy - 7, 4, color),
+                fill_rect(cx + 6, cy - 7, 9, 18, color),
+                fill_rect(cx + 6, cy + 7, 9, 5, shade),
             }
         },
         5 => {
             app.{
-                cx - 6 |> fill_circle(cy - 5, 7, color),
-                cx + 6 |> fill_circle(cy - 5, 7, color),
-                cx - 13 |> fill_rect(cy - 5, 26, 8, color),
-                cx - 10 |> fill_rect(cy + 3, 20, 4, color),
-                cx - 6 |> fill_rect(cy + 7, 12, 4, color),
-                cx - 2 |> fill_rect(cy + 11, 4, 3, color),
+                fill_circle(cx - 6, cy - 5, 7, color),
+                fill_circle(cx + 6, cy - 5, 7, color),
+                fill_rect(cx - 13, cy - 5, 26, 8, color),
+                fill_rect(cx - 10, cy + 3, 20, 4, color),
+                fill_rect(cx - 6, cy + 7, 12, 4, color),
+                fill_rect(cx - 2, cy + 11, 4, 3, color),
             }
         },
         6 => {
             app.{
-                cx |> line(cy - 14, cx, cy + 14, color),
-                cx - 14 |> line(cy, cx + 14, cy, color),
-                cx - 9 |> line(cy - 9, cx + 9, cy + 9, color),
-                cx - 9 |> line(cy + 9, cx + 9, cy - 9, color),
-                cx |> fill_circle(cy, 4, 255 |> rgb(255, 255)),
+                line(cx, cy - 14, cx, cy + 14, color),
+                line(cx - 14, cy, cx + 14, cy, color),
+                line(cx - 9, cy - 9, cx + 9, cy + 9, color),
+                line(cx - 9, cy + 9, cx + 9, cy - 9, color),
+                fill_circle(cx, cy, 4, rgb(255, 255, 255)),
             }
         },
         7 => {
             // Rapid rounds: three quick streaks with bright tips.
             app.{
-                cx - 14 |> fill_rect(cy - 10, 17, 3, shade),
-                cx + 3 |> fill_circle(cy - 8, 3, color),
-                cx - 14 |> fill_rect(cy - 1, 21, 3, color),
-                cx + 8 |> fill_circle(cy, 4, color),
-                cx - 14 |> fill_rect(cy + 8, 17, 3, shade),
-                cx + 3 |> fill_circle(cy + 10, 3, color),
+                fill_rect(cx - 14, cy - 10, 17, 3, shade),
+                fill_circle(cx + 3, cy - 8, 3, color),
+                fill_rect(cx - 14, cy - 1, 21, 3, color),
+                fill_circle(cx + 8, cy, 4, color),
+                fill_rect(cx - 14, cy + 8, 17, 3, shade),
+                fill_circle(cx + 3, cy + 10, 3, color),
             }
         },
         8 => {
             app.{
-                cx - 12 |> line(cy - 7, cx + 6, cy - 7, color),
-                cx + 6 |> line(cy - 7, cx + 1, cy - 12, color),
-                cx + 6 |> line(cy - 7, cx + 1, cy - 2, color),
-                cx - 12 |> line(cy + 7, cx + 6, cy + 7, color),
-                cx + 6 |> line(cy + 7, cx + 1, cy + 2, color),
-                cx + 6 |> line(cy + 7, cx + 1, cy + 12, color),
+                line(cx - 12, cy - 7, cx + 6, cy - 7, color),
+                line(cx + 6, cy - 7, cx + 1, cy - 12, color),
+                line(cx + 6, cy - 7, cx + 1, cy - 2, color),
+                line(cx - 12, cy + 7, cx + 6, cy + 7, color),
+                line(cx + 6, cy + 7, cx + 1, cy + 2, color),
+                line(cx + 6, cy + 7, cx + 1, cy + 12, color),
             }
         },
         9 => {
             // Magnet: a U-shaped horseshoe with bright metal poles at the ends.
             app.{
-                cx - 12 |> fill_rect(cy - 12, 24, 8, color),
-                cx - 12 |> fill_rect(cy - 12, 8, 22, color),
-                cx + 4 |> fill_rect(cy - 12, 8, 22, color),
-                cx - 12 |> fill_rect(cy + 2, 8, 8, 235 |> rgb(240, 250)),
-                cx + 4 |> fill_rect(cy + 2, 8, 8, 235 |> rgb(240, 250)),
-                cx - 4 |> fill_rect(cy - 4, 8, 2, shade),
+                fill_rect(cx - 12, cy - 12, 24, 8, color),
+                fill_rect(cx - 12, cy - 12, 8, 22, color),
+                fill_rect(cx + 4, cy - 12, 8, 22, color),
+                fill_rect(cx - 12, cy + 2, 8, 8, rgb(235, 240, 250)),
+                fill_rect(cx + 4, cy + 2, 8, 8, rgb(235, 240, 250)),
+                fill_rect(cx - 4, cy - 4, 8, 2, shade),
             }
         },
         10 => {
             app.{
-                cx |> circle(cy, 14, shade),
-                cx |> circle(cy, 9, color),
-                cx |> circle(cy, 4, color),
-                cx |> fill_circle(cy, 2, 255 |> rgb(255, 255)),
+                circle(cx, cy, 14, shade),
+                circle(cx, cy, 9, color),
+                circle(cx, cy, 4, color),
+                fill_circle(cx, cy, 2, rgb(255, 255, 255)),
             }
         },
         11 => {
             // Homing bullets: a round curving in toward its target.
             app.{
-                cx - 13 |> line(cy + 10, cx - 4, cy + 6, color),
-                cx - 4 |> line(cy + 6, cx + 4, cy - 1, color),
-                cx + 4 |> line(cy - 1, cx + 8, cy - 8, shade),
-                cx + 8 |> fill_circle(cy - 8, 4, color),
-                cx + 8 |> fill_circle(cy - 8, 2, 255 |> rgb(255, 255)),
+                line(cx - 13, cy + 10, cx - 4, cy + 6, color),
+                line(cx - 4, cy + 6, cx + 4, cy - 1, color),
+                line(cx + 4, cy - 1, cx + 8, cy - 8, shade),
+                fill_circle(cx + 8, cy - 8, 4, color),
+                fill_circle(cx + 8, cy - 8, 2, rgb(255, 255, 255)),
             }
         },
         12 => {
             app.{
-                cx - 11 |> line(cy - 11, cx + 11, cy - 11, color),
-                cx - 11 |> line(cy - 11, cx - 11, cy + 2, color),
-                cx + 11 |> line(cy - 11, cx + 11, cy + 2, color),
-                cx - 11 |> line(cy + 2, cx, cy + 14, color),
-                cx + 11 |> line(cy + 2, cx, cy + 14, color),
-                cx - 2 |> fill_rect(cy - 7, 4, 12, 255 |> rgb(255, 255)),
-                cx - 6 |> fill_rect(cy - 3, 12, 4, 255 |> rgb(255, 255)),
+                line(cx - 11, cy - 11, cx + 11, cy - 11, color),
+                line(cx - 11, cy - 11, cx - 11, cy + 2, color),
+                line(cx + 11, cy - 11, cx + 11, cy + 2, color),
+                line(cx - 11, cy + 2, cx, cy + 14, color),
+                line(cx + 11, cy + 2, cx, cy + 14, color),
+                fill_rect(cx - 2, cy - 7, 4, 12, rgb(255, 255, 255)),
+                fill_rect(cx - 6, cy - 3, 12, 4, rgb(255, 255, 255)),
             }
         },
         13 => {
             // Arc Coil: a lightning bolt with two smaller jumps.
             app.{
-                cx + 4 |> line(cy - 15, cx - 5, cy + 1, color),
-                cx - 5 |> line(cy + 1, cx + 2, cy + 1, color),
-                cx + 2 |> line(cy + 1, cx - 4, cy + 15, color),
-                cx - 11 |> line(cy - 8, cx - 7, cy - 2, shade),
-                cx - 7 |> line(cy - 2, cx - 4, cy - 6, shade),
-                cx + 9 |> line(cy + 7, cx + 13, cy + 2, shade),
-                cx + 13 |> line(cy + 2, cx + 9, cy - 1, shade),
+                line(cx + 4, cy - 15, cx - 5, cy + 1, color),
+                line(cx - 5, cy + 1, cx + 2, cy + 1, color),
+                line(cx + 2, cy + 1, cx - 4, cy + 15, color),
+                line(cx - 11, cy - 8, cx - 7, cy - 2, shade),
+                line(cx - 7, cy - 2, cx - 4, cy - 6, shade),
+                line(cx + 9, cy + 7, cx + 13, cy + 2, shade),
+                line(cx + 13, cy + 2, cx + 9, cy - 1, shade),
             }
         },
         14 => {
             // Singularity Lance: a long diagonal spear with a bright tip.
             app.{
-                cx - 14 |> line(cy + 14, cx + 8, cy - 8, color),
-                cx + 8 |> line(cy - 8, cx + 2, cy - 11, color),
-                cx + 8 |> line(cy - 8, cx + 11, cy - 2, color),
-                cx - 6 |> line(cy + 6, cx - 3, cy + 11, shade),
-                cx - 9 |> line(cy + 3, cx - 3, cy + 9, shade),
-                cx + 8 |> fill_circle(cy - 8, 3, 255 |> rgb(255, 255)),
+                line(cx - 14, cy + 14, cx + 8, cy - 8, color),
+                line(cx + 8, cy - 8, cx + 2, cy - 11, color),
+                line(cx + 8, cy - 8, cx + 11, cy - 2, color),
+                line(cx - 6, cy + 6, cx - 3, cy + 11, shade),
+                line(cx - 9, cy + 3, cx - 3, cy + 9, shade),
+                fill_circle(cx + 8, cy - 8, 3, rgb(255, 255, 255)),
             }
         },
         _ => {
             // Loop Cannon: a stretched barrel with a round leaving its muzzle.
             app.{
-                cx - 15 |> fill_rect(cy - 4, 22, 8, color),
-                cx + 4 |> fill_rect(cy - 7, 6, 14, shade),
-                cx + 13 |> fill_circle(cy, 4, color),
-                cx + 13 |> fill_circle(cy, 2, 255 |> rgb(255, 255)),
-                cx - 15 |> line(cy - 10, cx - 15, cy + 10, shade),
+                fill_rect(cx - 15, cy - 4, 22, 8, color),
+                fill_rect(cx + 4, cy - 7, 6, 14, shade),
+                fill_circle(cx + 13, cy, 4, color),
+                fill_circle(cx + 13, cy, 2, rgb(255, 255, 255)),
+                line(cx - 15, cy - 10, cx - 15, cy + 10, shade),
             }
         },
     }
@@ -436,147 +436,147 @@ pub fn draw_card_icon(app: &mut App, card: i64, cx: i64, cy: i64) {
 // collected-cards strip under the minimap. Every glyph stays inside a 20 px
 // box so it reads at a glance without dwarfing the card frame.
 pub fn draw_card_icon_small(app: &mut App, card: i64, cx: i64, cy: i64) {
-    let {color: u32 = card |> card_accent(), shade: u32 = color |> mix(0 |> rgb(0, 0), 0.45)};
+    let {color: u32 = card_accent(card), shade: u32 = mix(color, rgb(0, 0, 0), 0.45)};
     app.{
-        cx |> fill_circle(cy, 10, color |> mix(4 |> rgb(6, 20), 0.72)),
-        cx |> circle(cy, 10, shade),
+        fill_circle(cx, cy, 10, mix(color, rgb(4, 6, 20), 0.72)),
+        circle(cx, cy, 10, shade),
     }
     match card {
         0 => {
             app.{
-                cx - 4 |> fill_circle(cy - 4, 3, color),
-                cx - 7 |> fill_rect(cy - 4, 7, 9, color),
-                cx - 7 |> fill_rect(cy + 4, 7, 3, shade),
-                cx + 4 |> fill_circle(cy - 4, 3, color),
-                cx + 1 |> fill_rect(cy - 4, 7, 9, color),
-                cx + 1 |> fill_rect(cy + 4, 7, 3, shade),
+                fill_circle(cx - 4, cy - 4, 3, color),
+                fill_rect(cx - 7, cy - 4, 7, 9, color),
+                fill_rect(cx - 7, cy + 4, 7, 3, shade),
+                fill_circle(cx + 4, cy - 4, 3, color),
+                fill_rect(cx + 1, cy - 4, 7, 9, color),
+                fill_rect(cx + 1, cy + 4, 7, 3, shade),
             }
         },
         1 => {
             app.{
-                cx |> fill_circle(cy, 5, color),
-                cx - 2 |> fill_circle(cy - 2, 2, 255 |> rgb(255, 255)),
+                fill_circle(cx, cy, 5, color),
+                fill_circle(cx - 2, cy - 2, 2, rgb(255, 255, 255)),
             }
         },
         2 => {
             app.{
-                cx - 3 |> fill_rect(cy - 7, 4, 9, color),
-                cx - 3 |> fill_rect(cy + 2, 9, 4, color),
-                cx + 5 |> fill_circle(cy + 4, 2, color),
-                cx - 9 |> line(cy - 4, cx - 5, cy - 4, shade),
-                cx - 9 |> line(cy, cx - 5, cy, shade),
-                cx - 8 |> line(cy + 4, cx - 5, cy + 4, shade),
+                fill_rect(cx - 3, cy - 7, 4, 9, color),
+                fill_rect(cx - 3, cy + 2, 9, 4, color),
+                fill_circle(cx + 5, cy + 4, 2, color),
+                line(cx - 9, cy - 4, cx - 5, cy - 4, shade),
+                line(cx - 9, cy, cx - 5, cy, shade),
+                line(cx - 8, cy + 4, cx - 5, cy + 4, shade),
             }
         },
         3 => {
             app.{
-                cx - 8 |> fill_rect(cy - 3, 12, 6, color),
-                cx + 5 |> fill_rect(cy - 5, 4, 10, shade),
-                cx - 4 |> fill_circle(cy + 5, 3, shade),
+                fill_rect(cx - 8, cy - 3, 12, 6, color),
+                fill_rect(cx + 5, cy - 5, 4, 10, shade),
+                fill_circle(cx - 4, cy + 5, 3, shade),
             }
         },
         4 => {
             app.{
-                cx - 6 |> fill_circle(cy - 4, 2, color),
-                cx - 8 |> fill_rect(cy - 4, 5, 9, color),
-                cx - 8 |> fill_rect(cy + 4, 5, 3, shade),
-                cx |> fill_circle(cy - 5, 2, color),
-                cx - 2 |> fill_rect(cy - 5, 5, 10, color),
-                cx - 2 |> fill_rect(cy + 4, 5, 3, shade),
-                cx + 6 |> fill_circle(cy - 4, 2, color),
-                cx + 4 |> fill_rect(cy - 4, 5, 9, color),
-                cx + 4 |> fill_rect(cy + 4, 5, 3, shade),
+                fill_circle(cx - 6, cy - 4, 2, color),
+                fill_rect(cx - 8, cy - 4, 5, 9, color),
+                fill_rect(cx - 8, cy + 4, 5, 3, shade),
+                fill_circle(cx, cy - 5, 2, color),
+                fill_rect(cx - 2, cy - 5, 5, 10, color),
+                fill_rect(cx - 2, cy + 4, 5, 3, shade),
+                fill_circle(cx + 6, cy - 4, 2, color),
+                fill_rect(cx + 4, cy - 4, 5, 9, color),
+                fill_rect(cx + 4, cy + 4, 5, 3, shade),
             }
         },
         5 => {
             app.{
-                cx - 3 |> fill_circle(cy - 2, 4, color),
-                cx + 3 |> fill_circle(cy - 2, 4, color),
-                cx - 6 |> fill_rect(cy - 1, 12, 5, color),
-                cx - 3 |> fill_rect(cy + 4, 6, 4, color),
+                fill_circle(cx - 3, cy - 2, 4, color),
+                fill_circle(cx + 3, cy - 2, 4, color),
+                fill_rect(cx - 6, cy - 1, 12, 5, color),
+                fill_rect(cx - 3, cy + 4, 6, 4, color),
             }
         },
         6 => {
             app.{
-                cx |> line(cy - 7, cx, cy + 7, color),
-                cx - 7 |> line(cy, cx + 7, cy, color),
-                cx - 4 |> line(cy - 4, cx + 4, cy + 4, shade),
-                cx - 4 |> line(cy + 4, cx + 4, cy - 4, shade),
+                line(cx, cy - 7, cx, cy + 7, color),
+                line(cx - 7, cy, cx + 7, cy, color),
+                line(cx - 4, cy - 4, cx + 4, cy + 4, shade),
+                line(cx - 4, cy + 4, cx + 4, cy - 4, shade),
             }
         },
         7 => {
             app.{
-                cx - 8 |> fill_rect(cy - 5, 8, 2, shade),
-                cx + 2 |> fill_circle(cy - 4, 1, color),
-                cx - 8 |> fill_rect(cy - 1, 11, 2, color),
-                cx + 5 |> fill_circle(cy, 2, color),
-                cx - 8 |> fill_rect(cy + 4, 8, 2, shade),
-                cx + 2 |> fill_circle(cy + 5, 1, color),
+                fill_rect(cx - 8, cy - 5, 8, 2, shade),
+                fill_circle(cx + 2, cy - 4, 1, color),
+                fill_rect(cx - 8, cy - 1, 11, 2, color),
+                fill_circle(cx + 5, cy, 2, color),
+                fill_rect(cx - 8, cy + 4, 8, 2, shade),
+                fill_circle(cx + 2, cy + 5, 1, color),
             }
         },
         8 => {
             app.{
-                cx - 6 |> line(cy - 5, cx + 4, cy - 5, color),
-                cx + 4 |> line(cy - 5, cx + 1, cy - 8, color),
-                cx - 6 |> line(cy + 5, cx + 4, cy + 5, color),
-                cx + 4 |> line(cy + 5, cx + 1, cy + 8, color),
+                line(cx - 6, cy - 5, cx + 4, cy - 5, color),
+                line(cx + 4, cy - 5, cx + 1, cy - 8, color),
+                line(cx - 6, cy + 5, cx + 4, cy + 5, color),
+                line(cx + 4, cy + 5, cx + 1, cy + 8, color),
             }
         },
         9 => {
             app.{
-                cx - 7 |> fill_rect(cy - 6, 14, 4, color),
-                cx - 7 |> fill_rect(cy - 6, 4, 12, color),
-                cx + 3 |> fill_rect(cy - 6, 4, 12, color),
-                cx - 7 |> fill_rect(cy + 2, 4, 4, 235 |> rgb(240, 250)),
-                cx + 3 |> fill_rect(cy + 2, 4, 4, 235 |> rgb(240, 250)),
+                fill_rect(cx - 7, cy - 6, 14, 4, color),
+                fill_rect(cx - 7, cy - 6, 4, 12, color),
+                fill_rect(cx + 3, cy - 6, 4, 12, color),
+                fill_rect(cx - 7, cy + 2, 4, 4, rgb(235, 240, 250)),
+                fill_rect(cx + 3, cy + 2, 4, 4, rgb(235, 240, 250)),
             }
         },
         10 => {
             app.{
-                cx |> circle(cy, 7, shade),
-                cx |> circle(cy, 4, color),
-                cx |> fill_circle(cy, 1, 255 |> rgb(255, 255)),
+                circle(cx, cy, 7, shade),
+                circle(cx, cy, 4, color),
+                fill_circle(cx, cy, 1, rgb(255, 255, 255)),
             }
         },
         11 => {
             app.{
-                cx - 8 |> line(cy + 5, cx - 2, cy + 4, color),
-                cx - 2 |> line(cy + 4, cx + 3, cy - 1, color),
-                cx + 5 |> fill_circle(cy - 4, 3, color),
-                cx + 5 |> fill_circle(cy - 4, 1, 255 |> rgb(255, 255)),
+                line(cx - 8, cy + 5, cx - 2, cy + 4, color),
+                line(cx - 2, cy + 4, cx + 3, cy - 1, color),
+                fill_circle(cx + 5, cy - 4, 3, color),
+                fill_circle(cx + 5, cy - 4, 1, rgb(255, 255, 255)),
             }
         },
         12 => {
             app.{
-                cx - 6 |> line(cy - 6, cx + 6, cy - 6, color),
-                cx - 6 |> line(cy - 6, cx - 6, cy + 1, color),
-                cx + 6 |> line(cy - 6, cx + 6, cy + 1, color),
-                cx - 6 |> line(cy + 1, cx, cy + 7, color),
-                cx + 6 |> line(cy + 1, cx, cy + 7, color),
-                cx - 1 |> fill_rect(cy - 3, 2, 6, 255 |> rgb(255, 255)),
+                line(cx - 6, cy - 6, cx + 6, cy - 6, color),
+                line(cx - 6, cy - 6, cx - 6, cy + 1, color),
+                line(cx + 6, cy - 6, cx + 6, cy + 1, color),
+                line(cx - 6, cy + 1, cx, cy + 7, color),
+                line(cx + 6, cy + 1, cx, cy + 7, color),
+                fill_rect(cx - 1, cy - 3, 2, 6, rgb(255, 255, 255)),
             }
         },
         13 => {
             app.{
-                cx + 3 |> line(cy - 8, cx - 3, cy + 1, color),
-                cx - 3 |> line(cy + 1, cx + 1, cy + 1, color),
-                cx + 1 |> line(cy + 1, cx - 3, cy + 8, color),
+                line(cx + 3, cy - 8, cx - 3, cy + 1, color),
+                line(cx - 3, cy + 1, cx + 1, cy + 1, color),
+                line(cx + 1, cy + 1, cx - 3, cy + 8, color),
             }
         },
         14 => {
             app.{
-                cx - 7 |> line(cy + 7, cx + 5, cy - 5, color),
-                cx + 5 |> line(cy - 5, cx + 1, cy - 7, color),
-                cx + 5 |> line(cy - 5, cx + 7, cy - 1, color),
-                cx + 5 |> fill_circle(cy - 5, 2, 255 |> rgb(255, 255)),
+                line(cx - 7, cy + 7, cx + 5, cy - 5, color),
+                line(cx + 5, cy - 5, cx + 1, cy - 7, color),
+                line(cx + 5, cy - 5, cx + 7, cy - 1, color),
+                fill_circle(cx + 5, cy - 5, 2, rgb(255, 255, 255)),
             }
         },
         _ => {
             app.{
-                cx |> circle(cy, 7, color),
-                cx + 3 |> line(cy - 7, cx + 7, cy - 4, color),
-                cx + 7 |> line(cy - 4, cx + 2, cy - 3, color),
-                cx + 7 |> fill_circle(cy, 2, shade),
+                circle(cx, cy, 7, color),
+                line(cx + 3, cy - 7, cx + 7, cy - 4, color),
+                line(cx + 7, cy - 4, cx + 2, cy - 3, color),
+                fill_circle(cx + 7, cy, 2, shade),
             }
         },
     }

@@ -160,3 +160,37 @@ Resultado medido en la misma máquina:
 El assembly generado de `orb_drift` y la suite completa se verificaron tras
 los cambios; los helpers nativos respetan las mismas reglas semánticas que sus
 fallbacks Python.
+
+## Actualización 2026-12-17: check más barato y peephole con caché
+
+Medido sobre `examples/orb_drift` en la misma máquina, con el acelerador Rust
+compilado y sin carga ajena:
+
+| Comprobación | Antes | Después |
+|---|---|---|
+| `protea.py check --force` | 6,5 s | 4,2 s |
+| `protea.py build --force` (dev) | 19,0 s | 16,0 s |
+
+Cambios:
+
+- `driver.py`: `check` ya no ejecuta el optimizador cuando no se pidió el IR
+  (`--dump-ir` sigue optimizando). El resultado del optimizador no se usaba y
+  costaba cerca de un tercio del `check`.
+- Walkers calientes de `sema.py`, `modules.py`, `optimizer.py`, `parser.py`,
+  `ir.py`, `typesys.py` y `codegen/*.py`: las comprobaciones exactas
+  `isinstance(x, dict | list | tuple)` se cambiaron por `type(x) is ...`,
+  manteniendo el mismo comportamiento sobre los nodos del AST/IR.
+- `codegen/assembly.py`: `_split_assembly` y `_gpr_tokens` tienen caché más
+  grande, `_line_registers` memoiza el análisis de registros por línea y
+  `fold_dead_copy_xor` se ejecuta por fragmento de función dentro del pool de
+  peephole. La salida del peephole es idéntica a la ruta serie.
+
+Pendiente, por orden de rentabilidad:
+
+1. Punto fijo del peephole por fragmento: hoy se llama 4 veces sobre todo el
+   ensamblado; saltar los fragmentos que ya no cambian ahorraría las pasadas
+   finales (unos 2 s).
+2. Codegen por función en paralelo (requiere separar el estado compartido del
+   `Compiler`).
+3. Combinar los walks repetidos de `allocation.py` (`collect_vars`,
+   `inspect_function`, `collect_struct_temps`, ...) en una sola pasada.

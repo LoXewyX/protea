@@ -33,7 +33,7 @@ class LoopsMixin:
         sign fixup and use one unsigned comparison.
         """
         subscript = node.get("index")
-        if isinstance(subscript, dict) and subscript.get("kind") == "int":
+        if type(subscript) is dict and subscript.get("kind") == "int":
             return int(subscript.get("value", 0)) >= 0
         return bool(node.get("_non_negative_index"))
 
@@ -76,7 +76,7 @@ class LoopsMixin:
                 continue
             value = constant.get("value")
             if (
-                isinstance(value, dict)
+                type(value) is dict
                 and value.get("kind") == "int"
                 and isinstance(value.get("value"), int)
             ):
@@ -110,7 +110,7 @@ class LoopsMixin:
         else:
             return False
         return (
-            isinstance(step, dict)
+            type(step) is dict
             and step.get("kind") == "int"
             and step.get("value", 0) > 0
         )
@@ -118,11 +118,11 @@ class LoopsMixin:
     def _literal_int_operand(self, node: Any) -> int | None:
         """A literal bound, also through the `(CONST as i64)` cast."""
         literal = node
-        while isinstance(literal, dict) and literal.get("kind") == "cast":
+        while type(literal) is dict and literal.get("kind") == "cast":
             literal = literal.get("value", {})
-        if isinstance(literal, dict) and literal.get("kind") == "int":
+        if type(literal) is dict and literal.get("kind") == "int":
             return int(literal["value"])
-        if isinstance(literal, dict) and literal.get("kind") == "var":
+        if type(literal) is dict and literal.get("kind") == "var":
             return self._module_constant_int(literal["name"])
         return None
 
@@ -160,7 +160,7 @@ class LoopsMixin:
             index, bound = cond.get("left", {}), cond.get("right", {})
         else:
             return False
-        if not isinstance(index, dict) or index.get("kind") != "var":
+        if not type(index) is dict or index.get("kind") != "var":
             return False
         limit = self._literal_int_operand(bound)
         if limit is None or limit < 16:
@@ -365,7 +365,7 @@ class LoopsMixin:
             index, bound = cond.get("left", {}), cond.get("right", {})
         else:
             return False
-        if not isinstance(index, dict) or index.get("kind") != "var":
+        if not type(index) is dict or index.get("kind") != "var":
             return False
         limit = self._literal_int_operand(bound)
         if limit is None or limit < 16:
@@ -557,14 +557,14 @@ class LoopsMixin:
             return None
         if op not in ("<", "<=") or induction.get("kind") != "var":
             return None
-        if not isinstance(bound, dict):
+        if not type(bound) is dict:
             return None
         # A module `const` reaches the body as `(N as i64)`, so unwrap casts
         # down to the literal as well as accepting a plain integer.
         literal = bound
-        while isinstance(literal, dict) and literal.get("kind") == "cast":
+        while type(literal) is dict and literal.get("kind") == "cast":
             literal = literal.get("value", {})
-        if isinstance(literal, dict) and literal.get("kind") == "int":
+        if type(literal) is dict and literal.get("kind") == "int":
             raw = int(literal.get("value", 0))
         elif bound.get("kind") == "var":
             raw = self._module_constant_int(bound.get("name"))
@@ -584,7 +584,7 @@ class LoopsMixin:
         body = statement.get("body", [])[:-1]
 
         def straight_line(node: Any) -> bool:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if node.get("kind") in (
                     "if",
                     "if_expr",
@@ -606,7 +606,7 @@ class LoopsMixin:
                     for key, child in node.items()
                     if key != "_type"
                 )
-            if isinstance(node, (list, tuple)):
+            if (type(node) is list or type(node) is tuple):
                 return all(straight_line(child) for child in node)
             return True
 
@@ -627,7 +627,7 @@ class LoopsMixin:
 
         def walk(node: Any) -> None:
             nonlocal unsafe
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if node.get("kind") == "index":
                     base = node.get("base", {})
                     index = node.get("index", {})
@@ -645,7 +645,7 @@ class LoopsMixin:
                 for key, child in node.items():
                     if key != "_type":
                         walk(child)
-            elif isinstance(node, (list, tuple)):
+            elif (type(node) is list or type(node) is tuple):
                 for child in node:
                     walk(child)
 
@@ -697,9 +697,9 @@ class LoopsMixin:
             return [], []
 
         literal = bound
-        while isinstance(literal, dict) and literal.get("kind") == "cast":
+        while type(literal) is dict and literal.get("kind") == "cast":
             literal = literal.get("value", {})
-        if isinstance(literal, dict) and literal.get("kind") == "int":
+        if type(literal) is dict and literal.get("kind") == "int":
             bound_operand = str(literal["value"])
         elif bound.get("kind") == "var":
             bound_name = bound["name"]
@@ -723,7 +723,7 @@ class LoopsMixin:
             A move, a whole-array argument, ``&arr``, an element address, or
             an assignment can change the descriptor and invalidate the guard.
             """
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if (
                     node.get("kind") == "index"
                     and node.get("base", {}).get("kind") == "var"
@@ -737,21 +737,21 @@ class LoopsMixin:
                     for key, child in node.items()
                     if key != "_type"
                 )
-            if isinstance(node, (list, tuple)):
+            if (type(node) is list or type(node) is tuple):
                 return any(bare_array_use(child, name) for child in node)
             return False
 
         def transfers_control(node: Any) -> bool:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if node.get("kind") in ("break", "skip", "ret", "tail"):
                     return True
                 return any(transfers_control(child) for child in node.values())
-            if isinstance(node, (list, tuple)):
+            if (type(node) is list or type(node) is tuple):
                 return any(transfers_control(child) for child in node)
             return False
 
         def walk(node: Any, conditional: bool = False) -> None:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 kind = node.get("kind")
                 if kind == "index":
                     base = node.get("base", {})
@@ -778,7 +778,7 @@ class LoopsMixin:
                 for key, child in node.items():
                     if key != "_type":
                         walk(child, nested)
-            elif isinstance(node, (list, tuple)):
+            elif (type(node) is list or type(node) is tuple):
                 for child in node:
                     walk(child, conditional)
 
@@ -998,16 +998,16 @@ class LoopsMixin:
         if left is None:
             left = f"qword [rbp - {info['offset']}]"
         literal_bound = bound
-        while isinstance(literal_bound, dict) and literal_bound.get("kind") == "cast":
+        while type(literal_bound) is dict and literal_bound.get("kind") == "cast":
             literal_bound = literal_bound.get("value", {})
         if bound.get("kind") == "var":
             rhs_info = self.lookup(bound["name"])
             right = rhs_info.get("reg") or rhs_info.get("arg_reg")
             if right is None:
                 right = f"qword [rbp - {rhs_info['offset']}]"
-        elif isinstance(literal_bound, dict) and literal_bound.get("kind") == "null":
+        elif type(literal_bound) is dict and literal_bound.get("kind") == "null":
             right = "0"
-        elif isinstance(literal_bound, dict) and literal_bound.get("kind") == "int":
+        elif type(literal_bound) is dict and literal_bound.get("kind") == "int":
             right = str(int(literal_bound.get("value", 0)))
         else:
             return False
@@ -1081,7 +1081,7 @@ class LoopsMixin:
             nonlocal writes, ok, update_node
             if not ok:
                 return
-            if isinstance(value, dict):
+            if type(value) is dict:
                 kind = value.get("kind")
                 target = value.get("target") or {}
                 if kind == "assign" and target.get("kind") == "var" and target.get("name") == name:
@@ -1116,7 +1116,7 @@ class LoopsMixin:
                     return
                 for child in value.values():
                     scan(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     scan(child)
 
@@ -1128,7 +1128,7 @@ class LoopsMixin:
 
             def scan_reads(value: Any) -> None:
                 nonlocal reads
-                if isinstance(value, dict):
+                if type(value) is dict:
                     if value is update_node:
                         return
                     if value.get("kind") == "var" and value.get("name") == name:
@@ -1136,7 +1136,7 @@ class LoopsMixin:
                         return
                     for child in value.values():
                         scan_reads(child)
-                elif isinstance(value, (list, tuple)):
+                elif (type(value) is list or type(value) is tuple):
                     for child in value:
                         scan_reads(child)
 
@@ -1433,16 +1433,16 @@ class LoopsMixin:
                     and len(_cond.get("operands", [])) == 2
                 ):
                     _l, _r = _cond["operands"]
-                    if isinstance(_l, dict) and _l.get("kind") == "var":
+                    if type(_l) is dict and _l.get("kind") == "var":
                         _rf_name = _l.get("name")
-                    if isinstance(_r, dict) and _r.get("kind") == "int":
+                    if type(_r) is dict and _r.get("kind") == "int":
                         _rf_end = _r
                 elif _cond.get("kind") == "binary" and _cond.get("op") in ("<", "<="):
                     _l = _cond.get("left", {})
                     _r = _cond.get("right", {})
-                    if isinstance(_l, dict) and _l.get("kind") == "var":
+                    if type(_l) is dict and _l.get("kind") == "var":
                         _rf_name = _l.get("name")
-                    if isinstance(_r, dict) and _r.get("kind") == "int":
+                    if type(_r) is dict and _r.get("kind") == "int":
                         _rf_end = _r
                 if _rf_name is not None:
                     # The guard resolves a literal or module-`const` bound and
@@ -1521,16 +1521,16 @@ class LoopsMixin:
                     _rf_end = None
                     if _cond.get("kind") == "compare_chain" and _cond.get("ops") in (["<"], ["<="]) and len(_cond.get("operands", [])) == 2:
                         _l, _r = _cond["operands"]
-                        if isinstance(_l, dict) and _l.get("kind") == "var":
+                        if type(_l) is dict and _l.get("kind") == "var":
                             _rf_name = _l.get("name")
-                        if isinstance(_r, dict) and _r.get("kind") == "int":
+                        if type(_r) is dict and _r.get("kind") == "int":
                             _rf_end = _r
                     elif _cond.get("kind") == "binary" and _cond.get("op") in ("<", "<="):
                         _l = _cond.get("left", {})
                         _r = _cond.get("right", {})
-                        if isinstance(_l, dict) and _l.get("kind") == "var":
+                        if type(_l) is dict and _l.get("kind") == "var":
                             _rf_name = _l.get("name")
-                        if isinstance(_r, dict) and _r.get("kind") == "int":
+                        if type(_r) is dict and _r.get("kind") == "int":
                             _rf_end = _r
                     if _rf_name is not None:
                         if fixed_literal_limit is not None:
@@ -1750,7 +1750,7 @@ class LoopsMixin:
                     # A literal exclusive range has a fixed end; check it once
                     # on entry and keep the per-iteration compare in the latch.
                     _ec = None
-                    if isinstance(array_node, dict) and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                    if type(array_node) is dict and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
                         _ec = array_node["end"].get("value")
                     if _ec is not None and item_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {_ec}")
@@ -1767,7 +1767,7 @@ class LoopsMixin:
                 self.emit(start_label + ":")
                 if inclusive:
                     _ec = None
-                    if isinstance(array_node, dict) and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                    if type(array_node) is dict and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
                         _ec = array_node["end"].get("value")
                     if _ec is not None and item_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {_ec}")
@@ -1783,12 +1783,12 @@ class LoopsMixin:
                     self.emit(f"{'ja' if is_unsigned_integer(item_type) else 'jg'} {end_label}")
                 self._push_loop(end_label, step_label, st.get("label"))
                 self.loop_scope_depths.append(len(self.scope_cleanup_stack))
-                _rf = array_node if (isinstance(array_node, dict) and array_node.get("kind") == "range") else None
+                _rf = array_node if (type(array_node) is dict and array_node.get("kind") == "range") else None
                 _rf_end = _rf.get("end") if _rf is not None else None
                 _rf_start = _rf.get("start") if _rf is not None else None
                 _rf_non_negative = bool(
                     not inclusive
-                    and isinstance(_rf_start, dict)
+                    and type(_rf_start) is dict
                     and _rf_start.get("kind") == "int"
                     and _rf_start.get("value", -1) >= 0
                 )
@@ -1804,7 +1804,7 @@ class LoopsMixin:
                     # Avoid incrementing the maximum value after the final
                     # inclusive iteration; this also prevents signed wrap.
                     _ec = None
-                    if isinstance(array_node, dict) and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                    if type(array_node) is dict and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
                         _ec = array_node["end"].get("value")
                     if _ec is not None and item_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {_ec}")
@@ -1832,7 +1832,7 @@ class LoopsMixin:
                     self.emit(f"jmp {start_label}")
                 else:
                     _ec = None
-                    if isinstance(array_node, dict) and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                    if type(array_node) is dict and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
                         _ec = array_node["end"].get("value")
                     if _ec is not None and item_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {_ec}")

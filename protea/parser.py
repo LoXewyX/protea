@@ -11,7 +11,6 @@ from .cfg import CfgContext
 from .errors import ProteaError
 from .lexer import Token
 from .literals import (
-    FLOAT_LITERAL_SUFFIXES,
     INTEGER_LITERAL_SUFFIXES,
     LiteralError,
     bytes_literal_value,
@@ -19,7 +18,6 @@ from .literals import (
     parse_integer_token,
     parse_number_node,
     regex_literal_value,
-    split_numeric_literal,
     string_literal_value,
 )
 from .typesys import (
@@ -37,11 +35,6 @@ from .typesys import (
     is_numeric,
     type_name,
 )
-
-_INTEGER_LITERAL_SUFFIXES = INTEGER_LITERAL_SUFFIXES
-_FLOAT_LITERAL_SUFFIXES = FLOAT_LITERAL_SUFFIXES
-_split_numeric_literal = split_numeric_literal
-
 
 def _parse_integer_token(token: Token) -> int:
     try:
@@ -260,7 +253,7 @@ class Parser:
     def _fill_locations(self, value: Any, token: Token) -> None:
         if accel.ast_fill_locations(value, token.line, token.col, self.path):
             return
-        if isinstance(value, dict):
+        if type(value) is dict:
             if value.get("kind") and "_line" not in value:
                 value["_line"] = token.line
                 value["_col"] = token.col
@@ -269,7 +262,7 @@ class Parser:
             for key, child in value.items():
                 if key not in ("_line", "_col", "_path"):
                     self._fill_locations(child, token)
-        elif isinstance(value, (list, tuple)):
+        elif (type(value) is list or type(value) is tuple):
             for child in value:
                 self._fill_locations(child, token)
 
@@ -1015,7 +1008,7 @@ class Parser:
                 raise ProteaError(f"@{name} {key} must be non-empty printable ASCII without quotes or backslashes")
         constraints = spec.get("constraints") or {}
         for key, rule in constraints.items():
-            if key not in ordered or not isinstance(rule, dict):
+            if key not in ordered or not type(rule) is dict:
                 continue
             prefix = rule.get("prefix")
             if prefix is not None and not ordered[key].startswith(prefix):
@@ -1587,7 +1580,7 @@ class Parser:
         return typ
 
     def _rewrite_inline_ast(self, value: Any, names: dict[str, str], types: dict[str, str]) -> None:
-        if isinstance(value, dict):
+        if type(value) is dict:
             kind = value.get("kind")
             if kind in ("call", "fn_ref") and value.get("name") in names:
                 value["name"] = names[value["name"]]
@@ -1601,7 +1594,7 @@ class Parser:
                         value[key] = types[child]
                     continue
                 self._rewrite_inline_ast(child, names, types)
-        elif isinstance(value, list):
+        elif type(value) is list:
             for child in value:
                 self._rewrite_inline_ast(child, names, types)
 
@@ -2291,7 +2284,7 @@ class Parser:
             stmt = self.parse_stmt()
             if stmt is None:
                 continue
-            if isinstance(stmt, dict) and stmt.get("kind") == "var_group":
+            if type(stmt) is dict and stmt.get("kind") == "var_group":
                 group_attributes = stmt.get("attributes") or []
                 for declaration in stmt["body"]:
                     if group_attributes:
@@ -2302,7 +2295,7 @@ class Parser:
                     body.append(declaration)
                 continue
             body.append(stmt)
-            if isinstance(stmt, dict) and stmt.get("kind") == "var" and stmt.get("_map_fields"):
+            if type(stmt) is dict and stmt.get("kind") == "var" and stmt.get("_map_fields"):
                 var_name = stmt["name"]
                 for key, value in stmt["_map_fields"]:
                     body.append(
@@ -2452,12 +2445,12 @@ class Parser:
             return True
         if kind == "arraylit":
             return all(
-                isinstance(item, dict) and Parser._is_literal_constant_value(item)
+                type(item) is dict and Parser._is_literal_constant_value(item)
                 for item in node.get("items", [])
             )
         if kind == "unary" and node.get("op") in ("&", "&mut"):
             inner = node.get("value", {})
-            return isinstance(inner, dict) and inner.get("kind") == "arraylit" and Parser._is_literal_constant_value(inner)
+            return type(inner) is dict and inner.get("kind") == "arraylit" and Parser._is_literal_constant_value(inner)
         return False
 
     def _parse_var_type(self) -> Any:
@@ -3063,7 +3056,7 @@ class Parser:
         if getattr(self, "_comma_separated_block", False) and self.at(","):
             self.take()
             return {"kind": "expr", "value": expr}
-        if isinstance(expr, dict) and expr.get("kind") in ("method_block", "module_block"):
+        if type(expr) is dict and expr.get("kind") in ("method_block", "module_block"):
             if self.at(";"):
                 self.take()
             return {"kind": "block", "body": expr["body"]}
@@ -3431,7 +3424,7 @@ class Parser:
                 self.take()
                 op = "&raw"
             operand = self.parse_expr(self.UNARY_PRECEDENCE)
-            if op == "-" and operand.get("kind") == "int" and operand.get("_suffix") in _INTEGER_LITERAL_SUFFIXES:
+            if op == "-" and operand.get("kind") == "int" and operand.get("_suffix") in INTEGER_LITERAL_SUFFIXES:
                 # Fold the sign into the suffixed literal so `-128_i8` is
                 # checked against the signed range instead of rejecting 128.
                 operand["value"] = -int(operand["value"])
@@ -3505,7 +3498,7 @@ class Parser:
                 for statement in body:
                     statement_kind = statement.get("kind")
                     value = statement.get("value")
-                    if statement_kind in ("expr", "tail") and isinstance(value, dict) and value.get("kind") == "call":
+                    if statement_kind in ("expr", "tail") and type(value) is dict and value.get("kind") == "call":
                         call_name = str(value.get("name", ""))
                         if not call_name.startswith(name + "::"):
                             call_name = f"{name}::{call_name}"
@@ -3649,7 +3642,7 @@ class Parser:
                     transformed: list[dict[str, Any]] = []
                     for statement in body:
                         value = statement.get("value") if statement.get("kind") in ("expr", "tail") else None
-                        if statement.get("kind") == "expr" and isinstance(value, dict) and value.get("kind") == "call":
+                        if statement.get("kind") == "expr" and type(value) is dict and value.get("kind") == "call":
                             method_name = str(value.get("name", ""))
                             if "::" in method_name:
                                 raise ProteaError(
@@ -3665,7 +3658,7 @@ class Parser:
                             if "type_args" in value:
                                 call_node["type_args"] = value["type_args"]
                             transformed.append({"kind": "expr", "value": call_node})
-                        elif statement.get("kind") == "tail" and isinstance(value, dict) and value.get("kind") == "call":
+                        elif statement.get("kind") == "tail" and type(value) is dict and value.get("kind") == "call":
                             method_name = str(value.get("name", ""))
                             if "::" in method_name:
                                 raise ProteaError(
@@ -3681,7 +3674,7 @@ class Parser:
                             if "type_args" in value:
                                 call_node["type_args"] = value["type_args"]
                             transformed.append({"kind": "tail", "value": call_node})
-                        elif statement.get("kind") == "expr" and isinstance(value, dict) and value.get("kind") == "method_call":
+                        elif statement.get("kind") == "expr" and type(value) is dict and value.get("kind") == "method_call":
                             transformed.append(statement)
                         else:
                             raise ProteaError(

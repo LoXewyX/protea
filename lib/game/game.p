@@ -98,7 +98,9 @@ pub const {
     ACTION_UNDO: i64 = 4194304,
     ACTION_REDO: i64 = 8388608,
     ACTION_COPY: i64 = 16777216,
-    ACTION_CUT: i64 = 33554432
+    ACTION_CUT: i64 = 33554432,
+    ACTION_SELECT_ALL: i64 = 67108864,
+    ACTION_DESELECT: i64 = 134217728
 };
 
 // Frame/input/font defaults. Games can override window size, title, sample
@@ -132,6 +134,8 @@ const {
     SECONDS_PER_NANO: f64 = 0.000000001,
     MOUSE_LEFT: i64 = 1,
     MOUSE_RIGHT: i64 = 3,
+    MOUSE_WHEEL_UP: i64 = 4,
+    MOUSE_WHEEL_DOWN: i64 = 5,
     MAX_PERCENT: i64 = 100,
     BUTTON_TEXT_PADDING: i64 = 120,
     BUTTON_BIG_TEXT_PADDING: i64 = 150,
@@ -160,7 +164,9 @@ const {
     KEY_SHIFT_L: i64 = 0xffe1,
     KEY_SHIFT_R: i64 = 0xffe2,
     KEY_CONTROL_L: i64 = 0xffe3,
-    KEY_CONTROL_R: i64 = 0xffe4
+    KEY_CONTROL_R: i64 = 0xffe4,
+    KEY_ALT_L: i64 = 0xffe9,
+    KEY_ALT_R: i64 = 0xffea
 };
 
 // Button colors and proportions. Modify `app.button_style` before drawing to
@@ -207,8 +213,11 @@ pub type Input {
         // Right button, used by games that bind an action to it (sonar, aim...).
         right_down: bool,
         right_clicked: bool,
+        // Mouse wheel steps accumulated this frame: negative up, positive down.
+        wheel: i64,
         inside: bool,
         ctrl_down: bool,
+        alt_down: bool,
         shift_down: bool,
     },
 }
@@ -248,6 +257,7 @@ pub type App {
         fps_cap: i64,
         sample_rate: i64,
         button_style: ButtonStyle,
+        cursor_visible: bool,
     },
 }
 
@@ -271,8 +281,10 @@ pub fn empty_app() -> App {
             released_click: false,
             right_down: false,
             right_clicked: false,
+            wheel: 0,
             inside: false,
             ctrl_down: false,
+            alt_down: false,
             shift_down: false,
         },
         scene: SCENE_MENU,
@@ -297,6 +309,7 @@ pub fn empty_app() -> App {
         fps_cap: DEFAULT_FPS_CAP,
         sample_rate: chiptune::AUDIO_RATE,
         button_style: default_button_style(),
+        cursor_visible: true,
     };
 }
 
@@ -493,6 +506,7 @@ pub fn begin_frame(app: &mut App) {
     app.input.released_click = false;
     app.input.mouse_moved = false;
     app.input.right_clicked = false;
+    app.input.wheel = 0;
     app.scene_changed = false;
 
     var {event: InputEvent = window::empty_event(), drained: i64 = 0};
@@ -534,6 +548,10 @@ pub fn begin_frame(app: &mut App) {
             } else if event.button == MOUSE_RIGHT {
                 app.input.right_down = true;
                 app.input.right_clicked = true;
+            } else if event.button == MOUSE_WHEEL_UP {
+                app.input.wheel -= 1;
+            } else if event.button == MOUSE_WHEEL_DOWN {
+                app.input.wheel += 1;
             }
         } else if event.kind == window::EVENT_MOUSE_UP {
             app.input.mouse_x = mouse_x;
@@ -545,33 +563,56 @@ pub fn begin_frame(app: &mut App) {
                 app.input.right_down = false
             }
         } else if event.kind == window::EVENT_KEY_DOWN {
-            let {
-                symbol: i64 = window::key_symbol(&app.keymap, event.keycode),
-                action: i64 = action_for(symbol)
-            };
+            let symbol: i64 = window::key_symbol(&app.keymap, event.keycode);
             if symbol == KEY_SHIFT_L || symbol == KEY_SHIFT_R {
                 app.input.shift_down = true;
             }
             if symbol == KEY_CONTROL_L || symbol == KEY_CONTROL_R {
                 app.input.ctrl_down = true;
             }
+            if symbol == KEY_ALT_L || symbol == KEY_ALT_R {
+                app.input.alt_down = true;
+            }
+            var action: i64 = action_for(symbol);
+            let wasd: bool = symbol == KEY_W || symbol == KEY_W - KEY_UPPER_OFFSET || symbol == KEY_A || symbol == KEY_A - KEY_UPPER_OFFSET || symbol == KEY_S || symbol == KEY_S - KEY_UPPER_OFFSET || symbol == KEY_D || symbol == KEY_D - KEY_UPPER_OFFSET;
+            if wasd && (app.input.ctrl_down || app.input.alt_down) {
+                // Ctrl/Alt + WASD are not movement shortcuts. Ctrl+A/D select
+                // all notes or clear the selection in the editors.
+                if app.input.ctrl_down && !app.input.alt_down && (symbol == KEY_A || symbol == KEY_A - KEY_UPPER_OFFSET) {
+                    action = ACTION_SELECT_ALL
+                } else if app.input.ctrl_down && !app.input.alt_down && (symbol == KEY_D || symbol == KEY_D - KEY_UPPER_OFFSET) {
+                    action = ACTION_DESELECT
+                } else {
+                    action = 0
+                }
+            }
             if action != 0 {
-                let {bit: i64 = action, current: i64 = app.input.held & bit};
-                if current == 0 {
-                    app.input.held |= bit;
-                    app.input.pressed |= bit;
+                if action == ACTION_SELECT_ALL || action == ACTION_DESELECT {
+                    // Selection commands are one-shot: never keep their bits held.
+                    app.input.pressed |= action;
+                } else {
+                    let {bit: i64 = action, current: i64 = app.input.held & bit};
+                    if current == 0 {
+                        app.input.held |= bit;
+                        app.input.pressed |= bit;
+                    }
                 }
             }
         } else if event.kind == window::EVENT_KEY_UP {
-            let {
-                released_symbol: i64 = window::key_symbol(&app.keymap, event.keycode),
-                released_action: i64 = action_for(released_symbol)
-            };
+            let released_symbol: i64 = window::key_symbol(&app.keymap, event.keycode);
             if released_symbol == KEY_SHIFT_L || released_symbol == KEY_SHIFT_R {
                 app.input.shift_down = false;
             }
             if released_symbol == KEY_CONTROL_L || released_symbol == KEY_CONTROL_R {
                 app.input.ctrl_down = false;
+            }
+            if released_symbol == KEY_ALT_L || released_symbol == KEY_ALT_R {
+                app.input.alt_down = false;
+            }
+            var released_action: i64 = action_for(released_symbol);
+            let released_wasd: bool = released_symbol == KEY_W || released_symbol == KEY_W - KEY_UPPER_OFFSET || released_symbol == KEY_A || released_symbol == KEY_A - KEY_UPPER_OFFSET || released_symbol == KEY_S || released_symbol == KEY_S - KEY_UPPER_OFFSET || released_symbol == KEY_D || released_symbol == KEY_D - KEY_UPPER_OFFSET;
+            if released_wasd && (app.input.ctrl_down || app.input.alt_down) {
+                released_action = 0
             }
             if released_action != 0 {
                 let released_bit: i64 = released_action;
@@ -1146,6 +1187,19 @@ fn sync_window(app: &mut App) {
 
 // Switch between fullscreen and the windowed size. The new size arrives through
 // a resize event from the backend; presenting is paused until it does.
+// Show or hide the pointer over the game window. The backend is only told
+// when the requested state changes.
+pub fn set_cursor_visible(app: &mut App, visible: bool) {
+    if app.cursor_visible == visible {
+        ret
+    }
+    app.cursor_visible = visible;
+    let failure: error? = window::set_cursor_visible(&mut app.window, visible);
+    if failure != null {
+        // Cursor visibility is cosmetic; keep running if the backend refuses.
+    }
+}
+
 pub fn toggle_fullscreen(app: &mut App) {
     if !app.running {
         ret
@@ -1399,6 +1453,10 @@ pub class App {
 
     pub fn set_fps_cap(self: &mut App, cap: i64) {
         self |> set_fps_cap(cap);
+    }
+
+    pub fn set_cursor_visible(self: &mut App, visible: bool) {
+        self |> set_cursor_visible(visible);
     }
 
     pub fn move_with_input(self: &App, x: &mut f64, y: &mut f64, speed: f64) {

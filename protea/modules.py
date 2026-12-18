@@ -44,7 +44,7 @@ def std_module_source(manifest_path: Path) -> Path | None:
         raise ProteaError(
             f"cannot read standard module manifest {manifest_path}: {exc}"
         ) from exc
-    source = data.get("source") if isinstance(data, dict) else None
+    source = data.get("source") if type(data) is dict else None
     if isinstance(source, str) and source:
         return (manifest_path.parent / source).resolve()
     return None
@@ -92,12 +92,12 @@ def _module_name(path: str | Path) -> str:
 
 def _rewrite_ast(value: Any, visit: Callable[[dict[str, Any]], bool]) -> None:
     """Walk an AST once, allowing a visitor to replace a node in place."""
-    if isinstance(value, dict):
+    if type(value) is dict:
         if visit(value):
             return
         for child in value.values():
             _rewrite_ast(child, visit)
-    elif isinstance(value, (list, tuple)):
+    elif (type(value) is list or type(value) is tuple):
         for child in value:
             _rewrite_ast(child, visit)
 
@@ -180,16 +180,16 @@ def expand_protea_modules(
             )
         except (OSError, tomllib.TOMLDecodeError):
             manifest_data = {}
-        if isinstance(manifest_data, dict):
+        if type(manifest_data) is dict:
             package = manifest_data.get("package")
-            if isinstance(package, dict):
+            if type(package) is dict:
                 name = package.get("name")
                 if isinstance(name, str) and name:
                     project_name = name
                 entry = package.get("main")
                 if not isinstance(entry, str) or not entry:
                     build = manifest_data.get("build")
-                    if isinstance(build, dict):
+                    if type(build) is dict:
                         entry = build.get("source")
                 if not isinstance(entry, str) or not entry:
                     entry = "src/main.p"
@@ -201,14 +201,14 @@ def expand_protea_modules(
     root_used_types: set[str] = set()
 
     def collect_root_methods(value: Any) -> None:
-        if isinstance(value, dict):
+        if type(value) is dict:
             if value.get("kind") == "method_call":
                 method = value.get("method")
                 if isinstance(method, str):
                     root_used_methods.add(method)
             for child in value.values():
                 collect_root_methods(child)
-        elif isinstance(value, (list, tuple)):
+        elif (type(value) is list or type(value) is tuple):
             for child in value:
                 collect_root_methods(child)
 
@@ -217,7 +217,7 @@ def expand_protea_modules(
     collect_root_methods(program.get("constants", []))
 
     def collect_root_types(value: Any) -> None:
-        if isinstance(value, dict):
+        if type(value) is dict:
             for key in ("type", "ret"):
                 typ = value.get(key)
                 if isinstance(typ, str):
@@ -225,14 +225,14 @@ def expand_protea_modules(
                 elif typ is not None:
                     root_used_types.add(str(typ))
             params = value.get("params")
-            if isinstance(params, list):
+            if type(params) is list:
                 for param in params:
-                    if isinstance(param, (list, tuple)) and len(param) == 2:
+                    if (type(param) is list or type(param) is tuple) and len(param) == 2:
                         typ = param[1]
                         root_used_types.add(typ if isinstance(typ, str) else str(typ))
             for child in value.values():
                 collect_root_types(child)
-        elif isinstance(value, (list, tuple)):
+        elif (type(value) is list or type(value) is tuple):
             for child in value:
                 collect_root_types(child)
 
@@ -744,7 +744,7 @@ def expand_protea_modules(
             raise ProteaError(
                 f"cannot read standard module manifest {manifest_path}: {exc}"
             ) from exc
-        if not isinstance(manifest, dict) or not isinstance(
+        if not type(manifest) is dict or not isinstance(
             manifest.get("functions", {}), dict
         ):
             raise ProteaError(
@@ -770,7 +770,7 @@ def expand_protea_modules(
             # Load dependencies first; this is the manifest-level equivalent of
             # transitive linking and keeps driver.py independent of std modules.
             dependencies = manifest.get("dependencies", [])
-            if not isinstance(dependencies, list):
+            if not type(dependencies) is list:
                 raise ProteaError(
                     f"invalid dependencies in standard module manifest {manifest_path}"
                 )
@@ -810,7 +810,7 @@ def expand_protea_modules(
                 exports.update(load_module(source_module, namespace))
 
             assembly = manifest.get("assembly", [])
-            if not isinstance(assembly, list):
+            if not type(assembly) is list:
                 raise ProteaError(
                     f"invalid assembly list in standard module manifest {manifest_path}"
                 )
@@ -833,12 +833,12 @@ def expand_protea_modules(
                 std_assembly_imports.add(str(runtime_path))
 
             exit_hooks = manifest.get("process_exit", [])
-            if not isinstance(exit_hooks, list):
+            if not type(exit_hooks) is list:
                 raise ProteaError(
                     f"invalid process_exit list in standard module manifest {manifest_path}"
                 )
             for raw_hook in exit_hooks:
-                if not isinstance(raw_hook, dict):
+                if not type(raw_hook) is dict:
                     raise ProteaError(f"invalid process-exit hook in {manifest_path}")
                 hook = deepcopy(raw_hook)
                 symbol = hook.get("symbol")
@@ -873,14 +873,14 @@ def expand_protea_modules(
             # Traits and native impls let manifest-backed runtime types expose
             # ordinary Protea method syntax without compiler-specific builtins.
             raw_traits = manifest.get("traits", [])
-            if not isinstance(raw_traits, list):
+            if not type(raw_traits) is list:
                 raise ProteaError(
                     f"invalid traits list in standard module manifest {manifest_path}"
                 )
             trait_names = {item.get("name") for item in all_traits}
             for trait in raw_traits:
                 if (
-                    not isinstance(trait, dict)
+                    not type(trait) is dict
                     or not isinstance(trait.get("name"), str)
                     or not isinstance(trait.get("methods"), list)
                 ):
@@ -895,7 +895,7 @@ def expand_protea_modules(
                 normalized_trait = deepcopy(trait)
                 raw_methods = normalized_trait["methods"]
                 for raw_method in raw_methods:
-                    if not isinstance(raw_method, dict) or not isinstance(
+                    if not type(raw_method) is dict or not isinstance(
                         raw_method.get("name"), str
                     ):
                         raise ProteaError(
@@ -911,13 +911,13 @@ def expand_protea_modules(
                 all_traits.append(normalized_trait)
 
             raw_impls = manifest.get("impls", [])
-            if not isinstance(raw_impls, list):
+            if not type(raw_impls) is list:
                 raise ProteaError(
                     f"invalid impls list in standard module manifest {manifest_path}"
                 )
             for raw_impl in raw_impls:
                 if (
-                    not isinstance(raw_impl, dict)
+                    not type(raw_impl) is dict
                     or not isinstance(raw_impl.get("trait"), str)
                     or not isinstance(raw_impl.get("target"), str)
                     or not isinstance(raw_impl.get("methods"), dict)
@@ -932,7 +932,7 @@ def expand_protea_modules(
                         f"native impl references undeclared trait {trait_name!r} in {manifest_path}"
                     )
                 associated_types = raw_impl.get("associated_types", {})
-                if not isinstance(associated_types, dict) or any(
+                if not type(associated_types) is dict or any(
                     not isinstance(key, str) or not isinstance(value, str)
                     for key, value in associated_types.items()
                 ):
@@ -951,7 +951,7 @@ def expand_protea_modules(
                     if (
                         not isinstance(method_name, str)
                         or not method_name.isidentifier()
-                        or not isinstance(raw_method, dict)
+                        or not type(raw_method) is dict
                     ):
                         raise ProteaError(
                             f"invalid native method {method_name!r} in {manifest_path}"
@@ -994,7 +994,7 @@ def expand_protea_modules(
                 if (
                     not isinstance(function_name, str)
                     or not function_name.isidentifier()
-                    or not isinstance(raw_spec, dict)
+                    or not type(raw_spec) is dict
                 ):
                     raise ProteaError(
                         f"invalid function declaration in {manifest_path}: {function_name!r}"
@@ -1228,17 +1228,17 @@ def expand_protea_modules(
 
     def _constant_match_pattern(literal: Any) -> dict[str, Any] | None:
         node = literal
-        while isinstance(node, dict) and node.get("kind") == "cast":
+        while type(node) is dict and node.get("kind") == "cast":
             node = node.get("value")
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return None
         sign = 1
         if node.get("kind") == "unary" and node.get("op") in ("+", "-"):
             sign = -1 if node.get("op") == "-" else 1
             node = node.get("value")
-            while isinstance(node, dict) and node.get("kind") == "cast":
+            while type(node) is dict and node.get("kind") == "cast":
                 node = node.get("value")
-            if not isinstance(node, dict):
+            if not type(node) is dict:
                 return None
         kind = node.get("kind")
         if kind == "int":
@@ -1978,7 +1978,7 @@ def expand_protea_modules(
         """
 
         def mark_type(typ: Any) -> None:
-            if typ is None or isinstance(typ, (dict, list, tuple)):
+            if typ is None or (type(typ) is dict or type(typ) is list or type(typ) is tuple):
                 return
             if isinstance(typ, str):
                 name = typ
@@ -2007,7 +2007,7 @@ def expand_protea_modules(
                 mark_type(item)
 
         def walk(node: Any) -> None:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 for key in ("type", "ret", "target", "trait"):
                     if key in node:
                         mark_type(node[key])
@@ -2026,13 +2026,13 @@ def expand_protea_modules(
                 for child_key, child in node.items():
                     if child_key in ("type", "ret", "target"):
                         continue
-                    if child_key == "params" and isinstance(child, list):
+                    if child_key == "params" and type(child) is list:
                         for param in child:
-                            if isinstance(param, (list, tuple)) and len(param) == 2:
+                            if (type(param) is list or type(param) is tuple) and len(param) == 2:
                                 mark_type(param[1])
                         continue
                     walk(child)
-            elif isinstance(node, (list, tuple)):
+            elif (type(node) is list or type(node) is tuple):
                 for child in node:
                     walk(child)
 
@@ -2313,7 +2313,7 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
             roots.add(fn["name"])
 
     def marked_types(value: Any, found: set[str]) -> None:
-        if value is None or isinstance(value, (dict, list, tuple)):
+        if value is None or (type(value) is dict or type(value) is list or type(value) is tuple):
             return
         if isinstance(value, str):
             name = value
@@ -2341,7 +2341,7 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
             marked_types(item, found)
 
     def collect_references(value: Any, referenced: set[str], types: set[str]) -> None:
-        if isinstance(value, dict):
+        if type(value) is dict:
             if value.get("kind") in ("call", "fn_ref", "var"):
                 name = value.get("name")
                 if isinstance(name, str):
@@ -2359,7 +2359,7 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
                     types.add(name.rsplit("::", 1)[0])
             for child in value.values():
                 collect_references(child, referenced, types)
-        elif isinstance(value, (list, tuple)):
+        elif (type(value) is list or type(value) is tuple):
             for child in value:
                 collect_references(child, referenced, types)
 
@@ -2463,14 +2463,14 @@ def prune_unused_module_functions(program: dict[str, Any]) -> dict[str, Any]:
         found: set[str] = set()
 
         def walk(node: Any) -> None:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if node.get("kind") in ("call", "fn_ref", "var"):
                     name = node.get("name")
                     if isinstance(name, str):
                         found.add(name)
                 for child in node.values():
                     walk(child)
-            elif isinstance(node, (list, tuple)):
+            elif (type(node) is list or type(node) is tuple):
                 for child in node:
                     walk(child)
 

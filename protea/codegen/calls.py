@@ -91,7 +91,7 @@ class CallsMixin:
         use the same register-only ret ABI. Pointer, string, range and
         aggregate calls keep the ordinary call/ret sequence.
         """
-        if not isinstance(node, dict) or node.get("kind") != "call":
+        if not type(node) is dict or node.get("kind") != "call":
             return None
         # A tail jump would bypass the ordinary epilogue's deterministic
         # ownership/Drop cleanup. Keep a normal call until resources have been
@@ -149,7 +149,7 @@ class CallsMixin:
             return False
 
         def pure(node: Any) -> bool:
-            if not isinstance(node, dict):
+            if not type(node) is dict:
                 return False
             kind = node.get("kind")
             if kind in ("int", "bool", "char"):
@@ -1195,7 +1195,7 @@ class CallsMixin:
         already been placed in an argument register. A call may clobber every
         XMM register, and any floating-point value uses at least the low ones.
         """
-        if isinstance(node, dict):
+        if type(node) is dict:
             if node.get("kind") == "call":
                 return False
             if node.get("kind") in ("float", "f16", "f32", "f64"):
@@ -1203,7 +1203,7 @@ class CallsMixin:
             if node.get("_coerce_to") is not None and is_float_type(node["_coerce_to"]):
                 return False
             return all(FunctionCompiler._argument_avoids_xmm(value) for value in node.values())
-        if isinstance(node, (list, tuple)):
+        if (type(node) is list or type(node) is tuple):
             return all(FunctionCompiler._argument_avoids_xmm(item) for item in node)
         return True
 
@@ -1311,7 +1311,7 @@ class CallsMixin:
             nonlocal found
             if found:
                 return
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "call" and value.get("name") in (
                     self.name,
                     self.asm_name,
@@ -1328,7 +1328,7 @@ class CallsMixin:
                         return
                 for child in value.values():
                     walk(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     walk(child)
 

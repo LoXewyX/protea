@@ -64,9 +64,6 @@ _PEEPHOLE_GPRS = {
 }
 
 
-_PEEPHOLE_NON_WRITERS = {"cmp", "test", "push", "call", "jmp"}
-
-
 _INVERTED_JCC = {
     "je": "jne",
     "jz": "jnz",
@@ -85,7 +82,7 @@ _INVERTED_JCC = {
 }
 
 
-@functools.lru_cache(maxsize=16384)
+@functools.lru_cache(maxsize=131072)
 def _split_assembly_cached(line: str) -> tuple[str, tuple[str, ...]] | None:
     """Split one NASM line, memoised: peepholes re-parse the same lines often."""
     body = line.strip()
@@ -440,14 +437,15 @@ _CALLER_SAVED_FAMILIES = frozenset({"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9
 _REGISTER_OVERWRITES = {"mov", "movabs", "movzx", "movsx", "movsxd", "lea", "pop"}
 
 
-def _gpr_tokens(operand: str) -> set[str]:
+@functools.lru_cache(maxsize=131072)
+def _gpr_tokens(operand: str) -> frozenset[str]:
     """The 64-bit register families named by an operand."""
     families: set[str] = set()
     for token in re.findall(r"[a-z][a-z0-9]*", operand):
         family = _GPR_ALIASES.get(token)
         if family is not None:
             families.add(family)
-    return families
+    return frozenset(families)
 
 
 def _instruction_registers(mnemonic: str, operands: list[str]) -> tuple[set[str], set[str]]:
@@ -595,6 +593,16 @@ def _instruction_registers(mnemonic: str, operands: list[str]) -> tuple[set[str]
     return uses, defs
 
 
+@functools.lru_cache(maxsize=131072)
+def _line_registers(line: str) -> tuple[frozenset[str], frozenset[str]] | None:
+    """Memoised ``(uses, defs)`` of one assembly line (None for non-instructions)."""
+    split = _split_assembly(line)
+    if split is None:
+        return None
+    uses, defs = _instruction_registers(split[0], split[1])
+    return frozenset(uses), frozenset(defs)
+
+
 def _live_after_lines(source: list[str]) -> list[set[str]]:
     """Registers live immediately after each line, from a CFG dataflow pass.
 
@@ -661,10 +669,10 @@ def _live_after_lines(source: list[str]) -> list[set[str]]:
         uses: set[str] = set()
         defs: set[str] = set()
         for index in reversed(block):
-            split = _split_assembly(source[index])
-            if split is None:
+            registers = _line_registers(source[index])
+            if registers is None:
                 continue
-            line_uses, line_defs = _instruction_registers(*split)
+            line_uses, line_defs = registers
             uses = (uses - line_defs) | line_uses
             defs |= line_defs
         block_uses.append(uses)
@@ -689,10 +697,10 @@ def _live_after_lines(source: list[str]) -> list[set[str]]:
         running = set(live_out[position])
         for index in reversed(block):
             live_after[index] = set(running)
-            split = _split_assembly(source[index])
-            if split is None:
+            registers = _line_registers(source[index])
+            if registers is None:
                 continue
-            line_uses, line_defs = _instruction_registers(*split)
+            line_uses, line_defs = registers
             running = (running - line_defs) | line_uses
     return live_after
 
@@ -2101,22 +2109,37 @@ def _peephole_chunk(source: list[str], slot_mentions: dict[str, int]) -> str:
     return "\n".join(output)
 
 
+def _fold_chunk(source: list[str]) -> list[str]:
+    return fold_dead_copy_xor("\n".join(source)).splitlines()
+
+
 def peephole_assembly(text: str) -> str:
     """Apply small, semantics-preserving NASM peepholes to generated blocks."""
-    source = fold_dead_copy_xor(text).splitlines()
+    chunks = _split_function_chunks(text.splitlines())
+    jobs = _peephole_jobs()
+    use_pool = jobs > 1 and len(chunks) > 1 and len(text) >= 20000
+    pool = None
+    if use_pool:
+        try:
+            pool = _get_peephole_pool(min(jobs, len(chunks)))
+            chunks = list(pool.map(_fold_chunk, chunks, chunksize=1))
+        except (BrokenProcessPool, OSError, RuntimeError):
+            _shutdown_peephole_pool()
+            pool = None
+            chunks = [_fold_chunk(chunk) for chunk in chunks]
+    else:
+        chunks = [_fold_chunk(chunk) for chunk in chunks]
     # How often each frame slot is mentioned in the whole function. A slot that
     # appears exactly twice is the exclusive temporary of one store and one
     # read, which lets the store be replaced by a register test.
     slot_mentions: dict[str, int] = {}
-    for candidate in source:
-        for slot in re.findall(r"\[rbp\s*-\s*\d+\]", candidate):
-            normalized = re.sub(r"\s+", " ", slot)
-            slot_mentions[normalized] = slot_mentions.get(normalized, 0) + 1
-    chunks = _split_function_chunks(source)
-    jobs = _peephole_jobs()
-    if jobs > 1 and len(chunks) > 1 and len(source) >= 2000:
+    for chunk in chunks:
+        for candidate in chunk:
+            for slot in re.findall(r"\[rbp\s*-\s*\d+\]", candidate):
+                normalized = re.sub(r"\s+", " ", slot)
+                slot_mentions[normalized] = slot_mentions.get(normalized, 0) + 1
+    if pool is not None and len(chunks) > 1:
         try:
-            pool = _get_peephole_pool(min(jobs, len(chunks)))
             processed = list(pool.map(_peephole_chunk, chunks, repeat(slot_mentions), chunksize=1))
         except (BrokenProcessPool, OSError, RuntimeError):
             _shutdown_peephole_pool()

@@ -39,7 +39,7 @@ from .common import (
 class PressureMixin:
     @staticmethod
     def _simple_scalar_operand(node: Any) -> bool:
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return False
         if node.get("kind") in ("int", "bool", "char", "null"):
             return True
@@ -50,7 +50,7 @@ class PressureMixin:
             inner = node.get("value", {})
             return (
                 node.get("target") in ("i64", "u64")
-                and isinstance(inner, dict)
+                and type(inner) is dict
                 and inner.get("kind") == "int"
             )
         if node.get("kind") != "var":
@@ -70,7 +70,7 @@ class PressureMixin:
         Calls, indexing, membership, strings, and control-flow expressions stay
         on the conservative all-stack path.
         """
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "float", "bool", "char", "null"):
@@ -86,7 +86,7 @@ class PressureMixin:
         if kind == "member":
             base = node.get("base")
             typ = node.get("_type")
-            if not isinstance(base, dict) or base.get("kind") != "var":
+            if not type(base) is dict or base.get("kind") != "var":
                 return False
             base_type = base.get("_type")
             if not (is_ref_type(base_type) or is_raw_pointer_type(base_type)):
@@ -106,11 +106,11 @@ class PressureMixin:
                 return False
 
             def no_effect(value: Any) -> bool:
-                if isinstance(value, dict):
+                if type(value) is dict:
                     if value.get("kind") in ("assign", "postfix", "prefix"):
                         return False
                     return all(no_effect(child) for child in value.values())
-                if isinstance(value, (list, tuple)):
+                if (type(value) is list or type(value) is tuple):
                     return all(no_effect(child) for child in value)
                 return True
 
@@ -159,7 +159,7 @@ class PressureMixin:
         dominates tight loops without changing the conservative path used by
         calls and aggregate lowering.
         """
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "bool", "char"):
@@ -178,7 +178,7 @@ class PressureMixin:
         if op in ("+", "-", "*", "&", "|", "^"):
             for operand in (left, right):
                 if (
-                    isinstance(operand, dict)
+                    type(operand) is dict
                     and operand.get("kind") in ("int", "char")
                     and not -(1 << 31) <= int(operand["value"]) < (1 << 31)
                 ):
@@ -187,7 +187,7 @@ class PressureMixin:
         if op in ("<<", ">>", ">>>"):
             return (
                 FunctionCompiler._r10_safe_expression(left)
-                and isinstance(right, dict)
+                and type(right) is dict
                 and right.get("kind") in ("int", "char")
             )
         if op in ("==", "!=", "<", "<=", ">", ">="):
@@ -202,7 +202,7 @@ class PressureMixin:
 
     @staticmethod
     def _direct_comparison_condition(node: Any) -> bool:
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return False
         if node.get("kind") == "unary" and node.get("op") == "!":
             return FunctionCompiler._direct_comparison_condition(node.get("value"))
@@ -215,7 +215,7 @@ class PressureMixin:
             # expression-preservation register while comparing against a
             # simple scalar RHS (notably the paired-loop guard i + 1 < bound).
             return (
-                isinstance(value, dict)
+                type(value) is dict
                 and value.get("kind") == "binary"
                 and value.get("op") in ("+", "-")
                 and FunctionCompiler._simple_scalar_operand(value.get("left"))
@@ -254,7 +254,7 @@ class PressureMixin:
         safe when the target's address is not taken in the containing function;
         their arguments must not themselves refer to the target.
         """
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "float", "bool", "char", "null"):
@@ -344,7 +344,7 @@ class PressureMixin:
         excluded_names: set[str] | None = None,
     ) -> int | None:
         """Return temporary pressure for a target-rooted update, or None."""
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return None
         if node.get("kind") == "var" and node.get("name") == target_name:
             return 0
@@ -381,7 +381,7 @@ class PressureMixin:
         excluded_names: set[str] | None = None,
     ) -> int:
         """Estimate pressure using the backend's direct-register RHS forms."""
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return 0
         kind = node.get("kind")
         if kind == "binary":
@@ -762,7 +762,7 @@ class PressureMixin:
         native = accel.ast_nested_call_staging_pressure(node)
         if native is not None:
             return native
-        if isinstance(node, dict):
+        if type(node) is dict:
             pressure = 0
             if node.get("kind") == "call":
                 args = node.get("args") or []
@@ -774,7 +774,7 @@ class PressureMixin:
             for value in node.values():
                 pressure = max(pressure, cls._nested_call_staging_pressure(value))
             return pressure
-        if isinstance(node, (list, tuple)):
+        if (type(node) is list or type(node) is tuple):
             return max((cls._nested_call_staging_pressure(item) for item in node), default=0)
         return 0
 
@@ -782,9 +782,9 @@ class PressureMixin:
     @staticmethod
     def _call_argument_without_division(node: Any) -> bool:
         """Whether an argument expression never writes RDX via division."""
-        if isinstance(node, (list, tuple)):
+        if (type(node) is list or type(node) is tuple):
             return all(FunctionCompiler._call_argument_without_division(item) for item in node)
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return True
         if node.get("kind") == "binary" and node.get("op") in ("/", "%"):
             return False
@@ -803,9 +803,9 @@ class PressureMixin:
         latch. Reject calls and mutation so duplicating the test cannot repeat
         an observable effect or change short-circuit evaluation.
         """
-        if isinstance(node, (list, tuple)):
+        if (type(node) is list or type(node) is tuple):
             return all(FunctionCompiler._loop_condition_repeatable(item) for item in node)
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return True
         if node.get("kind") in ("call", "assign", "postfix", "prefix"):
             return False
@@ -828,7 +828,7 @@ class PressureMixin:
             # `(N as i64)` from a module constant is still an immediate; without
             # this the comparison materializes a boolean per iteration.
             inner = node.get("value", {})
-            if isinstance(inner, dict) and inner.get("kind") == "int":
+            if type(inner) is dict and inner.get("kind") == "int":
                 return ("imm", int(inner["value"]), self.expr_type(node))
             return None
         enum_value = self._enum_variant_immediate(node)
@@ -865,7 +865,7 @@ class PressureMixin:
             return ("imm", value, self.expr_type(node))
         if kind == "cast":
             inner = node.get("value", {})
-            if isinstance(inner, dict) and inner.get("kind") == "int":
+            if type(inner) is dict and inner.get("kind") == "int":
                 return ("imm", int(inner["value"]), self.expr_type(node))
             return None
         enum_value = self._enum_variant_immediate(node)
@@ -1063,7 +1063,7 @@ class PressureMixin:
     ) -> tuple[tuple[str, Any, Any], tuple[str, Any, Any], str] | None:
         """Pre-flight a comparison so a branchless chain can be emitted without
         discovering an unsupported operand halfway through."""
-        kind = cond.get("kind") if isinstance(cond, dict) else None
+        kind = cond.get("kind") if type(cond) is dict else None
         if kind == "compare_chain":
             ops = cond.get("ops", [])
             operands = cond.get("operands", [])
@@ -1074,7 +1074,7 @@ class PressureMixin:
             op, left, right = cond["op"], cond.get("left"), cond.get("right")
         else:
             return None
-        if not isinstance(left, dict) or not isinstance(right, dict):
+        if not type(left) is dict or not type(right) is dict:
             return None
         if is_float_type(self.expr_type(left)) or is_float_type(self.expr_type(right)):
             return None
@@ -1143,7 +1143,7 @@ class PressureMixin:
                 return None
             arms.append((plan[0], plan[1], plan[2], value))
             tail = no[0]["value"]
-            if isinstance(tail, dict) and tail.get("kind") == "if_expr":
+            if type(tail) is dict and tail.get("kind") == "if_expr":
                 current = tail
                 continue
             if not is_pure_scalar_expression(tail):

@@ -75,7 +75,7 @@ pub fn spawn_y_for(slot: i64) -> i64 {
 
 pub fn init_enemy(w: &mut World, slot: i64, kind: i64, x: f64, y: f64) {
     w.enemy_kind[slot] = kind;
-    w.enemy_health[slot] = kind |> enemy_health_for(w.wave);
+    w.enemy_health[slot] = enemy_health_for(kind, w.wave);
     w.enemy_max[slot] = w.enemy_health[slot];
     w.enemy_flash[slot] = 0.0;
     w.enemy_stun[slot] = 0.0;
@@ -83,20 +83,20 @@ pub fn init_enemy(w: &mut World, slot: i64, kind: i64, x: f64, y: f64) {
     w.enemy_shock_jumped[slot] = false;
     w.enemy_push_life[slot] = 0.0;
     w.enemy_minion[slot] = false;
-    w.enemy_fire[slot] = 1.2 + (&mut w.rng |> rand_float(90)) / 100.0;
+    w.enemy_fire[slot] = 1.2 + rand_float(&mut w.rng, 90) / 100.0;
     w.enemy_beam_charge[slot] = 0.0;
     w.enemy_beam_life[slot] = 0.0;
     w.enemy_beam_y[slot] = y;
     w.enemy_warp_timer[slot] = 0.0;
     w.enemy_warp_x[slot] = x;
     w.enemy_warp_y[slot] = y;
-    w.enemy_x[slot] = x |> clamp_f64(30.0, (WIDTH - 30) as f64);
-    w.enemy_y[slot] = y |> clamp_f64(40.0, (HEIGHT - 40) as f64);
+    w.enemy_x[slot] = clamp_f64(x, 30.0, (WIDTH - 30) as f64);
+    w.enemy_y[slot] = clamp_f64(y, 40.0, (HEIGHT - 40) as f64);
     w.enemy_alive[slot] = true;
 }
 
 pub fn fire_enemy_bullet(w: &mut World, x: f64, y: f64, vx: f64, vy: f64, life: f64) {
-    let shot: i64 = &w.eb_life |> free_slot();
+    let shot: i64 = free_slot(&w.eb_life);
     if shot >= 0 {
         w.eb_x[shot] = x;
         w.eb_y[shot] = y;
@@ -112,27 +112,30 @@ pub fn mage_cast(w: &mut World, app: &mut App, index: i64) {
     let {
         bolt_dx: f64 = w.player_x - w.enemy_x[index],
         bolt_dy: f64 = w.player_y - w.enemy_y[index],
-        bolt_len: f64 = bolt_dx * bolt_dx + bolt_dy * bolt_dy |> sqrt()
+        bolt_len: f64 = sqrt(bolt_dx * bolt_dx + bolt_dy * bolt_dy)
     };
     if bolt_len > 0.001 {
         let {
             bolt_nx: f64 = bolt_dx / bolt_len,
             bolt_ny: f64 = bolt_dy / bolt_len,
-            bolt_cs: f64 = 0.2 |> cos(),
-            bolt_sn: f64 = 0.2 |> sin(),
+            bolt_cs: f64 = cos(0.2),
+            bolt_sn: f64 = sin(0.2),
             bolt_speed: f64 = 190.0
         };
-        w |> fire_enemy_bullet(w.enemy_x[index],
+        fire_enemy_bullet(w,
+            w.enemy_x[index],
             w.enemy_y[index],
             (bolt_nx * bolt_cs - bolt_ny * bolt_sn) * bolt_speed,
             (bolt_nx * bolt_sn + bolt_ny * bolt_cs) * bolt_speed,
             4.0);
-        w |> fire_enemy_bullet(w.enemy_x[index],
+        fire_enemy_bullet(w,
+            w.enemy_x[index],
             w.enemy_y[index],
             bolt_nx * bolt_speed,
             bolt_ny * bolt_speed,
             4.0);
-        w |> fire_enemy_bullet(w.enemy_x[index],
+        fire_enemy_bullet(w,
+            w.enemy_x[index],
             w.enemy_y[index],
             (bolt_nx * bolt_cs + bolt_ny * bolt_sn) * bolt_speed,
             (-bolt_nx * bolt_sn + bolt_ny * bolt_cs) * bolt_speed,
@@ -146,17 +149,17 @@ pub fn mage_cast(w: &mut World, app: &mut App, index: i64) {
         };
         w.particle_x[spark_slot] = w.enemy_x[index];
         w.particle_y[spark_slot] = w.enemy_y[index];
-        w.particle_vx[spark_slot] = (spark_angle |> cos()) * 120.0;
-        w.particle_vy[spark_slot] = (spark_angle |> sin()) * 120.0;
+        w.particle_vx[spark_slot] = cos(spark_angle) * 120.0;
+        w.particle_vy[spark_slot] = sin(spark_angle) * 120.0;
         w.particle_life[spark_slot] = 0.35;
-        w.particle_tint[spark_slot] = 200 |> rgb(140, 255);
+        w.particle_tint[spark_slot] = rgb(200, 140, 255);
         spark += 1;
     }
-    app |> audio::sfx(audio::MAGE_CAST);
+    audio::sfx(app, audio::MAGE_CAST);
 }
 
 pub fn spawn_wave(w: &mut World, app: &mut App) {
-    let count: i64 = w.wave |> wave_count();
+    let count: i64 = wave_count(w.wave);
     var clear_slot: i64 = 0;
     while clear_slot < ENEMY_COUNT {
         w.enemy_alive[clear_slot] = false;
@@ -164,11 +167,11 @@ pub fn spawn_wave(w: &mut World, app: &mut App) {
     }
     var {spawn_slot: i64 = 0, spawners_here: i64 = 0};
     while spawn_slot < count {
-        w.enemy_kind[spawn_slot] = w.wave |> wave_enemy_kind(spawn_slot);
+        w.enemy_kind[spawn_slot] = wave_enemy_kind(w.wave, spawn_slot);
         // The harasser is optional: only some rooms roll one.
         let harasser_wave: bool = w.wave >= 3 && w.wave < BOSS_WAVE;
         if harasser_wave {
-            let odd_roll: i64 = &mut w.rng |> random::next_range(100);
+            let odd_roll: i64 = random::next_range(&mut w.rng, 100);
             w.enemy_kind[spawn_slot] = if odd_roll < 10 { KIND_WISP } else { w.enemy_kind[spawn_slot] };
         }
         // A summoner in an already crowded room snowballs into a wall of
@@ -183,7 +186,7 @@ pub fn spawn_wave(w: &mut World, app: &mut App) {
         if spawner_here && !spawner_crowded {
             spawners_here += 1
         }
-        w.enemy_health[spawn_slot] = w.enemy_kind[spawn_slot] |> enemy_health_for(w.wave);
+        w.enemy_health[spawn_slot] = enemy_health_for(w.enemy_kind[spawn_slot], w.wave);
         w.enemy_max[spawn_slot] = w.enemy_health[spawn_slot];
         w.enemy_flash[spawn_slot] = 0.0;
         w.enemy_stun[spawn_slot] = 0.0;
@@ -197,7 +200,7 @@ pub fn spawn_wave(w: &mut World, app: &mut App) {
         w.enemy_warp_timer[spawn_slot] = 0.0;
         w.enemy_warp_x[spawn_slot] = 0.0;
         w.enemy_warp_y[spawn_slot] = 0.0;
-        w.enemy_fire[spawn_slot] = 1.2 + (&mut w.rng |> rand_float(90)) / 100.0;
+        w.enemy_fire[spawn_slot] = 1.2 + rand_float(&mut w.rng, 90) / 100.0;
         w.enemy_alive[spawn_slot] = true;
         if w.enemy_kind[spawn_slot] == KIND_BOSS {
             w.enemy_x[spawn_slot] = (WIDTH / 2) as f64;
@@ -227,7 +230,7 @@ pub fn spawn_wave(w: &mut World, app: &mut App) {
             let {
                 spawn_dx: f64 = w.enemy_x[spawn_slot] - w.player_x,
                 spawn_dy: f64 = w.enemy_y[spawn_slot] - w.player_y,
-                spawn_away: f64 = spawn_dx * spawn_dx + spawn_dy * spawn_dy |> sqrt()
+                spawn_away: f64 = sqrt(spawn_dx * spawn_dx + spawn_dy * spawn_dy)
             };
             if spawn_away < SPAWN_CLEARANCE {
                 if spawn_away < 0.001 {
@@ -237,9 +240,9 @@ pub fn spawn_wave(w: &mut World, app: &mut App) {
                     w.enemy_x[spawn_slot] = w.player_x + spawn_dx / spawn_away * SPAWN_CLEARANCE;
                     w.enemy_y[spawn_slot] = w.player_y + spawn_dy / spawn_away * SPAWN_CLEARANCE;
                 }
-                w.enemy_x[spawn_slot] = w.enemy_x[spawn_slot] |> clamp_f64(34.0,
-                    (WIDTH - 34) as f64);
-                w.enemy_y[spawn_slot] = w.enemy_y[spawn_slot] |> clamp_f64(34.0,
+                w.enemy_x[spawn_slot] = clamp_f64(w.enemy_x[spawn_slot], 34.0, (WIDTH - 34) as f64);
+                w.enemy_y[spawn_slot] = clamp_f64(w.enemy_y[spawn_slot],
+                    34.0,
                     (HEIGHT - 34) as f64);
                 let {
                     mirror_dx: f64 = w.enemy_x[spawn_slot] - w.player_x,
@@ -247,9 +250,11 @@ pub fn spawn_wave(w: &mut World, app: &mut App) {
                     mirror_close: bool = mirror_dx * mirror_dx + mirror_dy * mirror_dy < 150.0 * 150.0
                 };
                 if mirror_close {
-                    w.enemy_x[spawn_slot] = w.player_x - mirror_dx |> clamp_f64(34.0,
+                    w.enemy_x[spawn_slot] = clamp_f64(w.player_x - mirror_dx,
+                        34.0,
                         (WIDTH - 34) as f64);
-                    w.enemy_y[spawn_slot] = w.player_y - mirror_dy |> clamp_f64(34.0,
+                    w.enemy_y[spawn_slot] = clamp_f64(w.player_y - mirror_dy,
+                        34.0,
                         (HEIGHT - 34) as f64);
                 }
             }
@@ -265,9 +270,10 @@ pub fn spawn_wave(w: &mut World, app: &mut App) {
         };
         var friend: i64 = 0;
         while friend < friends_needed {
-            let friend_slot: i64 = &w.enemy_alive |> free_enemy_slot();
+            let friend_slot: i64 = free_enemy_slot(&w.enemy_alive);
             if friend_slot >= 0 {
-                w |> init_enemy(friend_slot,
+                init_enemy(w,
+                    friend_slot,
                     KIND_PACK,
                     w.enemy_x[pack_probe] + 18.0 - 36.0 * friend as f64,
                     w.enemy_y[pack_probe] + 22.0);
@@ -276,5 +282,5 @@ pub fn spawn_wave(w: &mut World, app: &mut App) {
         }
         pack_probe += 1;
     }
-    app |> audio::sfx(audio::WAVE_START);
+    audio::sfx(app, audio::WAVE_START);
 }

@@ -143,7 +143,7 @@ fn tone(event: i64) -> Tone {
     }
 }
 pub fn sfx(app: &mut App, event: i64) {
-    let note: Tone = event |> tone();
+    let note: Tone = tone(event);
     app.beep(note.frequency, note.milliseconds, note.volume);
 }
 
@@ -151,16 +151,16 @@ pub fn sfx(app: &mut App, event: i64) {
 // few queued notes. They play in order on the audio worker.
 pub fn level_up(app: &mut App) {
     app.{
-        660.0 |> beep(70, 3000),
-        880.0 |> beep(70, 3200),
-        1180.0 |> beep(140, 3600),
+        beep(660.0, 70, 3000),
+        beep(880.0, 70, 3200),
+        beep(1180.0, 140, 3600),
     }
 }
 
 pub fn card_acquired(app: &mut App) {
     app.{
-        980.0 |> beep(55, 3200),
-        1320.0 |> beep(95, 3400),
+        beep(980.0, 55, 3200),
+        beep(1320.0, 95, 3400),
     }
 }
 
@@ -173,28 +173,28 @@ pub fn ammo_pickup(app: &mut App, frequency: f64) {
 // --- Music ------------------------------------------------------------------
 
 pub fn menu_music(app: &mut App) {
-    app |> set_music(MUSIC_MENU);
+    set_music(app, MUSIC_MENU);
 }
 
 pub fn run_music(app: &mut App, boss: bool) {
-    app |> set_music(if boss { MUSIC_BOSS } else { MUSIC_COMBAT });
+    set_music(app, if boss { MUSIC_BOSS } else { MUSIC_COMBAT });
 }
 
 pub fn apply_volumes(music: i64, sfx_level: i64) {
-    music |> set_music_volume();
-    sfx_level |> set_sfx_volume();
+    set_music_volume(music);
+    set_sfx_volume(sfx_level);
 }
 
 // Preview the track being edited, or silence the sequencer on STOP.
 pub fn editor_music(app: &mut App, track: i64, playing: bool) {
     if playing {
-        app |> set_music(track);
+        set_music(app, track);
     } else {
-        app |> stop_music();
+        stop_music(app);
     }
 }
 
 // Preview the edited track starting at a given step.
 pub fn editor_music_from(app: &mut App, track: i64, step: i64) {
-    app |> set_music_from(track, step);
+    set_music_from(app, track, step);
 }

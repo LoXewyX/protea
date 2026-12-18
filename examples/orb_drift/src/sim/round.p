@@ -35,23 +35,23 @@ pub fn update_round(w: &mut World, app: &mut App) {
         count_index += 1;
     }
     if w.lives <= 0 {
-        w |> start_run(app);
-        app |> audio::sfx(audio::GAME_OVER);
+        start_run(w, app);
+        audio::sfx(app, audio::GAME_OVER);
         ret;
     }
     if w.wave_active && alive_count == 0 {
         w.wave_active = false;
         let room_index: i64 = w.room_y * MAP_SIZE + w.room_x;
         w.map_cleared[room_index] = true;
-        w |> clear_hazards();
-        let boss_room: bool = w |> current_room_type() == ROOM_BOSS;
+        clear_hazards(w);
+        let boss_room: bool = current_room_type(w) == ROOM_BOSS;
         if boss_room {
             w.over_reason = 1;
             app.go_to(SCENE_OVER);
             ret;
         }
         // Clearing a room only opens the doors; loot comes from kills.
-        app |> audio::sfx(audio::ROOM_CLEAR);
+        audio::sfx(app, audio::ROOM_CLEAR);
     }
 
     // A heart is only spent when it can heal; at full health it stays on the
@@ -60,7 +60,7 @@ pub fn update_round(w: &mut World, app: &mut App) {
     if w.heart_active && w.lives < w.max_lives && heart_dx * heart_dx + heart_dy * heart_dy < 24.0 * 24.0 {
         w.heart_active = false;
         w.lives += 1;
-        app |> audio::sfx(audio::HEART_HEAL);
+        audio::sfx(app, audio::HEART_HEAL);
     }
 
     // Magnet Coil: ammo and the heart drift toward the player in range.
@@ -70,7 +70,7 @@ pub fn update_round(w: &mut World, app: &mut App) {
         let {
             pull_dx: f64 = w.player_x - w.orb_x[pull_index],
             pull_dy: f64 = w.player_y - w.orb_y[pull_index],
-            pull_distance: f64 = pull_dx * pull_dx + pull_dy * pull_dy |> sqrt()
+            pull_distance: f64 = sqrt(pull_dx * pull_dx + pull_dy * pull_dy)
         };
         if w.magnet && w.orb_life[pull_index] > 0.0 && pull_distance > 1.0 && pull_distance < MAGNET_RANGE && pull_step < pull_distance {
             w.orb_x[pull_index] += pull_dx / pull_distance * pull_step;
@@ -83,7 +83,7 @@ pub fn update_round(w: &mut World, app: &mut App) {
         let {
             coin_dx: f64 = w.player_x - w.coin_x[coin_pull],
             coin_dy: f64 = w.player_y - w.coin_y[coin_pull],
-            coin_distance: f64 = coin_dx * coin_dx + coin_dy * coin_dy |> sqrt()
+            coin_distance: f64 = sqrt(coin_dx * coin_dx + coin_dy * coin_dy)
         };
         if w.magnet && w.coin_on[coin_pull] && coin_distance > 1.0 && coin_distance < MAGNET_RANGE && pull_step < coin_distance {
             w.coin_x[coin_pull] += coin_dx / coin_distance * pull_step;
@@ -96,7 +96,7 @@ pub fn update_round(w: &mut World, app: &mut App) {
     let {
         heart_pull_dx: f64 = w.player_x - w.heart_x,
         heart_pull_dy: f64 = w.player_y - w.heart_y,
-        heart_pull_distance: f64 = heart_pull_dx * heart_pull_dx + heart_pull_dy * heart_pull_dy |> sqrt()
+        heart_pull_distance: f64 = sqrt(heart_pull_dx * heart_pull_dx + heart_pull_dy * heart_pull_dy)
     };
     if w.magnet && w.heart_active && w.lives < w.max_lives && heart_pull_distance > 1.0 && heart_pull_distance < MAGNET_RANGE && pull_step < heart_pull_distance {
         w.heart_x += heart_pull_dx / heart_pull_distance * pull_step;
@@ -113,7 +113,7 @@ pub fn update_round(w: &mut World, app: &mut App) {
         if w.coin_on[coin_pickup] && coin_pick_dx * coin_pick_dx + coin_pick_dy * coin_pick_dy < 23.0 * 23.0 {
             w.coins += w.coin_amount[coin_pickup];
             w.coin_on[coin_pickup] = false;
-            app |> audio::sfx(audio::COIN);
+            audio::sfx(app, audio::COIN);
             var coin_spark: i64 = 0;
             while coin_spark < 5 {
                 let {
@@ -122,10 +122,10 @@ pub fn update_round(w: &mut World, app: &mut App) {
                 };
                 w.particle_x[coin_slot] = w.coin_x[coin_pickup];
                 w.particle_y[coin_slot] = w.coin_y[coin_pickup];
-                w.particle_vx[coin_slot] = (coin_angle |> cos()) * 120.0;
-                w.particle_vy[coin_slot] = (coin_angle |> sin()) * 120.0;
+                w.particle_vx[coin_slot] = cos(coin_angle) * 120.0;
+                w.particle_vy[coin_slot] = sin(coin_angle) * 120.0;
                 w.particle_life[coin_slot] = 0.45;
-                w.particle_tint[coin_slot] = 255 |> rgb(210, 90);
+                w.particle_tint[coin_slot] = rgb(255, 210, 90);
                 coin_spark += 1;
             }
         }
@@ -138,10 +138,10 @@ pub fn update_round(w: &mut World, app: &mut App) {
     while collect_index < ORB_COUNT {
         let {
             pickup_alive: bool = w.orb_life[collect_index] > 0.0,
-            pickup_stats: OrbStats = w.orb_kind[collect_index] |> orb_stats(),
+            pickup_stats: OrbStats = orb_stats(w.orb_kind[collect_index]),
             collect_dx: f64 = w.orb_x[collect_index] - w.player_x,
             collect_dy: f64 = w.orb_y[collect_index] - w.player_y,
-            collect_distance: f64 = collect_dx * collect_dx + collect_dy * collect_dy |> sqrt(),
+            collect_distance: f64 = sqrt(collect_dx * collect_dx + collect_dy * collect_dy),
             reach: f64 = 17.0 + pickup_stats.radius as f64
         };
         if pickup_alive && collect_distance < reach {
@@ -150,9 +150,9 @@ pub fn update_round(w: &mut World, app: &mut App) {
             // first and keep the surplus in reserve.
             // Pass the drop index: release loses integer arguments after
             // the first one, so the callee reads kind and amount itself.
-            w |> collect_ammo(collect_index);
+            collect_ammo(w, collect_index);
             let pickup_frequency: f64 = 520.0 + (w.mag[ammo_kind] % 400) as f64;
-            app |> audio::ammo_pickup(pickup_frequency);
+            audio::ammo_pickup(app, pickup_frequency);
             let {burst_x: f64 = w.orb_x[collect_index], burst_y: f64 = w.orb_y[collect_index]};
             w.orb_life[collect_index] = 0.0;
             var burst: i64 = 0;
@@ -163,8 +163,8 @@ pub fn update_round(w: &mut World, app: &mut App) {
                 };
                 w.particle_x[burst_slot] = burst_x;
                 w.particle_y[burst_slot] = burst_y;
-                w.particle_vx[burst_slot] = (burst_angle |> cos()) * 130.0;
-                w.particle_vy[burst_slot] = (burst_angle |> sin()) * 130.0;
+                w.particle_vx[burst_slot] = cos(burst_angle) * 130.0;
+                w.particle_vy[burst_slot] = sin(burst_angle) * 130.0;
                 w.particle_life[burst_slot] = 0.5;
                 w.particle_tint[burst_slot] = pickup_stats.color;
                 burst += 1;
@@ -183,7 +183,7 @@ pub fn update_round(w: &mut World, app: &mut App) {
     }
     let hover_changed: bool = w.hover_orb >= 0 && w.hover_orb != w.menu_hot;
     if hover_changed {
-        app |> audio::sfx(audio::ORB_HOVER);
+        audio::sfx(app, audio::ORB_HOVER);
         w.menu_hot = w.hover_orb;
     }
     if w.hover_orb < 0 {

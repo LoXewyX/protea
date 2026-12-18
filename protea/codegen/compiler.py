@@ -79,7 +79,7 @@ class Compiler:
         } | {
             info["link_name"]
             for info in self.asm_globals.values()
-            if isinstance(info, dict) and "link_name" in info
+            if type(info) is dict and "link_name" in info
         }
         self.drop_methods: dict[str, str] = {
             fn["method_owner"]: fn["name"]
@@ -111,11 +111,11 @@ class Compiler:
         self.process_exit_hooks = list(program.get("_process_exit_hooks", []))
 
         def walk_program_nodes(value: Any):
-            if isinstance(value, dict):
+            if type(value) is dict:
                 yield value
                 for child in value.values():
                     yield from walk_program_nodes(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     yield from walk_program_nodes(child)
 
@@ -129,7 +129,7 @@ class Compiler:
             if kind == "int" and isinstance(value, int):
                 result = value
             elif kind == "unary" and expr.get("op") in ("+", "-"):
-                inner = static_integer(value if isinstance(value, dict) else {})
+                inner = static_integer(value if type(value) is dict else {})
                 if inner is None:
                     return None
                 result = inner if expr["op"] == "+" else -inner
@@ -182,7 +182,7 @@ class Compiler:
                         declarations.setdefault(statement.get("name", ""), []).append((statement, depth))
                     for key in ("body", "yes", "no", "init"):
                         child = statement.get(key)
-                        if isinstance(child, list):
+                        if type(child) is list:
                             collect_locals(child, depth + 1)
 
             collect_locals(body)
@@ -192,12 +192,12 @@ class Compiler:
                 value: Any,
                 assigned: set[str] = assigned,
             ) -> None:
-                if isinstance(value, dict):
+                if type(value) is dict:
                     if value.get("kind") in ("assign", "postfix"):
                         target = value.get("target", {})
-                        while isinstance(target, dict) and target.get("kind") in ("index", "member"):
+                        while type(target) is dict and target.get("kind") in ("index", "member"):
                             target = target.get("base", {})
-                        if isinstance(target, dict) and target.get("kind") == "var":
+                        if type(target) is dict and target.get("kind") == "var":
                             assigned.add(str(target.get("name", "")))
                     elif value.get("kind") == "assign_multi":
                         # Both outputs of a multi-result call are writes.  If
@@ -206,19 +206,19 @@ class Compiler:
                         # immutable constant and substituted into later
                         # display calls, even though the call overwrote it.
                         for target in value.get("targets", []):
-                            while isinstance(target, dict) and target.get("kind") in ("index", "member"):
+                            while type(target) is dict and target.get("kind") in ("index", "member"):
                                 target = target.get("base", {})
-                            if isinstance(target, dict) and target.get("kind") == "var":
+                            if type(target) is dict and target.get("kind") == "var":
                                 assigned.add(str(target.get("name", "")))
                     if value.get("kind") == "unary" and value.get("op") in ("&", "&mut"):
                         target = value.get("value", {})
-                        if isinstance(target, dict) and target.get("kind") == "var":
+                        if type(target) is dict and target.get("kind") == "var":
                             # Address-taking can expose a local to code that
                             # mutates it; keep its normal runtime storage.
                             assigned.add(str(target.get("name", "")))
                     for child in value.values():
                         collect_assignments(child)
-                elif isinstance(value, list):
+                elif type(value) is list:
                     for child in value:
                         collect_assignments(child)
 
@@ -230,7 +230,7 @@ class Compiler:
                     continue
                 declaration = entries[0][0]
                 initializer = declaration.get("init")
-                if not isinstance(initializer, dict) or static_integer(initializer) is None:
+                if not type(initializer) is dict or static_integer(initializer) is None:
                     continue
                 # Only integer scalar locals are propagated here. Other types
                 # have distinct representation/ownership rules.
@@ -256,12 +256,12 @@ class Compiler:
                     constants: dict[str, dict[str, Any]] = constants,
                     used_as_display_constant: set[str] = used_as_display_constant,
                 ) -> None:
-                    if isinstance(value, dict):
+                    if type(value) is dict:
                         if value.get("kind") == "call" and value.get("_native_lowering") == "display":
                             rewritten_args = []
                             for argument in value.get("args", []):
                                 if (
-                                    isinstance(argument, dict)
+                                    type(argument) is dict
                                     and argument.get("kind") == "var"
                                     and "_type" in argument
                                     and argument.get("name") in constants
@@ -274,7 +274,7 @@ class Compiler:
                             value["args"] = rewritten_args
                         for child in value.values():
                             rewrite_display_calls(child)
-                    elif isinstance(value, list):
+                    elif type(value) is list:
                         for child in value:
                             rewrite_display_calls(child)
 
@@ -284,10 +284,10 @@ class Compiler:
                 # its sole read. Other uses retain the original variable and
                 # its normal storage/lifetime semantics.
                 def count_reads(value: Any, name: str) -> int:
-                    if isinstance(value, dict):
+                    if type(value) is dict:
                         own = int(value.get("kind") == "var" and "_type" in value and value.get("name") == name)
                         return own + sum(count_reads(child, name) for child in value.values())
-                    if isinstance(value, list):
+                    if type(value) is list:
                         return sum(count_reads(child, name) for child in value)
                     return 0
 
@@ -303,7 +303,7 @@ class Compiler:
 
         def static_display_text(expr: dict[str, Any]) -> str | None:
             """Format a compile-time value without invoking the Protea runtime."""
-            if not isinstance(expr, dict):
+            if not type(expr) is dict:
                 return None
             kind = expr.get("kind")
             value = expr.get("value")
@@ -370,7 +370,7 @@ class Compiler:
                         declarations.setdefault(str(statement.get("name", "")), []).append((statement, depth))
                     for key in ("body", "yes", "no", "init", "post"):
                         child = statement.get(key)
-                        if isinstance(child, list):
+                        if type(child) is list:
                             collect_static_candidates(child, depth + 1)
 
             def collect_mutations(
@@ -378,28 +378,28 @@ class Compiler:
                 assigned: set[str] = assigned,
                 address_taken: set[str] = address_taken,
             ) -> None:
-                if isinstance(value, dict):
+                if type(value) is dict:
                     if value.get("kind") in ("assign", "postfix"):
                         target = value.get("target", {})
-                        while isinstance(target, dict) and target.get("kind") in ("index", "member"):
+                        while type(target) is dict and target.get("kind") in ("index", "member"):
                             target = target.get("base", {})
-                        if isinstance(target, dict) and target.get("kind") == "var":
+                        if type(target) is dict and target.get("kind") == "var":
                             assigned.add(str(target.get("name", "")))
                     if value.get("kind") == "assign_multi":
                         for target in value.get("targets", []):
-                            while isinstance(target, dict) and target.get("kind") in ("index", "member"):
+                            while type(target) is dict and target.get("kind") in ("index", "member"):
                                 target = target.get("base", {})
-                            if isinstance(target, dict) and target.get("kind") == "var":
+                            if type(target) is dict and target.get("kind") == "var":
                                 assigned.add(str(target.get("name", "")))
                     if value.get("kind") == "unary" and value.get("op") in ("&", "&mut", "&raw"):
                         target = value.get("value", {})
-                        while isinstance(target, dict) and target.get("kind") in ("index", "member"):
+                        while type(target) is dict and target.get("kind") in ("index", "member"):
                             target = target.get("base", {})
-                        if isinstance(target, dict) and target.get("kind") == "var":
+                        if type(target) is dict and target.get("kind") == "var":
                             address_taken.add(str(target.get("name", "")))
                     for child in value.values():
                         collect_mutations(child)
-                elif isinstance(value, list):
+                elif type(value) is list:
                     for child in value:
                         collect_mutations(child)
 
@@ -413,9 +413,9 @@ class Compiler:
                 static_bindings: dict[str, dict[str, Any]] = static_bindings,
                 used_static_bindings: set[str] = used_static_bindings,
             ) -> Any:
-                if isinstance(value, list):
+                if type(value) is list:
                     return [substitute_display_bindings(child) for child in value]
-                if not isinstance(value, dict):
+                if not type(value) is dict:
                     return value
                 if value.get("kind") == "var" and value.get("name") in static_bindings:
                     name = str(value["name"])
@@ -446,15 +446,15 @@ class Compiler:
             if static_bindings:
 
                 def rewrite_display_arguments(value: Any) -> None:
-                    if isinstance(value, dict):
+                    if type(value) is dict:
                         if value.get("kind") == "call" and value.get("_native_lowering") == "display":
                             rewritten_args = []
                             for argument in value.get("args", []):
                                 if (
-                                    isinstance(argument, dict)
+                                    type(argument) is dict
                                     and argument.get("kind") == "var"
                                     or (
-                                        isinstance(argument, dict)
+                                        type(argument) is dict
                                         and argument.get("kind") == "cast"
                                         and argument.get("_range_to_array")
                                     )
@@ -468,17 +468,17 @@ class Compiler:
                             value["args"] = rewritten_args
                         for child in value.values():
                             rewrite_display_arguments(child)
-                    elif isinstance(value, list):
+                    elif type(value) is list:
                         for child in value:
                             rewrite_display_arguments(child)
 
                 rewrite_display_arguments(body)
 
                 def count_static_reads(value: Any, name: str) -> int:
-                    if isinstance(value, dict):
+                    if type(value) is dict:
                         own = int(value.get("kind") == "var" and "_type" in value and value.get("name") == name)
                         return own + sum(count_static_reads(child, name) for child in value.values())
-                    if isinstance(value, list):
+                    if type(value) is list:
                         return sum(count_static_reads(child, name) for child in value)
                     return 0
 
@@ -500,18 +500,18 @@ class Compiler:
             assigned_names: set[str] = set()
 
             def find_mutated_names(value: Any) -> None:
-                if isinstance(value, dict):
+                if type(value) is dict:
                     if value.get("kind") in ("assign", "postfix"):
                         target = value.get("target", {})
-                        if isinstance(target, dict) and target.get("kind") == "var":
+                        if type(target) is dict and target.get("kind") == "var":
                             assigned_names.add(str(target.get("name", "")))
                     if value.get("kind") == "unary" and value.get("op") in ("&", "&mut"):
                         target = value.get("value", {})
-                        if isinstance(target, dict) and target.get("kind") == "var":
+                        if type(target) is dict and target.get("kind") == "var":
                             assigned_names.add(str(target.get("name", "")))
                     for child in value.values():
                         find_mutated_names(child)
-                elif isinstance(value, list):
+                elif type(value) is list:
                     for child in value:
                         find_mutated_names(child)
 
@@ -521,7 +521,7 @@ class Compiler:
             def substitute_static_names(
                 value: Any, env: dict[str, dict[str, Any]], loop_name: str | None = None, loop_value: int | None = None
             ) -> Any:
-                if isinstance(value, dict):
+                if type(value) is dict:
                     if value.get("kind") == "var":
                         var_name = str(value.get("name", ""))
                         if loop_name is not None and var_name == loop_name:
@@ -535,7 +535,7 @@ class Compiler:
                     return {
                         key: substitute_static_names(child, env, loop_name, loop_value) for key, child in value.items()
                     }
-                if isinstance(value, list):
+                if type(value) is list:
                     return [substitute_static_names(child, env, loop_name, loop_value) for child in value]
                 return value
 
@@ -553,7 +553,7 @@ class Compiler:
                     not name
                     or top_level_counts.get(name) != 1
                     or name in assigned_names
-                    or not isinstance(initializer, dict)
+                    or not type(initializer) is dict
                 ):
                     continue
                 resolved_init = copy.deepcopy(initializer)
@@ -569,7 +569,7 @@ class Compiler:
                     rewritten_body.append(statement)
                     continue
                 iterable = statement.get("iterable", {})
-                if not isinstance(iterable, dict) or iterable.get("kind") != "range":
+                if not type(iterable) is dict or iterable.get("kind") != "range":
                     rewritten_body.append(statement)
                     continue
                 start_expr = substitute_static_names(iterable.get("start", {}), static_env)
@@ -591,7 +591,7 @@ class Compiler:
                     continue
                 display = loop_body[0].get("value", {})
                 if (
-                    not isinstance(display, dict)
+                    not type(display) is dict
                     or display.get("kind") != "call"
                     or display.get("_native_lowering") != "display"
                     or display.get("_native_descriptor", {}).get("stream", "stdout") != "stdout"
@@ -604,7 +604,7 @@ class Compiler:
                 can_unroll = True
                 loop_name = str(statement.get("name", ""))
                 is_static_format = (
-                    isinstance(formatter, dict)
+                    type(formatter) is dict
                     and formatter.get("kind") == "call"
                     and formatter.get("_native_lowering") == "format"
                 )
@@ -614,9 +614,9 @@ class Compiler:
                     format_indices = formatter.get("_format_arg_indices")
                     if (
                         not format_args
-                        or not isinstance(format_args[0], dict)
+                        or not type(format_args[0]) is dict
                         or format_args[0].get("kind") != "string"
-                        or not isinstance(format_parts, list)
+                        or not type(format_parts) is list
                         or len(format_parts) != len(format_args)
                         or format_indices != list(range(len(format_args) - 1))
                         or "{}".join(format_parts) != format_args[0].get("value")
@@ -676,12 +676,12 @@ class Compiler:
                 # Keep declarations with any remaining read or non-constant init.
                 def referenced_names(value: Any) -> set[str]:
                     found: set[str] = set()
-                    if isinstance(value, dict):
+                    if type(value) is dict:
                         if value.get("kind") == "var" and "_type" in value:
                             found.add(str(value.get("name", "")))
                         for child in value.values():
                             found.update(referenced_names(child))
-                    elif isinstance(value, list):
+                    elif type(value) is list:
                         for child in value:
                             found.update(referenced_names(child))
                     return found
@@ -881,11 +881,11 @@ class Compiler:
         """Whether a function body calls `fma_f64` anywhere."""
 
         def walk(value: Any) -> bool:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "call" and value.get("name") in FMA_INTRINSICS:
                     return True
                 return any(walk(child) for child in value.values())
-            if isinstance(value, (list, tuple)):
+            if (type(value) is list or type(value) is tuple):
                 return any(walk(child) for child in value)
             return False
 
@@ -898,7 +898,7 @@ class Compiler:
         compound_shift_ops = {"<<=", ">>=", ">>>="}
 
         def walk(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 kind = value.get("kind")
                 if kind == "call" and value.get("name") in INTRINSICS:
                     required.add(INTRINSICS[value["name"]][2])
@@ -921,7 +921,7 @@ class Compiler:
                     required.add("bmi2")
                 for child in value.values():
                     walk(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     walk(child)
 
@@ -1235,7 +1235,7 @@ class Compiler:
 
     def collect_strings(self) -> None:
         def walk(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "string":
                     s = value["value"]
                     if s not in self.string_labels:
@@ -1278,7 +1278,7 @@ class Compiler:
                         return
                 for item in value.values():
                     walk(item)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for item in value:
                     walk(item)
 
@@ -1389,7 +1389,7 @@ class Compiler:
         native_symbols: set[str] = set()
 
         def find_native_symbols(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "call" and value.get("_native_lowering") == "format":
                     native_symbols.add("io_write_str")
                     format_symbols = {
@@ -1463,7 +1463,7 @@ class Compiler:
                             native_symbols.add(descriptor["newline_symbol"])
                 for child in value.values():
                     find_native_symbols(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     find_native_symbols(child)
 

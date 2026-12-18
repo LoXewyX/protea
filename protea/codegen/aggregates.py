@@ -804,7 +804,7 @@ class AggregatesMixin:
         evaluated. Only operand shapes that codegen lowers through RAX (and at
         most R10) qualify, so the address never needs a spill or reload.
         """
-        if not isinstance(node, dict):
+        if not type(node) is dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "bool", "char", "null"):

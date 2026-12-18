@@ -133,11 +133,11 @@ class AllocationMixin:
 
         def walk(node: Any) -> None:
             nonlocal position
-            if isinstance(node, (list, tuple)):
+            if (type(node) is list or type(node) is tuple):
                 for item in node:
                     walk(item)
                 return
-            if not isinstance(node, dict):
+            if not type(node) is dict:
                 return
 
             position += 1
@@ -160,14 +160,14 @@ class AllocationMixin:
                 body_declarations: set[str] = set()
 
                 def find_body_declarations(value: Any) -> None:
-                    if isinstance(value, dict):
+                    if type(value) is dict:
                         if value.get("kind") == "var" and ("type" in value or "init" in value):
                             name = value.get("name")
                             if isinstance(name, str):
                                 body_declarations.add(name)
                         for child in value.values():
                             find_body_declarations(child)
-                    elif isinstance(value, (list, tuple)):
+                    elif (type(value) is list or type(value) is tuple):
                         for child in value:
                             find_body_declarations(child)
 
@@ -180,14 +180,14 @@ class AllocationMixin:
                 cse_temporaries: set[str] = set()
 
                 def find_cse_temporaries(value: Any) -> None:
-                    if isinstance(value, dict):
+                    if type(value) is dict:
                         if value.get("kind") == "var" and value.get("_cse_temp"):
                             name = value.get("name")
                             if isinstance(name, str):
                                 cse_temporaries.add(name)
                         for child in value.values():
                             find_cse_temporaries(child)
-                    elif isinstance(value, (list, tuple)):
+                    elif (type(value) is list or type(value) is tuple):
                         for child in value:
                             find_cse_temporaries(child)
 
@@ -224,11 +224,11 @@ class AllocationMixin:
 
         def walk(node: Any) -> None:
             nonlocal position
-            if isinstance(node, (list, tuple)):
+            if (type(node) is list or type(node) is tuple):
                 for item in node:
                     walk(item)
                 return
-            if not isinstance(node, dict):
+            if not type(node) is dict:
                 return
             position += 1
             kind = node.get("kind")
@@ -257,7 +257,7 @@ class AllocationMixin:
         active_blocks: list[int] = []
 
         def walk(node: Any) -> None:
-            if isinstance(node, list):
+            if type(node) is list:
                 block_id = id(node)
                 result.setdefault(block_id, set())
                 active_blocks.append(block_id)
@@ -265,12 +265,12 @@ class AllocationMixin:
                     walk(child)
                 active_blocks.pop()
                 return
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if node.get("kind") == "unary" and node.get("op") in ("&", "&mut", "&raw"):
                     target = node.get("value", {})
-                    while isinstance(target, dict) and target.get("kind") == "index":
+                    while type(target) is dict and target.get("kind") == "index":
                         target = target.get("base", {})
-                    if isinstance(target, dict) and target.get("kind") == "var":
+                    if type(target) is dict and target.get("kind") == "var":
                         name = target.get("name")
                         if isinstance(name, str) and not is_raw_pointer_type(target.get("_type")):
                             for block_id in active_blocks:
@@ -278,7 +278,7 @@ class AllocationMixin:
                 for child in node.values():
                     walk(child)
                 return
-            if isinstance(node, tuple):
+            if type(node) is tuple:
                 for child in node:
                     walk(child)
 
@@ -289,7 +289,7 @@ class AllocationMixin:
     @staticmethod
     def _address_taken_names(value: Any) -> set[str]:
         """Return address-taken locals from any AST subtree."""
-        if isinstance(value, list):
+        if type(value) is list:
             return FunctionCompiler._address_taken_by_block(value).get(id(value), set())
         native = accel.ast_address_taken_names(value)
         if native is not None:
@@ -297,20 +297,20 @@ class AllocationMixin:
         names: set[str] = set()
 
         def walk(node: Any) -> None:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if node.get("kind") == "unary" and node.get("op") in ("&", "&mut", "&raw"):
                     target = node.get("value", {})
-                    while isinstance(target, dict) and target.get("kind") == "index":
+                    while type(target) is dict and target.get("kind") == "index":
                         target = target.get("base", {})
                     if (
-                        isinstance(target, dict)
+                        type(target) is dict
                         and target.get("kind") == "var"
                         and not is_raw_pointer_type(target.get("_type"))
                     ):
                         names.add(target.get("name"))
                 for child in node.values():
                     walk(child)
-            elif isinstance(node, (list, tuple)):
+            elif (type(node) is list or type(node) is tuple):
                 for child in node:
                     walk(child)
 
@@ -331,7 +331,7 @@ class AllocationMixin:
             index, bound = cond.get("left", {}), cond.get("right", {})
         else:
             return None
-        if not isinstance(index, dict) or index.get("kind") != "var":
+        if not type(index) is dict or index.get("kind") != "var":
             return None
         if self._literal_int_operand(bound) is None:
             return None
@@ -400,7 +400,7 @@ class AllocationMixin:
         foldable_ops = {"+", "-", "*", "&", "|", "^"}
 
         def walk(value: Any, in_loop: bool = False, loop_weight: int = 1) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 kind = value.get("kind")
                 if kind == "while":
                     # Constants in an affine batch loop are on the hot path;
@@ -426,7 +426,7 @@ class AllocationMixin:
                             counts[literal] = counts.get(literal, 0) + loop_weight
                 for child in value.values():
                     walk(child, in_loop, loop_weight)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     walk(child, in_loop, loop_weight)
 
@@ -533,7 +533,7 @@ class AllocationMixin:
             written_names = native_written
 
         def collect_written(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 kind = value.get("kind")
                 if kind == "assign":
                     target = value.get("target", {})
@@ -549,7 +549,7 @@ class AllocationMixin:
                         written_names.add(target.get("name"))
                 for child in value.values():
                     collect_written(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     collect_written(child)
 
@@ -578,7 +578,7 @@ class AllocationMixin:
             nonlocal function_has_call, uses_division, uses_string_values, uses_r8_r9_scratch
             nonlocal uses_non_scalar_values, has_affine_exponentiation, uses_power_of_two_division
             nonlocal r10_pressure_unsafe, max_call_args, uses_intrinsics, uses_indirect_call
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if node.get("_affine_exponentiation"):
                     has_affine_exponentiation = True
                 if node.get("kind") == "call":
@@ -638,7 +638,7 @@ class AllocationMixin:
                     uses_r8_r9_scratch = True
                 for child in node.values():
                     inspect_function(child)
-            elif isinstance(node, (list, tuple)):
+            elif (type(node) is list or type(node) is tuple):
                 for child in node:
                     inspect_function(child)
 
@@ -1069,10 +1069,10 @@ class AllocationMixin:
         if len(body) != 1:
             return False
         only = body[0]
-        if not isinstance(only, dict) or only.get("kind") not in ("ret", "tail"):
+        if not type(only) is dict or only.get("kind") not in ("ret", "tail"):
             return False
         value = only.get("value")
-        if not isinstance(value, dict) or value.get("kind") != "call":
+        if not type(value) is dict or value.get("kind") != "call":
             return False
         params = [name for name, _type in self.fn.get("params") or []]
         args = value.get("args") or []
@@ -1080,7 +1080,7 @@ class AllocationMixin:
             return False
         for index, arg in enumerate(args):
             if (
-                not isinstance(arg, dict)
+                not type(arg) is dict
                 or arg.get("kind") != "var"
                 or arg.get("name") != params[index]
             ):
@@ -1279,7 +1279,7 @@ class AllocationMixin:
         walk(stmts)
 
         def collect_match_bindings(value: Any) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "match":
                     for arm in value["arms"]:
                         if arm.get("block") is not None:
@@ -1303,7 +1303,7 @@ class AllocationMixin:
                                 }
                 for child in value.values():
                     collect_match_bindings(child)
-            elif isinstance(value, list):
+            elif type(value) is list:
                 for child in value:
                     collect_match_bindings(child)
 
@@ -1336,14 +1336,14 @@ class AllocationMixin:
 
         def collect_range_call_temps(value: Any) -> None:
             nonlocal range_temp_index
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "call":
                     for argument in value.get("args", []):
-                        if isinstance(argument, dict) and argument.get("kind") == "range":
+                        if type(argument) is dict and argument.get("kind") == "range":
                             register_range_temp(argument)
                 for child in value.values():
                     collect_range_call_temps(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     collect_range_call_temps(child)
 
@@ -1379,7 +1379,7 @@ class AllocationMixin:
             return temp_name
 
         def collect_struct_temps(value: Any, in_literal: bool = False) -> None:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "var" and isinstance(value.get("init"), dict):
                     # A literal or call initializer writes straight into the
                     # declared variable, so it needs no separate slot.
@@ -1432,7 +1432,7 @@ class AllocationMixin:
                     value["_struct_temp_name"] = new_struct_temp(value["_type"])
                 for child in value.values():
                     collect_struct_temps(child, in_literal)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     collect_struct_temps(child, in_literal)
 
@@ -1443,7 +1443,7 @@ class AllocationMixin:
 
         def collect_slice_literal_temps(value: Any) -> None:
             nonlocal slice_literal_index
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if (
                     value.get("kind") == "unary"
                     and value.get("op") == "&"
@@ -1470,7 +1470,7 @@ class AllocationMixin:
                         value["_slice_temp_name"] = temp_name
                 for child in value.values():
                     collect_slice_literal_temps(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     collect_slice_literal_temps(child)
 
@@ -1506,7 +1506,7 @@ class AllocationMixin:
 
         def collect_array_display_temps(value: Any) -> None:
             nonlocal array_print_index, range_print_index, struct_print_index
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if (
                     value.get("kind") == "call"
                     and value.get("_native_lowering") == "display"
@@ -1646,7 +1646,7 @@ class AllocationMixin:
                             argument["_array_print_base_name"] = base_name
                 for child in value.values():
                     collect_array_display_temps(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     collect_array_display_temps(child)
 

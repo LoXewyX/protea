@@ -391,7 +391,7 @@ def is_numeric(typ: Any) -> bool:
 
 
 def is_numeric_literal_expression(node: dict[str, Any] | None) -> bool:
-    if not isinstance(node, dict):
+    if not type(node) is dict:
         return False
     if node.get("kind") in ("int", "float"):
         return True
@@ -403,7 +403,7 @@ def is_numeric_literal_expression(node: dict[str, Any] | None) -> bool:
 
 
 def _constant_integer(node: dict[str, Any] | None) -> int | None:
-    if not isinstance(node, dict):
+    if not type(node) is dict:
         return None
     kind = node.get("kind")
     if kind == "int":
@@ -418,7 +418,7 @@ def _constant_integer(node: dict[str, Any] | None) -> int | None:
 
 
 def _constant_float(node: dict[str, Any] | None) -> float | None:
-    if not isinstance(node, dict):
+    if not type(node) is dict:
         return None
     kind = node.get("kind")
     if kind == "float":

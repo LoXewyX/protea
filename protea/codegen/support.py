@@ -356,20 +356,20 @@ class SupportMixin:
         )
 
         def body_uses_division(node: Any) -> bool:
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if (node.get("kind") == "binary" and node.get("op") in ("/", "%")) or (
                     node.get("kind") == "assign" and node.get("op") in ("/=", "%=")
                 ):
                     return True
                 return any(body_uses_division(child) for child in node.values())
-            if isinstance(node, (list, tuple)):
+            if (type(node) is list or type(node) is tuple):
                 return any(body_uses_division(child) for child in node)
             return False
 
         def body_uses_variable_shift(node: Any) -> bool:
             # Shifts with a non-constant count stage the count in CL, which is
             # the fourth argument register; keep such parameters spilled.
-            if isinstance(node, dict):
+            if type(node) is dict:
                 if (
                     node.get("kind") == "binary"
                     and node.get("op") in ("<<", ">>", ">>>")
@@ -383,7 +383,7 @@ class SupportMixin:
                 ):
                     return True
                 return any(body_uses_variable_shift(child) for child in node.values())
-            if isinstance(node, (list, tuple)):
+            if (type(node) is list or type(node) is tuple):
                 return any(body_uses_variable_shift(child) for child in node)
             return False
 
@@ -479,11 +479,11 @@ class SupportMixin:
         native = _accel.ast_contains_call(node)
         if native is not None:
             return native
-        if isinstance(node, dict):
+        if type(node) is dict:
             if node.get("kind") == "call":
                 return True
             return any(cls._node_contains_call(value) for value in node.values())
-        if isinstance(node, (list, tuple)):
+        if (type(node) is list or type(node) is tuple):
             return any(cls._node_contains_call(item) for item in node)
         return False
 
@@ -498,14 +498,14 @@ class SupportMixin:
 
         def walk(value: Any) -> None:
             nonlocal has_call
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "call":
                     name = value.get("name")
                     if name not in BUILTIN_NAMES and not value.get("_standalone_syscall"):
                         has_call = True
                 for child in value.values():
                     walk(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     walk(child)
 
@@ -523,14 +523,14 @@ class SupportMixin:
 
         def walk(value: Any) -> None:
             nonlocal count
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "call":
                     name = value.get("name")
                     if name not in BUILTIN_NAMES and not value.get("_standalone_syscall"):
                         count += 1
                 for child in value.values():
                     walk(child)
-            elif isinstance(value, (list, tuple)):
+            elif (type(value) is list or type(value) is tuple):
                 for child in value:
                     walk(child)
 
@@ -818,7 +818,7 @@ class SupportMixin:
             if cache is not None:
                 cache[id(node)] = native
             return native
-        if isinstance(node, dict):
+        if type(node) is dict:
             own = 0
             if node.get("kind") == "call":
                 name = node.get("name")
@@ -832,7 +832,7 @@ class SupportMixin:
                 if not lowered:
                     own = 1
             count = own + sum(cls._count_calls_in(child, cache) for child in node.values())
-        elif isinstance(node, (list, tuple)):
+        elif (type(node) is list or type(node) is tuple):
             count = sum(cls._count_calls_in(child, cache) for child in node)
         else:
             count = 0
@@ -846,11 +846,11 @@ class SupportMixin:
         native = _accel.ast_contains_call(node)
         if native is not None:
             return native
-        if isinstance(node, dict):
+        if type(node) is dict:
             if node.get("kind") == "call":
                 return True
             return any(cls._statement_contains_call(child) for child in node.values())
-        if isinstance(node, (list, tuple)):
+        if (type(node) is list or type(node) is tuple):
             return any(cls._statement_contains_call(child) for child in node)
         return False
 
@@ -860,10 +860,10 @@ class SupportMixin:
         native = _accel.ast_var_counts(value)
         if native is not None:
             return int(native.get(name, 0))
-        if isinstance(value, dict):
+        if type(value) is dict:
             count = 1 if value.get("kind") == "var" and value.get("name") == name else 0
             return count + sum(FunctionCompiler._count_name_uses(child, name) for child in value.values())
-        if isinstance(value, (list, tuple)):
+        if (type(value) is list or type(value) is tuple):
             return sum(FunctionCompiler._count_name_uses(child, name) for child in value)
         return 0
 
@@ -871,12 +871,12 @@ class SupportMixin:
     @staticmethod
     def _same_expression(left: Any, right: Any) -> bool:
         """Structural equality that ignores position and type annotations."""
-        if isinstance(left, dict) and isinstance(right, dict):
+        if type(left) is dict and type(right) is dict:
             keys = [key for key in left if not key.startswith("_")]
             if keys != [key for key in right if not key.startswith("_")]:
                 return False
             return all(FunctionCompiler._same_expression(left[key], right[key]) for key in keys)
-        if isinstance(left, list) and isinstance(right, list):
+        if type(left) is list and type(right) is list:
             return len(left) == len(right) and all(
                 FunctionCompiler._same_expression(a, b) for a, b in zip(left, right, strict=True)
             )
@@ -919,7 +919,7 @@ class SupportMixin:
         def visit(value: Any) -> bool:
             if value is excluded:
                 return False
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if value.get("kind") == "var" and value.get("name") == name and "init" not in value:
                     return True
                 kind = value.get("kind")
@@ -929,7 +929,7 @@ class SupportMixin:
                     if visit(child):
                         return True
                 return False
-            if isinstance(value, (list, tuple)):
+            if (type(value) is list or type(value) is tuple):
                 return any(visit(child) for child in value)
             return False
 
@@ -945,7 +945,7 @@ class SupportMixin:
         """
 
         def visit(value: Any) -> bool:
-            if isinstance(value, dict):
+            if type(value) is dict:
                 if (
                     value.get("kind") == excluded.get("kind")
                     and value.get("_line") == excluded.get("_line")
@@ -966,7 +966,7 @@ class SupportMixin:
                     if visit(child):
                         return True
                 return False
-            if isinstance(value, (list, tuple)):
+            if (type(value) is list or type(value) is tuple):
                 return any(visit(child) for child in value)
             return False
 

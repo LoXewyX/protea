@@ -154,6 +154,17 @@ pub fn set_fullscreen(window: &mut Surface, enabled: bool) -> error? {
     error("window: the window is not open")
 }
 
+// Show or hide the pointer while it is over the window.
+pub fn set_cursor_visible(window: &mut Surface, visible: bool) -> error? {
+    if window.backend == BACKEND_X11 {
+        ret x11::set_cursor_visible(&mut window.x11_window, visible)
+    }
+    if window.backend == BACKEND_WAYLAND {
+        ret wayland::set_cursor_visible(&mut window.wayland_window, visible)
+    }
+    error("window: the window is not open")
+}
+
 // Size of the active window surface in pixels.
 pub fn window_size(window: &Surface) -> (i64, i64) {
     if window.backend == BACKEND_WAYLAND {

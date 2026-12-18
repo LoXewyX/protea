@@ -18,10 +18,14 @@ use-semicolons = true
 explicit-returns = false
 # Write the explicit null return (`ret null;`) instead of leaving it implicit.
 explicit-null = false
-# Write calls as pipelines when true, or pipelines as calls when false.
-use-pipes = true
-# Direction of emitted pipelines: "right" writes `x |> f()`, "left" writes `f() <| x`.
-pipe-direction = "right"
+# Pipe style: "strict" rewrites calls into pipelines, "optional" keeps calls
+# and pipelines as written, "none" rewrites every pipeline into a call.
+use-pipes = "none"
+# Direction of emitted pipelines: "right" writes `x |> f()`, "left" writes
+# `f() <| x`, "optional" keeps the operator written in each pipeline. With
+# use-pipes = "strict" and pipe-direction = "optional", right pipelines
+# (`|>`) have preference.
+pipe-direction = "optional"
 
 [lint]
 # An unused declaration without @unused fails the linter.
