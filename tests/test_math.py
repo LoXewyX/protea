@@ -6,6 +6,7 @@ literals, so an implementation may change as long as it stays as accurate as the
 one it replaced. Before this file existed the module had no coverage at all, and
 `exp` did not even compile.
 """
+
 from __future__ import annotations
 
 import math
@@ -39,9 +40,7 @@ def ulps(got: float, reference: float) -> float:
 
 
 class MathModuleTests(unittest.TestCase):
-    def compile_and_run(
-        self, body: str, *, optimize: str = "-O3", cpu: str | None = None
-    ) -> list[str]:
+    def compile_and_run(self, body: str, *, optimize: str = "-O3", cpu: str | None = None) -> list[str]:
         with tempfile.TemporaryDirectory(prefix="protea-math-") as temp:
             directory = Path(temp)
             source = directory / "main.p"
@@ -59,9 +58,7 @@ class MathModuleTests(unittest.TestCase):
                 timeout=120,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
-            run = subprocess.run(
-                [str(executable)], capture_output=True, text=True, check=True, timeout=120
-            )
+            run = subprocess.run([str(executable)], capture_output=True, text=True, check=True, timeout=120)
             return run.stdout.splitlines()
 
     def test_generic_min_max_clamp_square_cube(self):
@@ -81,9 +78,7 @@ fn main() {
 }
 """
         )
-        self.assertEqual(
-            rows, ["3", "5", "2", "9", "4", "4", "16", "27", "2.5", "true"]
-        )
+        self.assertEqual(rows, ["3", "5", "2", "9", "4", "4", "16", "27", "2.5", "true"])
 
     def test_transcendentals_stay_within_a_few_ulps_of_libm(self):
         rows = self.compile_and_run(
@@ -163,9 +158,7 @@ fn main() {
                 labels = ["ln"]
             for label, value, reference, argument in zip(labels, values, expected, arguments, strict=False):
                 error = ulps(to_f64(int(value)), reference)
-                self.assertLessEqual(
-                    error, budget[label], f"{label}({argument!r}) is {error:.0f} ulp from libm"
-                )
+                self.assertLessEqual(error, budget[label], f"{label}({argument!r}) is {error:.0f} ulp from libm")
         self.assertEqual(counters, {"exp": 121, "trig": 121, "atan": 121, "cbrt": 120, "ln": 120})
 
     def test_hyperbolic_and_inverse_trig_functions_agree_with_libm(self):
@@ -219,9 +212,7 @@ fn main() {
                 labels = ["asin", "acos"]
             for label, value, reference, item in zip(labels, values, expected, arguments, strict=False):
                 error = ulps(to_f64(int(value)), reference)
-                self.assertLessEqual(
-                    error, budget[label], f"{label}({item!r}) is {error:.0f} ulp from libm"
-                )
+                self.assertLessEqual(error, budget[label], f"{label}({item!r}) is {error:.0f} ulp from libm")
         self.assertEqual(hyperbolic, 801)
         self.assertEqual(inverse, 2001)
         tail = [to_f64(int(value)) for value in rows[-5:]]
@@ -340,11 +331,7 @@ fn main() {
             name, sine_bits, cosine_bits = row.split()
             index = counters[name]
             counters[name] += 1
-            argument = (
-                index * 12345.678 - 240000.0
-                if name == "big"
-                else (index - 20) * 1.5707963267948966
-            )
+            argument = index * 12345.678 - 240000.0 if name == "big" else (index - 20) * 1.5707963267948966
             sine = ulps(to_f64(int(sine_bits)), math.sin(argument))
             cosine = ulps(to_f64(int(cosine_bits)), math.cos(argument))
             # The pi/2 split was truncated at the wrong bit, which cost up to 28

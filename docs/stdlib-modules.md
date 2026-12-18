@@ -11,32 +11,32 @@ use std::math;
 Protea first looks for the module directory:
 
 ```text
-<lib-root>/std/math/math.pmod.yaml
+<stdlib-root>/std/math/math.pmod.yaml
 ```
 
 For compatibility with custom roots, a flat manifest is also accepted:
 
 ```text
-<lib-root>/std/math.pmod.yaml
+<stdlib-root>/std/math.pmod.yaml
 ```
 
 If neither manifest exists, it falls back to a source module:
 
 ```text
-<lib-root>/std/math/math.p
+<stdlib-root>/std/math/math.p
 ```
 
-A flat `<lib-root>/std/math.p` source file is also accepted for custom roots.
+A flat `<stdlib-root>/std/math.p` source file is also accepted for custom roots.
 
 The YAML manifest wins when both files exist. A source module exports its
 `pub fn` declarations and can contain private helpers and imports like any
 other Protea module.
 
-For a nested path such as `use std::net::tcp;`, it loads `<lib-root>/std/net/tcp/tcp.pmod.yaml` (or the flat `<lib-root>/std/net/tcp.pmod.yaml`). The final path component is the local module namespace (`tcp::...`); the full `std::net::tcp::...` path is also accepted. Fully qualified calls such as `std::io::println(...)` load their module automatically. Module aliases are supported with `as`, and selected imports use Rust-style path-first braces: `use std::io::{println, print as write};`. A trailing wildcard imports every public name directly: `use std::io::*;`. Selected groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. Imports whose names are never referenced are rejected unless marked `@unused`; wildcard imports still link only the runtime symbols and module functions that are actually reached. The Rust-style `mod math;` declaration resolves `math.p` or `math/mod.p`; inline module bodies are not implemented.
+For a nested path such as `use std::net::tcp;`, it loads `<stdlib-root>/std/net/tcp/tcp.pmod.yaml` (or the flat `<stdlib-root>/std/net/tcp.pmod.yaml`). The final path component is the local module namespace (`tcp::...`); the full `std::net::tcp::...` path is also accepted. Fully qualified calls such as `std::io::println(...)` load their module automatically. Module aliases are supported with `as`, and selected imports use Rust-style path-first braces: `use std::io::{println, print as write};`. A trailing wildcard imports every public name directly: `use std::io::*;`. Selected groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. Imports whose names are never referenced are rejected unless marked `@unused`; wildcard imports still link only the runtime symbols and module functions that are actually reached. The Rust-style `mod math;` declaration resolves `math.p` or `math/mod.p`; inline module bodies are not implemented.
 
-The default library root is the bundled `lib/` directory, which contains the `std/` namespace folder. It can be overridden using `PROTEA_STD_PATH` or the compiler's `--std-path <directory>` option; custom roots must also contain a `std/` folder.
+The default library root is the bundled `stdlib/` directory, which contains the `std/` namespace folder. It can be overridden using `PROTEA_STD_PATH` or the compiler's `--std-path <directory>` option; custom roots must also contain a `std/` folder.
 
-Every module is described by one manifest next to its sources: `lib/std/<module>/<module>.pmod.yaml` for top-level modules, and flat manifests such as `lib/std/thread/runtime.pmod.yaml` for submodules grouped under a parent (that one describes `std::thread::runtime`). The manifest binds its `.p`/`.asm` sources and declares the attributes or derives it contributes; see [Module descriptors](#module-descriptors).
+Every module is described by one manifest next to its sources: `stdlib/std/<module>/<module>.pmod.yaml` for top-level modules, and flat manifests such as `stdlib/std/thread/runtime.pmod.yaml` for submodules grouped under a parent (that one describes `std::thread::runtime`). The manifest binds its `.p`/`.asm` sources and declares the attributes or derives it contributes; see [Module descriptors](#module-descriptors).
 
 ## Manifest shape
 
@@ -107,7 +107,7 @@ This is a generic lowering contract: semantic analysis validates values against 
 
 ## Module descriptors
 
-Every module under `lib/std` lives in its own directory and ships exactly one
+Every module under `stdlib/std` lives in its own directory and ships exactly one
 `<module>.pmod.yaml` manifest there, next to its sources and any templates.
 The same file binds the module's sources and declares the language extensions
 it provides; there is no separate descriptor format:
@@ -174,7 +174,7 @@ attributes:
 `@route("/path")` supplies only the path and uses method `GET`, while
 `@route("POST", "/path")` supplies both. The named form remains accepted.
 
-The compiler discovers every `lib/std/**/*.pmod.yaml` and merges the
+The compiler discovers every `stdlib/std/**/*.pmod.yaml` and merges the
 `attributes` and `derives` lists. A new attribute or derive therefore only
 needs its module manifest plus, for derives, a `.p` template next to it;
 neither `parser.py` nor `attributes.py` mentions a concrete name. Derive field
@@ -187,7 +187,7 @@ and the generated signature all come from the manifest and its template.
 
 Language markers (`@unused`, `@inline`, `@noinline`, `@unsafe`, `@test`,
 `@experimental_f16`, `@uninit`) and the shared derives (`PartialEq`, `Eq`) live
-in `lib/std/core/core.pmod.yaml`. A marker entry uses `kind: marker` plus optional
+in `stdlib/std/core/core.pmod.yaml`. A marker entry uses `kind: marker` plus optional
 `targets`, `values`, and `repeatable` fields:
 
 ```yaml
@@ -208,7 +208,7 @@ which declarations are synthesized.
 
 ## Add a standard module
 
-1. Create `<lib-root>/std/math/math.pmod.yaml` (or a nested path such as `<lib-root>/std/net/tcp/tcp.pmod.yaml`) with a `module` block and its public signatures (or a `source` entry).
+1. Create `<stdlib-root>/std/math/math.pmod.yaml` (or a nested path such as `<stdlib-root>/std/net/tcp/tcp.pmod.yaml`) with a `module` block and its public signatures (or a `source` entry).
 2. Put the Protea source and NASM runtime file(s) next to the manifest, and list the assembly files in `assembly`.
 4. Export the declared symbols from the NASM source.
 5. Import it with `use std::math;` and call `math::twice(21)`.
@@ -530,7 +530,7 @@ falls back, so a missing compositor or X server is returned as an error;
 
 ### 2D game engine
 
-`lib/game` is a small non-std engine on top of `std::display::window` (Wayland
+`stdlib/game` is a small non-std engine on top of `std::display::window` (Wayland
 when available, X11 otherwise), `std::gfx` and `std::io`. It owns the window, a
 60 Hz frame loop, keyboard and mouse state as
 action bitmasks (`down`, `just_pressed`, `just_released`), scene fades
@@ -541,7 +541,7 @@ imports it through a path alias:
 
 ```toml
 [paths]
-"game" = ["../lib/game/game.p"]
+"game" = ["../stdlib/game/game.p"]
 ```
 
 ```protea
@@ -580,7 +580,7 @@ score plays silence instead of reading a built-in melody.
 
 `examples/orb_drift` is the full demo project (scenes, WASD and arrows, mouse hover
 and click pulses, particles, pause, game over and sound), and
-`lib/game/templates/game.p` is a copy-ready starter with a menu and a movable
+`stdlib/game/templates/game.p` is a copy-ready starter with a menu and a movable
 player. Build the demo as a project, which also resolves the `game` alias:
 
 ```sh
@@ -637,8 +637,8 @@ directory of `package.main`) and then from the project root. `package` is the
 `src/config.p` in a project whose entry point is `src/main.p`.
 - `use name;` and the equivalent `use "name";` try the importing file's
 directory, then the project root, then the library root. At the library root,
-`lib/game/game.p` and `lib/game/mod.p` are both accepted, so a local library
-such as `lib/game` is imported as `use game;` without a path alias.
+`stdlib/game/game.p` and `stdlib/game/mod.p` are both accepted, so a local library
+such as `stdlib/game` is imported as `use game;` without a path alias.
 - `use "./name.p";` (and any quoted path with an extension) is file-relative:
 it only looks next to the importing file and in the project root.
 - `[paths]` aliases still win for quoted imports, and they remain the way to
@@ -660,7 +660,7 @@ it private. Private helpers remain available to functions in that source
 module. Source modules
 can import other standard modules and ordinary `.p` modules.
 
-The bundled `lib/std/math/math.p` is a small example. Its `square`, `min`, and
+The bundled `stdlib/std/math/math.p` is a small example. Its `square`, `min`, and
 `max` functions are ordinary generic Protea code, not compiler intrinsics:
 `math::min(a, b)` infers the numeric type and `math::max<i32>(a, b)` names it.
 

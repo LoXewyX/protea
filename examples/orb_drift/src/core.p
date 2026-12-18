@@ -351,6 +351,7 @@ pub type World {
         editor_col: i64,
         editor_row: i64,
         editor_play_start: f64,
+        editor_play_token: i64,
         editor_sel_on: bool,
         editor_sel_dragging: bool,
         editor_sel_col0: i64,
@@ -1214,7 +1215,7 @@ pub fn card_sell_price(card: i64) -> i64 {
 pub fn ware_price(w: &World, ware: i64) -> i64 {
     match ware {
         0 => 8,
-        1 => 4,
+        1 => 5,
         2 => 9,
         _ if ware >= 3 && ware < SHOP_WARES => card_buy_price(w.shop_card[ware - 3]),
         _ => 0,

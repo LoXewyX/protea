@@ -39,7 +39,7 @@ from .common import (
 class PressureMixin:
     @staticmethod
     def _simple_scalar_operand(node: Any) -> bool:
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         if node.get("kind") in ("int", "bool", "char", "null"):
             return True
@@ -48,16 +48,11 @@ class PressureMixin:
             # around a literal. It is a compile-time operand, so counted-loop
             # recognition (and its literal-bound guard) can accept it.
             inner = node.get("value", {})
-            return (
-                node.get("target") in ("i64", "u64")
-                and type(inner) is dict
-                and inner.get("kind") == "int"
-            )
+            return node.get("target") in ("i64", "u64") and type(inner) is dict and inner.get("kind") == "int"
         if node.get("kind") != "var":
             return False
         typ = node.get("_type")
         return typ is not None and not isinstance(typ, ArrayType) and not is_str_type(typ) and scalar_size(typ) == 8
-
 
     @staticmethod
     def _call_argument_fastpath_safe(node: Any) -> bool:
@@ -70,7 +65,7 @@ class PressureMixin:
         Calls, indexing, membership, strings, and control-flow expressions stay
         on the conservative all-stack path.
         """
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "float", "bool", "char", "null"):
@@ -86,7 +81,7 @@ class PressureMixin:
         if kind == "member":
             base = node.get("base")
             typ = node.get("_type")
-            if not type(base) is dict or base.get("kind") != "var":
+            if type(base) is not dict or base.get("kind") != "var":
                 return False
             base_type = base.get("_type")
             if not (is_ref_type(base_type) or is_raw_pointer_type(base_type)):
@@ -110,7 +105,7 @@ class PressureMixin:
                     if value.get("kind") in ("assign", "postfix", "prefix"):
                         return False
                     return all(no_effect(child) for child in value.values())
-                if (type(value) is list or type(value) is tuple):
+                if type(value) is list or type(value) is tuple:
                     return all(no_effect(child) for child in value)
                 return True
 
@@ -147,7 +142,6 @@ class PressureMixin:
             return all(FunctionCompiler._call_argument_fastpath_safe(item) for item in node.get("operands", []))
         return False
 
-
     @staticmethod
     def _r10_safe_expression(node: Any) -> bool:
         """Whether evaluating this subtree leaves R10 untouched.
@@ -159,7 +153,7 @@ class PressureMixin:
         dominates tight loops without changing the conservative path used by
         calls and aggregate lowering.
         """
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "bool", "char"):
@@ -167,9 +161,7 @@ class PressureMixin:
         if kind == "var":
             return node.get("_type") in ("i64", "u64", "bool")
         if kind == "unary":
-            return node.get("op") in ("+", "-", "~", "!") and FunctionCompiler._r10_safe_expression(
-                node.get("value")
-            )
+            return node.get("op") in ("+", "-", "~", "!") and FunctionCompiler._r10_safe_expression(node.get("value"))
         if kind != "binary":
             return False
         op = node.get("op")
@@ -194,15 +186,13 @@ class PressureMixin:
             return FunctionCompiler._r10_safe_expression(left) and FunctionCompiler._r10_safe_expression(right)
         return False
 
-
     def _r10_temp_usable(self) -> bool:
         """R10 is free scratch only outside the inline SPSC cursor plan."""
         return self.has_call and getattr(self, "spsc_cursor_plan", None) is None
 
-
     @staticmethod
     def _direct_comparison_condition(node: Any) -> bool:
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         if node.get("kind") == "unary" and node.get("op") == "!":
             return FunctionCompiler._direct_comparison_condition(node.get("value"))
@@ -238,7 +228,6 @@ class PressureMixin:
             return direct_left(node.get("left")) and FunctionCompiler._simple_scalar_operand(node.get("right"))
         return False
 
-
     @staticmethod
     def _independent_scalar_expression(
         node: Any,
@@ -254,7 +243,7 @@ class PressureMixin:
         safe when the target's address is not taken in the containing function;
         their arguments must not themselves refer to the target.
         """
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "float", "bool", "char", "null"):
@@ -334,7 +323,6 @@ class PressureMixin:
             )
         return False
 
-
     @staticmethod
     def _register_update_pressure(
         node: Any,
@@ -344,7 +332,7 @@ class PressureMixin:
         excluded_names: set[str] | None = None,
     ) -> int | None:
         """Return temporary pressure for a target-rooted update, or None."""
-        if not type(node) is dict:
+        if type(node) is not dict:
             return None
         if node.get("kind") == "var" and node.get("name") == target_name:
             return 0
@@ -374,14 +362,13 @@ class PressureMixin:
             return None
         return max(left_pressure, rhs_pressure)
 
-
     @staticmethod
     def _expression_pressure_after_direct_operands(
         node: Any,
         excluded_names: set[str] | None = None,
     ) -> int:
         """Estimate pressure using the backend's direct-register RHS forms."""
-        if not type(node) is dict:
+        if type(node) is not dict:
             return 0
         kind = node.get("kind")
         if kind == "binary":
@@ -497,7 +484,6 @@ class PressureMixin:
             )
         return expression_pressure(node, excluded_names)
 
-
     @staticmethod
     def _pressure_with_register_locals(
         statements: list[dict[str, Any]],
@@ -605,10 +591,7 @@ class PressureMixin:
                     )
             elif kind in ("ret", "tail") and st.get("values") is not None:
                 pressure = max(
-                    (
-                        index + expression_pressure(value, address_taken)
-                        for index, value in enumerate(st["values"])
-                    ),
+                    (index + expression_pressure(value, address_taken) for index, value in enumerate(st["values"])),
                     default=0,
                 )
             elif kind in ("expr", "tail", "ret"):
@@ -620,7 +603,6 @@ class PressureMixin:
                 pressure = 0
             result = max(result, pressure)
         return result
-
 
     @staticmethod
     def _pressure_contributions(
@@ -667,11 +649,7 @@ class PressureMixin:
                             allow_calls=name not in address_taken,
                             excluded_names=address_taken,
                         )
-                        reg = (
-                            update_pressure
-                            if update_pressure is not None
-                            else register_after_local_lowering(value)
-                        )
+                        reg = update_pressure if update_pressure is not None else register_after_local_lowering(value)
                         add(base, name, reg)
                     elif (
                         name is not None
@@ -745,7 +723,6 @@ class PressureMixin:
         visit_block(statements)
         return records
 
-
     @staticmethod
     def _pressure_profile(
         statements: list[dict[str, Any]],
@@ -756,7 +733,6 @@ class PressureMixin:
             len(CALLEE_SAVED_TEMP_REGS),
         )
 
-
     @classmethod
     def _nested_call_staging_pressure(cls, node: Any) -> int:
         native = accel.ast_nested_call_staging_pressure(node)
@@ -766,34 +742,26 @@ class PressureMixin:
             pressure = 0
             if node.get("kind") == "call":
                 args = node.get("args") or []
-                pressure = sum(
-                    1
-                    for arg in args[:-1]
-                    if cls._node_contains_call(arg)
-                )
+                pressure = sum(1 for arg in args[:-1] if cls._node_contains_call(arg))
             for value in node.values():
                 pressure = max(pressure, cls._nested_call_staging_pressure(value))
             return pressure
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return max((cls._nested_call_staging_pressure(item) for item in node), default=0)
         return 0
-
 
     @staticmethod
     def _call_argument_without_division(node: Any) -> bool:
         """Whether an argument expression never writes RDX via division."""
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return all(FunctionCompiler._call_argument_without_division(item) for item in node)
-        if not type(node) is dict:
+        if type(node) is not dict:
             return True
         if node.get("kind") == "binary" and node.get("op") in ("/", "%"):
             return False
         return all(
-            FunctionCompiler._call_argument_without_division(child)
-            for key, child in node.items()
-            if key != "_type"
+            FunctionCompiler._call_argument_without_division(child) for key, child in node.items() if key != "_type"
         )
-
 
     @staticmethod
     def _loop_condition_repeatable(node: Any) -> bool:
@@ -803,20 +771,15 @@ class PressureMixin:
         latch. Reject calls and mutation so duplicating the test cannot repeat
         an observable effect or change short-circuit evaluation.
         """
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return all(FunctionCompiler._loop_condition_repeatable(item) for item in node)
-        if not type(node) is dict:
+        if type(node) is not dict:
             return True
         if node.get("kind") in ("call", "assign", "postfix", "prefix"):
             return False
         if node.get("kind") == "unary" and node.get("op") in ("&", "&mut", "&raw"):
             return False
-        return all(
-            FunctionCompiler._loop_condition_repeatable(child)
-            for key, child in node.items()
-            if key != "_type"
-        )
-
+        return all(FunctionCompiler._loop_condition_repeatable(child) for key, child in node.items() if key != "_type")
 
     def _simple_compare_operand(self, node: dict[str, Any]) -> tuple[str, Any, Any] | None:
         """Describe a scalar comparison operand without emitting instructions."""
@@ -848,10 +811,7 @@ class PressureMixin:
             return None
         return ("mem", f"qword [rbp - {info['offset']}]", typ)
 
-
-    def _branch_compare_operand(
-        self, node: dict[str, Any]
-    ) -> tuple[str, Any, Any] | None:
+    def _branch_compare_operand(self, node: dict[str, Any]) -> tuple[str, Any, Any] | None:
         """Like _simple_compare_operand, but keeps 32-bit scalars at 32 bits.
 
         A direct compare/branch for `i32 < 0` must not promote the operand to
@@ -891,11 +851,9 @@ class PressureMixin:
         slot = "qword" if size == 8 else "dword"
         return ("mem", f"{slot} [rbp - {info['offset']}]", typ)
 
-
     @staticmethod
     def _reverse_comparison(op: str) -> str:
         return {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}[op]
-
 
     def _emit_comparison_branch(
         self, left: dict[str, Any], right: dict[str, Any], op: str, target: str, jump_when_true: bool
@@ -965,9 +923,7 @@ class PressureMixin:
                 self.emit(f"mov r10, {immediate}")
                 self.emit(f"cmp {left_value}, r10")
         else:
-            if (left_kind == "mem" and right_kind == "mem") or (
-                "[" in str(left_value) and "[" in str(right_value)
-            ):
+            if (left_kind == "mem" and right_kind == "mem") or ("[" in str(left_value) and "[" in str(right_value)):
                 self.emit(f"mov r10, {left_value}")
                 self.emit(f"cmp r10, {right_value}")
             else:
@@ -991,7 +947,6 @@ class PressureMixin:
         }[op]
         self.emit(f"{true_cc if jump_when_true else false_cc} {target}")
         return True
-
 
     def gen_cond_jump(self, node: dict[str, Any], target: str, jump_when_true: bool) -> None:
         """Branch on a condition without materializing simple comparisons as bools."""
@@ -1057,7 +1012,6 @@ class PressureMixin:
         self.emit("test rax, rax")
         self.emit(f"{'jnz' if jump_when_true else 'jz'} {target}")
 
-
     def _comparison_branch_plan(
         self, cond: dict[str, Any]
     ) -> tuple[tuple[str, Any, Any], tuple[str, Any, Any], str] | None:
@@ -1074,7 +1028,7 @@ class PressureMixin:
             op, left, right = cond["op"], cond.get("left"), cond.get("right")
         else:
             return None
-        if not type(left) is dict or not type(right) is dict:
+        if type(left) is not dict or type(right) is not dict:
             return None
         if is_float_type(self.expr_type(left)) or is_float_type(self.expr_type(right)):
             return None
@@ -1104,7 +1058,6 @@ class PressureMixin:
         }[op]
         return lhs, rhs, cc
 
-
     def _emit_flags_compare(self, lhs: tuple[str, Any, Any], rhs: tuple[str, Any, Any]) -> None:
         """Emit only the `cmp`; RAX (the candidate value) must stay intact."""
         left_value, right_value = lhs[1], rhs[1]
@@ -1115,14 +1068,11 @@ class PressureMixin:
             else:
                 self.emit("mov r10, " + str(immediate))
                 self.emit(f"cmp {left_value}, r10")
-        elif (lhs[0] == "mem" and rhs[0] == "mem") or (
-            "[" in str(left_value) and "[" in str(right_value)
-        ):
+        elif (lhs[0] == "mem" and rhs[0] == "mem") or ("[" in str(left_value) and "[" in str(right_value)):
             self.emit(f"mov r10, {left_value}")
             self.emit(f"cmp r10, {right_value}")
         else:
             self.emit(f"cmp {left_value}, {right_value}")
-
 
     def _branchless_if_chain(
         self, node: dict[str, Any]
@@ -1150,7 +1100,6 @@ class PressureMixin:
                 return None
             return arms, tail
 
-
     def _try_gen_branchless_if_chain(self, node: dict[str, Any]) -> bool:
         """Select an `if` chain's value with `cmov` instead of mispredicting branches.
 
@@ -1165,7 +1114,9 @@ class PressureMixin:
         if len(arms) < 3:
             return False
         used = {reg for kind, reg in self.active_temps if kind == "reg"}
-        free_register = next((reg for reg in self.temp_regs if reg not in used and reg not in self.reserved_loop_regs), None)
+        free_register = next(
+            (reg for reg in self.temp_regs if reg not in used and reg not in self.reserved_loop_regs), None
+        )
         self.gen_expr(default)
         if free_register is not None:
             selection = self.save_rax_temp()

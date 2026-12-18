@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import socket
@@ -40,15 +41,11 @@ class _FakeX11Server:
         self._thread.start()
 
     def stop(self) -> None:
-        try:
+        with contextlib.suppress(OSError):
             self._listener.close()
-        except OSError:
-            pass
         self._thread.join(timeout=5)
-        try:
+        with contextlib.suppress(FileNotFoundError):
             self.socket_path.unlink()
-        except FileNotFoundError:
-            pass
 
     def _accept(self) -> None:
         try:
@@ -82,15 +79,40 @@ class _FakeX11Server:
         pixel_format = bytes([24, 32, 32, 0, 0, 0, 0, 0])
         screen = struct.pack(
             "<IIIIIHHHHHHIBBBB",
-            0x42, 0x20, 0xFFFFFF, 0, 0,
-            640, 480, 300, 200, 1, 1,
-            0x21, 0, 0, 24, 0,
+            0x42,
+            0x20,
+            0xFFFFFF,
+            0,
+            0,
+            640,
+            480,
+            300,
+            200,
+            1,
+            1,
+            0x21,
+            0,
+            0,
+            24,
+            0,
         )
         body = (
             struct.pack(
                 "<IIIIHHBBBBBBBB",
-                1, 0x200000, 0x1FFFFF, 0,
-                len(vendor), 65535, 1, 1, 0, 0, 32, 32, 8, 255,
+                1,
+                0x200000,
+                0x1FFFFF,
+                0,
+                len(vendor),
+                65535,
+                1,
+                1,
+                0,
+                0,
+                32,
+                32,
+                8,
+                255,
             )
             + b"\0" * 4
             + vendor
@@ -108,26 +130,18 @@ class _FakeX11Server:
                 request_header += connection.recv(4 - len(request_header))
             opcode = request_header[0]
             length = struct.unpack("<H", request_header[2:4])[0]
-            payload = (
-                self._recv_exact(connection, (length - 1) * 4) if length > 1 else b""
-            )
+            payload = self._recv_exact(connection, (length - 1) * 4) if length > 1 else b""
             if opcode != 16:  # InternAtom is the only synchronous request here
                 continue
             name_length = struct.unpack("<H", payload[:2])[0]
             self.atoms.append(payload[4 : 4 + name_length].decode("ascii", "replace"))
             atom = 100 + len(self.atoms)
-            connection.sendall(
-                struct.pack("<BBHI", 1, 0, 0, 0)
-                + struct.pack("<I", atom)
-                + b"\0" * 20
-            )
+            connection.sendall(struct.pack("<BBHI", 1, 0, 0, 0) + struct.pack("<I", atom) + b"\0" * 20)
 
 
 class GfxCompileTests(unittest.TestCase):
     def test_fractal_example_compiles_through_the_gfx_module(self):
-        assembly, _imports, _ir = compile_source(
-            ROOT / "examples" / "fractal.p", optimize_level=2
-        )
+        assembly, _imports, _ir = compile_source(ROOT / "examples" / "fractal.p", optimize_level=2)
         self.assertIn("gfx__plot", assembly)
         self.assertIn("gfx__downsample", assembly)
         self.assertIn("gfx__save_ppm", assembly)
@@ -135,9 +149,7 @@ class GfxCompileTests(unittest.TestCase):
         self.assertIn("gfx__present", assembly)
 
     def test_fractal_window_example_compiles_through_display_backends(self):
-        assembly, _imports, _ir = compile_source(
-            ROOT / "examples" / "fractal_window.p", optimize_level=2
-        )
+        assembly, _imports, _ir = compile_source(ROOT / "examples" / "fractal_window.p", optimize_level=2)
         # The example goes through the runtime backend selector and links
         # both clients, so either session works from one binary.
         self.assertIn("display__window__wait_event", assembly)
@@ -182,23 +194,42 @@ class WaylandKeySymbolTests(unittest.TestCase):
             source.write_text(program, encoding="utf-8")
             built = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O1", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=120,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run(
-                [str(executable)], cwd=directory, check=False, text=True,
-                capture_output=True, timeout=60,
+                [str(executable)],
+                cwd=directory,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=60,
             )
             self.assertEqual(ran.returncode, 0, ran.stderr)
             expected = [
-                119, 97, 115, 100, 109, 112,
-                0xff1b, 0xff0d, 32,
-                0xff52, 0xff51, 0xff53, 0xff54,
-                49, 57, 48, 0,
+                119,
+                97,
+                115,
+                100,
+                109,
+                112,
+                0xFF1B,
+                0xFF0D,
+                32,
+                0xFF52,
+                0xFF51,
+                0xFF53,
+                0xFF54,
+                49,
+                57,
+                48,
+                0,
             ]
-            self.assertEqual(
-                ran.stdout.strip(), "\n".join(str(value) for value in expected)
-            )
+            self.assertEqual(ran.stdout.strip(), "\n".join(str(value) for value in expected))
 
 
 @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
@@ -241,7 +272,11 @@ class DisplayBackendSelectionTests(unittest.TestCase):
             source.write_text(program, encoding="utf-8")
             built = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O1", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=120,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
             environment = dict(os.environ)
@@ -250,8 +285,13 @@ class DisplayBackendSelectionTests(unittest.TestCase):
             environment["DISPLAY"] = ":999"
             environment.pop("XAUTHORITY", None)
             ran = subprocess.run(
-                [str(executable)], cwd=directory, env=environment, check=False,
-                text=True, capture_output=True, timeout=60,
+                [str(executable)],
+                cwd=directory,
+                env=environment,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=60,
             )
             self.assertEqual(ran.returncode, 0, ran.stderr)
             self.assertEqual(ran.stdout.strip(), "true\ntrue\ntrue")
@@ -290,7 +330,11 @@ class DisplayBackendSelectionTests(unittest.TestCase):
                 source.write_text(program, encoding="utf-8")
                 built = subprocess.run(
                     [str(ROOT / "proteac.py"), str(source), "-O1", "-o", str(executable)],
-                    cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+                    cwd=ROOT,
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                    timeout=120,
                 )
                 self.assertEqual(built.returncode, 0, built.stderr)
                 environment = dict(os.environ)
@@ -299,14 +343,17 @@ class DisplayBackendSelectionTests(unittest.TestCase):
                 environment.pop("WAYLAND_DISPLAY", None)
                 environment.pop("XDG_RUNTIME_DIR", None)
                 ran = subprocess.run(
-                    [str(executable)], cwd=directory, env=environment, check=False,
-                    text=True, capture_output=True, timeout=60,
+                    [str(executable)],
+                    cwd=directory,
+                    env=environment,
+                    check=False,
+                    text=True,
+                    capture_output=True,
+                    timeout=60,
                 )
                 self.assertEqual(ran.returncode, 0, ran.stderr)
                 self.assertEqual(ran.stdout.strip(), "true", ran.stderr)
-                self.assertEqual(
-                    server.atoms, ["WM_PROTOCOLS", "WM_DELETE_WINDOW"]
-                )
+                self.assertEqual(server.atoms, ["WM_PROTOCOLS", "WM_DELETE_WINDOW"])
                 self.assertEqual(server.errors, [])
         finally:
             server.stop()
@@ -386,12 +433,20 @@ class NativeGfxTests(unittest.TestCase):
             source.write_text(self.PROGRAM, encoding="utf-8")
             built = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=120,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run(
-                [str(executable)], cwd=directory, check=False, text=True,
-                capture_output=True, timeout=60,
+                [str(executable)],
+                cwd=directory,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=60,
             )
             self.assertEqual(ran.returncode, 0, ran.stderr)
 
@@ -414,8 +469,8 @@ class NativeGfxTests(unittest.TestCase):
             image = (directory / "out.ppm").read_bytes()
             self.assertTrue(image.startswith(header))
             self.assertEqual(len(image), len(header) + 4 * 3 * 3)
-            pixels = image[len(header):]
-            rows = [pixels[index * 12:(index + 1) * 12] for index in range(3)]
+            pixels = image[len(header) :]
+            rows = [pixels[index * 12 : (index + 1) * 12] for index in range(3)]
             self.assertEqual(
                 rows[0],
                 bytes([255, 0, 0, 128, 128, 129, 1, 2, 3, 1, 2, 3]),
@@ -427,7 +482,7 @@ class NativeGfxTests(unittest.TestCase):
             small_pixels = (directory / "small.ppm").read_bytes()
             small_header = b"P6\n2 2\n255\n"
             self.assertTrue(small_pixels.startswith(small_header))
-            self.assertEqual(png_pixels(directory / "small.png"), (2, 2, small_pixels[len(small_header):]))
+            self.assertEqual(png_pixels(directory / "small.png"), (2, 2, small_pixels[len(small_header) :]))
 
     def test_bulk_downsample_and_fill_cover_edges_and_tails(self):
         program = """
@@ -484,20 +539,25 @@ class NativeGfxTests(unittest.TestCase):
             source.write_text(program, encoding="utf-8")
             built = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=120,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run(
-                [str(executable)], cwd=directory, check=False, text=True,
-                capture_output=True, timeout=60,
+                [str(executable)],
+                cwd=directory,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=60,
             )
             self.assertEqual(ran.returncode, 0, ran.stderr)
 
             colors = [
-                [
-                    (((x * 20) % 256) << 16) | (((y * 30) % 256) << 8) | ((x * 7 + y * 11) % 256)
-                    for x in range(11)
-                ]
+                [(((x * 20) % 256) << 16) | (((y * 30) % 256) << 8) | ((x * 7 + y * 11) % 256) for x in range(11)]
                 for y in range(7)
             ]
             expected: list[int] = []
@@ -545,12 +605,20 @@ class NativePresentTests(unittest.TestCase):
             source.write_text(program, encoding="utf-8")
             built = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=120,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run(
-                [str(executable)], cwd=directory, check=False, text=True,
-                capture_output=True, timeout=60,
+                [str(executable)],
+                cwd=directory,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=60,
             )
             self.assertEqual(ran.returncode, 0, ran.stderr)
             # One color change and the row reset; both cells are full blocks.
@@ -638,12 +706,20 @@ class X11WindowTests(unittest.TestCase):
             source.write_text(program, encoding="utf-8")
             built = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=120,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run(
-                [str(executable)], cwd=directory, check=False, text=True,
-                capture_output=True, timeout=60,
+                [str(executable)],
+                cwd=directory,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=60,
             )
             self.assertEqual(ran.returncode, 0, ran.stderr)
             # 300 rows split as 136 + 136 + 28, each with a 24-byte header.
@@ -657,12 +733,20 @@ class X11WindowTests(unittest.TestCase):
             source.write_text(self.PROGRAM, encoding="utf-8")
             built = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True, timeout=120,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=120,
             )
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run(
-                [str(executable)], cwd=directory, check=False, text=True,
-                capture_output=True, timeout=60,
+                [str(executable)],
+                cwd=directory,
+                check=False,
+                text=True,
+                capture_output=True,
+                timeout=60,
             )
             self.assertEqual(ran.returncode, 0, ran.stderr)
             lines = ran.stdout.splitlines()
@@ -676,11 +760,11 @@ def png_pixels(path: Path) -> tuple[int, int, bytes]:
     position = 8
     chunks: list[tuple[bytes, bytes]] = []
     while position < len(data):
-        length = struct.unpack(">I", data[position:position + 4])[0]
-        kind = data[position + 4:position + 8]
-        body = data[position + 8:position + 8 + length]
-        stored = struct.unpack(">I", data[position + 8 + length:position + 12 + length])[0]
-        assert zlib.crc32(data[position + 4:position + 8 + length]) & 0xFFFFFFFF == stored, kind
+        length = struct.unpack(">I", data[position : position + 4])[0]
+        kind = data[position + 4 : position + 8]
+        body = data[position + 8 : position + 8 + length]
+        stored = struct.unpack(">I", data[position + 8 + length : position + 12 + length])[0]
+        assert zlib.crc32(data[position + 4 : position + 8 + length]) & 0xFFFFFFFF == stored, kind
         chunks.append((kind, body))
         position += 12 + length
     assert [kind for kind, _body in chunks] == [b"IHDR", b"IDAT", b"IEND"], chunks
@@ -689,7 +773,7 @@ def png_pixels(path: Path) -> tuple[int, int, bytes]:
     raw = zlib.decompress(chunks[1][1])
     stride = width * 3 + 1
     assert len(raw) == stride * height
-    rows = [raw[row * stride:(row + 1) * stride] for row in range(height)]
+    rows = [raw[row * stride : (row + 1) * stride] for row in range(height)]
     assert all(row[0] == 0 for row in rows), "unexpected PNG filter"
     return width, height, b"".join(row[1:] for row in rows)
 

@@ -46,7 +46,7 @@ class ExpressionsMixin:
         registers across the index evaluation would be silently replaced, so
         such subscripts stage the base on the stack instead.
         """
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         if node.get("kind") == "call":
             return True
@@ -55,11 +55,7 @@ class ExpressionsMixin:
         for key in ("left", "right", "value", "operand", "base", "index", "object", "receiver"):
             if self._index_uses_scratch_registers(node.get(key)):
                 return True
-        return any(
-            self._index_uses_scratch_registers(child)
-            for child in node.get("args") or []
-        )
-
+        return any(self._index_uses_scratch_registers(child) for child in node.get("args") or [])
 
     def gen_addr(self, node: dict[str, Any]) -> None:
         kind = node["kind"]
@@ -107,8 +103,7 @@ class ExpressionsMixin:
                 # field access inside an explicitly @unsafe function trusts
                 # the pointer instead, which is the point of the opt-in.
                 needs_check = is_raw_pointer_type(base_type) and not (
-                    "unsafe" in (self.fn.get("attributes") or [])
-                    or "nonnull" in (self.fn.get("attributes") or [])
+                    "unsafe" in (self.fn.get("attributes") or []) or "nonnull" in (self.fn.get("attributes") or [])
                 )
                 if base_reg is not None:
                     if needs_check:
@@ -180,8 +175,7 @@ class ExpressionsMixin:
                 raise ProteaError(f"function {self.name}: indexing requires an array or pointer/reference")
             scale = (
                 type_size(elem_type)
-                if isinstance(base_type, (ArrayType, DynamicArrayType))
-                or is_raw_pointer_type(base_type)
+                if isinstance(base_type, (ArrayType, DynamicArrayType)) or is_raw_pointer_type(base_type)
                 else scalar_size(elem_type)
             )
             # A fixed array local lives inline in the frame, so its base is
@@ -189,20 +183,12 @@ class ExpressionsMixin:
             # `values[i]` becomes one `lea rax, [rbp + rax*8 - offset]`
             # instead of materializing the base into a temporary first.
             stack_base_offset = None
-            if (
-                isinstance(base_type, ArrayType)
-                and node["base"].get("kind") == "var"
-                and scale in (1, 2, 4, 8)
-            ):
+            if isinstance(base_type, ArrayType) and node["base"].get("kind") == "var" and scale in (1, 2, 4, 8):
                 base_info = self.lookup(node["base"]["name"])
                 base_offset = base_info.get("offset") if base_info else None
                 if isinstance(base_offset, int) and 0 <= base_offset < (1 << 31):
                     stack_base_offset = base_offset
-            cached_base = (
-                None
-                if stack_base_offset is not None
-                else self._loop_array_data_reg(node, base_type)
-            )
+            cached_base = None if stack_base_offset is not None else self._loop_array_data_reg(node, base_type)
             if stack_base_offset is not None:
                 base_temp = None
             elif cached_base is None:
@@ -242,15 +228,14 @@ class ExpressionsMixin:
                     if (
                         candidate_info.get("reg")
                         and isinstance(candidate_type, str)
-                        and candidate_type
-                        in ("i8", "i16", "i32", "u8", "u16", "u32", "char", "bool")
+                        and candidate_type in ("i8", "i16", "i32", "u8", "u16", "u32", "char", "bool")
                     ):
                         index_reg = candidate_info["reg"]
             if (
                 index_reg is None
                 and isinstance(base_type, DynamicArrayType)
                 and self._index_non_negative(node)
-                and type(node['index']) is dict
+                and type(node["index"]) is dict
                 and node["index"].get("kind") == "var"
                 and scale in (1, 2, 4, 8)
             ):
@@ -267,7 +252,7 @@ class ExpressionsMixin:
             if (
                 index_reg is None
                 and is_raw_pointer_type(base_type)
-                and type(node['index']) is dict
+                and type(node["index"]) is dict
                 and node["index"].get("kind") == "int"
                 and isinstance(scale, int)
                 and -(1 << 31) <= node["index"]["value"] * scale < (1 << 31)
@@ -372,7 +357,6 @@ class ExpressionsMixin:
             return
         raise ProteaError(f"function {self.name}: expression is not assignable (not an l-value)")
 
-
     def gen_simple_value_into_register(self, node: dict[str, Any], target: str) -> bool:
         """Move a simple scalar argument directly to its ABI register."""
         kind = node.get("kind")
@@ -411,7 +395,6 @@ class ExpressionsMixin:
         self._load_local_to_register(info, target)
         return True
 
-
     def _scalar_leaf_into_register_supported(self, node: dict[str, Any], target: str) -> bool:
         """Whether a leaf can be loaded directly without using RAX."""
         kind = node.get("kind")
@@ -433,7 +416,6 @@ class ExpressionsMixin:
             and scalar_size(typ) in (1, 2, 4, 8)
         )
 
-
     def _scalar_into_register_supported(self, node: dict[str, Any], target: str) -> bool:
         """Preflight a direct-to-register scalar expression lowering."""
         kind = node.get("kind")
@@ -451,9 +433,7 @@ class ExpressionsMixin:
             return True
         if kind == "unary" and node.get("op") in ("+", "-", "~"):
             return self._scalar_into_register_supported(node.get("value", {}), target)
-        if kind != "binary" or node.get("op") not in (
-            "+", "-", "*", "&", "|", "^", "<<", ">>", ">>>"
-        ):
+        if kind != "binary" or node.get("op") not in ("+", "-", "*", "&", "|", "^", "<<", ">>", ">>>"):
             return False
         left, right = node.get("left", {}), node.get("right", {})
         op = node["op"]
@@ -468,14 +448,9 @@ class ExpressionsMixin:
                 return 0 <= value < 64 and self._scalar_into_register_supported(left, target)
             return self._scalar_into_register_supported(left, target)
         left_operand = self._direct_i64_operand(left)
-        if (
-            left_operand is not None
-            and left_operand != target
-            and op in ("+", "*", "&", "|", "^")
-        ):
+        if left_operand is not None and left_operand != target and op in ("+", "*", "&", "|", "^"):
             return self._scalar_into_register_supported(right, target)
         return False
-
 
     def gen_scalar_expr_into_register(self, node: dict[str, Any], target: str) -> bool:
         """Evaluate a pure integer expression directly in an ABI register."""
@@ -496,8 +471,8 @@ class ExpressionsMixin:
         left, right = node["left"], node["right"]
         op = node["op"]
         mnemonic = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor"}.get(op)
-        shift_mnemonic = "shl" if op == "<<" else (
-            "shr" if op == ">>>" or is_unsigned_integer(node.get("_type")) else "sar"
+        shift_mnemonic = (
+            "shl" if op == "<<" else ("shr" if op == ">>>" or is_unsigned_integer(node.get("_type")) else "sar")
         )
         right_operand = self._direct_i64_operand(right)
         if right_operand is not None and right_operand != target:
@@ -512,8 +487,10 @@ class ExpressionsMixin:
         if right.get("kind") == "int" and self._fits_signed_imm32(int(right.get("value", 0))):
             left_operand = self._direct_i64_operand(left)
             value = int(right.get("value", 0))
-            if op in ("+", "-") and left_operand is not None and not left_operand.startswith(
-                ("qword [", "dword [", "word [", "byte [")
+            if (
+                op in ("+", "-")
+                and left_operand is not None
+                and not left_operand.startswith(("qword [", "dword [", "word [", "byte ["))
             ):
                 # Keep an add/sub immediate in the target register without a
                 # separate move: LEA is one instruction and leaves flags alone.
@@ -537,18 +514,13 @@ class ExpressionsMixin:
         self.emit(f"{mnemonic} {target}, {left_operand}")
         return True
 
-
     def _gen_member_load_into_register(self, node: dict[str, Any], target: str) -> bool:
         """Load a scalar field directly into an ABI argument register."""
         typ = node.get("_type")
-        if (
-            typ is None
-            or isinstance(typ, (ArrayType, DynamicArrayType, RangeType, StructType))
-            or is_str_type(typ)
-        ):
+        if typ is None or isinstance(typ, (ArrayType, DynamicArrayType, RangeType, StructType)) or is_str_type(typ):
             return False
         base = node.get("base")
-        if not type(base) is dict or base.get("kind") != "var":
+        if type(base) is not dict or base.get("kind") != "var":
             return False
         base_type = self.expr_type(base)
         if is_raw_pointer_type(base_type):
@@ -563,8 +535,12 @@ class ExpressionsMixin:
         offset = int(node.get("_field_offset", 0))
         memory = f"[{register}]" if not offset else f"[{register} + {offset}]"
         target32 = {
-            "rdi": "edi", "rsi": "esi", "rdx": "edx", "rcx": "ecx",
-            "r8": "r8d", "r9": "r9d",
+            "rdi": "edi",
+            "rsi": "esi",
+            "rdx": "edx",
+            "rcx": "ecx",
+            "r8": "r8d",
+            "r9": "r9d",
         }.get(target, target)
         width = scalar_size(typ)
         if width == 1:
@@ -585,7 +561,6 @@ class ExpressionsMixin:
         else:
             self.emit(f"mov {target}, qword {memory}")
         return True
-
 
     @_trace_errors
     def gen_expr(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
@@ -730,10 +705,8 @@ class ExpressionsMixin:
         else:
             raise ProteaError(f"internal error: unknown expression kind {k}")
 
-
     def gen_expr_fn_ref(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self.emit(f"lea rax, [rel {self.compiler.symbol_for(node['name'])}]")
-
 
     def gen_expr_int(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         v = node["value"]
@@ -749,7 +722,6 @@ class ExpressionsMixin:
         elif coerce_to in ("i8", "i16", "i32", "u8", "u16", "u32"):
             self._normalize_register("rax", coerce_to)
 
-
     def gen_expr_float(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self._emit_float_bits(node, node.get("_coerce_to", node.get("_type", "f64")))
         coerce_to = node.get("_coerce_to")
@@ -757,10 +729,8 @@ class ExpressionsMixin:
             idx = self._union_member_index(self.expr_type(node), coerce_to)
             self.emit(f"mov rdx, {idx}")
 
-
     def gen_expr_cast(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self._emit_cast(node)
-
 
     def gen_expr_bool(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self.emit(f"mov eax, {1 if node['value'] else 0}")
@@ -769,10 +739,8 @@ class ExpressionsMixin:
             idx = self._union_member_index(self.expr_type(node), coerce_to)
             self.emit(f"mov rdx, {idx}")
 
-
     def gen_expr_null(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self.emit("xor eax, eax")
-
 
     def gen_expr_char(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self.emit(f"mov eax, {node['value']}")
@@ -781,20 +749,17 @@ class ExpressionsMixin:
             idx = self._union_member_index(self.expr_type(node), coerce_to)
             self.emit(f"mov rdx, {idx}")
 
-
     def gen_expr_string(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         label = self.compiler.string_labels[node["value"]]
         byte_len = len(node["value"].encode("utf-8"))
         self.emit(f"lea rax, [rel {label}]")
         self.emit(f"mov rdx, {byte_len}")
 
-
     def gen_expr_bytes(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         value = node["value"]
         label = self.compiler.bytes_labels[value]
         self.emit(f"lea rax, [rel {label}]")
         self.emit(f"mov rdx, {len(value)}")
-
 
     def gen_expr_range(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         temp_name = node.get("_range_temp_name")
@@ -803,7 +768,6 @@ class ExpressionsMixin:
         temp_info = self.lookup(temp_name)
         self._emit_range_initializer(temp_info["offset"], node)
         self.emit(f"lea rax, [rbp - {temp_info['offset']}]")
-
 
     def gen_expr_var(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         if "_enum_value" in node:
@@ -895,13 +859,11 @@ class ExpressionsMixin:
                 raise ProteaError(f"internal compiler error: {flag_label} flag for {node['name']} is unavailable")
             self.emit(f"mov byte [rbp - {flag_offset}], 0")
 
-
     def gen_expr_arraylit(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         if node.get("_pool_new"):
             self._gen_pool_new(node)
             return
         raise ProteaError("array literals are only allowed as initializers for fixed-size arrays")
-
 
     def gen_expr_unary(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         op = node["op"]
@@ -931,10 +893,7 @@ class ExpressionsMixin:
             # Fold `-<integer literal>` to a single immediate. This is common
             # in initializers and sentinels, and the generic path otherwise
             # emits a MOV followed by NEG.
-            if (
-                op in ("+", "-")
-                and node["value"].get("kind") == "int"
-            ):
+            if op in ("+", "-") and node["value"].get("kind") == "int":
                 folded_type = node.get("_coerce_to") or self.expr_type(node)
                 literal = int(node["value"]["value"])
                 if op == "-":
@@ -987,7 +946,6 @@ class ExpressionsMixin:
             elif op == "+":
                 self._normalize_register("rax", typ)
 
-
     def gen_expr_postfix(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         target = node["target"]
         if target["kind"] != "var":
@@ -1020,7 +978,6 @@ class ExpressionsMixin:
         old_reg = self.release_temp(old_temp)
         self.emit(f"mov rax, {old_reg}")
 
-
     def gen_expr_if_expr(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         select = self._float64_select_source(node)
         if select is not None and all(self._is_float64_tree(operand) for operand in select[1:]):
@@ -1051,10 +1008,8 @@ class ExpressionsMixin:
         self.gen_value_block(node["no"])
         self.emit(done_label + ":")
 
-
     def gen_expr_compare_chain(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self.gen_compare_chain(node)
-
 
     def _emit_slice_bound_normalize(self, step: int, len_offset: int) -> None:
         """Clamp the current RAX slice bound using Python's slice rules."""
@@ -1081,7 +1036,6 @@ class ExpressionsMixin:
         if step < 0:
             self.emit("dec rax")
         self.emit(done + ":")
-
 
     def gen_expr_slice(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         """Evaluate a Python-style slice as a (pointer, count) strided view."""
@@ -1167,62 +1121,36 @@ class ExpressionsMixin:
         self.emit("mov rax, r10")
         self.emit("mov rdx, r11")
 
-
     def gen_expr_index_or_member(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         typ = self.expr_type(node)
-        if (
-            node.get("kind") == "index"
-            and not is_str_type(typ)
-            and not isinstance(typ, (ArrayType, StructType))
-        ):
+        if node.get("kind") == "index" and not is_str_type(typ) and not isinstance(typ, (ArrayType, StructType)):
             base_type = self.expr_type(node.get("base", {}))
             data_reg = self._loop_array_data_reg(node, base_type)
             index = node.get("index", {})
-            index_reg = (
-                self.lookup(index["name"]).get("reg")
-                if index.get("kind") == "var"
-                else None
-            )
+            index_reg = self.lookup(index["name"]).get("reg") if index.get("kind") == "var" else None
             if (
                 data_reg is not None
                 and index_reg in ("rbx", "r12", "r13", "r14", "r15")
                 and scalar_size(typ) in (1, 2, 4, 8)
             ):
                 scale = scalar_size(typ)
-                mem = (
-                    f"[{data_reg} + {index_reg}]"
-                    if scale == 1
-                    else f"[{data_reg} + {index_reg}*{scale}]"
-                )
+                mem = f"[{data_reg} + {index_reg}]" if scale == 1 else f"[{data_reg} + {index_reg}*{scale}]"
                 width = scalar_size(typ)
                 if width == 1:
-                    self.emit(
-                        f"{'movsx rax, byte' if is_signed_integer(typ) else 'movzx eax, byte'} {mem}"
-                    )
+                    self.emit(f"{'movsx rax, byte' if is_signed_integer(typ) else 'movzx eax, byte'} {mem}")
                 elif width == 2:
-                    self.emit(
-                        f"{'movsx rax, word' if is_signed_integer(typ) else 'movzx eax, word'} {mem}"
-                    )
+                    self.emit(f"{'movsx rax, word' if is_signed_integer(typ) else 'movzx eax, word'} {mem}")
                 elif width == 4:
-                    self.emit(
-                        f"movsxd rax, dword {mem}"
-                        if is_signed_integer(typ)
-                        else f"mov eax, dword {mem}"
-                    )
+                    self.emit(f"movsxd rax, dword {mem}" if is_signed_integer(typ) else f"mov eax, dword {mem}")
                 else:
                     self.emit(f"mov rax, qword {mem}")
                 return
-        if node.get("kind") == "member" and not is_str_type(typ) and not isinstance(
-            typ, (ArrayType, StructType)
-        ):
+        if node.get("kind") == "member" and not is_str_type(typ) and not isinstance(typ, (ArrayType, StructType)):
             base = node["base"]
             base_type = self.expr_type(base)
             if base.get("kind") == "var" and (
                 is_ref_type(base_type)
-                or (
-                    is_raw_pointer_type(base_type)
-                    and "unsafe" in (self.fn.get("attributes") or [])
-                )
+                or (is_raw_pointer_type(base_type) and "unsafe" in (self.fn.get("attributes") or []))
             ):
                 reg = self.lookup(base["name"]).get("reg")
                 if reg is not None:
@@ -1233,13 +1161,9 @@ class ExpressionsMixin:
                     mem = f"[{reg}]" if not offset else f"[{reg} + {offset}]"
                     width = scalar_size(typ)
                     if width == 1:
-                        self.emit(
-                            f"{'movsx rax, byte' if is_signed_integer(typ) else 'movzx eax, byte'} {mem}"
-                        )
+                        self.emit(f"{'movsx rax, byte' if is_signed_integer(typ) else 'movzx eax, byte'} {mem}")
                     elif width == 2:
-                        self.emit(
-                            f"{'movsx rax, word' if is_signed_integer(typ) else 'movzx eax, word'} {mem}"
-                        )
+                        self.emit(f"{'movsx rax, word' if is_signed_integer(typ) else 'movzx eax, word'} {mem}")
                     elif width == 4:
                         if is_signed_integer(typ):
                             self.emit(f"movsxd rax, dword {mem}")
@@ -1253,7 +1177,6 @@ class ExpressionsMixin:
             # Named-field values are represented by their address, so a
             # field of aggregate type already yields the value.
             self.emit_load("rax", typ)
-
 
     def gen_expr_struct_lit(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         """Materialize a named-field literal into hidden frame storage.
@@ -1282,7 +1205,6 @@ class ExpressionsMixin:
             )
         self._emit_struct_initializer(typ, info["offset"], node["_field_values"])
         self.emit(f"lea rax, [rbp - {info['offset']}]")
-
 
     def gen_expr_binary(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         op = node["op"]
@@ -1357,11 +1279,7 @@ class ExpressionsMixin:
                     self.emit("and al, dl")
             self.emit("movzx rax, al")
             return
-        if (
-            operand_type == "f64"
-            and op in ("+", "-", "*", "/")
-            and self._is_float64_tree(node)
-        ):
+        if operand_type == "f64" and op in ("+", "-", "*", "/") and self._is_float64_tree(node):
             result = self._emit_float64_tree(node, 0)
             self.emit(f"movq rax, xmm{result}")
             return
@@ -1545,11 +1463,7 @@ class ExpressionsMixin:
                 # leaves a dead MOV when the source is already a register.
                 source = self._direct_i64_operand(node["left"])
                 magnitude = abs(imm_value)
-                if (
-                    source is not None
-                    and not source.startswith("qword [")
-                    and magnitude in (3, 5, 9)
-                ):
+                if source is not None and not source.startswith("qword [") and magnitude in (3, 5, 9):
                     self.emit(f"lea rax, [{source} + {source}*{magnitude - 1}]")
                     if imm_value < 0:
                         self.emit("neg rax")
@@ -1696,14 +1610,16 @@ class ExpressionsMixin:
             and direct_lhs in {"rbx", "r12", "r13", "r14", "r15"}
             and direct_lhs in (self.local_regs + list(self.loop_constant_regs.values()))
         ):
+
             def _contains_call(value: Any) -> bool:
                 if type(value) is dict:
                     if value.get("kind") == "call":
                         return True
                     return any(_contains_call(child) for child in value.values())
-                if (type(value) is list or type(value) is tuple):
+                if type(value) is list or type(value) is tuple:
                     return any(_contains_call(child) for child in value)
                 return False
+
             if _contains_call(right):
                 self.gen_expr(right)
                 mnemonic = {"+": "add", "*": "imul", "&": "and", "|": "or", "^": "xor"}[op]
@@ -1822,7 +1738,6 @@ class ExpressionsMixin:
             self.emit(f"{cc} al")
             self.emit("movzx rax, al")
 
-
     def _chain_scratch_register(self) -> str:
         """A scratch register a stacked comparison chain can pop into.
 
@@ -1837,7 +1752,6 @@ class ExpressionsMixin:
             if candidate not in busy:
                 return candidate
         return "rcx"
-
 
     def gen_compare_chain(self, node: dict[str, Any]) -> None:
         operands = node["operands"]
@@ -1887,11 +1801,7 @@ class ExpressionsMixin:
                 direct_operand = str(int(right_node.get("value", 0)))
             if direct_operand is not None:
                 left_operand = self._direct_i64_operand(operands[0])
-                if (
-                    left_operand is not None
-                    and "[" not in left_operand
-                    and left_operand != direct_operand
-                ):
+                if left_operand is not None and "[" not in left_operand and left_operand != direct_operand:
                     # Both sides live in registers: the comparison reads them
                     # without a staging copy, so a guard that is re-evaluated
                     # every iteration loses its load.
@@ -1982,7 +1892,6 @@ class ExpressionsMixin:
         self.emit(done + ":")
         self.release_temp(previous_ref)
 
-
     def static_lvalue_address(self, target: dict[str, Any]) -> str | None:
         if target["kind"] == "var":
             info = self.lookup(target["name"])
@@ -2003,7 +1912,6 @@ class ExpressionsMixin:
                 displacement = target["index"]["value"] * type_size(base_type.element)
                 return self.mem_at("rbp", base_info["offset"], displacement)
         return None
-
 
     def emit_integer_op(self, op: str, left_reg: str) -> None:
         if op == "+":

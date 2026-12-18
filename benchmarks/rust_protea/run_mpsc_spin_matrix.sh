@@ -10,7 +10,7 @@ TMP_ROOT="$(mktemp -d -t protea-mpsc-spin-XXXXXX)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
 # Producer/consumer spin budgets are independently overridden in a private
-# copy of lib/std. The project checkout is never modified by this script.
+# copy of stdlib/std. The project checkout is never modified by this script.
 run_case() {
     local send_spins="$1" recv_spins="$2" cpus="$3" workload="$4"
     local variant="$TMP_ROOT/send-${send_spins}-recv-${recv_spins}"
@@ -19,7 +19,7 @@ run_case() {
     mkdir -p "$variant"
     if [[ ! -d "$std" ]]; then
         mkdir -p "$lib_root"
-        cp -a "$ROOT/lib/std" "$std"
+        cp -a "$ROOT/stdlib/std" "$std"
         sed -i \
             -e "s/^%define MPSC_SEND_ADAPTIVE_SPINS [0-9][0-9]*$/%define MPSC_SEND_ADAPTIVE_SPINS $send_spins/" \
             -e "s/^%define MPSC_RECV_ADAPTIVE_SPINS [0-9][0-9]*$/%define MPSC_RECV_ADAPTIVE_SPINS $recv_spins/" \

@@ -52,7 +52,6 @@ class StatementsMixin:
         )
         self.emit("mov rax, r11")
 
-
     def _emit_range_return(self, value: dict[str, Any]) -> None:
         """Write a Range<T> result into the caller's descriptor buffer.
 
@@ -86,14 +85,12 @@ class StatementsMixin:
         self.emit("mov byte [r11 + 16], al")
         self.emit("mov rax, r11")
 
-
     @_trace_errors
     def gen_stmt(self, st: dict[str, Any]) -> None:
         if st.get("defer"):
             # Emitted once at the return label, not at this lexical position.
             return
         self._gen_stmt(st)
-
 
     def _gen_stmt(self, st: dict[str, Any]) -> None:
         k = st["kind"]
@@ -127,7 +124,6 @@ class StatementsMixin:
             self.gen_stmt_block(st)
         else:
             raise ProteaError(f"internal error: unknown statement kind {k}")
-
 
     def gen_stmt_var(self, st: dict[str, Any]) -> None:
         info = self.lookup(st["name"])
@@ -212,11 +208,7 @@ class StatementsMixin:
                 )
         elif init is not None:
             self.check_expected(self.expr_type(init), typ, f"initializer for {st['name']}", init)
-            if (
-                typ == "f64"
-                and self._is_float64_tree(init)
-                and not info.get("external_global")
-            ):
+            if typ == "f64" and self._is_float64_tree(init) and not info.get("external_global"):
                 if self._float64_tree_fits_home(init, st["name"]):
                     self._emit_float64_tree_into_home(init, info["xmm_reg"])
                     self._defer_home_mirror(st["name"], info)
@@ -270,7 +262,6 @@ class StatementsMixin:
         ):
             self._emit_spsc_cursor_init()
 
-
     def _store_multi_target(self, target: dict[str, Any], source_reg: str, canonical_bool: bool) -> None:
         if target["name"] == "_":
             return
@@ -297,7 +288,6 @@ class StatementsMixin:
             self.emit(f"mov dword {addr}, {dword}")
         else:
             self.emit(f"mov qword {addr}, {source_reg}")
-
 
     def gen_stmt_assign_multi(self, st: dict[str, Any]) -> None:
         # Protea's Go-style two-result convention: first result in RAX,
@@ -347,7 +337,6 @@ class StatementsMixin:
         for target, source_reg in zip(st["targets"], ("rax", "rdx"), strict=False):
             self._store_multi_target(target, source_reg, second_bool_is_canonical)
 
-
     def gen_stmt_assign(self, st: dict[str, Any]) -> None:
         target_type = self.expr_type(st["target"])
         value_type = self.expr_type(st["value"])
@@ -373,15 +362,9 @@ class StatementsMixin:
                 fma_info = self.lookup(fma_name) or {}
                 if self._emit_fma_home_accumulate(fma_name, fma_info, st["value"]):
                     return
-            if (
-                target_type == "f64"
-                and st["target"].get("kind") == "var"
-                and self._is_float64_tree(st["value"])
-            ):
+            if target_type == "f64" and st["target"].get("kind") == "var" and self._is_float64_tree(st["value"]):
                 target_info = self.lookup(st["target"]["name"])
-                if target_info.get("reg") or (
-                    "offset" in target_info and not target_info.get("external_global")
-                ):
+                if target_info.get("reg") or ("offset" in target_info and not target_info.get("external_global")):
                     if self._float64_tree_fits_home(st["value"], st["target"]["name"]):
                         self._emit_float64_tree_into_home(st["value"], target_info["xmm_reg"])
                         self._defer_home_mirror(st["target"]["name"], target_info)
@@ -548,18 +531,14 @@ class StatementsMixin:
             ):
                 base = st["target"]["base"]
                 base_type = self.expr_type(base)
-                if base.get("kind") == "var" and (
-                    is_ref_type(base_type) or is_raw_pointer_type(base_type)
-                ):
+                if base.get("kind") == "var" and (is_ref_type(base_type) or is_raw_pointer_type(base_type)):
                     base_reg = self.lookup(base["name"]).get("reg")
                     if base_reg is not None:
                         # The base lives in a callee-saved register. Promoted
                         # references have no address taken, so evaluating the
                         # value cannot rebind it: store straight to [reg+off]
                         # instead of materializing the address in a temporary.
-                        if is_raw_pointer_type(base_type) and "unsafe" not in (
-                            self.fn.get("attributes") or []
-                        ):
+                        if is_raw_pointer_type(base_type) and "unsafe" not in (self.fn.get("attributes") or []):
                             self.emit(f"test {base_reg}, {base_reg}")
                             self.emit(f"jz {self.null_fail_label}")
                             self.null_fail_used = True
@@ -582,22 +561,14 @@ class StatementsMixin:
                 base_type = self.expr_type(target.get("base", {}))
                 data_reg = self._loop_array_data_reg(target, base_type)
                 index = target.get("index", {})
-                index_reg = (
-                    self.lookup(index["name"]).get("reg")
-                    if index.get("kind") == "var"
-                    else None
-                )
+                index_reg = self.lookup(index["name"]).get("reg") if index.get("kind") == "var" else None
                 # The cached data pointer and the loop counter are callee-saved,
                 # so the RHS may call without forcing an address spill. Store
                 # straight through the cache instead of materializing the address.
                 if data_reg is not None and index_reg in ("rbx", "r12", "r13", "r14", "r15"):
                     self.gen_expr(st["value"])
                     scale = scalar_size(target_type)
-                    mem = (
-                        f"[{data_reg} + {index_reg}]"
-                        if scale == 1
-                        else f"[{data_reg} + {index_reg}*{scale}]"
-                    )
+                    mem = f"[{data_reg} + {index_reg}]" if scale == 1 else f"[{data_reg} + {index_reg}*{scale}]"
                     suffix = {1: "byte", 2: "word", 4: "dword", 8: "qword"}[scale]
                     source = {1: "al", 2: "ax", 4: "eax", 8: "rax"}[scale]
                     self.emit(f"mov {suffix} {mem}, {source}")
@@ -649,7 +620,6 @@ class StatementsMixin:
             target_reg = self.release_temp(target_temp)
             self.emit_store(target_reg, target_type)
 
-
     def gen_stmt_expr(self, st: dict[str, Any]) -> None:
         if not self._gen_dynamic_i64_push_fastpath(st["value"]):
             if st["value"].get("_native_lowering") == "string_append":
@@ -677,14 +647,16 @@ class StatementsMixin:
                 else:
                     value_node.pop("_discard_result", None)
 
-
     def gen_stmt_tail(self, st: dict[str, Any]) -> None:
         if st.get("values") is not None:
             self.gen_multi_values(st["values"])
             self.emit(f"jmp {self.return_label}")
             return
         is_discarded_main_tail = self.name == "main" and self.fn["ret"] == "void"
-        is_discarded_void_tail = type_name(self.expr_type(st["value"])) == "void" and type_name(self.fn["ret"]) in ("void", "error?")
+        is_discarded_void_tail = type_name(self.expr_type(st["value"])) == "void" and type_name(self.fn["ret"]) in (
+            "void",
+            "error?",
+        )
         if self.fn["ret"] != "infer" and not is_discarded_main_tail and not is_discarded_void_tail:
             self.check_expected(self.expr_type(st["value"]), self.fn["ret"], f"return from {self.name}", st["value"])
         if isinstance(self.fn["ret"], MultiReturnType) and len(self.fn["ret"].items) > 2:
@@ -708,7 +680,6 @@ class StatementsMixin:
             self.emit("xor eax, eax")
         self.emit(f"jmp {self.return_label}")
 
-
     @staticmethod
     def _multi_return_literal(node: Any) -> int | None:
         """Value of a side-effect-free scalar literal, or None.
@@ -716,7 +687,7 @@ class StatementsMixin:
         Only literals are folded here: their evaluation order is observable to
         nothing, so they can be written straight into the result registers.
         """
-        if not type(node) is dict:
+        if type(node) is not dict:
             return None
         kind = node.get("kind")
         if kind == "int":
@@ -731,7 +702,6 @@ class StatementsMixin:
             return 0
         return None
 
-
     def _emit_multi_const(self, register: str, value: int) -> None:
         if value == 0:
             # A 32-bit XOR clears the whole 64-bit register in one short op.
@@ -739,13 +709,10 @@ class StatementsMixin:
         else:
             self.emit(f"mov {register}, {self._format_int_immediate(value)}")
 
-
     def _emit_multi_buffer_forward(self, value: dict[str, Any]) -> None:
         """Forward a multi-value call result into this function's buffer."""
         if self.struct_ret_offset is None or not isinstance(self.fn["ret"], MultiReturnType):
-            raise ProteaError(
-                f"internal compiler error: multi-value return slot for {self.name} is unavailable"
-            )
+            raise ProteaError(f"internal compiler error: multi-value return slot for {self.name} is unavailable")
         self.gen_expr(value)
         self.emit("mov r10, rax")
         self.emit(f"mov r11, qword [rbp - {self.struct_ret_offset}]")
@@ -753,7 +720,6 @@ class StatementsMixin:
             self.emit(f"mov rax, qword [r10 + {index * 8}]")
             self.emit(f"mov qword [r11 + {index * 8}], rax")
         self.emit("mov rax, r11")
-
 
     def gen_multi_values(self, values: list[dict[str, Any]]) -> None:
         """Evaluate the declared results into the multi-ret ABI.
@@ -765,9 +731,7 @@ class StatementsMixin:
             raise ProteaError(f"function {self.name}: invalid multiple return")
         if len(values) > 2:
             if self.struct_ret_offset is None:
-                raise ProteaError(
-                    f"internal compiler error: multi-value return slot for {self.name} is unavailable"
-                )
+                raise ProteaError(f"internal compiler error: multi-value return slot for {self.name} is unavailable")
             for index, value in enumerate(values):
                 self.gen_expr(value)
                 self.emit(f"mov r11, qword [rbp - {self.struct_ret_offset}]")
@@ -805,7 +769,6 @@ class StatementsMixin:
         if first_reg != "rax":
             self.emit(f"mov rax, {first_reg}")
 
-
     def gen_stmt_ret(self, st: dict[str, Any]) -> None:
         if st.get("values") is not None:
             self.gen_multi_values(st["values"])
@@ -815,7 +778,10 @@ class StatementsMixin:
             self.emit("xor eax, eax")
         else:
             is_discarded_main_return = self.name == "main" and self.fn["ret"] == "void"
-            is_discarded_void_tail = type_name(self.expr_type(st["value"])) == "void" and type_name(self.fn["ret"]) in ("void", "error?")
+            is_discarded_void_tail = type_name(self.expr_type(st["value"])) == "void" and type_name(self.fn["ret"]) in (
+                "void",
+                "error?",
+            )
             if (
                 self.fn["ret"] != "infer"
                 and not isinstance(self.fn["ret"], MultiReturnType)
@@ -845,18 +811,13 @@ class StatementsMixin:
                 self._emit_struct_return()
                 self.emit(f"jmp {self.return_label}")
                 return
-            if (
-                not is_discarded_main_return
-                and not self.defers
-                and self._tail_call_target(st["value"]) is not None
-            ):
+            if not is_discarded_main_return and not self.defers and self._tail_call_target(st["value"]) is not None:
                 self.gen_expr(st["value"], tail_call=True)
                 return
             self.gen_expr(st["value"])
             if is_discarded_main_return:
                 self.emit("xor eax, eax")
         self.emit(f"jmp {self.return_label}")
-
 
     def _try_gen_branchless_stmt_if(self, st: dict[str, Any]) -> bool:
         yes = st.get("yes", [])
@@ -912,7 +873,6 @@ class StatementsMixin:
         else:
             self.emit(f"mov qword [rbp - {info['offset']}], rax")
         return True
-
 
     def gen_stmt_if(self, st: dict[str, Any]) -> None:
         if self._try_gen_branchless_stmt_if(st):
@@ -990,18 +950,15 @@ class StatementsMixin:
             self._gen_scoped_statements(st["no"])
             self.emit(end_label + ":")
 
-
     def gen_stmt_break(self, st: dict[str, Any]) -> None:
         target, loop_index = self._loop_target(st.get("label"))
         self._emit_loop_exit_cleanup(loop_index)
         self.emit(f"jmp {target[0]}")
 
-
     def gen_stmt_skip(self, st: dict[str, Any]) -> None:
         target, loop_index = self._loop_target(st.get("label"))
         self._emit_loop_exit_cleanup(loop_index)
         self.emit(f"jmp {target[1]}")
-
 
     def gen_stmt_block(self, st: dict[str, Any]) -> None:
         self._gen_scoped_statements(st["body"])

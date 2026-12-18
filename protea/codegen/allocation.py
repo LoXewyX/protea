@@ -43,9 +43,11 @@ class AllocationMixin:
     @staticmethod
     def _marked_dynamic_array_names(value: Any) -> set[str]:
         names: set[str] = set()
-
-        def walk(node: Any) -> None:
-            if type(node) is dict:
+        stack: list[Any] = [value]
+        while stack:
+            node = stack.pop()
+            kind = type(node)
+            if kind is dict:
                 if (
                     node.get("kind") == "for_in"
                     and node.get("_vector_dynamic_i64_xor_sum")
@@ -55,14 +57,15 @@ class AllocationMixin:
                     if isinstance(name, str):
                         names.add(name)
                 for child in node.values():
-                    walk(child)
-            elif type(node) is list or type(node) is tuple:
+                    child_kind = type(child)
+                    if child_kind is dict or child_kind is list or child_kind is tuple:
+                        stack.append(child)
+            elif kind is list or kind is tuple:
                 for child in node:
-                    walk(child)
-
-        walk(value)
+                    child_kind = type(child)
+                    if child_kind is dict or child_kind is list or child_kind is tuple:
+                        stack.append(child)
         return names
-
 
     @staticmethod
     def _mark_dynamic_array_cache_preloaded(value: Any, name: str) -> None:
@@ -79,7 +82,6 @@ class AllocationMixin:
         elif type(value) is list or type(value) is tuple:
             for child in value:
                 FunctionCompiler._mark_dynamic_array_cache_preloaded(child, name)
-
 
     @staticmethod
     def _var_occurrences(value: Any) -> dict[str, int]:
@@ -102,7 +104,6 @@ class AllocationMixin:
 
         walk(value)
         return counts
-
 
     @staticmethod
     def _variable_live_intervals(
@@ -133,11 +134,11 @@ class AllocationMixin:
 
         def walk(node: Any) -> None:
             nonlocal position
-            if (type(node) is list or type(node) is tuple):
+            if type(node) is list or type(node) is tuple:
                 for item in node:
                     walk(item)
                 return
-            if not type(node) is dict:
+            if type(node) is not dict:
                 return
 
             position += 1
@@ -167,7 +168,7 @@ class AllocationMixin:
                                 body_declarations.add(name)
                         for child in value.values():
                             find_body_declarations(child)
-                    elif (type(value) is list or type(value) is tuple):
+                    elif type(value) is list or type(value) is tuple:
                         for child in value:
                             find_body_declarations(child)
 
@@ -187,7 +188,7 @@ class AllocationMixin:
                                 cse_temporaries.add(name)
                         for child in value.values():
                             find_cse_temporaries(child)
-                    elif (type(value) is list or type(value) is tuple):
+                    elif type(value) is list or type(value) is tuple:
                         for child in value:
                             find_cse_temporaries(child)
 
@@ -212,7 +213,6 @@ class AllocationMixin:
         walk(statements)
         return {name: (bounds[0], bounds[1]) for name, bounds in intervals.items()}
 
-
     @staticmethod
     def _call_end_positions(value: Any) -> list[int]:
         """Return call positions in the same coordinate space as live intervals."""
@@ -224,11 +224,11 @@ class AllocationMixin:
 
         def walk(node: Any) -> None:
             nonlocal position
-            if (type(node) is list or type(node) is tuple):
+            if type(node) is list or type(node) is tuple:
                 for item in node:
                     walk(item)
                 return
-            if not type(node) is dict:
+            if type(node) is not dict:
                 return
             position += 1
             kind = node.get("kind")
@@ -239,7 +239,6 @@ class AllocationMixin:
 
         walk(value)
         return positions
-
 
     @staticmethod
     def _address_taken_by_block(value: Any) -> dict[int, set[str]]:
@@ -285,7 +284,6 @@ class AllocationMixin:
         walk(value)
         return result
 
-
     @staticmethod
     def _address_taken_names(value: Any) -> set[str]:
         """Return address-taken locals from any AST subtree."""
@@ -310,28 +308,23 @@ class AllocationMixin:
                         names.add(target.get("name"))
                 for child in node.values():
                     walk(child)
-            elif (type(node) is list or type(node) is tuple):
+            elif type(node) is list or type(node) is tuple:
                 for child in node:
                     walk(child)
 
         walk(value)
         return names
 
-
     def _while_sum_array(self, st: dict[str, Any]) -> str | None:
         """The fixed i64 array of `while i < N { acc += a[i]; i += 1 }`."""
         cond = st.get("cond", {})
-        if (
-            cond.get("kind") == "compare_chain"
-            and cond.get("ops") == ["<"]
-            and len(cond.get("operands", [])) == 2
-        ):
+        if cond.get("kind") == "compare_chain" and cond.get("ops") == ["<"] and len(cond.get("operands", [])) == 2:
             index, bound = cond["operands"]
         elif cond.get("kind") == "binary" and cond.get("op") == "<":
             index, bound = cond.get("left", {}), cond.get("right", {})
         else:
             return None
-        if not type(index) is dict or index.get("kind") != "var":
+        if type(index) is not dict or index.get("kind") != "var":
             return None
         if self._literal_int_operand(bound) is None:
             return None
@@ -340,11 +333,7 @@ class AllocationMixin:
             return None
         update, step = body
         target = update.get("target", {})
-        if (
-            update.get("kind") != "assign"
-            or update.get("op", "=") != "="
-            or target.get("kind") != "var"
-        ):
+        if update.get("kind") != "assign" or update.get("op", "=") != "=" or target.get("kind") != "var":
             return None
         value = update.get("value", {})
         if value.get("kind") != "binary" or value.get("op") != "+":
@@ -360,11 +349,7 @@ class AllocationMixin:
             return None
         base = element.get("base", {})
         subscript = element.get("index", {})
-        if (
-            base.get("kind") != "var"
-            or subscript.get("kind") != "var"
-            or subscript.get("name") != index.get("name")
-        ):
+        if base.get("kind") != "var" or subscript.get("kind") != "var" or subscript.get("name") != index.get("name"):
             return None
         step_target = step.get("target", {})
         step_value = step.get("value", {})
@@ -426,13 +411,12 @@ class AllocationMixin:
                             counts[literal] = counts.get(literal, 0) + loop_weight
                 for child in value.values():
                     walk(child, in_loop, loop_weight)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     walk(child, in_loop, loop_weight)
 
         walk(statements)
         return counts
-
 
     def allocate_registers(self, statements: list[dict[str, Any]]) -> None:
         """Allocate preserved registers to hot scalar locals and loop constants.
@@ -549,7 +533,7 @@ class AllocationMixin:
                         written_names.add(target.get("name"))
                 for child in value.values():
                     collect_written(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     collect_written(child)
 
@@ -578,69 +562,80 @@ class AllocationMixin:
             nonlocal function_has_call, uses_division, uses_string_values, uses_r8_r9_scratch
             nonlocal uses_non_scalar_values, has_affine_exponentiation, uses_power_of_two_division
             nonlocal r10_pressure_unsafe, max_call_args, uses_intrinsics, uses_indirect_call
-            if type(node) is dict:
-                if node.get("_affine_exponentiation"):
-                    has_affine_exponentiation = True
-                if node.get("kind") == "call":
-                    function_has_call = True
-                    max_call_args = max(max_call_args, len(node.get("args", [])))
-                    if node.get("name") in BUILTIN_NAMES:
-                        uses_intrinsics = True
-                    if node.get("_indirect"):
-                        uses_indirect_call = True
-                if node.get("kind") in ("match", "for_in", "index", "arraylit") or (
-                    node.get("kind") == "binary" and node.get("op") in ("**", "in")
-                ):
-                    r10_pressure_unsafe = True
-                if node.get("kind") == "compare_chain" and any(
-                    not self._r10_safe_expression(operand)
-                    for operand in node.get("operands", [])[1:]
-                ):
-                    r10_pressure_unsafe = True
-                if (node.get("kind") == "binary" and node.get("op") in ("/", "%")) or (
-                    node.get("kind") == "assign" and node.get("op") in ("/=", "%=")
-                ):
-                    uses_division = True
-                    if node.get("kind") == "binary" and node.get("right", {}).get("kind") in ("int", "bool", "char"):
-                        try:
-                            magnitude = abs(int(node["right"]["value"]))
-                        except (TypeError, ValueError):
-                            magnitude = 0
-                        if magnitude > 1 and magnitude & (magnitude - 1) == 0:
-                            uses_power_of_two_division = True
-                if node.get("kind") == "string" or is_str_type(node.get("_type")):
-                    uses_string_values = True
-                node_type = node.get("_type")
-                if node_type is not None and not (
-                    is_numeric(node_type) or node_type == "bool" or isinstance(node_type, EnumType)
-                ):
-                    # Keep the volatile temporary pool to scalar-only functions.
-                    # Aggregate, pointer, range, and descriptor lowering may use
-                    # caller-saved registers outside the narrow scratch scan.
-                    uses_non_scalar_values = True
-                # Range/index lowering currently uses R8/R9 as scratch/index
-                # registers. Do not allocate them to locals in those functions.
-                if (
-                    node.get("kind") in ("for_in", "index", "arraylit")
-                    or (node.get("kind") == "binary" and node.get("op") == "in")
-                    or (node.get("kind") == "unary" and node.get("op") == "*")
-                ):
-                    # Membership lowering uses R8/R9 for the array length and
-                    # induction index. Keep these registers out of the
-                    # expression-temporary pool whenever that path is present.
-                    uses_r8_r9_scratch = True
-                if node.get("kind") == "call" and node.get("name") in SIMD_INTRINSICS:
-                    # SIMD lowering stages pointer arguments in RDI/RSI/RDX.
-                    # Do not allocate those volatile ABI registers to affine
-                    # locals in a function that also emits SIMD operations.
-                    uses_r8_r9_scratch = True
-                if isinstance(node.get("_type"), (ArrayType, DynamicArrayType)):
-                    uses_r8_r9_scratch = True
-                for child in node.values():
-                    inspect_function(child)
-            elif (type(node) is list or type(node) is tuple):
-                for child in node:
-                    inspect_function(child)
+            stack: list[Any] = [node]
+            while stack:
+                current = stack.pop()
+                kind = type(current)
+                if kind is dict:
+                    if current.get("_affine_exponentiation"):
+                        has_affine_exponentiation = True
+                    if current.get("kind") == "call":
+                        function_has_call = True
+                        max_call_args = max(max_call_args, len(current.get("args", [])))
+                        if current.get("name") in BUILTIN_NAMES:
+                            uses_intrinsics = True
+                        if current.get("_indirect"):
+                            uses_indirect_call = True
+                    if current.get("kind") in ("match", "for_in", "index", "arraylit") or (
+                        current.get("kind") == "binary" and current.get("op") in ("**", "in")
+                    ):
+                        r10_pressure_unsafe = True
+                    if current.get("kind") == "compare_chain" and any(
+                        not self._r10_safe_expression(operand) for operand in current.get("operands", [])[1:]
+                    ):
+                        r10_pressure_unsafe = True
+                    if (current.get("kind") == "binary" and current.get("op") in ("/", "%")) or (
+                        current.get("kind") == "assign" and current.get("op") in ("/=", "%=")
+                    ):
+                        uses_division = True
+                        if current.get("kind") == "binary" and current.get("right", {}).get("kind") in (
+                            "int",
+                            "bool",
+                            "char",
+                        ):
+                            try:
+                                magnitude = abs(int(current["right"]["value"]))
+                            except (TypeError, ValueError):
+                                magnitude = 0
+                            if magnitude > 1 and magnitude & (magnitude - 1) == 0:
+                                uses_power_of_two_division = True
+                    if current.get("kind") == "string" or is_str_type(current.get("_type")):
+                        uses_string_values = True
+                    node_type = current.get("_type")
+                    if node_type is not None and not (
+                        is_numeric(node_type) or node_type == "bool" or isinstance(node_type, EnumType)
+                    ):
+                        # Keep the volatile temporary pool to scalar-only functions.
+                        # Aggregate, pointer, range, and descriptor lowering may use
+                        # caller-saved registers outside the narrow scratch scan.
+                        uses_non_scalar_values = True
+                    # Range/index lowering currently uses R8/R9 as scratch/index
+                    # registers. Do not allocate them to locals in those functions.
+                    if (
+                        current.get("kind") in ("for_in", "index", "arraylit")
+                        or (current.get("kind") == "binary" and current.get("op") == "in")
+                        or (current.get("kind") == "unary" and current.get("op") == "*")
+                    ):
+                        # Membership lowering uses R8/R9 for the array length and
+                        # induction index. Keep these registers out of the
+                        # expression-temporary pool whenever that path is present.
+                        uses_r8_r9_scratch = True
+                    if current.get("kind") == "call" and current.get("name") in SIMD_INTRINSICS:
+                        # SIMD lowering stages pointer arguments in RDI/RSI/RDX.
+                        # Do not allocate those volatile ABI registers to affine
+                        # locals in a function that also emits SIMD operations.
+                        uses_r8_r9_scratch = True
+                    if isinstance(current.get("_type"), (ArrayType, DynamicArrayType)):
+                        uses_r8_r9_scratch = True
+                    for child in current.values():
+                        child_kind = type(child)
+                        if child_kind is dict or child_kind is list or child_kind is tuple:
+                            stack.append(child)
+                elif kind is list or kind is tuple:
+                    for child in current:
+                        child_kind = type(child)
+                        if child_kind is dict or child_kind is list or child_kind is tuple:
+                            stack.append(child)
 
         inspect_function(statements)
         occupied_incoming = {
@@ -746,12 +741,7 @@ class AllocationMixin:
             if info.get("arg_reg") or info.get("reg"):
                 continue
             score = in_loop * 8 + non_loop + branch_scores.get(name, 0) * 4
-            if (
-                in_loop >= 1
-                and info.get("mutable")
-                and info.get("type") == "f64"
-                and not info.get("cse_temp")
-            ):
+            if in_loop >= 1 and info.get("mutable") and info.get("type") == "f64" and not info.get("cse_temp"):
                 # The XMM tree lowering makes f64 locals cheaper to keep in a
                 # GPR (one movq per use); prefer them over short-lived CSE
                 # temporaries that can be recomputed or spilled.
@@ -953,9 +943,11 @@ class AllocationMixin:
                 )
                 if len(trial_regs) > cap:
                     continue
-                available_temps = len(CALLEE_SAVED_TEMP_REGS) - sum(
-                    1 for used_reg in trial_regs if used_reg in CALLEE_SAVED_TEMP_REGS
-                ) + r10_expression_slots
+                available_temps = (
+                    len(CALLEE_SAVED_TEMP_REGS)
+                    - sum(1 for used_reg in trial_regs if used_reg in CALLEE_SAVED_TEMP_REGS)
+                    + r10_expression_slots
+                )
                 if adjusted <= available_temps:
                     chosen_reg = reg
                     required_temps = adjusted
@@ -986,9 +978,11 @@ class AllocationMixin:
                 if len(trial_regs) > max_local_registers:
                     continue
                 adjusted = min(pressure_profile.maximum(), temp_cap)
-                available_temps = len(CALLEE_SAVED_TEMP_REGS) - sum(
-                    1 for used_reg in trial_regs if used_reg in CALLEE_SAVED_TEMP_REGS
-                ) + r10_expression_slots
+                available_temps = (
+                    len(CALLEE_SAVED_TEMP_REGS)
+                    - sum(1 for used_reg in trial_regs if used_reg in CALLEE_SAVED_TEMP_REGS)
+                    + r10_expression_slots
+                )
                 if adjusted <= available_temps:
                     chosen_reg = reg
                     required_temps = adjusted
@@ -1054,7 +1048,6 @@ class AllocationMixin:
         temp_budget = max(required_temps, min(staging_pressure, len(temp_pool)))
         self.temp_regs = temp_pool[:temp_budget]
 
-
     def _is_tail_forwarder(self) -> bool:
         """Whether the body is nothing but `ret f(a, b, ...)` forwarding its
         own parameters unchanged, in the same positions.
@@ -1069,28 +1062,21 @@ class AllocationMixin:
         if len(body) != 1:
             return False
         only = body[0]
-        if not type(only) is dict or only.get("kind") not in ("ret", "tail"):
+        if type(only) is not dict or only.get("kind") not in ("ret", "tail"):
             return False
         value = only.get("value")
-        if not type(value) is dict or value.get("kind") != "call":
+        if type(value) is not dict or value.get("kind") != "call":
             return False
         params = [name for name, _type in self.fn.get("params") or []]
         args = value.get("args") or []
         if len(args) != len(params):
             return False
         for index, arg in enumerate(args):
-            if (
-                not type(arg) is dict
-                or arg.get("kind") != "var"
-                or arg.get("name") != params[index]
-            ):
+            if type(arg) is not dict or arg.get("kind") != "var" or arg.get("name") != params[index]:
                 return False
         if any(name in self.written_names for name in self.vars):
             return False
-        return all(
-            not isinstance(info.get("type"), (StructType, RangeType))
-            for info in self.vars.values()
-        )
+        return all(not isinstance(info.get("type"), (StructType, RangeType)) for info in self.vars.values())
 
     def _can_omit_frame_pointer(self) -> bool:
         """Omit RBP when every live value is register-resident.
@@ -1100,13 +1086,8 @@ class AllocationMixin:
         are one-word register values, just like integers. Functions with calls
         are frameless when every local is scalar and register-backed.
         """
-        local_vars = [
-            info for info in self.vars.values() if not info.get("external_global")
-        ]
-        if any(
-            not self.vars.get(name, {}).get("external_global")
-            for name in self.address_taken_names
-        ):
+        local_vars = [info for info in self.vars.values() if not info.get("external_global")]
+        if any(not self.vars.get(name, {}).get("external_global") for name in self.address_taken_names):
             return False
         if is_aggregate_return(self.fn.get("ret")):
             return False
@@ -1115,12 +1096,7 @@ class AllocationMixin:
 
         def scalar(info: dict[str, Any]) -> bool:
             typ = info.get("type")
-            return (
-                is_numeric(typ)
-                or typ == "bool"
-                or is_raw_pointer_type(typ)
-                or is_ref_type(typ)
-            )
+            return is_numeric(typ) or typ == "bool" or is_raw_pointer_type(typ) or is_ref_type(typ)
 
         if not self.has_call:
             parameter_only = not any(not info.get("param") for info in local_vars)
@@ -1149,7 +1125,6 @@ class AllocationMixin:
         if any(reg not in CALLEE_SAVED_TEMP_REGS for reg in self.loop_constant_regs.values()):
             return False
         return not any(reg not in CALLEE_SAVED_TEMP_REGS for reg in self.temp_regs)
-
 
     def collect_vars(self, stmts: list[dict[str, Any]]) -> None:
         for p_name, p_type in self.fn["params"]:
@@ -1185,8 +1160,7 @@ class AllocationMixin:
                         "param": False,
                         "mutable": st.get("mutable", True),
                         "init": st.get("init") is not None,
-                        "call_result": isinstance(st.get("init"), dict)
-                        and st["init"].get("kind") == "call",
+                        "call_result": isinstance(st.get("init"), dict) and st["init"].get("kind") == "call",
                         "uninit": "uninit" in (st.get("attributes") or []),
                         "cse_temp": st.get("_cse_temp", False),
                         "licm_temp": st.get("_licm_temp", False),
@@ -1202,10 +1176,7 @@ class AllocationMixin:
                     if array_name in self.vars:
                         array_info = self.vars[array_name]
                         array_type = array_info.get("type")
-                        if (
-                            isinstance(array_type, ArrayType)
-                            and array_type.element == "i64"
-                        ):
+                        if isinstance(array_type, ArrayType) and array_type.element == "i64":
                             # The while-sum reduction loads sixteen-byte
                             # chunks; a sixteen-byte-aligned base keeps every
                             # load inside one cache line for the usual
@@ -1343,7 +1314,7 @@ class AllocationMixin:
                             register_range_temp(argument)
                 for child in value.values():
                     collect_range_call_temps(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     collect_range_call_temps(child)
 
@@ -1432,7 +1403,7 @@ class AllocationMixin:
                     value["_struct_temp_name"] = new_struct_temp(value["_type"])
                 for child in value.values():
                     collect_struct_temps(child, in_literal)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     collect_struct_temps(child, in_literal)
 
@@ -1470,7 +1441,7 @@ class AllocationMixin:
                         value["_slice_temp_name"] = temp_name
                 for child in value.values():
                     collect_slice_literal_temps(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     collect_slice_literal_temps(child)
 
@@ -1512,7 +1483,9 @@ class AllocationMixin:
                     and value.get("_native_lowering") == "display"
                     and not value.get("_standalone_syscall")
                 ):
-                    for argument, argument_type in zip(value.get("args", []), value.get("_format_types", []), strict=False):
+                    for argument, argument_type in zip(
+                        value.get("args", []), value.get("_format_types", []), strict=False
+                    ):
                         if isinstance(argument_type, StructType):
                             # A named-field value evaluates to its address, but
                             # the address cannot stay in a register across the
@@ -1646,22 +1619,19 @@ class AllocationMixin:
                             argument["_array_print_base_name"] = base_name
                 for child in value.values():
                     collect_array_display_temps(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     collect_array_display_temps(child)
 
         collect_array_display_temps(stmts)
-
 
     def _saved_local_regs(self) -> list[str]:
         # R8/R9 may hold locals in call-free scalar leaf functions. They are
         # caller-saved under System V and therefore need no prologue saves.
         return [reg for reg in self.local_regs if reg == "rbx" or reg in CALLEE_SAVED_TEMP_REGS]
 
-
     def _saved_temp_regs(self) -> list[str]:
         return [reg for reg in self.temp_regs if reg in CALLEE_SAVED_TEMP_REGS]
-
 
     def _prune_unused_saved_temp_regs(self) -> None:
         """Drop prologue saves for callee-saved registers the body never touches.
@@ -1682,9 +1652,7 @@ class AllocationMixin:
             # reachable `mov bl, ...` still needs the RBX save even though the
             # text never contains `rbx` outside the prologue.
             if any(
-                reg in _gpr_tokens(line)
-                for line in self.lines
-                if line.strip() not in (f"push {reg}", f"pop {reg}")
+                reg in _gpr_tokens(line) for line in self.lines if line.strip() not in (f"push {reg}", f"pop {reg}")
             ):
                 continue
             removable.append(reg)

@@ -127,7 +127,7 @@ so the default hasher, not the table, is most of that difference.
 
 ## Before/after
 
-The change applied in `lib/std/hashset/hashset.p` is the one described above,
+The change applied in `stdlib/std/hashset/hashset.p` is the one described above,
 in `has`, `has_bytes`, `add`, `add_bytes`, `remove`, `remove_bytes`, `union`
 and `intersection`:
 

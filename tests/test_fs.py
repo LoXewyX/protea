@@ -139,7 +139,6 @@ class NativeFsTests(unittest.TestCase):
             )
             self.assertEqual(result.stdout.splitlines(), ["true", "0", "false"])
 
-
     def test_metadata_permissions_and_symlinks(self):
         with tempfile.TemporaryDirectory(prefix="protea-fs-meta-") as temp:
             directory = Path(temp)

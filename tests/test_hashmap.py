@@ -15,9 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class HashMapCompileTests(unittest.TestCase):
     def test_hashmap_example_compiles_and_uses_arena(self):
-        assembly, imports, _ir = compile_source(
-            ROOT / "examples" / "hashmap.p", optimize_level=2
-        )
+        assembly, imports, _ir = compile_source(ROOT / "examples" / "hashmap.p", optimize_level=2)
         names = {path.name for path in imports}
         self.assertIn("arena.asm", names)
         self.assertIn("__protea_mod_std__hashmap__set", assembly)

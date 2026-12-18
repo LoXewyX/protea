@@ -55,7 +55,7 @@ prepare_variant() {
     local std="$lib_root/std"
     if [[ ! -d "$std" ]]; then
         mkdir -p "$lib_root"
-        cp -a "$ROOT/lib/std" "$std"
+        cp -a "$ROOT/stdlib/std" "$std"
         if ! sed -i \
             -e "s/^%define MPSC_SEND_LOCK_PAUSES [0-9][0-9]*$/%define MPSC_SEND_LOCK_PAUSES $pauses/" \
             "$std/channel.asm"; then

@@ -16,9 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class SlabCompileTests(unittest.TestCase):
     def test_slab_example_compiles_and_links_the_runtime(self):
-        assembly, imports, _ir = compile_source(
-            ROOT / "examples" / "slab.p", optimize_level=2
-        )
+        assembly, imports, _ir = compile_source(ROOT / "examples" / "slab.p", optimize_level=2)
         names = {path.name for path in imports}
         self.assertIn("slab.asm", names)
         self.assertIn("array.asm", names)
@@ -103,7 +101,23 @@ class NativeSlabTests(unittest.TestCase):
         )
         self.assertEqual(
             lines,
-            ["2", "true", "11", "22", "true", "true", "true", "111", "22", "true", "1", "false", "true", "true", "true"],
+            [
+                "2",
+                "true",
+                "11",
+                "22",
+                "true",
+                "true",
+                "true",
+                "111",
+                "22",
+                "true",
+                "1",
+                "false",
+                "true",
+                "true",
+                "true",
+            ],
         )
 
     def test_slot_reuse_stays_bounded_and_keeps_old_handles_stale(self):

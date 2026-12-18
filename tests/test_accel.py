@@ -63,13 +63,15 @@ class ProteaAccelTests(unittest.TestCase):
 
     def test_scan_nasm_file(self):
         import os
-        path = os.path.join("lib", "std", "array", "array.asm")
+
+        path = os.path.join("stdlib", "std", "array", "array.asm")
         syms = accel.scan_nasm_file(path, "global")
         self.assertIn("array_len", syms)
 
     def test_scan_nasm_files_parallel(self):
         import os
-        paths = [os.path.join("lib", "std", "array", "array.asm"), os.path.join("lib", "std", "time", "time.asm")]
+
+        paths = [os.path.join("stdlib", "std", "array", "array.asm"), os.path.join("stdlib", "std", "time", "time.asm")]
         res = accel.scan_nasm_files(paths, "global")
         self.assertEqual(len(res), 2)
         self.assertTrue(any("array_len" in r for r in res))
@@ -99,13 +101,13 @@ class ProteaAccelTests(unittest.TestCase):
             "// note\n@unsafe fn f() {}\n",
             "var a: f64 = 1.5e-10f64;\nvar b = 0x_FF_u8;\nvar c = 0b1010_i16;\nvar d = 0o777_u64;\n",
             "var t = 1_000_000i64 + 2_5u32 + 1_;\n",
-            "var s = \"esc \\\" \\\\ \\n\";\nvar b = b\"bytes\\x00\";\nvar r = r#\"raw \"q\" # text\"#;\n",
+            'var s = "esc \\" \\\\ \\n";\nvar b = b"bytes\\x00";\nvar r = r#"raw "q" # text"#;\n',
             "var ch = 'a';\nvar e = '\\n';\nvar u = '\\u0041';\n",
             "fn f<'a>(x: &'a i64) -> &'a i64 { x }\n",
             "a <<= b; c >>>= d; e >>= f; g ..= h; i :: j; k -> l; m => n; o |> p; q <| r;\n",
             "s ++ t; u -- v; w += 1; x ** 4; y >>> 2; z .. 4; == != <= >= && ||\n",
             "var weird = 'ab';\n",
-            "var unterminated = \"abc\n",
+            'var unterminated = "abc\n',
             "let digits = /[0-9]+/;\nlet path = /a\\/b/;\nlet cls = /[/]+/;\n",
             "var half = total / 2; total /= 3; // slash in a comment / ok\n",
             "var bad = /abc\n",
@@ -118,9 +120,32 @@ class ProteaAccelTests(unittest.TestCase):
 class ProteaAccelPassTests(unittest.TestCase):
     def _stmts(self):
         return [
-            {"kind": "var", "name": "x", "init": {"kind": "int", "value": 5, "_type": "i64"}, "type": "i64", "_type": "i64"},
-            {"kind": "var", "name": "y", "init": {"kind": "binary", "op": "+", "left": {"kind": "var", "name": "x", "_type": "i64"}, "right": {"kind": "int", "value": 1, "_type": "i64"}, "_type": "i64"}, "type": "i64", "_type": "i64"},
-            {"kind": "assign", "target": {"kind": "var", "name": "x", "_type": "i64"}, "op": "+=", "value": {"kind": "int", "value": 2, "_type": "i64"}},
+            {
+                "kind": "var",
+                "name": "x",
+                "init": {"kind": "int", "value": 5, "_type": "i64"},
+                "type": "i64",
+                "_type": "i64",
+            },
+            {
+                "kind": "var",
+                "name": "y",
+                "init": {
+                    "kind": "binary",
+                    "op": "+",
+                    "left": {"kind": "var", "name": "x", "_type": "i64"},
+                    "right": {"kind": "int", "value": 1, "_type": "i64"},
+                    "_type": "i64",
+                },
+                "type": "i64",
+                "_type": "i64",
+            },
+            {
+                "kind": "assign",
+                "target": {"kind": "var", "name": "x", "_type": "i64"},
+                "op": "+=",
+                "value": {"kind": "int", "value": 2, "_type": "i64"},
+            },
             {"kind": "expr", "value": {"kind": "var", "name": "y", "_type": "i64"}},
         ]
 
@@ -128,6 +153,7 @@ class ProteaAccelPassTests(unittest.TestCase):
         import copy
 
         from protea.optimizer import eliminate_dead_stores as py_fn
+
         a = py_fn(copy.deepcopy(self._stmts()), set())
         if accel.available():
             b = accel.eliminate_dead_stores(copy.deepcopy(self._stmts()), [])
@@ -137,6 +163,7 @@ class ProteaAccelPassTests(unittest.TestCase):
         import copy
 
         from protea.optimizer import propagate_constants as py_fn
+
         a = py_fn(copy.deepcopy(self._stmts()))
         if accel.available():
             b = accel.propagate_constants(copy.deepcopy(self._stmts()))
@@ -146,9 +173,22 @@ class ProteaAccelPassTests(unittest.TestCase):
         import copy
 
         from protea.optimizer import eliminate_dead_loop_accumulators as py_fn
-        stmts = [{"kind": "while", "cond": {"kind": "var", "name": "i", "_type": "i64"}, "body": [
-            {"kind": "assign", "target": {"kind": "var", "name": "acc", "_type": "i64"}, "op": "+=", "value": {"kind": "var", "name": "i", "_type": "i64"}, "_self_update": True},
-        ]}]
+
+        stmts = [
+            {
+                "kind": "while",
+                "cond": {"kind": "var", "name": "i", "_type": "i64"},
+                "body": [
+                    {
+                        "kind": "assign",
+                        "target": {"kind": "var", "name": "acc", "_type": "i64"},
+                        "op": "+=",
+                        "value": {"kind": "var", "name": "i", "_type": "i64"},
+                        "_self_update": True,
+                    },
+                ],
+            }
+        ]
         a = py_fn(copy.deepcopy(stmts))
         if accel.available():
             b = accel.eliminate_dead_loop_accumulators(copy.deepcopy(stmts))

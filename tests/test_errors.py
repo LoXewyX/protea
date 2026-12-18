@@ -128,9 +128,7 @@ class GoStyleErrorTests(unittest.TestCase):
         self.assertIn("help: write an expression here", rendered)
 
     def test_parser_attaches_line_and_column_to_nodes(self):
-        parsed = Parser(
-            tokenize("fn main() {\n    let x = 1 + 2;\n}\n"), path="demo.p"
-        ).parse()
+        parsed = Parser(tokenize("fn main() {\n    let x = 1 + 2;\n}\n"), path="demo.p").parse()
         body = parsed["funcs"][0]["body"]
         self.assertEqual(body[0]["_line"], 2)
         self.assertEqual(body[0]["_col"], 5)
@@ -144,9 +142,7 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_unknown_function_suggests_a_close_name(self):
         with self.assertRaises(ProteaError) as raised:
-            self.compile_text(
-                "fn helper() -> i64 { 1 } fn main() -> i64 { helpr() }"
-            )
+            self.compile_text("fn helper() -> i64 { 1 } fn main() -> i64 { helpr() }")
         self.assertIn("did you mean `helper`", str(raised.exception))
 
     def test_unknown_standard_module_suggests_a_close_name(self):
@@ -218,9 +214,7 @@ class GoStyleErrorTests(unittest.TestCase):
         )
 
     def test_error_to_dict_is_structured(self):
-        error = ProteaError(
-            "boom", path="demo.p", line=2, col=3, hint="fix it"
-        )
+        error = ProteaError("boom", path="demo.p", line=2, col=3, hint="fix it")
         self.assertEqual(
             error.to_dict(),
             {
@@ -297,7 +291,7 @@ class GoStyleErrorTests(unittest.TestCase):
             self.compile_text("fn main() { let value: error? = nil; }")
 
     def test_optional_error_main_accepts_null_as_success(self):
-        asm, _imports, _ir = self.compile_text('fn main() -> error? { null }')
+        asm, _imports, _ir = self.compile_text("fn main() -> error? { null }")
         self.assertIn("test r12, r12", asm)
         self.assertIn(".L_protea_main_success:", asm)
 
@@ -305,14 +299,10 @@ class GoStyleErrorTests(unittest.TestCase):
         with self.assertRaisesRegex(ProteaError, "expects error, got null"):
             self.compile_text("fn main() -> error { null }")
         with self.assertRaisesRegex(ProteaError, "expects error, got null"):
-            self.compile_text(
-                "fn main() -> i64 { var err: error = null; if err == null { 1 } else { 0 } }"
-            )
+            self.compile_text("fn main() -> i64 { var err: error = null; if err == null { 1 } else { 0 } }")
 
     def test_non_optional_error_cannot_fall_through_without_a_value(self):
-        with self.assertRaisesRegex(
-            ProteaError, "return needs an error value on every path"
-        ):
+        with self.assertRaisesRegex(ProteaError, "return needs an error value on every path"):
             self.compile_text("fn fail() -> error {} fn main() -> error? { fail()?; ret null; }")
         asm, _imports, _ir = self.compile_text('fn main() -> error { error("tail") }')
         self.assertIn("test r12, r12", asm)
@@ -330,9 +320,7 @@ class GoStyleErrorTests(unittest.TestCase):
             )
 
     def test_union_with_null_is_optional_error(self):
-        asm, _imports, _ir = self.compile_text(
-            "fn main() -> error | null { null }"
-        )
+        asm, _imports, _ir = self.compile_text("fn main() -> error | null { null }")
         self.assertIn("test r12, r12", asm)
         asm2, _imports2, _ir2 = self.compile_text(
             """
@@ -386,7 +374,7 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_external_function_can_use_two_register_return_convention(self):
         asm, imports, _ir = self.compile_text("""
-            use "lib/std/io/io.asm" {
+            use "stdlib/std/io/io.asm" {
                 fn write_str(value: &str) -> (i64, error?);
             }
             @unsafe
@@ -457,7 +445,7 @@ class GoStyleErrorTests(unittest.TestCase):
             self.compile_text("fn error(value: i64) -> i64 { value } fn main() -> i64 { 0 }")
 
     def test_write_str_library_uses_pair_return_abi(self):
-        source = (ROOT / "lib" / "std" / "io" / "io.asm").read_text(encoding="utf-8")
+        source = (ROOT / "stdlib" / "std" / "io" / "io.asm").read_text(encoding="utf-8")
         self.assertIn("global io_write_str", source)
         self.assertIn("xor edx, edx", source)
         self.assertIn("lea rdx, [rel io_write_error]", source)
@@ -593,7 +581,8 @@ class GoStyleErrorTests(unittest.TestCase):
             """)
 
     def test_O2_discards_unused_multi_return_destination_storage(self):
-        _asm, _imports, ir = self.compile_text("""
+        _asm, _imports, ir = self.compile_text(
+            """
             fn pair() -> (i64, error?) { ret 1, null; }
             fn main() -> i64 {
                 var unused: i64;
@@ -602,19 +591,24 @@ class GoStyleErrorTests(unittest.TestCase):
                 if err != null { ret 1; }
                 0
             }
-        """, optimize_level=2)
+        """,
+            optimize_level=2,
+        )
         self.assertIn("_:i64, err:error", ir)
         self.assertNotIn("unused", ir)
 
     def test_O2_keeps_local_slot_for_live_plain_assignment(self):
-        asm, _imports, ir = self.compile_text("""
+        asm, _imports, ir = self.compile_text(
+            """
             fn identity_copy(input: i64) -> i64 {
                 var value: i64;
                 value = input;
                 value
             }
             fn main() -> i64 { identity_copy(42) }
-        """, optimize_level=2)
+        """,
+            optimize_level=2,
+        )
         self.assertIn("var value: i64", ir)
         self.assertIn("mov rbx, rdi", asm)
         self.assertIn("mov rax, rbx", asm)
@@ -625,7 +619,7 @@ class GoStyleErrorTests(unittest.TestCase):
 
     def test_write_apis_return_byte_count_and_error(self):
         asm, imports, _ir = self.compile_text("""
-            use "lib/std/io/io.asm" {
+            use "stdlib/std/io/io.asm" {
                 fn write_i64(value: i64) -> (i64, error?);
                 fn write_char(value: char) -> (i64, error?);
                 fn write_str(value: &str) -> (i64, error?);
@@ -651,10 +645,18 @@ class GoStyleErrorTests(unittest.TestCase):
             self.assertIn(f"extern {symbol}", asm)
 
     def test_stdlib_exports_namespaced_buffered_io_and_no_global_print_wrappers(self):
-        source = (ROOT / "lib" / "std" / "io" / "io.asm").read_text(encoding="utf-8")
+        source = (ROOT / "stdlib" / "std" / "io" / "io.asm").read_text(encoding="utf-8")
         for symbol in ("io_write_i64", "io_write_char", "io_write_newline", "io_write_str", "io_flush"):
             self.assertIn(f"global {symbol}", source)
-        for symbol in ("print_i64", "print_char", "print_newline", "write_i64", "write_char", "write_newline", "write_str"):
+        for symbol in (
+            "print_i64",
+            "print_char",
+            "print_newline",
+            "write_i64",
+            "write_char",
+            "write_newline",
+            "write_str",
+        ):
             self.assertNotIn(f"global {symbol}", source)
         self.assertIn("cmp rax, -4", source)  # EINTR retry in buffered flush.
 
@@ -676,9 +678,11 @@ class RuntimeDiagnosticTests(unittest.TestCase):
             executable = Path(temp) / "case"
             source.write_text(source_text, encoding="utf-8")
             compiled = subprocess.run(
-                [str(ROOT / "proteac.py"), str(source), "-O1", "--cpu", "baseline",
-                 "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                [str(ROOT / "proteac.py"), str(source), "-O1", "--cpu", "baseline", "-o", str(executable)],
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compiled.returncode:
                 raise AssertionError(compiled.stderr)

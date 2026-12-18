@@ -37,9 +37,9 @@ fn main() {
 The same forms work with Protea source files. A quoted `.p` path imports a module namespace, while braces select public items directly, including types, enums, interfaces, constants, and globals:
 
 ```protea
-use "lib/math.p" as math;
-use "lib/shapes.p"::{Point, Color, double as twice};
-use "lib/shapes.p" { Point, Color, double as twice };
+use "stdlib/math.p" as math;
+use "stdlib/shapes.p"::{Point, Color, double as twice};
+use "stdlib/shapes.p" { Point, Color, double as twice };
 ```
 
 Both brace spellings are selective: they bind only the listed public names, and unlisted names are not available in the importing file. An imported name that conflicts with a local declaration or another import is rejected; use `as` to rename it.
@@ -51,7 +51,7 @@ Public source-module types are declared with `pub type`, enums with `pub enum`, 
 A source module can also overload one function name by argument count:
 
 ```protea
-// lib/shape.p
+// stdlib/shape.p
 pub fn pick(label: &str) -> i64 { ret 1; }
 pub fn pick(label: &str, weight: i64) -> i64 { ret weight; }
 ```
@@ -59,7 +59,7 @@ pub fn pick(label: &str, weight: i64) -> i64 { ret weight; }
 Each overload gets its own symbol, and `shape::pick(...)` calls are resolved
 from the argument count at compile time, so overload resolution adds no table,
 branch, or allocation. Two definitions with the same name and the same arity
-remain a compile error. A selected import (`use "lib/shape.p"::{pick}`) or a
+remain a compile error. A selected import (`use "stdlib/shape.p"::{pick}`) or a
 bare function reference names a symbol without an argument count, so it cannot
 target an overloaded name; call it through the module path instead. `std::http`
 uses this for `res(body)` and `res(status, body)`.
@@ -72,7 +72,7 @@ use "native.asm" as native { fn native_add(a: i64, b: i64) -> i64; };
 
 Only the functions and data symbols declared inside an Assembly import block are bound; an undeclared symbol cannot be called, and declared symbols that are never referenced are omitted from the generated program. Existing syntax such as `use std::io as console;`, `use std::io::{println};`, and `use "math.p" as math;` remains valid.
 
-A standard module is resolved from the configured library root at `std/<module>/<module>.pmod.yaml`; a flat `std/<module>.pmod.yaml` is also accepted. If no manifest exists, `std/<module>/<module>.p` (or the flat `std/<module>.p`) is loaded as a Protea source module. A manifest takes precedence when both forms exist. Fully qualified calls such as `std::io::println(...)` load their module automatically; `use` remains available for a local module name or selected functions. The default root is the bundled `lib/` directory. Override it with `PROTEA_STD_PATH` or `--std-path <directory>`; the selected root must contain a `std/` folder. See [Standard-library modules](stdlib-modules.md) for adding custom modules.
+A standard module is resolved from the configured library root at `std/<module>/<module>.pmod.yaml`; a flat `std/<module>.pmod.yaml` is also accepted. If no manifest exists, `std/<module>/<module>.p` (or the flat `std/<module>.p`) is loaded as a Protea source module. A manifest takes precedence when both forms exist. Fully qualified calls such as `std::io::println(...)` load their module automatically; `use` remains available for a local module name or selected functions. The default root is the bundled `stdlib/` directory. Override it with `PROTEA_STD_PATH` or `--std-path <directory>`; the selected root must contain a `std/` folder. See [Standard-library modules](stdlib-modules.md) for adding custom modules.
 
 ## 2. Core types
 
@@ -662,7 +662,7 @@ rules to ordinary code.
 
 Attributes use the canonical `@name` or `@name(...)` spelling. They may be attached to declarations and statements; the older `@name` form is still accepted for source compatibility. This includes `@unsafe`, `@unused`, `@test`, `@uninit`, `@inline`, `@noinline`, `@experimental_f16`, `@repr(C)`, `@derive(...)`, `@cfg(...)`, and `@route(...)`.
 
-Declarations are not hard-coded in the compiler. Marker attributes (`@unused`, `@inline`, `@noinline`, `@unsafe`, `@test`, `@experimental_f16`, `@uninit`) are declared in `lib/std/core/core.pmod.yaml`; `@route(...)` is declared in `lib/std/http/http.pmod.yaml`; and derives are declared in the module that provides them (`lib/std/core/core.pmod.yaml`, `lib/std/json/json.pmod.yaml`) with a template under that module's `templates/` directory. A manifest can bind a `.p` source and `.asm` runtime in the same file, and a `dispatch` block generates a dispatcher from the annotated functions. `@cfg`, `@repr`, and `@derive` remain grammar-level forms. See [Standard-library modules](stdlib-modules.md#module-descriptors) for the manifest schema.
+Declarations are not hard-coded in the compiler. Marker attributes (`@unused`, `@inline`, `@noinline`, `@unsafe`, `@test`, `@experimental_f16`, `@uninit`) are declared in `stdlib/std/core/core.pmod.yaml`; `@route(...)` is declared in `stdlib/std/http/http.pmod.yaml`; and derives are declared in the module that provides them (`stdlib/std/core/core.pmod.yaml`, `stdlib/std/json/json.pmod.yaml`) with a template under that module's `templates/` directory. A manifest can bind a `.p` source and `.asm` runtime in the same file, and a `dispatch` block generates a dispatcher from the annotated functions. `@cfg`, `@repr`, and `@derive` remain grammar-level forms. See [Standard-library modules](stdlib-modules.md#module-descriptors) for the manifest schema.
 
 ### `@unsafe` and `@uninit`
 
@@ -917,7 +917,7 @@ fit. `array_length` counts the elements of an array reached by a path. Strings
 decode
 `\n`, `\t`, `\"`, `\\`, `\/`, `\b`, `\f`, `\r`, and `\uXXXX`; surrogate pairs
 are combined into one code point and a lone surrogate becomes U+FFFD. The
-module is implemented in Protea source (`lib/std/json/json.p`) and has no runtime
+module is implemented in Protea source (`stdlib/std/json/json.p`) and has no runtime
 dependencies beyond `std::string`.
 
 ### Index once, read many

@@ -16,9 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class HashSetCompileTests(unittest.TestCase):
     def test_hashset_example_compiles_and_uses_arena(self):
-        assembly, imports, _ir = compile_source(
-            ROOT / "examples" / "hashset.p", optimize_level=2
-        )
+        assembly, imports, _ir = compile_source(ROOT / "examples" / "hashset.p", optimize_level=2)
         names = {path.name for path in imports}
         self.assertIn("arena.asm", names)
         self.assertIn("__protea_mod_std__hashset__add", assembly)
@@ -314,7 +312,6 @@ class NativeHashSetTests(unittest.TestCase):
         )
         self.assertEqual(lines, ["0", "[]", "{}", "true", "0"])
 
-
     def test_randomized_operations_match_reference(self):
         rng = random.Random(12345)
         universe = [f"k{i}" for i in range(50)] + [f"long-key-{i}-padding" for i in range(50)]
@@ -348,7 +345,7 @@ class NativeHashSetTests(unittest.TestCase):
             else:
                 lines.append(f'    io::println(hashset::has(&members, "{key}"));')
         expected_len = str(len(members))
-        lines.append('    io::println(hashset::len(&members));')
+        lines.append("    io::println(hashset::len(&members));")
         expected.append(expected_len)
         for key in universe[:8] + universe[-8:]:
             lines.append(f'    io::println(hashset::has(&members, "{key}"));')
@@ -356,7 +353,6 @@ class NativeHashSetTests(unittest.TestCase):
         lines.append("    hashset::free(&mut members);")
         lines.append("    ret null;")
         lines.append("}")
-
 
         with tempfile.TemporaryDirectory(prefix="protea-hashset-random-") as temp:
             directory = Path(temp)

@@ -15,6 +15,7 @@ actix-web on HttpArena's HTTP/1.1 composite ranking, and may-minihttp, which
 tops TechEmpower's plaintext run, is a coroutine runtime rather than a
 mainstream framework.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -54,9 +55,7 @@ def run(command: list[str], env: dict[str, str] | None = None) -> None:
 
 def build() -> None:
     TARGET.mkdir(parents=True, exist_ok=True)
-    for source, binary in (
-        (HERE / "http_routes.p", PROTEA_ROUTES_BIN),
-    ):
+    for source, binary in ((HERE / "http_routes.p", PROTEA_ROUTES_BIN),):
         run([sys.executable, str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(binary)])
     for manifest in ("actix_hello", "ntex_hello", "loadgen"):
         run(
@@ -121,38 +120,26 @@ def start_protea(binary: Path, workers: int, log: Path) -> list[subprocess.Popen
     return processes
 
 
-def start_framework(
-    binary: Path, workers: int, port: int, prefix: str, log: Path
-) -> list[subprocess.Popen]:
+def start_framework(binary: Path, workers: int, port: int, prefix: str, log: Path) -> list[subprocess.Popen]:
     environment = dict(os.environ)
     environment[f"{prefix}_WORKERS"] = str(workers)
     environment[f"{prefix}_PORT"] = str(port)
     handle = log.open("ab")
     command = pinned(list(range(workers))) + [str(binary)]
-    return [
-        subprocess.Popen(
-            command, cwd=ROOT, env=environment, stdout=handle, stderr=handle
-        )
-    ]
+    return [subprocess.Popen(command, cwd=ROOT, env=environment, stdout=handle, stderr=handle)]
 
 
 def starter(name: str):
     if name == "protea-routes":
         return lambda workers, log: start_protea(PROTEA_ROUTES_BIN, workers, log)
     if name == "actix":
-        return lambda workers, log: start_framework(
-            ACTIX_BIN, workers, SERVERS["actix"], "ACTIX", log
-        )
+        return lambda workers, log: start_framework(ACTIX_BIN, workers, SERVERS["actix"], "ACTIX", log)
     if name == "ntex":
-        return lambda workers, log: start_framework(
-            NTEX_BIN, workers, SERVERS["ntex"], "NTEX", log
-        )
+        return lambda workers, log: start_framework(NTEX_BIN, workers, SERVERS["ntex"], "NTEX", log)
     raise KeyError(name)
 
 
-def measure(
-    port: int, workers: int, threads: int, connections: int, seconds: float, warmup: float
-) -> dict:
+def measure(port: int, workers: int, threads: int, connections: int, seconds: float, warmup: float) -> dict:
     client_cpus = list(range(workers, CPU_COUNT))
     if not client_cpus:
         client_cpus = list(range(CPU_COUNT))
@@ -183,9 +170,7 @@ def measure(
     return once(seconds)
 
 
-def run_case(
-    name: str, workers: int, args: argparse.Namespace, log: Path
-) -> dict:
+def run_case(name: str, workers: int, args: argparse.Namespace, log: Path) -> dict:
     port = SERVERS[name]
     samples = []
     for index in range(args.runs):
@@ -194,13 +179,10 @@ def run_case(
         processes = starter(name)(workers, log)
         try:
             wait_ready(port, timeout=20)
-            result = measure(
-                port, workers, args.threads, args.connections, args.seconds, args.warmup
-            )
+            result = measure(port, workers, args.threads, args.connections, args.seconds, args.warmup)
             samples.append(result["rps"])
             print(
-                f"  {name} workers={workers} run {index + 1}/{args.runs}: "
-                f"{result['rps']:,} req/s",
+                f"  {name} workers={workers} run {index + 1}/{args.runs}: {result['rps']:,} req/s",
                 flush=True,
             )
         finally:
@@ -240,7 +222,7 @@ def main() -> int:
         "ntex": NTEX_BIN,
         "loadgen": LOADGEN_BIN,
     }
-    for name, binary in binaries.items():
+    for binary in binaries.values():
         if not binary.exists():
             print(f"missing binary: {binary}", file=sys.stderr)
             return 1
@@ -267,10 +249,7 @@ def main() -> int:
     lines = [header, divider]
     for workers in sorted(groups):
         pair = groups[workers]
-        cells = [
-            f"{pair[label]['median']:,}" if label in pair else "n/a"
-            for label in labels
-        ]
+        cells = [f"{pair[label]['median']:,}" if label in pair else "n/a" for label in labels]
         row = f"| {workers} | " + " | ".join(cells) + " |"
         print(row)
         lines.append(row)
@@ -306,7 +285,7 @@ def main() -> int:
         "",
         "## Contenders",
         "",
-        "- `protea-routes`: `@route(method: \"GET\", path: \"/\")` plus",
+        '- `protea-routes`: `@route(method: "GET", path: "/")` plus',
         "  `http::serve`, so the server parses the request line and matches",
         "  method and path against the compiler-generated static dispatcher.",
         "- `actix-web` 4: the standard `web::get().to(hello)` router.",

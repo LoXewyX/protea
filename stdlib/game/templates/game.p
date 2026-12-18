@@ -7,7 +7,7 @@
 //   main = "game.p"
 //
 //   [build]
-//   std-path = "path/to/protea/lib"
+//   std-path = "path/to/protea/stdlib"
 //
 // The engine owns the window, the frame loop, input, fades and audio. This
 // template only keeps the game state and rules. All tunables live in the

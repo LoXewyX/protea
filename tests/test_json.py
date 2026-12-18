@@ -15,9 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class JsonModuleCompileTests(unittest.TestCase):
     def test_json_example_compiles_and_resolves_string_and_io(self):
-        assembly, imports, _ir = compile_source(
-            ROOT / "examples" / "json.p", optimize_level=2
-        )
+        assembly, imports, _ir = compile_source(ROOT / "examples" / "json.p", optimize_level=2)
         names = {path.name for path in imports}
         self.assertIn("string.asm", names)
         self.assertIn("io.asm", names)
@@ -277,18 +275,7 @@ class NativeJsonTests(unittest.TestCase):
         """)
         self.assertEqual(
             output,
-            "Grace\n"
-            "dev\n"
-            "20\n"
-            '["admin","dev"]\n'
-            "2\n"
-            "true\n"
-            "true\n"
-            "false\n"
-            "false\n"
-            "true\n"
-            "true\n"
-            "true\n",
+            'Grace\ndev\n20\n["admin","dev"]\n2\ntrue\ntrue\nfalse\nfalse\ntrue\ntrue\ntrue\n',
         )
 
     def test_derived_json_round_trips_structs(self):
@@ -394,8 +381,7 @@ class NativeJsonTests(unittest.TestCase):
         """)
         self.assertEqual(
             output,
-            '{"small":255,"big":18446744073709551615,"value":-7}\n'
-            "255\ntrue\n-7\n",
+            '{"small":255,"big":18446744073709551615,"value":-7}\n255\ntrue\n-7\n',
         )
 
     def test_invalid_documents_and_wrong_types_report_errors(self):
@@ -430,9 +416,7 @@ class NativeJsonTests(unittest.TestCase):
                 io::println(json::has_key(later_broken, "a"));
             }
         """)
-        self.assertEqual(
-            output, "false\nfalse\ntrue\ntrue\ntrue\nfalse\nfalse\n"
-        )
+        self.assertEqual(output, "false\nfalse\ntrue\ntrue\ntrue\nfalse\nfalse\n")
 
 
 class ParsedDocumentTests(unittest.TestCase):
@@ -491,25 +475,7 @@ class ParsedDocumentTests(unittest.TestCase):
         """)
         self.assertEqual(
             output,
-            "true\n"
-            "17\n"
-            "true\n"
-            "Ada\n"
-            "5\n"
-            "true\n"
-            "true\n"
-            "2\n"
-            "true\n"
-            "dev\n"
-            "30\n"
-            "3\n"
-            "true\n"
-            "false\n"
-            "true\n"
-            "false\n"
-            "false\n"
-            "false\n"
-            "false\n",
+            "true\n17\ntrue\nAda\n5\ntrue\ntrue\n2\ntrue\ndev\n30\n3\ntrue\nfalse\ntrue\nfalse\nfalse\nfalse\nfalse\n",
         )
 
     def test_an_invalid_document_indexes_to_nothing(self):

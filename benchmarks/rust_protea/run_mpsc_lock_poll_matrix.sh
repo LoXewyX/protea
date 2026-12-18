@@ -59,7 +59,7 @@ prepare_variant() {
     local std="$lib_root/std"
     if [[ ! -d "$std" ]]; then
         mkdir -p "$lib_root"
-        cp -a "$ROOT/lib/std" "$std"
+        cp -a "$ROOT/stdlib/std" "$std"
         sed -i \
             -e "s/^%define MPSC_SEND_LOCK_PAUSES [0-9][0-9]*$/%define MPSC_SEND_LOCK_PAUSES $PAUSE_BUDGET/" \
             -e "s/^%define MPSC_SEND_LOCK_POLL_INTERVAL .*/%define MPSC_SEND_LOCK_POLL_INTERVAL $interval/" \

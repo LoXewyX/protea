@@ -30,7 +30,7 @@
 ## Process, source modules, and C boundary
 
 - `std::process::exit(i64)` terminates with a numeric OS status using the Linux x86-64 `exit` syscall. It is intentionally immediate and skips destructors and process-exit hooks.
-- A standard module lives in `<lib-root>/std/<name>/<name>.pmod.yaml` with its sources and templates; flat `<lib-root>/std/<name>.pmod.yaml` and `<lib-root>/std/<name>.p` forms are also accepted, and a manifest takes precedence when both forms exist.
+- A standard module lives in `<stdlib-root>/std/<name>/<name>.pmod.yaml` with its sources and templates; flat `<stdlib-root>/std/<name>.pmod.yaml` and `<stdlib-root>/std/<name>.p` forms are also accepted, and a manifest takes precedence when both forms exist.
 - Native imports support NASM `.asm` and GNU Assembly `.s`/`.S` files. `extern "C"` declarations use the Linux x86-64 System V ABI for symbols such as C functions compiled to Assembly. Direct `.c` imports are intentionally unsupported; compile C with GCC or Clang to `.s` and import the resulting assembly.
 
 - C ABI now supports `f32`/`f64` parameters and results using the independent System V XMM register sequence, alongside integer and pointer GP registers. C aggregate layout, variadics, callbacks, and libc startup remain future work.

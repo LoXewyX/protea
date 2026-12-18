@@ -112,9 +112,7 @@ def lower_async_await(program: dict[str, Any]) -> dict[str, Any]:
     state_machine = True
     try:
         for fn in async_fns.values():
-            poll_functions.append(
-                _build_state_machine(copy.deepcopy(fn), async_fns, sync)
-            )
+            poll_functions.append(_build_state_machine(copy.deepcopy(fn), async_fns, sync))
     except _Unsupported:
         state_machine = False
         poll_functions = []
@@ -124,9 +122,7 @@ def lower_async_await(program: dict[str, Any]) -> dict[str, Any]:
     for fn in async_fns.values():
         fn.pop("is_async", None)
     if state_machine:
-        program["funcs"] = [
-            fn for fn in functions if fn["name"] not in async_fns
-        ] + poll_functions + call_functions
+        program["funcs"] = [fn for fn in functions if fn["name"] not in async_fns] + poll_functions + call_functions
 
     for fn in program["funcs"]:
         body = fn.get("body")
@@ -147,14 +143,10 @@ def _validate_async_fn(fn: dict[str, Any]) -> None:
     params = fn.get("params") or []
     if len(params) != 1 or params[0][1] != "i64":
         raise ProteaError(
-            f"{prefix}: async functions must take exactly one i64 parameter "
-            "(the task entry passes one argument)"
+            f"{prefix}: async functions must take exactly one i64 parameter (the task entry passes one argument)"
         )
     if not fn.get("explicit_ret") or fn.get("ret") != "i64":
-        raise ProteaError(
-            f"{prefix}: async functions must declare `-> i64`; the task frame "
-            "carries one i64 result"
-        )
+        raise ProteaError(f"{prefix}: async functions must declare `-> i64`; the task frame carries one i64 result")
 
 
 # --- node helpers -----------------------------------------------------------
@@ -213,6 +205,7 @@ def _while(cond: dict[str, Any], body: list[dict[str, Any]]) -> dict[str, Any]:
 def _skip() -> dict[str, Any]:
     return {"kind": "skip"}
 
+
 def _break() -> dict[str, Any]:
     return {"kind": "break"}
 
@@ -233,9 +226,7 @@ def _binary(op: str, left: dict[str, Any], right: dict[str, Any]) -> dict[str, A
 
 
 class _StateMachine:
-    def __init__(
-        self, fn: dict[str, Any], async_fns: dict[str, Any], sync: set[str]
-    ) -> None:
+    def __init__(self, fn: dict[str, Any], async_fns: dict[str, Any], sync: set[str]) -> None:
         self.fn = fn
         self.name = fn["name"]
         self.async_fns = async_fns
@@ -356,9 +347,7 @@ class _StateMachine:
             if tail is not None:
                 cur, argument = self._hoist(tail[1], cur)
                 cur, adjust = self._hoist(tail[2], cur) if tail[2] else (cur, None)
-                self._set_term(
-                    cur, ("tail_await", _var(f"{tail[0]}__poll"), argument, adjust)
-                )
+                self._set_term(cur, ("tail_await", _var(f"{tail[0]}__poll"), argument, adjust))
                 return self._new_block()
             cur, value = self._hoist(stmt.get("value") or _int(0), cur)
             self._set_term(cur, ("ret", value))
@@ -386,9 +375,7 @@ class _StateMachine:
                 cond_block, exit_block = loops[-1]
                 for key in ("yes", "no"):
                     if isinstance(stmt.get(key), list):
-                        stmt[key] = _rewrite_loop_control(
-                            stmt[key], cond_block, exit_block
-                        )
+                        stmt[key] = _rewrite_loop_control(stmt[key], cond_block, exit_block)
             self._append(cur, stmt)
             return cur
         cur, cond = self._hoist(stmt["cond"], cur)
@@ -528,9 +515,7 @@ class _StateMachine:
         if kind == "tail_await":
             stmts: list[dict[str, Any]] = []
             if term[3] is not None:
-                stmts.append(
-                    _assign(_frame(ADJUST), _binary("+", _frame(ADJUST), term[3]))
-                )
+                stmts.append(_assign(_frame(ADJUST), _binary("+", _frame(ADJUST), term[3])))
             stmts.append(_expr_stmt(_call(SM_TAIL, [_var(FRAME), term[1], term[2]])))
             stmts.append(_ret(_int(2)))
             return stmts
@@ -546,9 +531,7 @@ class _StateMachine:
         raise _Unsupported(f"terminator {kind!r}")
 
 
-def _rewrite_loop_control(
-    stmts: list[Any], cond_block: int, exit_block: int
-) -> list[Any]:
+def _rewrite_loop_control(stmts: list[Any], cond_block: int, exit_block: int) -> list[Any]:
     """Point `break`/`skip` at the split loop's blocks.
 
     A loop that contains an `await` is no longer a `while` in the emitted poll,
@@ -568,9 +551,7 @@ def _rewrite_loop_control(
         if isinstance(stmt, dict):
             for key in ("body", "yes", "no"):
                 if isinstance(stmt.get(key), list):
-                    stmt[key] = _rewrite_loop_control(
-                        stmt[key], cond_block, exit_block
-                    )
+                    stmt[key] = _rewrite_loop_control(stmt[key], cond_block, exit_block)
         out.append(stmt)
     return out
 
@@ -628,9 +609,7 @@ def _poll_decl(source: dict[str, Any], name: str, body: list[dict[str, Any]]) ->
     }
 
 
-def _build_state_machine(
-    fn: dict[str, Any], async_fns: dict[str, Any], sync: set[str]
-) -> dict[str, Any]:
+def _build_state_machine(fn: dict[str, Any], async_fns: dict[str, Any], sync: set[str]) -> dict[str, Any]:
     return _StateMachine(fn, async_fns, sync).build()
 
 
@@ -659,9 +638,7 @@ def _additive_terms(node: Any) -> list[tuple[int, Any]] | None:
     return [(1, node)]
 
 
-def _tail_await(
-    node: Any, async_fns: dict[str, Any], sync: set[str]
-) -> tuple[str, Any, Any] | None:
+def _tail_await(node: Any, async_fns: dict[str, Any], sync: set[str]) -> tuple[str, Any, Any] | None:
     """`(f, x, adjust)` for `ret ... f(x).await ...` when nothing follows.
 
     The caller may add or subtract anything it can evaluate *before* the child
@@ -703,9 +680,7 @@ def _tail_await(
     return name, args[0], total
 
 
-def _await_local_call(
-    child: Any, async_fns: dict[str, Any]
-) -> dict[str, Any] | None:
+def _await_local_call(child: Any, async_fns: dict[str, Any]) -> dict[str, Any] | None:
     """`f(x).await_local(f__poll, x)` when `f(x)` cannot escape."""
     if not isinstance(child, dict) or child.get("kind") != "call":
         return None
@@ -767,11 +742,7 @@ def _lower_synchronous_awaits(node: Any, sync: set[str]) -> Any:
             node[key] = _lower_synchronous_awaits(value, sync)
     if node.get("kind") == "await":
         inner = node.get("value")
-        if not (
-            isinstance(inner, dict)
-            and inner.get("kind") == "call"
-            and inner.get("name") in sync
-        ):
+        if not (isinstance(inner, dict) and inner.get("kind") == "call" and inner.get("name") in sync):
             raise _Unsupported("await without a synchronous callee")
         return {
             "kind": "call",
@@ -795,9 +766,7 @@ def _call_decl(source: dict[str, Any], sync: set[str]) -> dict[str, Any]:
         "explicit_ret": True,
         "lifetimes": list(source.get("lifetimes") or []),
         "type_params": list(source.get("type_params") or []),
-        "body": _lower_synchronous_awaits(
-            copy.deepcopy(source.get("body") or []), sync
-        ),
+        "body": _lower_synchronous_awaits(copy.deepcopy(source.get("body") or []), sync),
         "is_async": False,
         "method_owner": None,
         "trait_name": None,
@@ -814,12 +783,7 @@ def _call_decl(source: dict[str, Any], sync: set[str]) -> dict[str, Any]:
 def _var_uses(node: Any, name: str) -> int:
     """How many times `name` is read (declarations excluded)."""
     if isinstance(node, dict):
-        if (
-            node.get("kind") == "var"
-            and node.get("name") == name
-            and "type" not in node
-            and "init" not in node
-        ):
+        if node.get("kind") == "var" and node.get("name") == name and "type" not in node and "init" not in node:
             return 1
         return sum(_var_uses(child, name) for child in node.values())
     if isinstance(node, list):
@@ -853,9 +817,7 @@ def _has_return(node: Any) -> bool:
     return False
 
 
-def _recycle_loop(
-    loop: dict[str, Any], async_fns: dict[str, Any], counter: list[int]
-) -> list[dict[str, Any]]:
+def _recycle_loop(loop: dict[str, Any], async_fns: dict[str, Any], counter: list[int]) -> list[dict[str, Any]]:
     """Take one frame for a loop instead of one per iteration.
 
     The shape is a handle that is declared and awaited inside the same
@@ -956,9 +918,7 @@ def _handle_assignment(loop: dict[str, Any], async_fns: dict[str, Any]) -> Any:
     return found
 
 
-def _declaration_before(
-    body: list[Any], index: int, name: str
-) -> int | None:
+def _declaration_before(body: list[Any], index: int, name: str) -> int | None:
     """Where `name` is declared before `body[index]`, if anywhere."""
     for position in range(index - 1, -1, -1):
         stmt = body[position]
@@ -972,9 +932,7 @@ def _declaration_before(
     return None
 
 
-def _recycle_hoisted(
-    body: list[Any], index: int, async_fns: dict[str, Any], counter: list[int]
-) -> bool:
+def _recycle_hoisted(body: list[Any], index: int, async_fns: dict[str, Any], counter: list[int]) -> bool:
     """Recycle a handle that is declared before the loop and reused inside it.
 
     `var t = ...; while .. { t = f(x); sum += t.await; }` is the same lifetime as
@@ -1016,17 +974,13 @@ def _recycle_hoisted(
             and stmt["target"].get("name") == name
         ):
             stmt["target"] = _var(frame)
-            stmt["value"] = _call(
-                SM_RESET, [_var(frame), _var(f"{callee}__poll"), argument]
-            )
+            stmt["value"] = _call(SM_RESET, [_var(frame), _var(f"{callee}__poll"), argument])
     loop["body"] = _replace_awaited(loop.get("body") or [], name, frame)
     body.insert(index + 1, _expr_stmt(_call(SM_FREE, [_var(frame)])))
     return True
 
 
-def _recycle_loops(
-    body: Any, async_fns: dict[str, Any], counter: list[int]
-) -> Any:
+def _recycle_loops(body: Any, async_fns: dict[str, Any], counter: list[int]) -> Any:
     if not isinstance(body, list):
         return body
     index = 0
@@ -1089,19 +1043,13 @@ def _rewrite(
         # `f(x).await` outside an async function: the frame need not reach the
         # arena either, since the handle never leaves this expression.
         inner = node.get("value")
-        if (
-            state_machine
-            and isinstance(inner, dict)
-            and inner.get("kind") == "call"
-            and inner.get("name") == SM_START
-        ):
+        if state_machine and isinstance(inner, dict) and inner.get("kind") == "call" and inner.get("name") == SM_START:
             args = list(inner.get("args") or [])
             if len(args) == 2:
                 poll_ref = args[0]
                 callee = (
                     poll_ref["name"][: -len("__poll")]
-                    if poll_ref.get("kind") == "var"
-                    and str(poll_ref.get("name")).endswith("__poll")
+                    if poll_ref.get("kind") == "var" and str(poll_ref.get("name")).endswith("__poll")
                     else None
                 )
                 if callee in sync:

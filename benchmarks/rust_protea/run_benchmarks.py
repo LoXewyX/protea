@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Build and compare Rust/Protea optimization workloads on Linux x86-64."""
+
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
-from dataclasses import dataclass
 import math
 import os
 import platform
@@ -15,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -34,8 +35,13 @@ DEFAULT_PIN_CPUS = "0,2"
 C_OPT_FLAGS = ("-O3",)
 SMT_SIBLINGS_PATH = "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
 THREAD_SPAWN_MARKERS = (
-    "thread::spawn", "thread::join", "thread::pin_cpu", "std::thread",
-    "pthread_create", "task::pool", "std::async",
+    "thread::spawn",
+    "thread::join",
+    "thread::pin_cpu",
+    "std::thread",
+    "pthread_create",
+    "task::pool",
+    "std::async",
 )
 WORKLOADS = {
     "tail-recursive-sum": {
@@ -607,9 +613,7 @@ def _read_vm_hwm_kib(pid: int) -> int:
     return 0
 
 
-def run_child(
-    command: list[str], *, sample_rss: bool = False
-) -> tuple[subprocess.CompletedProcess[str], int, int]:
+def run_child(command: list[str], *, sample_rss: bool = False) -> tuple[subprocess.CompletedProcess[str], int, int]:
     """Run a child, returning its output, CPU time, and peak RSS.
 
     CPU time comes from ``wait4`` and includes every thread. ``ru_maxrss`` is
@@ -619,12 +623,8 @@ def run_child(
     and read VmHWM from /proc while the child lives.
     """
     baseline_rss_kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    with tempfile.TemporaryFile(mode="w+") as stdout_file, tempfile.TemporaryFile(
-        mode="w+"
-    ) as stderr_file:
-        process = subprocess.Popen(
-            command, text=True, stdout=stdout_file, stderr=stderr_file
-        )
+    with tempfile.TemporaryFile(mode="w+") as stdout_file, tempfile.TemporaryFile(mode="w+") as stderr_file:
+        process = subprocess.Popen(command, text=True, stdout=stdout_file, stderr=stderr_file)
         peak = 0
         try:
             if sample_rss:
@@ -647,40 +647,32 @@ def run_child(
         process.returncode = os.waitstatus_to_exitcode(status)
         stdout_file.seek(0)
         stderr_file.seek(0)
-        completed = subprocess.CompletedProcess(
-            command, process.returncode, stdout_file.read(), stderr_file.read()
-        )
+        completed = subprocess.CompletedProcess(command, process.returncode, stdout_file.read(), stderr_file.read())
     if completed.returncode != 0:
         raise subprocess.CalledProcessError(
             completed.returncode, command, output=completed.stdout, stderr=completed.stderr
         )
     cpu_ns = int((usage.ru_utime + usage.ru_stime) * 1_000_000_000)
-    max_rss_kib = peak if sample_rss and peak else max(
-        0, int(usage.ru_maxrss) - baseline_rss_kib
-    )
+    max_rss_kib = peak if sample_rss and peak else max(0, int(usage.ru_maxrss) - baseline_rss_kib)
     return completed, cpu_ns, max_rss_kib
 
 
 def run_once(
-    executable: Path, language: str, argv: list[str] | None = None,
+    executable: Path,
+    language: str,
+    argv: list[str] | None = None,
     pin: str | None = None,
 ) -> ProcessMetrics:
     before = time.perf_counter_ns()
-    completed, cpu_ns, max_rss_kib = run_child(
-        [*taskset_prefix(pin), str(executable), *(argv or [])], sample_rss=False
-    )
+    completed, cpu_ns, max_rss_kib = run_child([*taskset_prefix(pin), str(executable), *(argv or [])], sample_rss=False)
     process_ns = time.perf_counter_ns() - before
     elapsed_ns, checksum = parse_result(completed.stdout, language)
     return ProcessMetrics(elapsed_ns, checksum, process_ns, cpu_ns, max_rss_kib)
 
 
-def measure_peak_rss_kib(
-    executable: Path, language: str, argv: list[str], pin: str | None = None
-) -> tuple[int, int]:
+def measure_peak_rss_kib(executable: Path, language: str, argv: list[str], pin: str | None = None) -> tuple[int, int]:
     """Run once and return sampled peak RSS in KiB plus the checksum."""
-    completed, _cpu_ns, max_rss_kib = run_child(
-        [*taskset_prefix(pin), str(executable), *argv], sample_rss=True
-    )
+    completed, _cpu_ns, max_rss_kib = run_child([*taskset_prefix(pin), str(executable), *argv], sample_rss=True)
     _elapsed_ns, checksum = parse_result(completed.stdout, language)
     return max_rss_kib, checksum
 
@@ -762,7 +754,7 @@ def run_workload(
     for line in rust_text.splitlines(keepends=True):
         stripped = line.lstrip()
         if stripped.startswith("@"):
-            indent = line[:len(line) - len(stripped)]
+            indent = line[: len(line) - len(stripped)]
             newline = "\n" if line.endswith("\n") else ""
             body = stripped.rstrip("\n").rstrip()
             converted_lines.append(f"{indent}#[{body[1:]}]{newline}")
@@ -774,18 +766,34 @@ def run_workload(
     print(str(config["description"]))
     print(f"Process CPU affinity: {pin or 'unmanaged'}")
     print("Building Rust (optimized, x86-64 baseline)...")
-    run_checked([
-        rustc, "--edition=2021", "-C", "opt-level=3", "-C", "codegen-units=1",
-        "-C", "target-cpu=x86-64", "-C", "panic=abort",
-        str(rust_preprocessed), "-o", str(rust_exe),
-    ])
+    run_checked(
+        [
+            rustc,
+            "--edition=2021",
+            "-C",
+            "opt-level=3",
+            "-C",
+            "codegen-units=1",
+            "-C",
+            "target-cpu=x86-64",
+            "-C",
+            "panic=abort",
+            str(rust_preprocessed),
+            "-o",
+            str(rust_exe),
+        ]
+    )
 
     print("Building Protea (-O3, x86-64 baseline)...")
     # Most benchmarks use std::thread/std::channel, which need the mmap-backed
     # runtime. Stack-only workloads opt out explicitly.
     protea_command = [
-        sys.executable, str(ROOT / "proteac.py"), str(protea_source),
-        "-O3", "--cpu", "baseline",
+        sys.executable,
+        str(ROOT / "proteac.py"),
+        str(protea_source),
+        "-O3",
+        "--cpu",
+        "baseline",
     ]
     if args.std_path is not None:
         protea_command.extend(["--std-path", str(args.std_path)])
@@ -832,10 +840,7 @@ def run_workload(
                 raise SystemExit(f"Non-deterministic checksum(s) for {name}/{label}: {found}")
             checksum = next(iter(found))
             if checksum != expected_checksum:
-                raise SystemExit(
-                    f"Checksum mismatch for {name}/{label}: {checksum}, "
-                    f"expected={expected_checksum}"
-                )
+                raise SystemExit(f"Checksum mismatch for {name}/{label}: {checksum}, expected={expected_checksum}")
 
         clock_description = str(config.get("clock", "per-thread CPU clock; excludes scheduler wait"))
         print(f"\nTimed workload ({clock_description}):")
@@ -866,16 +871,14 @@ def run_workload(
             for label, exe, language in executables:
                 rss_kib, checksum = measure_peak_rss_kib(exe, language, run_args, pin=pin)
                 if checksum != expected_checksum:
-                    raise SystemExit(
-                        f"Memory-run checksum mismatch for {name}/{label}: {checksum}"
-                    )
+                    raise SystemExit(f"Memory-run checksum mismatch for {name}/{label}: {checksum}")
                 rss_samples[label].append(rss_kib)
 
         print("\nResource usage (whole process; CPU can exceed 100% across threads):")
         for label in labels:
             cpu_percent = statistics.median(
                 100.0 * cpu_ns / process_ns
-                for cpu_ns, process_ns in zip(cpu_samples[label], process_samples[label])
+                for cpu_ns, process_ns in zip(cpu_samples[label], process_samples[label], strict=False)
                 if process_ns
             )
             peak_rss_mib = max(rss_samples[label]) / 1024.0
@@ -913,9 +916,7 @@ def run_ab(
     run_args = [str(value) for value in config.get("args", [])]
     pin = resolve_pin(args, config)
     labels = ("A", "B")
-    executables = [
-        (label, Path(binary), "protea") for label, binary in zip(labels, binaries)
-    ]
+    executables = [(label, Path(binary), "protea") for label, binary in zip(labels, binaries, strict=True)]
 
     print(f"\n=== {name} (A/B) ===")
     print(str(config["description"]))
@@ -955,18 +956,13 @@ def run_ab(
                 raise SystemExit(f"Non-deterministic checksum(s) for {name}/{label}: {found}")
             checksum = next(iter(found))
             if checksum != expected_checksum:
-                raise SystemExit(
-                    f"Checksum mismatch for {name}/{label}: {checksum}, "
-                    f"expected={expected_checksum}"
-                )
+                raise SystemExit(f"Checksum mismatch for {name}/{label}: {checksum}, expected={expected_checksum}")
 
         clock_description = str(config.get("clock", "per-thread CPU clock; excludes scheduler wait"))
         print(f"\nTimed workload ({clock_description}):")
         for label in labels:
             summarize(label, samples[label])
-        label = {"median": "medians", "min": "mins", "trimmed": "trimmed medians"}.get(
-            args.stat, "medians"
-        )
+        label = {"median": "medians", "min": "mins", "trimmed": "trimmed medians"}.get(args.stat, "medians")
         first = central_value(samples["A"], args.stat)
         second = central_value(samples["B"], args.stat)
         ratio = second / first if first else 1.0
@@ -975,19 +971,15 @@ def run_ab(
         print(f"Matching checksum: {expected_checksum}")
         for _ in range(1 + args.memory_runs):
             for label, executable, language in executables:
-                rss_kib, checksum = measure_peak_rss_kib(
-                    executable, language, run_args, pin=pin
-                )
+                rss_kib, checksum = measure_peak_rss_kib(executable, language, run_args, pin=pin)
                 if checksum != expected_checksum:
-                    raise SystemExit(
-                        f"Memory-run checksum mismatch for {name}/{label}: {checksum}"
-                    )
+                    raise SystemExit(f"Memory-run checksum mismatch for {name}/{label}: {checksum}")
                 rss_samples[label].append(rss_kib)
         print("\nResource usage (whole process; CPU can exceed 100% across threads):")
         for label in labels:
             cpu_percent = statistics.median(
                 100.0 * cpu_ns / process_ns
-                for cpu_ns, process_ns in zip(cpu_samples[label], process_samples[label])
+                for cpu_ns, process_ns in zip(cpu_samples[label], process_samples[label], strict=False)
                 if process_ns
             )
             peak_rss_mib = max(rss_samples[label]) / 1024.0
@@ -1004,38 +996,52 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=11, help="measured runs per executable (default: 11)")
     parser.add_argument("--warmups", type=int, default=3, help="warm-up runs per executable (default: 3)")
     parser.add_argument(
-        "--memory-runs", type=int, default=0,
+        "--memory-runs",
+        type=int,
+        default=0,
         help="additional peak-RSS runs per executable (default: 0)",
     )
     parser.add_argument(
-        "--workload", choices=[*WORKLOADS, "all"], default="recurrence",
+        "--workload",
+        choices=[*WORKLOADS, "all"],
+        default="recurrence",
         help="benchmark to run; 'all' runs every configured workload",
     )
     parser.add_argument(
-        "--std-path", type=Path, default=None,
+        "--std-path",
+        type=Path,
+        default=None,
         help="optional alternate Protea standard-library root (for isolated runtime experiments)",
     )
     parser.add_argument(
-        "--pin", default="auto",
+        "--pin",
+        default="auto",
         help="CPU list passed to taskset; 'auto' (default) pins single-threaded workloads "
-             "to one logical P-core, multi-threaded ones to "
-             f"CPUs {DEFAULT_PIN_CPUS}, and 'none' disables pinning",
+        "to one logical P-core, multi-threaded ones to "
+        f"CPUs {DEFAULT_PIN_CPUS}, and 'none' disables pinning",
     )
     parser.add_argument(
-        "--stat", choices=["median", "min", "trimmed"], default="min",
+        "--stat",
+        choices=["median", "min", "trimmed"],
+        default="min",
         help="central tendency used for the reported ratio: median (default), min "
-             "(interference-free, recommended for noisy SMT hosts), or trimmed (drop the "
-             "slowest 20%%)",
+        "(interference-free, recommended for noisy SMT hosts), or trimmed (drop the "
+        "slowest 20%%)",
     )
     parser.add_argument(
-        "--ab", nargs=2, type=Path, metavar=("A", "B"), default=None,
+        "--ab",
+        nargs=2,
+        type=Path,
+        metavar=("A", "B"),
+        default=None,
         help="skip the Rust build and time two Protea binaries of --workload against "
-             "each other, reporting the paired B/A ratio (for A/B-ing a codegen change)",
+        "each other, reporting the paired B/A ratio (for A/B-ing a codegen change)",
     )
     parser.add_argument(
-        "--isolate", action="store_true",
+        "--isolate",
+        action="store_true",
         help="offline the SMT siblings of the pinned CPUs for the run (requires root); "
-             "restores them on exit. Gives P-core speed with E-core-like stability",
+        "restores them on exit. Gives P-core speed with E-core-like stability",
     )
     args = parser.parse_args()
     if args.runs < 1 or args.warmups < 0 or args.memory_runs < 0:
@@ -1055,8 +1061,9 @@ def main() -> int:
     missing = [name for name, path in tool_paths.items() if path is None]
     if missing:
         raise SystemExit(
-            "Missing required tools: " + ", ".join(missing) +
-            ". Install Rust, NASM, GNU binutils, and a C compiler (cc) before running the benchmark."
+            "Missing required tools: "
+            + ", ".join(missing)
+            + ". Install Rust, NASM, GNU binutils, and a C compiler (cc) before running the benchmark."
         )
     if not (ROOT / "proteac.py").is_file():
         raise SystemExit(f"Protea compiler not found: {ROOT / 'proteac.py'}")
@@ -1077,7 +1084,7 @@ def main() -> int:
     pin_summary = {
         "none": "disabled",
         "auto": "auto (one logical P-core for single-threaded workloads, "
-                f"{DEFAULT_PIN_CPUS} otherwise) except workloads that place their own threads",
+        f"{DEFAULT_PIN_CPUS} otherwise) except workloads that place their own threads",
     }.get(args.pin, f"CPUs {args.pin}")
     print(f"CPU pinning: {pin_summary}")
     ratios: list[tuple[float, float, float, float]] = []
@@ -1089,19 +1096,13 @@ def main() -> int:
         for key in ("rust", "protea", "c"):
             if key in config and not Path(config[key]).is_file():
                 raise SystemExit(f"Benchmark source missing: {config[key]}")
-        ratios.append(
-            run_workload(name, config, tool_paths["rustc"], tool_paths.get("cc"), args)
-        )
+        ratios.append(run_workload(name, config, tool_paths["rustc"], tool_paths.get("cc"), args))
 
     if len(ratios) > 1:
         cpu_geomean = math.exp(sum(math.log(cpu) for cpu, _wall, _cpu_use, _rss in ratios) / len(ratios))
         wall_geomean = math.exp(sum(math.log(wall) for _cpu, wall, _cpu_use, _rss in ratios) / len(ratios))
-        cpu_use_geomean = math.exp(
-            sum(math.log(cpu_use) for _cpu, _wall, cpu_use, _rss in ratios) / len(ratios)
-        )
-        rss_geomean = math.exp(
-            sum(math.log(rss) for _cpu, _wall, _cpu_use, rss in ratios) / len(ratios)
-        )
+        cpu_use_geomean = math.exp(sum(math.log(cpu_use) for _cpu, _wall, cpu_use, _rss in ratios) / len(ratios))
+        rss_geomean = math.exp(sum(math.log(rss) for _cpu, _wall, _cpu_use, rss in ratios) / len(ratios))
         cpu_wins = sum(cpu <= 1.0 for cpu, _wall, _cpu_use, _rss in ratios)
         wall_wins = sum(wall <= 1.0 for _cpu, wall, _cpu_use, _rss in ratios)
         print("\nAggregate efficiency (geometric mean; Protea/Rust):")
@@ -1113,9 +1114,11 @@ def main() -> int:
 
     print("\nNote: these are targeted microbenchmarks, not a general language ranking.")
     print("MAD is median absolute deviation as a percentage of each median; lower is more stable.")
-    print("Resource usage is whole-process CPU time / wall time (can exceed 100%) "
-          "and sampled peak RSS (VmHWM; very short runs may under-sample, "
-          "with rusage fallback).")
+    print(
+        "Resource usage is whole-process CPU time / wall time (can exceed 100%) "
+        "and sampled peak RSS (VmHWM; very short runs may under-sample, "
+        "with rusage fallback)."
+    )
     return 0
 
 

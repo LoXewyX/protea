@@ -79,7 +79,6 @@ class AggregatesMixin:
             return True
         return False
 
-
     def _fixed_array_rep_fill_plan(self, typ: Any) -> tuple[int, str] | None:
         """Return (units, stos suffix) when a fixed array can be filled in bulk."""
         leaf = typ
@@ -97,7 +96,6 @@ class AggregatesMixin:
         suffix = {1: "b", 2: "w", 4: "d", 8: "q"}[width]
         return total // width, suffix
 
-
     def _emit_rep_zero_fill(self, typ: Any, base_offset: int, base_add: int = 0) -> bool:
         """Zero a large fixed array without expanding it into per-element stores."""
         plan = self._fixed_array_rep_fill_plan(typ)
@@ -114,7 +112,6 @@ class AggregatesMixin:
         self.emit("pop rcx")
         self.emit("pop rdi")
         return True
-
 
     def _emit_rep_repeat_fill(
         self,
@@ -143,7 +140,6 @@ class AggregatesMixin:
         self.emit("pop rcx")
         self.emit("pop rdi")
         return True
-
 
     def _emit_fixed_array_literal(
         self,
@@ -247,7 +243,6 @@ class AggregatesMixin:
                 else:
                     self.emit(f"mov qword {addr}, rax")
 
-
     def _emit_fixed_array_display(
         self,
         typ: ArrayType,
@@ -316,7 +311,6 @@ class AggregatesMixin:
 
         emit_level(typ, base_add)
 
-
     def _emit_range_display(
         self,
         range_node: dict[str, Any],
@@ -362,7 +356,6 @@ class AggregatesMixin:
         self.emit("mov rdi, qword [r11 + 8]")
         self.call(formatter)
 
-
     def _trusted_raw_global(self, node: dict[str, Any]) -> bool:
         """Whether @unsafe code may use this raw pointer without a null guard.
 
@@ -375,7 +368,6 @@ class AggregatesMixin:
             return False
         return bool(self.lookup(node["name"]).get("external_global"))
 
-
     def _trusted_raw_pointer(self, node: dict[str, Any]) -> bool:
         """Whether a raw access may omit its runtime null guard.
 
@@ -385,7 +377,6 @@ class AggregatesMixin:
         if "nonnull" in (self.fn.get("attributes") or []):
             return True
         return self._trusted_raw_global(node)
-
 
     def _gen_dynamic_i64_push_fastpath(self, node: dict[str, Any]) -> bool:
         """Inline the non-growing i64 array-push case.
@@ -443,7 +434,6 @@ class AggregatesMixin:
         self.call(node["name"])
         self.emit(done + ":")
         return True
-
 
     def _gen_dynamic_i64_pop_fastpath(self, node: dict[str, Any]) -> bool:
         """Inline the non-empty i64 array-pop case.
@@ -552,7 +542,6 @@ class AggregatesMixin:
                 self.call(helper)
         self.pop("rax")
 
-
     def _gen_format_output(self, node: dict[str, Any]) -> None:
         """Stream format parts into io's shared output buffer without allocating."""
         parts = node.get("_format_parts", [])
@@ -607,7 +596,6 @@ class AggregatesMixin:
                     "f16": "__protea_io_print_f16",
                 }[typ]
             self.call(formatter)
-
 
     def _gen_string_append(self, args: list[dict[str, Any]], *, result_used: bool = True) -> None:
         """Inline the no-growth UTF-8 append path; call the runtime only to grow."""
@@ -683,7 +671,6 @@ class AggregatesMixin:
             self.emit("mov eax, 1")
         self.emit(done + ":")
 
-
     def _gen_string_append_literal(self, builder: dict[str, Any], value: str, *, result_used: bool = True) -> None:
         """Specialize a literal append so the hot loop has no helper call."""
         byte_len = len(value.encode("utf-8"))
@@ -741,7 +728,6 @@ class AggregatesMixin:
                 self.emit("mov eax, 1")
             self.emit(done + ":")
 
-
     def _emit_short_store(self, count: int) -> None:
         """Store the low `count` bytes of RDX at [RDI + R8] without overrun.
 
@@ -787,15 +773,12 @@ class AggregatesMixin:
         typ = node["_type"]
         size = type_size(typ.element)
         if size <= 0 or size > 0x10000:
-            raise ProteaError(
-                f"function {self.name}: pool element size {size} is not supported"
-            )
+            raise ProteaError(f"function {self.name}: pool element size {size} is not supported")
         self.emit(f"mov edi, {size}")
         self.call("array_new_pool")
         self.emit("test rax, rax")
         self.emit(f"jz {self.null_fail_label}")
         self.null_fail_used = True
-
 
     def _scalar_value_preserves_r11(self, node: dict[str, Any] | None) -> bool:
         """Whether evaluating this scalar expression leaves R11 untouched.
@@ -804,7 +787,7 @@ class AggregatesMixin:
         evaluated. Only operand shapes that codegen lowers through RAX (and at
         most R10) qualify, so the address never needs a spill or reload.
         """
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "bool", "char", "null"):
@@ -819,9 +802,7 @@ class AggregatesMixin:
                 )
             )
         if kind == "unary":
-            return node.get("op") in ("+", "-", "!", "~") and self._scalar_value_preserves_r11(
-                node.get("value")
-            )
+            return node.get("op") in ("+", "-", "!", "~") and self._scalar_value_preserves_r11(node.get("value"))
         if kind == "binary":
             return (
                 node.get("op") in ("+", "&", "|", "^", "*")
@@ -829,7 +810,6 @@ class AggregatesMixin:
                 and self._scalar_value_preserves_r11(node.get("right"))
             )
         return False
-
 
     def _pool_push_literal_store(
         self,
@@ -865,24 +845,18 @@ class AggregatesMixin:
         self.emit(f"add qword [rax + 32], {size}")
         self.emit("inc qword [rax]")
         if all(self._scalar_value_preserves_r11(value) for value in field_values):
-            for (_field_name, field_type, field_offset), field_value in zip(
-                element.fields, field_values, strict=False
-            ):
+            for (_field_name, field_type, field_offset), field_value in zip(element.fields, field_values, strict=False):
                 self.gen_expr(field_value)
                 width = scalar_size(field_type)
                 suffix = {1: "byte", 2: "word", 4: "dword", 8: "qword"}[width]
                 source = {1: "al", 2: "ax", 4: "eax", 8: "rax"}[width]
-                destination = (
-                    "[r11]" if field_offset == 0 else f"[r11 + {field_offset}]"
-                )
+                destination = "[r11]" if field_offset == 0 else f"[r11 + {field_offset}]"
                 self.emit(f"mov {suffix} {destination}, {source}")
             self.emit("mov rax, r11")
             return True
         self.push_reg("r11")
         slot_valid = True
-        for (_field_name, field_type, field_offset), field_value in zip(
-            element.fields, field_values, strict=False
-        ):
+        for (_field_name, field_type, field_offset), field_value in zip(element.fields, field_values, strict=False):
             self.gen_expr(field_value)
             if not self._scalar_value_preserves_r11(field_value):
                 slot_valid = False
@@ -892,13 +866,10 @@ class AggregatesMixin:
             width = scalar_size(field_type)
             suffix = {1: "byte", 2: "word", 4: "dword", 8: "qword"}[width]
             source = {1: "al", 2: "ax", 4: "eax", 8: "rax"}[width]
-            destination = (
-                "[r11]" if field_offset == 0 else f"[r11 + {field_offset}]"
-            )
+            destination = "[r11]" if field_offset == 0 else f"[r11 + {field_offset}]"
             self.emit(f"mov {suffix} {destination}, {source}")
         self.pop("rax")
         return True
-
 
     def _gen_pool_push(self, node: dict[str, Any]) -> None:
         """Append one named-field value and return its stable address.
@@ -922,11 +893,7 @@ class AggregatesMixin:
         self.emit("mov r11, qword [rax + 32]")
         self.emit(f"add qword [rax + 32], {size}")
         self.emit("inc qword [rax]")
-        scratch = next(
-            reg
-            for reg in ("r10", "rdx", "rcx", "rdi", "r8", "r9")
-            if reg != value_reg
-        )
+        scratch = next(reg for reg in ("r10", "rdx", "rcx", "rdi", "r8", "r9") if reg != value_reg)
         low, word, dword = self.REG_PARTS[scratch]
         remaining = size
         offset = 0
@@ -937,18 +904,13 @@ class AggregatesMixin:
             (1, low, "byte"),
         ):
             while remaining >= width:
-                source = (
-                    f"[{value_reg}]"
-                    if offset == 0
-                    else f"[{value_reg} + {offset}]"
-                )
+                source = f"[{value_reg}]" if offset == 0 else f"[{value_reg} + {offset}]"
                 destination = "[r11]" if offset == 0 else f"[r11 + {offset}]"
                 self.emit(f"mov {part}, {qualifier} {source}")
                 self.emit(f"mov {qualifier} {destination}, {part}")
                 offset += width
                 remaining -= width
         self.emit("mov rax, r11")
-
 
     def _gen_pool_uninit(self, node: dict[str, Any]) -> None:
         """Bump a slot and return it without writing any fields.
@@ -964,7 +926,6 @@ class AggregatesMixin:
         self.emit(f"add qword [rax + 32], {size}")
         self.emit("inc qword [rax]")
         self.emit("mov rax, r11")
-
 
     def _gen_pool_uninit_indexed(self, node: dict[str, Any]) -> None:
         """Bump one slot and return (index in RAX, slot address in RDX).
@@ -993,7 +954,6 @@ class AggregatesMixin:
         self.emit("inc qword [rax]")
         self.emit("mov rax, r11")
 
-
     def _gen_pool_ptr(self, node: dict[str, Any]) -> None:
         self.gen_expr(node["args"][0])
         empty = self.label("pool_ptr_empty")
@@ -1005,7 +965,6 @@ class AggregatesMixin:
         self.emit(empty + ":")
         self.emit("xor eax, eax")
         self.emit(done + ":")
-
 
     def _gen_pool_len(self, node: dict[str, Any]) -> None:
         self.gen_expr(node["args"][0])
@@ -1019,7 +978,6 @@ class AggregatesMixin:
         self.emit("xor eax, eax")
         self.emit(done + ":")
 
-
     def _gen_pool_clear(self, node: dict[str, Any]) -> None:
         self.gen_expr(node["args"][0])
         done = self.label("pool_clear_done")
@@ -1029,7 +987,6 @@ class AggregatesMixin:
         self.emit("mov r11, qword [rax + 16]")
         self.emit("mov qword [rax + 32], r11")
         self.emit(done + ":")
-
 
     def gen_value_block(self, statements: list[dict[str, Any]]) -> None:
         if not statements or statements[-1]["kind"] != "tail":
@@ -1041,7 +998,6 @@ class AggregatesMixin:
             self.gen_multi_values(tail["values"])
         else:
             self.gen_expr(tail["value"])
-
 
     def _emit_range_to_fixed_array(self, cast_node: dict[str, Any], target_type: ArrayType, base_offset: int) -> None:
         """Materialize a named runtime Range<T> into a fixed-size local array.
@@ -1113,7 +1069,6 @@ class AggregatesMixin:
             if index + 1 < target_type.count:
                 self.emit("inc r10")
 
-
     def _emit_range_initializer(self, base_offset: int, value: dict[str, Any]) -> None:
         """Write a 24-byte Range value into a local's inline storage."""
         if value.get("kind") == "range":
@@ -1142,7 +1097,6 @@ class AggregatesMixin:
         self.emit("mov byte [r11 + 16], al")
         return
 
-
     def _copy_struct_from_rax_to_local(self, struct_type: StructType, base_offset: int) -> None:
         """Copy an owned struct value addressed by RAX into an inline local slot.
 
@@ -1166,7 +1120,6 @@ class AggregatesMixin:
                 self.emit(f"mov {qualifier} {dest}, {dest_reg}")
                 byte_offset += width
                 remaining -= width
-
 
     def _emit_aggregate_copy(
         self,
@@ -1196,7 +1149,6 @@ class AggregatesMixin:
                 self.emit(f"mov {qualifier} [{dest_base}{suffix}], {part}")
                 byte_offset += width
 
-
     def _emit_static_string(self, text: str) -> None:
         """Write a compile-time string with the runtime string writer."""
         labels = self.compiler.string_labels
@@ -1211,7 +1163,6 @@ class AggregatesMixin:
         self.emit("mov rdi, rax")
         self.emit("mov rsi, rdx")
         self.call("io_write_str")
-
 
     def _emit_struct_display(
         self,
@@ -1261,7 +1212,6 @@ class AggregatesMixin:
             self.call(formatter)
         self._emit_static_string(" }")
 
-
     def _load_field_scalar(self, base_offset: int, field_offset: int, typ: Any) -> None:
         """Load a scalar field widened into RAX through a saved base pointer."""
         self.emit(f"mov r11, qword [rbp - {base_offset}]")
@@ -1275,7 +1225,6 @@ class AggregatesMixin:
             self.emit(f"{'movsxd rax, dword' if is_signed_integer(typ) else 'mov eax, dword'} {address}")
         else:
             self.emit(f"mov rax, qword {address}")
-
 
     def _emit_struct_initializer(
         self, struct_type: StructType, base_offset: int, field_values: list[dict[str, Any]]

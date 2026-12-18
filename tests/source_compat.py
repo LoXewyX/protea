@@ -2,6 +2,7 @@
 legacy main only as a convenient expression context, so normalize those test
 fixtures to the new void entry-point spelling without changing tested helpers.
 """
+
 from __future__ import annotations
 
 import re
@@ -44,7 +45,7 @@ def normalize_legacy_main(source: str) -> str:
         if depth:
             continue
         body_end = index - 1
-        body = source[open_brace + 1:body_end]
+        body = source[open_brace + 1 : body_end]
         body = re.sub(r"\bret\s+[^;]+;", "ret;", body)
-        source = source[:match.start()] + "fn main() {" + body + source[body_end:]
+        source = source[: match.start()] + "fn main() {" + body + source[body_end:]
     return source

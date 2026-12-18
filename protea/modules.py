@@ -41,9 +41,7 @@ def std_module_source(manifest_path: Path) -> Path | None:
     try:
         data = _parse_manifest_yaml(manifest_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
-        raise ProteaError(
-            f"cannot read standard module manifest {manifest_path}: {exc}"
-        ) from exc
+        raise ProteaError(f"cannot read standard module manifest {manifest_path}: {exc}") from exc
     source = data.get("source") if type(data) is dict else None
     if isinstance(source, str) and source:
         return (manifest_path.parent / source).resolve()
@@ -78,9 +76,7 @@ def resolve_assembly_path(
         if candidate.is_file() and candidate.suffix in ASSEMBLY_SUFFIXES:
             return candidate.resolve()
     searched = ", ".join(str(candidate) for candidate in candidates)
-    raise ProteaError(
-        f"cannot find imported assembly file {raw!r}; expected .asm, .s, or .S; searched {searched}"
-    )
+    raise ProteaError(f"cannot find imported assembly file {raw!r}; expected .asm, .s, or .S; searched {searched}")
 
 
 def _module_name(path: str | Path) -> str:
@@ -97,7 +93,7 @@ def _rewrite_ast(value: Any, visit: Callable[[dict[str, Any]], bool]) -> None:
             return
         for child in value.values():
             _rewrite_ast(child, visit)
-    elif (type(value) is list or type(value) is tuple):
+    elif type(value) is list or type(value) is tuple:
         for child in value:
             _rewrite_ast(child, visit)
 
@@ -119,9 +115,7 @@ def _parse_manifest_signatures(
     source_lines: list[str] = []
     for name, spec in declarations:
         params = spec.get("params", [])
-        param_text = ", ".join(
-            f"{param_name}: {param_type}" for param_name, param_type in params
-        )
+        param_text = ", ".join(f"{param_name}: {param_type}" for param_name, param_type in params)
         ret = spec.get("return", "void")
         source_lines.append(f"extern fn {name}({param_text}) -> {ret};")
 
@@ -152,19 +146,15 @@ def expand_protea_modules(
     """Expand source imports and discover standard modules from manifest files.
 
     A standard module ``std::foo::bar`` is described by
-    ``<lib-root>/std/foo/bar/bar.pmod.yaml``; the flat
-    ``<lib-root>/std/foo/bar.pmod.yaml`` form is accepted for custom roots. Its
+    ``<stdlib-root>/std/foo/bar/bar.pmod.yaml``; the flat
+    ``<stdlib-root>/std/foo/bar.pmod.yaml`` form is accepted for custom roots. Its
     manifest declares signatures, assembly sources, module dependencies, runtime
     features, and optional generic lowering metadata. The compiler contains no
     standard-module allow-list.
     """
     project_root = (project_root or _PROJECT_ROOT).resolve()
-    configured_std = std_path or (
-        Path(os.environ["PROTEA_STD_PATH"])
-        if os.environ.get("PROTEA_STD_PATH")
-        else None
-    )
-    std_root = (configured_std or (project_root / "lib")).resolve()
+    configured_std = std_path or (Path(os.environ["PROTEA_STD_PATH"]) if os.environ.get("PROTEA_STD_PATH") else None)
+    std_root = (configured_std or (project_root / "stdlib")).resolve()
     std_tree = (std_root / "std").resolve()
 
     # A project manifest names the package and, through package.main, the
@@ -175,9 +165,7 @@ def expand_protea_modules(
     project_manifest = project_root / "Protea.toml"
     if project_manifest.is_file():
         try:
-            manifest_data = tomllib.loads(
-                project_manifest.read_text(encoding="utf-8")
-            )
+            manifest_data = tomllib.loads(project_manifest.read_text(encoding="utf-8"))
         except (OSError, tomllib.TOMLDecodeError):
             manifest_data = {}
         if type(manifest_data) is dict:
@@ -208,7 +196,7 @@ def expand_protea_modules(
                     root_used_methods.add(method)
             for child in value.values():
                 collect_root_methods(child)
-        elif (type(value) is list or type(value) is tuple):
+        elif type(value) is list or type(value) is tuple:
             for child in value:
                 collect_root_methods(child)
 
@@ -232,7 +220,7 @@ def expand_protea_modules(
                         root_used_types.add(typ if isinstance(typ, str) else str(typ))
             for child in value.values():
                 collect_root_types(child)
-        elif (type(value) is list or type(value) is tuple):
+        elif type(value) is list or type(value) is tuple:
             for child in value:
                 collect_root_types(child)
 
@@ -284,9 +272,7 @@ def expand_protea_modules(
         if not fn.get("method_owner"):
             bound_import_names.setdefault(fn["name"], f"local function {fn['name']!r}")
     for extern in all_externs:
-        bound_import_names.setdefault(
-            extern["name"], f"external declaration {extern['name']!r}"
-        )
+        bound_import_names.setdefault(extern["name"], f"external declaration {extern['name']!r}")
     for key, description in (
         ("structs", "local type"),
         ("enums", "local type"),
@@ -303,32 +289,64 @@ def expand_protea_modules(
     def reserve_imported_name(name: str, source: str) -> None:
         previous = bound_import_names.get(name)
         if previous is not None:
-            raise ProteaError(
-                f"imported name {name!r} from {source} conflicts with {previous}; "
-                "choose an import alias"
-            )
+            raise ProteaError(f"imported name {name!r} from {source} conflicts with {previous}; choose an import alias")
         bound_import_names[name] = f"an imported name from {source}"
 
     # Trait methods are reached through method syntax, so the import that
     # installs the trait is used even when no `module::function` name appears.
     trait_method_modules: dict[str, str] = {}
     for method in (
-        "len", "capacity", "push", "get", "set", "pop", "insert", "remove",
-        "clear", "contains", "clone", "sort", "free",
+        "len",
+        "capacity",
+        "push",
+        "get",
+        "set",
+        "pop",
+        "insert",
+        "remove",
+        "clear",
+        "contains",
+        "clone",
+        "sort",
+        "free",
     ):
         trait_method_modules[method] = "std::array"
     for method in (
-        "as_str", "fmt", "append_str", "append_i64", "append_bool", "append_char",
-        "append_error", "byte_len", "is_empty", "starts_with", "has_substring",
-        "ends_with", "strip_prefix", "strip_suffix", "trim_ascii",
-        "eq_ignore_ascii_case", "find_substring", "rfind_substring",
-        "count_substring", "is_ascii", "contains_ascii_whitespace",
+        "as_str",
+        "fmt",
+        "append_str",
+        "append_i64",
+        "append_bool",
+        "append_char",
+        "append_error",
+        "byte_len",
+        "is_empty",
+        "starts_with",
+        "has_substring",
+        "ends_with",
+        "strip_prefix",
+        "strip_suffix",
+        "trim_ascii",
+        "eq_ignore_ascii_case",
+        "find_substring",
+        "rfind_substring",
+        "count_substring",
+        "is_ascii",
+        "contains_ascii_whitespace",
         "to_owned",
     ):
         trait_method_modules[method] = "std::string"
     for method in (
-        "load", "store", "compare_exchange", "fetch_add", "fetch_sub", "swap",
-        "fetch_and", "fetch_or", "fetch_xor", "fetch_nand",
+        "load",
+        "store",
+        "compare_exchange",
+        "fetch_add",
+        "fetch_sub",
+        "swap",
+        "fetch_and",
+        "fetch_or",
+        "fetch_xor",
+        "fetch_nand",
     ):
         trait_method_modules[method] = "std::atomic"
     for method in ("as_ptr", "as_ref", "deref"):
@@ -343,10 +361,7 @@ def expand_protea_modules(
         if path == "std::array":
             # Dynamic arrays (including the owning String alias) need the array
             # runtime for automatic cleanup even when no trait method is called.
-            return any(
-                "[]" in typ or "DynamicArrayType" in typ or "String" in typ
-                for typ in root_used_types
-            )
+            return any("[]" in typ or "DynamicArrayType" in typ or "String" in typ for typ in root_used_types)
         return False
 
     active_paths: list[Path] = []
@@ -367,12 +382,11 @@ def expand_protea_modules(
     module_namespaces: dict[Path, tuple[str, ...]] = {}
     loaded_std: dict[Path, dict[str, str]] = {}
 
-    def module_cache_key(
-        module_path: Path, namespace: list[str]
-    ) -> tuple[Path, tuple[str, ...]]:
+    def module_cache_key(module_path: Path, namespace: list[str]) -> tuple[Path, tuple[str, ...]]:
         resolved = module_path.resolve()
         canonical = module_namespaces.get(resolved)
         return (resolved, canonical if canonical is not None else tuple(namespace))
+
     internal_std_manifests: set[Path] = set()
     active_std: list[Path] = []
     imported_namespace_sources: dict[str, str] = {}
@@ -381,8 +395,7 @@ def expand_protea_modules(
         if name in namespaces:
             previous = namespaces[name]
             raise ProteaError(
-                f"module name {name!r} is already imported in {where} ({previous}); "
-                "choose a different import alias"
+                f"module name {name!r} is already imported in {where} ({previous}); choose a different import alias"
             )
 
     def requester_is_std(requester: Path | None) -> bool:
@@ -419,8 +432,8 @@ def expand_protea_modules(
             return []
         relative = Path(*parts)
         candidates = [std_root / item for item in source_relatives(relative)]
-        # `lib/game/game.p` mirrors the std layout: a directory whose entry
-        # source has the same name (`lib/std/io/io.p`).
+        # `stdlib/game/game.p` mirrors the std layout: a directory whose entry
+        # source has the same name (`stdlib/std/io/io.p`).
         candidates.append(std_root / relative / f"{parts[-1]}.p")
         return candidates
 
@@ -454,8 +467,7 @@ def expand_protea_modules(
                             return relative.resolve()
                 joined = ", ".join(str(item) for item in searched)
                 raise ProteaError(
-                    f"cannot find Protea module {raw!r}; path alias "
-                    f"{alias.pattern!r} matched but searched {joined}"
+                    f"cannot find Protea module {raw!r}; path alias {alias.pattern!r} matched but searched {joined}"
                 )
 
         parts = raw.split("::")
@@ -463,9 +475,7 @@ def expand_protea_modules(
         if project_name and parts and parts[0] == project_name and len(parts) > 1:
             # `use orb_drift::config` means the project's own source module.
             relative = Path(*parts[1:])
-            candidates.extend(
-                with_bases(relative, (project_source_root, project_root))
-            )
+            candidates.extend(with_bases(relative, (project_source_root, project_root)))
         elif import_item["kind"] == "protea" and raw_path.suffix:
             # A quoted path with an extension is file-relative, as before.
             candidates.extend(with_bases(raw_path, (base_dir, project_root)))
@@ -473,9 +483,7 @@ def expand_protea_modules(
             # Unquoted and extensionless quoted imports: a file next to the
             # importer or in the project root wins, then the library root.
             candidate_path = Path(*parts)
-            candidates.extend(
-                with_bases(candidate_path, (base_dir, project_root))
-            )
+            candidates.extend(with_bases(candidate_path, (base_dir, project_root)))
             candidates.extend(library_candidates(parts))
 
         resolved = resolve_source(candidates)
@@ -486,14 +494,8 @@ def expand_protea_modules(
 
     def resolve_std_manifest(raw: str) -> Path:
         parts = raw.split("::")
-        if (
-            len(parts) < 2
-            or parts[0] != "std"
-            or any(not part.isidentifier() for part in parts)
-        ):
-            raise ProteaError(
-                f"invalid standard module path {raw!r}; expected std::module"
-            )
+        if len(parts) < 2 or parts[0] != "std" or any(not part.isidentifier() for part in parts):
+            raise ProteaError(f"invalid standard module path {raw!r}; expected std::module")
         relative = Path(*parts)
         module_dir = std_root / relative.parent / relative.name
         manifest_candidates = [
@@ -508,9 +510,7 @@ def expand_protea_modules(
             try:
                 candidate.relative_to(std_root)
             except ValueError as exc:
-                raise ProteaError(
-                    f"standard module path {raw!r} escapes the standard-library root"
-                ) from exc
+                raise ProteaError(f"standard module path {raw!r} escapes the standard-library root") from exc
         for manifest in manifest_candidates:
             if manifest.is_file():
                 return manifest
@@ -539,18 +539,12 @@ def expand_protea_modules(
                 continue
             else:
                 candidate_parts.pop()
-            if (
-                len(candidate_parts) > 1
-                and candidate_parts[-1] == candidate_parts[-2]
-            ):
+            if len(candidate_parts) > 1 and candidate_parts[-1] == candidate_parts[-2]:
                 candidate_parts.pop()
             available.add("std::" + "::".join(candidate_parts))
-        expected = " or ".join(
-            str(item) for item in (*manifest_candidates, *source_candidates)
-        )
+        expected = " or ".join(str(item) for item in (*manifest_candidates, *source_candidates))
         raise ProteaError(
-            f"cannot find standard module {raw!r}; expected {expected} "
-            f"(standard-library root: {std_root})",
+            f"cannot find standard module {raw!r}; expected {expected} (standard-library root: {std_root})",
             hint=suggest_name(raw, available),
         )
 
@@ -564,7 +558,7 @@ def expand_protea_modules(
     def _module_exists(path_kind: str, path: str, base_dir: Path) -> bool:
         if path_kind == "module" and (path == "std" or path.startswith("std::")):
             return _std_module_exists(path)
-        probe = {
+        probe: dict[str, Any] = {
             "kind": path_kind,
             "path": path,
             "alias": None,
@@ -595,10 +589,7 @@ def expand_protea_modules(
         selected = list(item.get("selected", []))
         if item.get("selected_only") and selected:
             parent_exists = _module_exists(kind, path, base_dir)
-            children_are_modules = all(
-                _module_exists(kind, f"{path}::{entry['name']}", base_dir)
-                for entry in selected
-            )
+            children_are_modules = all(_module_exists(kind, f"{path}::{entry['name']}", base_dir) for entry in selected)
             if not parent_exists or children_are_modules:
                 expanded: list[dict[str, Any]] = []
                 for entry in selected:
@@ -625,9 +616,7 @@ def expand_protea_modules(
 
     def mangle(parts: list[str], name: str) -> str:
         clean = [re.sub(r"[^A-Za-z0-9_]", "_", part) for part in parts]
-        return "__protea_mod_" + "__".join(
-            clean + [re.sub(r"[^A-Za-z0-9_]", "_", name)]
-        )
+        return "__protea_mod_" + "__".join(clean + [re.sub(r"[^A-Za-z0-9_]", "_", name)])
 
     def merge_externs(items: list[dict[str, Any]]) -> None:
         for item in items:
@@ -641,9 +630,7 @@ def expand_protea_modules(
                     or previous_link != candidate_link
                     or previous.get("abi", "protea") != item.get("abi", "protea")
                 ):
-                    raise ProteaError(
-                        f"conflicting external declarations for {item['name']!r}"
-                    )
+                    raise ProteaError(f"conflicting external declarations for {item['name']!r}")
                 continue
             # Declarations are owned by the parsed tree (or a freshly built
             # manifest record) and are not mutated after merging. Keep the
@@ -651,12 +638,8 @@ def expand_protea_modules(
             all_externs.append(item)
             all_externs_by_name[item["name"]] = item
 
-    def add_asm_import(
-        item: dict[str, Any], base_dir: Path, namespace: list[str]
-    ) -> tuple[Path, str, dict[str, str]]:
-        asm_path = resolve_assembly_path(
-            item["path"], base_dir, project_root=project_root, path_aliases=paths
-        )
+    def add_asm_import(item: dict[str, Any], base_dir: Path, namespace: list[str]) -> tuple[Path, str, dict[str, str]]:
+        asm_path = resolve_assembly_path(item["path"], base_dir, project_root=project_root, path_aliases=paths)
         module_name = item.get("alias") or _module_name(asm_path)
         exports: dict[str, str] = {}
         declarations: list[dict[str, Any]] = []
@@ -679,11 +662,11 @@ def expand_protea_modules(
                 }
                 exports[original_name] = internal_name
                 continue
-            # Keep the pre-manifest `import "lib/std/io/io.asm" { fn print_i64(...); }`
+            # Keep the pre-manifest `import "stdlib/std/io/io.asm" { fn print_i64(...); }`
             # spelling linkable without reintroducing the removed global
-            # wrapper symbols into lib/std/io/io.asm.  The canonical std::io API
+            # wrapper symbols into stdlib/std/io/io.asm.  The canonical std::io API
             # still uses its manifest-provided namespaced formatter symbols.
-            if asm_path == (project_root / "lib" / "std" / "io" / "io.asm").resolve():
+            if asm_path == (project_root / "stdlib" / "std" / "io" / "io.asm").resolve():
                 legacy_io_link = {
                     "print_i64": "__protea_io_legacy_print_i64",
                     "print_bool": "__protea_io_print_bool",
@@ -696,10 +679,7 @@ def expand_protea_modules(
                     # Raw ASM imports predate manifest-driven std::io and do
                     # not carry its process-exit hook.  Preserve the old
                     # printing behavior by flushing once at process exit.
-                    if not any(
-                        hook.get("symbol") == "io_flush"
-                        for hook in process_exit_hooks
-                    ):
+                    if not any(hook.get("symbol") == "io_flush" for hook in process_exit_hooks):
                         process_exit_hooks.append(
                             {
                                 "symbol": "io_flush",
@@ -723,15 +703,11 @@ def expand_protea_modules(
         allow_internal = internal_dependency or requester_is_std(requester)
         manifest_path = resolve_std_manifest(raw)
         if manifest_path.suffix == ".p":
-            return load_module(
-                manifest_path, ["std", *raw.split("::")[1:]]
-            )
+            return load_module(manifest_path, ["std", *raw.split("::")[1:]])
         cached = loaded_std.get(manifest_path)
         if cached is not None:
             if manifest_path in internal_std_manifests and not allow_internal:
-                raise ProteaError(
-                    f"standard module {raw!r} is internal to the standard library"
-                )
+                raise ProteaError(f"standard module {raw!r} is internal to the standard library")
             if manifest_path in active_std:
                 cycle = " -> ".join(str(item) for item in active_std + [manifest_path])
                 raise ProteaError(f"cyclic standard-module dependency: {cycle}")
@@ -741,26 +717,18 @@ def expand_protea_modules(
             source_text = manifest_path.read_text(encoding="utf-8")
             manifest = _parse_manifest_yaml(source_text)
         except (OSError, yaml.YAMLError) as exc:
-            raise ProteaError(
-                f"cannot read standard module manifest {manifest_path}: {exc}"
-            ) from exc
-        if not type(manifest) is dict or not isinstance(
-            manifest.get("functions", {}), dict
-        ):
+            raise ProteaError(f"cannot read standard module manifest {manifest_path}: {exc}") from exc
+        if type(manifest) is not dict or not isinstance(manifest.get("functions", {}), dict):
             raise ProteaError(
                 f"invalid standard module manifest {manifest_path}: expected an object with a functions object"
             )
         internal = manifest.get("internal", False)
         if not isinstance(internal, bool):
-            raise ProteaError(
-                f"invalid internal flag in standard module manifest {manifest_path}"
-            )
+            raise ProteaError(f"invalid internal flag in standard module manifest {manifest_path}")
         if internal:
             internal_std_manifests.add(manifest_path)
             if not allow_internal:
-                raise ProteaError(
-                    f"standard module {raw!r} is internal to the standard library"
-                )
+                raise ProteaError(f"standard module {raw!r} is internal to the standard library")
 
         namespace = ["std", *raw.split("::")[1:]]
         exports: dict[str, str] = {}
@@ -770,17 +738,11 @@ def expand_protea_modules(
             # Load dependencies first; this is the manifest-level equivalent of
             # transitive linking and keeps driver.py independent of std modules.
             dependencies = manifest.get("dependencies", [])
-            if not type(dependencies) is list:
-                raise ProteaError(
-                    f"invalid dependencies in standard module manifest {manifest_path}"
-                )
+            if type(dependencies) is not list:
+                raise ProteaError(f"invalid dependencies in standard module manifest {manifest_path}")
             for dependency in dependencies:
-                if not isinstance(dependency, str) or not dependency.startswith(
-                    "std::"
-                ):
-                    raise ProteaError(
-                        f"invalid standard-module dependency {dependency!r} in {manifest_path}"
-                    )
+                if not isinstance(dependency, str) or not dependency.startswith("std::"):
+                    raise ProteaError(f"invalid standard-module dependency {dependency!r} in {manifest_path}")
                 add_std_module(dependency, internal_dependency=True)
 
             # A manifest may bind a Protea source module next to its assembly
@@ -790,42 +752,33 @@ def expand_protea_modules(
             source_entry = manifest.get("source")
             if source_entry is not None:
                 if not isinstance(source_entry, str) or not source_entry:
-                    raise ProteaError(
-                        f"invalid source entry in standard module manifest {manifest_path}"
-                    )
+                    raise ProteaError(f"invalid source entry in standard module manifest {manifest_path}")
                 source_module = (manifest_path.parent / source_entry).resolve()
                 try:
                     source_module.relative_to(std_root)
                 except ValueError as exc:
                     raise ProteaError(
-                        f"standard module {raw!r} loads source outside the "
-                        f"standard-library root: {source_module}",
+                        f"standard module {raw!r} loads source outside the standard-library root: {source_module}",
                         path=manifest_path,
                     ) from exc
                 if not source_module.is_file():
                     raise ProteaError(
-                        f"standard module manifest {manifest_path} points at "
-                        f"missing source {source_entry!r}"
+                        f"standard module manifest {manifest_path} points at missing source {source_entry!r}"
                     )
                 exports.update(load_module(source_module, namespace))
 
             assembly = manifest.get("assembly", [])
-            if not type(assembly) is list:
-                raise ProteaError(
-                    f"invalid assembly list in standard module manifest {manifest_path}"
-                )
+            if type(assembly) is not list:
+                raise ProteaError(f"invalid assembly list in standard module manifest {manifest_path}")
             for runtime_file in assembly:
                 if not isinstance(runtime_file, str):
                     raise ProteaError(f"invalid assembly entry in {manifest_path}")
-                runtime_path = resolve_assembly_path(
-                    runtime_file, manifest_path.parent, project_root=project_root
-                )
+                runtime_path = resolve_assembly_path(runtime_file, manifest_path.parent, project_root=project_root)
                 try:
                     runtime_path.relative_to(std_root)
                 except ValueError as exc:
                     raise ProteaError(
-                        f"standard module {raw!r} imports assembly outside the "
-                        f"standard-library root: {runtime_path}",
+                        f"standard module {raw!r} imports assembly outside the standard-library root: {runtime_path}",
                         path=manifest_path,
                     ) from exc
                 if str(runtime_path) not in assembly_imports:
@@ -833,39 +786,29 @@ def expand_protea_modules(
                 std_assembly_imports.add(str(runtime_path))
 
             exit_hooks = manifest.get("process_exit", [])
-            if not type(exit_hooks) is list:
-                raise ProteaError(
-                    f"invalid process_exit list in standard module manifest {manifest_path}"
-                )
+            if type(exit_hooks) is not list:
+                raise ProteaError(f"invalid process_exit list in standard module manifest {manifest_path}")
             for raw_hook in exit_hooks:
-                if not type(raw_hook) is dict:
+                if type(raw_hook) is not dict:
                     raise ProteaError(f"invalid process-exit hook in {manifest_path}")
                 hook = deepcopy(raw_hook)
                 symbol = hook.get("symbol")
                 error_register = hook.get("error_register")
                 error_status = hook.get("error_exit_status", 1)
                 if not isinstance(symbol, str) or not symbol:
-                    raise ProteaError(
-                        f"process-exit hook in {manifest_path} requires a symbol"
-                    )
+                    raise ProteaError(f"process-exit hook in {manifest_path} requires a symbol")
                 if error_register is not None and error_register not in ("rax", "rdx"):
-                    raise ProteaError(
-                        f"unsupported process-exit error register {error_register!r} in {manifest_path}"
-                    )
-                if (
-                    not isinstance(error_status, int)
-                    or isinstance(error_status, bool)
-                    or not 1 <= error_status <= 255
-                ):
+                    raise ProteaError(f"unsupported process-exit error register {error_register!r} in {manifest_path}")
+                if not isinstance(error_status, int) or isinstance(error_status, bool) or not 1 <= error_status <= 255:
                     raise ProteaError(f"invalid process-exit status in {manifest_path}")
                 hook["manifest"] = str(manifest_path)
                 previous = next(
                     (item for item in process_exit_hooks if item["symbol"] == symbol),
                     None,
                 )
-                if previous is not None and {
-                    key: value for key, value in previous.items() if key != "manifest"
-                } != {key: value for key, value in hook.items() if key != "manifest"}:
+                if previous is not None and {key: value for key, value in previous.items() if key != "manifest"} != {
+                    key: value for key, value in hook.items() if key != "manifest"
+                }:
                     raise ProteaError(f"conflicting process-exit hooks for {symbol!r}")
                 if previous is None:
                     process_exit_hooks.append(hook)
@@ -873,34 +816,24 @@ def expand_protea_modules(
             # Traits and native impls let manifest-backed runtime types expose
             # ordinary Protea method syntax without compiler-specific builtins.
             raw_traits = manifest.get("traits", [])
-            if not type(raw_traits) is list:
-                raise ProteaError(
-                    f"invalid traits list in standard module manifest {manifest_path}"
-                )
+            if type(raw_traits) is not list:
+                raise ProteaError(f"invalid traits list in standard module manifest {manifest_path}")
             trait_names = {item.get("name") for item in all_traits}
             for trait in raw_traits:
                 if (
-                    not type(trait) is dict
+                    type(trait) is not dict
                     or not isinstance(trait.get("name"), str)
                     or not isinstance(trait.get("methods"), list)
                 ):
-                    raise ProteaError(
-                        f"invalid trait declaration in standard module manifest {manifest_path}"
-                    )
+                    raise ProteaError(f"invalid trait declaration in standard module manifest {manifest_path}")
                 if trait["name"] in trait_names:
-                    raise ProteaError(
-                        f"duplicate class declaration {trait['name']!r} in {manifest_path}"
-                    )
+                    raise ProteaError(f"duplicate class declaration {trait['name']!r} in {manifest_path}")
                 trait_names.add(trait["name"])
                 normalized_trait = deepcopy(trait)
                 raw_methods = normalized_trait["methods"]
                 for raw_method in raw_methods:
-                    if not type(raw_method) is dict or not isinstance(
-                        raw_method.get("name"), str
-                    ):
-                        raise ProteaError(
-                            f"invalid method in trait {trait['name']!r} in {manifest_path}"
-                        )
+                    if type(raw_method) is not dict or not isinstance(raw_method.get("name"), str):
+                        raise ProteaError(f"invalid method in trait {trait['name']!r} in {manifest_path}")
                 normalized_methods = _parse_manifest_signatures(
                     [(method["name"], method) for method in raw_methods],
                     path=manifest_path,
@@ -911,34 +844,25 @@ def expand_protea_modules(
                 all_traits.append(normalized_trait)
 
             raw_impls = manifest.get("impls", [])
-            if not type(raw_impls) is list:
-                raise ProteaError(
-                    f"invalid impls list in standard module manifest {manifest_path}"
-                )
+            if type(raw_impls) is not list:
+                raise ProteaError(f"invalid impls list in standard module manifest {manifest_path}")
             for raw_impl in raw_impls:
                 if (
-                    not type(raw_impl) is dict
+                    type(raw_impl) is not dict
                     or not isinstance(raw_impl.get("trait"), str)
                     or not isinstance(raw_impl.get("target"), str)
                     or not isinstance(raw_impl.get("methods"), dict)
                 ):
-                    raise ProteaError(
-                        f"invalid native trait impl in standard module manifest {manifest_path}"
-                    )
+                    raise ProteaError(f"invalid native trait impl in standard module manifest {manifest_path}")
                 target = raw_impl["target"]
                 trait_name = raw_impl["trait"]
                 if trait_name not in trait_names:
-                    raise ProteaError(
-                        f"native impl references undeclared trait {trait_name!r} in {manifest_path}"
-                    )
+                    raise ProteaError(f"native impl references undeclared trait {trait_name!r} in {manifest_path}")
                 associated_types = raw_impl.get("associated_types", {})
-                if not type(associated_types) is dict or any(
-                    not isinstance(key, str) or not isinstance(value, str)
-                    for key, value in associated_types.items()
+                if type(associated_types) is not dict or any(
+                    not isinstance(key, str) or not isinstance(value, str) for key, value in associated_types.items()
                 ):
-                    raise ProteaError(
-                        f"invalid associated_types in native impl for {target!r} in {manifest_path}"
-                    )
+                    raise ProteaError(f"invalid associated_types in native impl for {target!r} in {manifest_path}")
                 impl_record = {
                     "trait": trait_name,
                     "target": target,
@@ -951,54 +875,35 @@ def expand_protea_modules(
                     if (
                         not isinstance(method_name, str)
                         or not method_name.isidentifier()
-                        or not type(raw_method) is dict
+                        or type(raw_method) is not dict
                     ):
-                        raise ProteaError(
-                            f"invalid native method {method_name!r} in {manifest_path}"
-                        )
+                        raise ProteaError(f"invalid native method {method_name!r} in {manifest_path}")
                     symbol = raw_method.get("symbol")
                     if not isinstance(symbol, str) or not symbol:
-                        raise ProteaError(
-                            f"native method {method_name!r} requires a symbol in {manifest_path}"
-                        )
+                        raise ProteaError(f"native method {method_name!r} requires a symbol in {manifest_path}")
                 signatures = _parse_manifest_signatures(
-                    [
-                        (method_name, raw_method)
-                        for method_name, raw_method in raw_methods
-                    ]
+                    [(method_name, raw_method) for method_name, raw_method in raw_methods]
                 )
-                for (method_name, raw_method), signature in zip(
-                    raw_methods, signatures, strict=True
-                ):
+                for (method_name, raw_method), signature in zip(raw_methods, signatures, strict=True):
                     symbol = raw_method["symbol"]
                     internal_name = mangle(namespace + ["impl", target], method_name)
                     signature["name"] = internal_name
                     signature["link_name"] = symbol
                     signature["external"] = True
                     signature["method_owner"] = (
-                        "AtomicI64"
-                        if target in ("std::atomic::AtomicI64", "atomic::AtomicI64")
-                        else target
+                        "AtomicI64" if target in ("std::atomic::AtomicI64", "atomic::AtomicI64") else target
                     )
                     signature["source_name"] = method_name
                     signature["trait_name"] = trait_name
                     signature["unsafe"] = bool(raw_method.get("unsafe", False))
                     merge_externs([signature])
                     native_specs[internal_name] = deepcopy(raw_method)
-                    impl_record["methods"].append(
-                        {"name": internal_name, "source_name": method_name}
-                    )
+                    impl_record["methods"].append({"name": internal_name, "source_name": method_name})
 
             signature_functions: list[tuple[str, str, dict[str, Any]]] = []
             for function_name, raw_spec in manifest.get("functions", {}).items():
-                if (
-                    not isinstance(function_name, str)
-                    or not function_name.isidentifier()
-                    or not type(raw_spec) is dict
-                ):
-                    raise ProteaError(
-                        f"invalid function declaration in {manifest_path}: {function_name!r}"
-                    )
+                if not isinstance(function_name, str) or not function_name.isidentifier() or type(raw_spec) is not dict:
+                    raise ProteaError(f"invalid function declaration in {manifest_path}: {function_name!r}")
                 internal_name = mangle(namespace, function_name)
                 spec = deepcopy(raw_spec)
                 if spec.get("public", True) is not False:
@@ -1020,30 +925,22 @@ def expand_protea_modules(
                         native_specs[internal_name] = spec
                         continue
                     if lowering != "display":
-                        raise ProteaError(
-                            f"unsupported native lowering {lowering!r} in {manifest_path}"
-                        )
+                        raise ProteaError(f"unsupported native lowering {lowering!r} in {manifest_path}")
                     if not isinstance(spec.get("formatters"), dict) or not isinstance(
                         spec.get("array_formatters", {}), dict
                     ):
-                        raise ProteaError(
-                            f"display lowering for {raw}::{function_name} requires formatter maps"
-                        )
+                        raise ProteaError(f"display lowering for {raw}::{function_name} requires formatter maps")
                     stream = spec.get("stream", "stdout")
                     if stream not in ("stdout", "stderr"):
-                        raise ProteaError(
-                            f"invalid display stream {stream!r} for {raw}::{function_name}"
-                        )
+                        raise ProteaError(f"invalid display stream {stream!r} for {raw}::{function_name}")
                     if stream == "stderr" and not all(
-                        isinstance(spec.get(field), str) and spec[field]
-                        for field in ("flush_symbol", "stderr_symbol")
+                        isinstance(spec.get(field), str) and spec[field] for field in ("flush_symbol", "stderr_symbol")
                     ):
                         raise ProteaError(
                             f"stderr display lowering for {raw}::{function_name} requires flush_symbol and stderr_symbol"
                         )
                     if spec.get("newline") and not (
-                        isinstance(spec.get("newline_symbol"), str)
-                        and spec["newline_symbol"]
+                        isinstance(spec.get("newline_symbol"), str) and spec["newline_symbol"]
                     ):
                         raise ProteaError(
                             f"newline display lowering for {raw}::{function_name} requires newline_symbol"
@@ -1053,16 +950,11 @@ def expand_protea_modules(
 
                 symbol = spec.get("symbol")
                 if not isinstance(symbol, str) or not symbol:
-                    raise ProteaError(
-                        f"function {raw}::{function_name} requires a symbol or supported lowering"
-                    )
+                    raise ProteaError(f"function {raw}::{function_name} requires a symbol or supported lowering")
                 signature_functions.append((function_name, internal_name, spec))
 
             parsed_signatures = _parse_manifest_signatures(
-                [
-                    (function_name, spec)
-                    for function_name, _, spec in signature_functions
-                ],
+                [(function_name, spec) for function_name, _, spec in signature_functions],
                 path=manifest_path,
             )
             for (function_name, internal_name, spec), signature in zip(
@@ -1086,16 +978,12 @@ def expand_protea_modules(
         if spec is not None and spec.get("lowering"):
             value["_native_lowering"] = spec["lowering"]
             value["_native_descriptor"] = {
-                key: val
-                for key, val in spec.items()
-                if key not in ("manifest", "symbol", "params", "return")
+                key: val for key, val in spec.items() if key not in ("manifest", "symbol", "params", "return")
             }
 
     def overload_hint(exports: dict[str, str], name: str) -> str:
         """Explain why naming an overloaded function without arity failed."""
-        arities = sorted(
-            key.split("#", 1)[1] for key in exports if key.startswith(f"{name}#")
-        )
+        arities = sorted(key.split("#", 1)[1] for key in exports if key.startswith(f"{name}#"))
         if not arities:
             return ""
         return (
@@ -1104,9 +992,7 @@ def expand_protea_modules(
             + " parameters), so call it through the module path instead"
         )
 
-    def resolve_fully_qualified_std_call(
-        name: str, requester: Path | None = None, arity: int | None = None
-    ) -> str:
+    def resolve_fully_qualified_std_call(name: str, requester: Path | None = None, arity: int | None = None) -> str:
         parts = name.split("::")
         if len(parts) < 3 or parts[0] != "std":
             raise ProteaError(f"invalid standard-module function path {name!r}")
@@ -1124,9 +1010,7 @@ def expand_protea_modules(
             if symbol is None:
                 symbol = exports.get(function_name)
             if symbol is None:
-                raise ProteaError(
-                    f"module function {name!r} is not public or does not exist"
-                )
+                raise ProteaError(f"module function {name!r} is not public or does not exist")
             return symbol
         raise ProteaError(f"cannot find standard module function {name!r}")
 
@@ -1158,16 +1042,11 @@ def expand_protea_modules(
             return
         type_args = node.get("type_args") or []
         if len(type_args) != 1:
-            raise ProteaError(
-                f"{name} requires exactly one type argument, "
-                f"e.g. map::get<i64>(&map, key)"
-            )
+            raise ProteaError(f"{name} requires exactly one type argument, e.g. map::get<i64>(&map, key)")
         raw = type_args[0]
         suffix = _MAP_GET_SUFFIXES.get(raw) if isinstance(raw, str) else None
         if suffix is None:
-            raise ProteaError(
-                f"{name} supports i64, f64, bool and String, not {raw}"
-            )
+            raise ProteaError(f"{name} supports i64, f64, bool and String, not {raw}")
         node["name"] = f"{name}_{suffix}"
         node["type_args"] = None
 
@@ -1213,16 +1092,11 @@ def expand_protea_modules(
             return
         type_args = node.get("type_args") or []
         if len(type_args) != 1:
-            raise ProteaError(
-                f"{name} requires exactly one type argument, "
-                f"e.g. json::{function}<i64>(document, key)"
-            )
+            raise ProteaError(f"{name} requires exactly one type argument, e.g. json::{function}<i64>(document, key)")
         raw = type_args[0]
         concrete = suffixes.get(raw) if isinstance(raw, str) else None
         if concrete is None:
-            raise ProteaError(
-                f"{name} supports i64, f64, bool and String, not {raw}"
-            )
+            raise ProteaError(f"{name} supports i64, f64, bool and String, not {raw}")
         node["name"] = f"{module}::{concrete}"
         node["type_args"] = None
 
@@ -1230,7 +1104,7 @@ def expand_protea_modules(
         node = literal
         while type(node) is dict and node.get("kind") == "cast":
             node = node.get("value")
-        if not type(node) is dict:
+        if type(node) is not dict:
             return None
         sign = 1
         if node.get("kind") == "unary" and node.get("op") in ("+", "-"):
@@ -1238,7 +1112,7 @@ def expand_protea_modules(
             node = node.get("value")
             while type(node) is dict and node.get("kind") == "cast":
                 node = node.get("value")
-            if not type(node) is dict:
+            if type(node) is not dict:
                 return None
         kind = node.get("kind")
         if kind == "int":
@@ -1287,18 +1161,13 @@ def expand_protea_modules(
                 operand = node.get("value", {})
                 if operand.get("kind") == "var":
                     borrowed_name = operand.get("name", "")
-                    if (
-                        borrowed_name in local_constants
-                        or borrowed_name in namespace_constants
-                    ):
+                    if borrowed_name in local_constants or borrowed_name in namespace_constants:
                         raise ProteaError(
                             f"module constant {borrowed_name!r} is imported by value and cannot be borrowed"
                         )
             if node.get("kind") == "var":
                 name = node.get("name", "")
-                replacement = local_constants.get(name) or namespace_constants.get(
-                    name
-                )
+                replacement = local_constants.get(name) or namespace_constants.get(name)
                 if replacement is not None:
                     node.clear()
                     node.update(deepcopy(replacement))
@@ -1318,9 +1187,7 @@ def expand_protea_modules(
             elif node.get("kind") == "call":
                 name = node.get("name", "")
                 arity = len(node.get("args") or [])
-                overloaded = local_names.get(
-                    f"{name}#{arity}"
-                ) or namespace_names.get(f"{name}#{arity}")
+                overloaded = local_names.get(f"{name}#{arity}") or namespace_names.get(f"{name}#{arity}")
                 if overloaded is not None:
                     node["name"] = overloaded
                 elif name in local_names:
@@ -1328,9 +1195,7 @@ def expand_protea_modules(
                 elif name in namespace_names:
                     node["name"] = namespace_names[name]
                 elif name.startswith("std::"):
-                    node["name"] = resolve_fully_qualified_std_call(
-                        name, requester, arity
-                    )
+                    node["name"] = resolve_fully_qualified_std_call(name, requester, arity)
                 attach_native_metadata(node)
             elif node.get("kind") == "fn_ref":
                 name = node.get("name", "")
@@ -1357,16 +1222,12 @@ def expand_protea_modules(
             try:
                 module_text = resolved.read_text(encoding="utf-8")
             except (OSError, UnicodeError) as exc:
-                raise ProteaError(
-                    f"cannot read Protea module {resolved}: {exc}", path=resolved
-                ) from exc
+                raise ProteaError(f"cannot read Protea module {resolved}: {exc}", path=resolved) from exc
             parsed_key = (resolved, cfg_cache_id)
             cached_parsed = parsed_module_cache.get(parsed_key)
             if cached_parsed is None:
                 try:
-                    parsed = Parser(
-                        tokenize(module_text), cfg=cfg, path=resolved
-                    ).parse()
+                    parsed = Parser(tokenize(module_text), cfg=cfg, path=resolved).parse()
                 except ProteaError as exc:
                     exc.add_location(path=resolved)
                     raise
@@ -1375,9 +1236,7 @@ def expand_protea_modules(
             else:
                 parsed = deepcopy(cached_parsed)
             if any(fn["name"] == "main" for fn in parsed.get("funcs", [])):
-                raise ProteaError(
-                    f"module {resolved} cannot define an entry-point function named main"
-                )
+                raise ProteaError(f"module {resolved} cannot define an entry-point function named main")
 
             imported_namespaces: dict[str, str] = {}
             namespace_names: dict[str, str] = {}
@@ -1396,7 +1255,12 @@ def expand_protea_modules(
                 init = global_decl.get("value")
                 initial = None
                 if init is not None:
-                    if init.get("kind") == "int" or init.get("kind") == "float" or init.get("kind") == "bool" or init.get("kind") == "char":
+                    if (
+                        init.get("kind") == "int"
+                        or init.get("kind") == "float"
+                        or init.get("kind") == "bool"
+                        or init.get("kind") == "char"
+                    ):
                         initial = init.get("value")
                     elif init.get("kind") == "unary" and init.get("op") in ("-", "+"):
                         operand = init.get("value", {})
@@ -1419,15 +1283,11 @@ def expand_protea_modules(
             # compile time by argument count and cost nothing at run time.
             parsed_functions = parsed.get("funcs", [])
             method_function_ids = {
-                id(method)
-                for implementation in parsed.get("impls", [])
-                for method in implementation.get("methods", [])
+                id(method) for implementation in parsed.get("impls", []) for method in implementation.get("methods", [])
             }
             overload_arities: dict[str, set[int]] = {}
             for fn in parsed_functions:
-                overload_arities.setdefault(fn["name"], set()).add(
-                    len(fn.get("params", []))
-                )
+                overload_arities.setdefault(fn["name"], set()).add(len(fn.get("params", [])))
             local_names: dict[str, str] = {}
             symbols_by_function: dict[int, str] = {}
             for fn in parsed_functions:
@@ -1460,7 +1320,7 @@ def expand_protea_modules(
                     source_module = std_module_source(manifest_path)
                     child_globals: dict[str, str] = {}
                     child_constants: dict[str, dict[str, Any]] = {}
-                    child_types: dict[str, str] = {}
+                    std_child_types: dict[str, str] = {}
                     if source_module is not None:
                         module_namespace = ["std", *item["path"].split("::")[1:]]
                         module_key = module_cache_key(source_module, module_namespace)
@@ -1468,11 +1328,9 @@ def expand_protea_modules(
                         child_constants = loaded_protea_constants.get(module_key, {})
                         for (type_path, _type_ns), names in loaded_protea_types.items():
                             if type_path == source_module:
-                                child_types.update(names)
+                                std_child_types.update(names)
                     if not item.get("selected_only"):
-                        check_name_available(
-                            child_name, imported_namespaces, str(resolved)
-                        )
+                        check_name_available(child_name, imported_namespaces, str(resolved))
                         imported_namespaces[child_name] = item["path"]
                         for exported_name, symbol in exports.items():
                             namespace_names[f"{child_name}::{exported_name}"] = symbol
@@ -1492,7 +1350,7 @@ def expand_protea_modules(
                             namespace_names[local] = exports[original]
                         elif original in child_globals:
                             namespace_globals[local] = child_globals[original]
-                        elif original in child_types:
+                        elif original in std_child_types:
                             if local != original:
                                 program.setdefault("type_aliases", []).append(
                                     {
@@ -1521,9 +1379,7 @@ def expand_protea_modules(
                         if type_path == child_path.resolve():
                             child_types.update(names)
                     if not item.get("selected_only"):
-                        check_name_available(
-                            child_name, imported_namespaces, str(resolved)
-                        )
+                        check_name_available(child_name, imported_namespaces, str(resolved))
                         imported_namespaces[child_name] = str(child_path)
                         for exported_name, symbol in exports.items():
                             namespace_names[f"{child_name}::{exported_name}"] = symbol
@@ -1556,18 +1412,12 @@ def expand_protea_modules(
                             )
                 elif kind == "inline":
                     inline_name = item.get("alias") or item["path"]
-                    check_name_available(
-                        inline_name, imported_namespaces, str(resolved)
-                    )
+                    check_name_available(inline_name, imported_namespaces, str(resolved))
                     imported_namespaces[inline_name] = "inline module"
                     for relative, symbol in item.get("exports", {}).items():
-                        namespace_names[f"{inline_name}::{relative}"] = local_names.get(
-                            symbol, symbol
-                        )
+                        namespace_names[f"{inline_name}::{relative}"] = local_names.get(symbol, symbol)
                 elif kind == "asm":
-                    asm_path, asm_name, asm_exports = add_asm_import(
-                        item, resolved.parent, namespace
-                    )
+                    asm_path, asm_name, asm_exports = add_asm_import(item, resolved.parent, namespace)
                     check_name_available(asm_name, imported_namespaces, str(resolved))
                     imported_namespaces[asm_name] = str(asm_path)
                     if str(asm_path) not in assembly_imports:
@@ -1609,18 +1459,13 @@ def expand_protea_modules(
                     original = global_decl["name"]
                     public_exports[original] = local_globals[original]
             existing_function_names = {fn["name"] for fn in all_funcs}
-            existing_function_sources = {
-                fn["name"]: fn.get("_imported_path") for fn in all_funcs
-            }
+            existing_function_sources = {fn["name"]: fn.get("_imported_path") for fn in all_funcs}
             for fn in parsed_functions:
                 # Methods keep their unmangled `Type__method` name and are
                 # global, unlike namespaced free functions. A source module can
                 # be loaded once per importer namespace, so only the first load
                 # of that same file may contribute its methods.
-                if (
-                    id(fn) in method_function_ids
-                    and existing_function_sources.get(fn["name"]) == str(resolved)
-                ):
+                if id(fn) in method_function_ids and existing_function_sources.get(fn["name"]) == str(resolved):
                     continue
                 if id(fn) not in method_function_ids:
                     fn["name"] = symbols_by_function[id(fn)]
@@ -1629,9 +1474,13 @@ def expand_protea_modules(
                 fn["_imported_module"] = True
                 fn["_imported_path"] = str(resolved)
                 rewrite_calls(
-                    fn["body"], local_names, namespace_names,
-                    local_constants, namespace_constants,
-                    local_globals, namespace_globals,
+                    fn["body"],
+                    local_names,
+                    namespace_names,
+                    local_constants,
+                    namespace_constants,
+                    local_globals,
+                    namespace_globals,
                     requester=resolved,
                 )
                 all_funcs.append(fn)
@@ -1647,12 +1496,7 @@ def expand_protea_modules(
                 for key in ("structs", "enums", "type_aliases")
                 for declaration in program.get(key, [])
             }
-            existing_type_sources.update(
-                {
-                    trait.get("name"): trait.get("_imported_path")
-                    for trait in all_traits
-                }
-            )
+            existing_type_sources.update({trait.get("name"): trait.get("_imported_path") for trait in all_traits})
             for declaration in parsed.get("structs", []):
                 declaration["_imported_module"] = True
                 declaration["_imported_path"] = str(resolved)
@@ -1688,10 +1532,7 @@ def expand_protea_modules(
             for implementation in parsed.get("impls", []):
                 implementation["_imported_module"] = True
                 implementation["_imported_path"] = str(resolved)
-                method_names = {
-                    method["name"]
-                    for method in implementation.get("methods", [])
-                }
+                method_names = {method["name"] for method in implementation.get("methods", [])}
                 if method_names and method_names <= existing_function_names:
                     continue
                 all_impls.append(implementation)
@@ -1781,9 +1622,7 @@ def expand_protea_modules(
                     root_types[exported_name] = exported_name
                     own(type_import_owners, exported_name, record_id)
             elif not item.get("selected_only"):
-                check_name_available(
-                    module_name, root_modules | root_asm_modules, str(source_path)
-                )
+                check_name_available(module_name, root_modules | root_asm_modules, str(source_path))
                 root_modules[module_name] = exports
                 own(module_import_owners, module_name, record_id)
                 imported_namespace_sources[module_name] = item["path"]
@@ -1847,10 +1686,7 @@ def expand_protea_modules(
             module_globals = loaded_protea_globals.get(module_key, {})
             module_types = loaded_protea_types.get(module_key, {})
             exported_symbols = set(exports.values())
-            if any(
-                fn.get("attribute_data") and fn["name"] in exported_symbols
-                for fn in all_funcs
-            ):
+            if any(fn.get("attribute_data") and fn["name"] in exported_symbols for fn in all_funcs):
                 # Attribute-annotated handlers are reached through generated
                 # dispatchers rather than through a `module::` call in root
                 # code.
@@ -1874,9 +1710,7 @@ def expand_protea_modules(
                     root_types[exported_name] = exported_name
                     own(type_import_owners, exported_name, record_id)
             elif not item.get("selected_only"):
-                check_name_available(
-                    module_name, root_modules | root_asm_modules, str(source_path)
-                )
+                check_name_available(module_name, root_modules | root_asm_modules, str(source_path))
                 root_modules[module_name] = exports
                 own(module_import_owners, module_name, record_id)
                 for exported_name, literal in module_constants.items():
@@ -1917,27 +1751,20 @@ def expand_protea_modules(
                     own(qualified_import_owners, local, record_id)
                 else:
                     raise ProteaError(
-                        f"module symbol {original!r} is not public or does not exist"
-                        + overload_hint(exports, original)
+                        f"module symbol {original!r} is not public or does not exist" + overload_hint(exports, original)
                     )
         elif kind == "inline":
             module_name = item.get("alias") or item["path"]
             record["module_name"] = module_name
-            check_name_available(
-                module_name, root_modules | root_asm_modules, str(source_path)
-            )
+            check_name_available(module_name, root_modules | root_asm_modules, str(source_path))
             root_modules[module_name] = dict(item.get("exports", {}))
             own(module_import_owners, module_name, record_id)
             imported_namespace_sources[module_name] = f"inline module {module_name}"
         elif kind == "asm":
-            asm_path, module_name, exports = add_asm_import(
-                item, source_path.parent, []
-            )
+            asm_path, module_name, exports = add_asm_import(item, source_path.parent, [])
             record["module_name"] = module_name
             record["path"] = str(asm_path)
-            check_name_available(
-                module_name, root_modules | root_asm_modules, str(source_path)
-            )
+            check_name_available(module_name, root_modules | root_asm_modules, str(source_path))
             root_asm_modules[module_name] = exports
             own(asm_module_import_owners, module_name, record_id)
             if str(asm_path) not in assembly_imports:
@@ -1951,7 +1778,12 @@ def expand_protea_modules(
         init = global_decl.get("value")
         initial = None
         if init is not None:
-            if init.get("kind") == "int" or init.get("kind") == "float" or init.get("kind") == "bool" or init.get("kind") == "char":
+            if (
+                init.get("kind") == "int"
+                or init.get("kind") == "float"
+                or init.get("kind") == "bool"
+                or init.get("kind") == "char"
+            ):
                 initial = init.get("value")
             elif init.get("kind") == "unary" and init.get("op") in ("-", "+"):
                 operand = init.get("value", {})
@@ -1984,7 +1816,7 @@ def expand_protea_modules(
                 name = typ
                 for prefix in ("&mut ", "&", "*"):
                     if name.startswith(prefix):
-                        name = name[len(prefix):]
+                        name = name[len(prefix) :]
                         break
                 while name.endswith("]"):
                     start = name.rfind("[")
@@ -2020,9 +1852,7 @@ def expand_protea_modules(
                     if isinstance(name, str) and "::" in name:
                         enum_name = name.rsplit("::", 1)[0]
                         if enum_name in root_types:
-                            used_imports.update(
-                                type_import_owners.get(enum_name, ())
-                            )
+                            used_imports.update(type_import_owners.get(enum_name, ()))
                 for child_key, child in node.items():
                     if child_key in ("type", "ret", "target"):
                         continue
@@ -2032,13 +1862,18 @@ def expand_protea_modules(
                                 mark_type(param[1])
                         continue
                     walk(child)
-            elif (type(node) is list or type(node) is tuple):
+            elif type(node) is list or type(node) is tuple:
                 for child in node:
                     walk(child)
 
         for key in (
-            "funcs", "globals", "constants", "structs", "enums",
-            "type_aliases", "impls",
+            "funcs",
+            "globals",
+            "constants",
+            "structs",
+            "enums",
+            "type_aliases",
+            "impls",
         ):
             for declaration in program.get(key, []):
                 if not declaration.get("_imported_module"):
@@ -2152,15 +1987,11 @@ def expand_protea_modules(
                     if head in root_modules:
                         exports = root_modules[head]
                         if tail not in exports:
-                            raise ProteaError(
-                                f"module symbol {name!r} is not public or does not exist"
-                            )
+                            raise ProteaError(f"module symbol {name!r} is not public or does not exist")
                     elif head in root_asm_modules:
                         exports = root_asm_modules[head]
                         if tail not in exports:
-                            raise ProteaError(
-                                f"assembly module symbol {name!r} was not declared in its import"
-                            )
+                            raise ProteaError(f"assembly module symbol {name!r} was not declared in its import")
                         node["name"] = exports[tail]
             elif node.get("kind") == "call":
                 name = node.get("name", "")
@@ -2172,27 +2003,19 @@ def expand_protea_modules(
                 elif name in root_qualified:
                     node["name"] = root_qualified[name]
                 elif name.startswith("std::"):
-                    node["name"] = resolve_fully_qualified_std_call(
-                        name, source_path, arity
-                    )
+                    node["name"] = resolve_fully_qualified_std_call(name, source_path, arity)
                 elif "::" in name:
                     head, tail = name.split("::", 1)
                     if head in root_modules:
                         exports = root_modules[head]
-                        symbol = exports.get(
-                            f"{tail}#{arity}"
-                        ) or exports.get(tail)
+                        symbol = exports.get(f"{tail}#{arity}") or exports.get(tail)
                         if symbol is None:
-                            raise ProteaError(
-                                f"module function {name!r} is not public or does not exist"
-                            )
+                            raise ProteaError(f"module function {name!r} is not public or does not exist")
                         node["name"] = symbol
                     elif head in root_asm_modules:
                         exports = root_asm_modules[head]
                         if tail not in exports:
-                            raise ProteaError(
-                                f"assembly module function {name!r} was not declared in its import"
-                            )
+                            raise ProteaError(f"assembly module function {name!r} was not declared in its import")
                         node["name"] = exports[tail]
                 attach_native_metadata(node)
             elif node.get("kind") == "fn_ref":
@@ -2236,6 +2059,7 @@ def expand_protea_modules(
         if declaration.get("name") in used_root_constants:
             declaration["_referenced"] = True
     merge_externs(program.get("externs", []))
+
     def import_label(record: dict[str, Any]) -> str:
         path = str(record.get("path", ""))
         alias = record.get("alias")
@@ -2245,8 +2069,7 @@ def expand_protea_modules(
             label = f"use {path}::*"
         elif record.get("selected"):
             names = ", ".join(
-                selected["name"]
-                + (f" as {selected['alias']}" if selected["alias"] != selected["name"] else "")
+                selected["name"] + (f" as {selected['alias']}" if selected["alias"] != selected["name"] else "")
                 for selected in record["selected"]
             )
             label = f"use {path}::{{{names}}}"
@@ -2319,7 +2142,7 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
             name = value
             for prefix in ("&mut ", "&", "*"):
                 if name.startswith(prefix):
-                    name = name[len(prefix):]
+                    name = name[len(prefix) :]
                     break
             while name.endswith("]"):
                 start = name.rfind("[")
@@ -2359,7 +2182,7 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
                     types.add(name.rsplit("::", 1)[0])
             for child in value.values():
                 collect_references(child, referenced, types)
-        elif (type(value) is list or type(value) is tuple):
+        elif type(value) is list or type(value) is tuple:
             for child in value:
                 collect_references(child, referenced, types)
 
@@ -2387,33 +2210,27 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
 
     # Drop-managed values call their implementation implicitly at scope exit.
     for fn in functions:
-        if (
-            fn.get("trait_name") == "Drop"
-            and fn.get("method_owner") in used_types
-            and fn["name"] not in kept
-        ):
+        if fn.get("trait_name") == "Drop" and fn.get("method_owner") in used_types and fn["name"] not in kept:
             kept.add(fn["name"])
 
     program["funcs"] = [fn for fn in functions if fn["name"] in kept]
 
-    used_type_declarations = used_types | {
-        fn["method_owner"] for fn in program["funcs"] if fn.get("method_owner")
-    }
+    used_type_declarations = used_types | {fn["method_owner"] for fn in program["funcs"] if fn.get("method_owner")}
     for key in ("structs", "enums", "type_aliases", "traits", "impls"):
         declarations = program.get(key, [])
         if key == "impls":
             program[key] = [
-                item for item in declarations
+                item
+                for item in declarations
                 if not item.get("_imported_module")
-                or type_name(item.get("_target_type", item.get("target")))
-                in used_type_declarations
+                or type_name(item.get("_target_type", item.get("target"))) in used_type_declarations
                 or item.get("trait") == "Drop"
-                and type_name(item.get("_target_type", item.get("target")))
-                in used_type_declarations
+                and type_name(item.get("_target_type", item.get("target"))) in used_type_declarations
             ]
         else:
             program[key] = [
-                item for item in declarations
+                item
+                for item in declarations
                 if not item.get("_imported_module")
                 or item.get("name") in used_type_declarations
                 or "unused" in (item.get("attributes") or [])
@@ -2440,16 +2257,12 @@ def prune_unused_module_functions(program: dict[str, Any]) -> dict[str, Any]:
     reachable because method syntax is resolved later.
     """
     functions = program.get("funcs", [])
-    imported = {
-        fn["name"]: fn for fn in functions if fn.get("_imported_module")
-    }
+    imported = {fn["name"]: fn for fn in functions if fn.get("_imported_module")}
     if not imported:
         return program
 
     by_name = {fn["name"]: fn for fn in functions}
-    kept: set[str] = {
-        fn["name"] for fn in functions if not fn.get("_imported_module")
-    }
+    kept: set[str] = {fn["name"] for fn in functions if not fn.get("_imported_module")}
     for fn in imported.values():
         if (
             fn.get("method_owner")
@@ -2470,7 +2283,7 @@ def prune_unused_module_functions(program: dict[str, Any]) -> dict[str, Any]:
                         found.add(name)
                 for child in node.values():
                     walk(child)
-            elif (type(node) is list or type(node) is tuple):
+            elif type(node) is list or type(node) is tuple:
                 for child in node:
                     walk(child)
 
@@ -2524,8 +2337,5 @@ def prune_unused_module_functions(program: dict[str, Any]) -> dict[str, Any]:
                 kept.add(referenced)
                 pending.append(referenced)
 
-    program["funcs"] = [
-        fn for fn in functions
-        if not fn.get("_imported_module") or fn["name"] in kept
-    ]
+    program["funcs"] = [fn for fn in functions if not fn.get("_imported_module") or fn["name"] in kept]
     return program

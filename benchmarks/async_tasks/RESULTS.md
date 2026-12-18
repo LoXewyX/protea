@@ -64,7 +64,7 @@ Protea-only rows, same run:
 | 60 000 live tasks, resident memory | 8 000 kB |
 
 Against the stackful coroutine backend Protea used before this work
-(`lib/std/coro`, 74-91 ns per task, 16 KiB reserved per task), the state machine
+(`stdlib/std/coro`, 74-91 ns per task, 16 KiB reserved per task), the state machine
 is 25-45x faster on these rows and 128x smaller per task. Against C's coroutines
 it is 500x faster, and against an OS thread per task 15 000x.
 

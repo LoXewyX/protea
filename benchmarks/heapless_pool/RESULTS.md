@@ -1,6 +1,6 @@
 # Heap-free array/string pool benchmark
 
-These runs measure two things about the heap-free pool in `lib/std/array.asm`:
+These runs measure two things about the heap-free pool in `stdlib/std/array.asm`:
 what the spinlock on the shared region costs, and whether per-thread shards
 remove the serialization when several threads allocate at once. A Rust
 implementation with the same layout and workload is included so the absolute
@@ -21,7 +21,7 @@ numbers and the shard speedup can be compared across languages.
   cursor, and one `push`. It is compiled in four modes (locked, unlocked,
   sharded, forced-shared) so the branches disappear exactly as in the Protea
   variants.
-- The "unlocked" Protea build uses a temporary copy of `lib/` with the spinlock
+- The "unlocked" Protea build uses a temporary copy of `stdlib/` with the spinlock
   acquisition and both release stores removed from the shared path. The
   "shared" build replaces the weak `protea_thread_stacks` hint with `0`, so no
   thread maps to a shard and every allocation serializes on the shared locked

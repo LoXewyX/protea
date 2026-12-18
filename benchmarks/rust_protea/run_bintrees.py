@@ -71,9 +71,7 @@ def run_once(executable: Path, pin: str | None) -> tuple[int, int]:
         command = ["taskset", "-c", pin, *command]
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
-        raise SystemExit(
-            f"{executable.name} failed ({result.returncode}): {result.stderr.strip()}"
-        )
+        raise SystemExit(f"{executable.name} failed ({result.returncode}): {result.stderr.strip()}")
     return parse_sample(result.stdout)
 
 
@@ -91,9 +89,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=9, help="measured runs (default: 9)")
     parser.add_argument("--warmups", type=int, default=3, help="warm-up runs (default: 3)")
-    parser.add_argument(
-        "--pin", default="0", help="taskset CPU list, or 'none' to disable (default: 0)"
-    )
+    parser.add_argument("--pin", default="0", help="taskset CPU list, or 'none' to disable (default: 0)")
     parser.add_argument(
         "--output",
         type=Path,
@@ -125,16 +121,23 @@ def main() -> None:
         preprocess_rust(source, preprocessed)
         executable = TARGET / source.stem
         print(f"Building {label} (rustc -O3)...")
-        run_checked([
-            rustc,
-            "--edition=2021",
-            "-C", "opt-level=3",
-            "-C", "codegen-units=1",
-            "-C", "target-cpu=x86-64",
-            "-C", "panic=abort",
-            str(preprocessed),
-            "-o", str(executable),
-        ])
+        run_checked(
+            [
+                rustc,
+                "--edition=2021",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "codegen-units=1",
+                "-C",
+                "target-cpu=x86-64",
+                "-C",
+                "panic=abort",
+                str(preprocessed),
+                "-o",
+                str(executable),
+            ]
+        )
         rows.append((label, executable))
 
     for label, source, executable_name in (
@@ -148,14 +151,18 @@ def main() -> None:
     ):
         print(f"Building {label} (-O3, static pools)...")
         executable = TARGET / executable_name
-        run_checked([
-            sys.executable,
-            str(ROOT / "proteac.py"),
-            str(HERE / source),
-            "-O3",
-            "--cpu", "baseline",
-            "-o", str(executable),
-        ])
+        run_checked(
+            [
+                sys.executable,
+                str(ROOT / "proteac.py"),
+                str(HERE / source),
+                "-O3",
+                "--cpu",
+                "baseline",
+                "-o",
+                str(executable),
+            ]
+        )
         rows.append((label, executable))
 
     emit()
@@ -179,9 +186,7 @@ def main() -> None:
 
     for label, values in checksums.items():
         if values != {EXPECTED_CHECKSUM}:
-            raise SystemExit(
-                f"checksum mismatch for {label}: {sorted(values)} != {EXPECTED_CHECKSUM}"
-            )
+            raise SystemExit(f"checksum mismatch for {label}: {sorted(values)} != {EXPECTED_CHECKSUM}")
 
     emit()
     for label, _ in rows:

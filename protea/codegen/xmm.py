@@ -43,7 +43,6 @@ class XmmMixin:
             constants[bits] = label
         return label
 
-
     def _float64_vector_label(self, bits: int) -> str:
         """Label of a 16-byte aligned .rodata slot for a packed logic operand.
 
@@ -60,7 +59,6 @@ class XmmMixin:
             constants[bits] = label
         return label
 
-
     def _emit_float_bits(self, node: dict[str, Any], typ: Any) -> None:
         value = float(node["value"])
         if typ == "f16":
@@ -73,16 +71,13 @@ class XmmMixin:
             bits = struct.unpack("<Q", struct.pack("<d", value))[0]
             self.emit(f"mov rax, {bits}")
 
-
     def _emit_f16_to_f32(self) -> None:
         """Convert the binary16 bits in EAX to binary32 bits in EAX."""
         self.call("__protea_f16_to_f32")
 
-
     def _emit_f32_to_f16(self) -> None:
         """Convert the binary32 bits in EAX to binary16 bits in EAX."""
         self.call("__protea_f32_to_f16")
-
 
     def _emit_int_to_float(self, mnemonic: str, source: str) -> None:
         """Convert integer `source` to an FP scalar in XMM0.
@@ -97,7 +92,6 @@ class XmmMixin:
         self.emit("xorps xmm0, xmm0")
         self.emit(f"{mnemonic} xmm0, {source}")
 
-
     def _emit_integer_to_float(self, typ: Any) -> None:
         """Convert the signed i64 bit pattern in RAX to an IEEE scalar in RAX."""
         if typ == "f16":
@@ -109,7 +103,6 @@ class XmmMixin:
         else:
             self._emit_int_to_float("cvtsi2sd", "rax")
             self.emit("movq rax, xmm0")
-
 
     def _emit_float_constant(self, value: float, float_type: Any, xmm: str = "xmm1") -> None:
         if float_type == "f16":
@@ -127,7 +120,6 @@ class XmmMixin:
             # followed by `movq`; the pool also merges repeated literals.
             label = self._float64_constant_label(bits)
             self.emit(f"movsd {xmm}, qword [rel {label}]")
-
 
     def _emit_float_to_integer_cast(self, source_type: Any, target_type: Any) -> None:
         """Truncate float-to-int casts, saturating at bounds; NaN converts to zero."""
@@ -240,7 +232,6 @@ class XmmMixin:
             self.emit(f"{invalid}:")
             self.emit("mov eax, 65533")
             self.emit(f"{valid}:")
-
 
     def _emit_cast(self, node: dict[str, Any]) -> None:
         source_type = node["_source_type"]
@@ -374,7 +365,6 @@ class XmmMixin:
             self.emit("mov eax, 65533")
             self.emit(f"{valid}:")
 
-
     def _emit_typed_numeric_op(self, op: str, left_reg: str, typ: Any) -> None:
         """Emit an arithmetic operation with the declared scalar width/sign."""
         if typ == "f16":
@@ -467,10 +457,7 @@ class XmmMixin:
             raise ProteaError(f"unsupported numeric operator {op}")
         self._normalize_register("rax", typ)
 
-
-    def _emit_typed_immediate_op(
-        self, op: str, left: dict[str, Any], right: dict[str, Any], typ: Any
-    ) -> None:
+    def _emit_typed_immediate_op(self, op: str, left: dict[str, Any], right: dict[str, Any], typ: Any) -> None:
         """Apply a literal operand to a non-`i64` integer in RAX.
 
         Every ALU immediate on x86-64 is a sign-extended 32-bit value, so a
@@ -505,7 +492,6 @@ class XmmMixin:
                 self.emit(f"{mnemonic} rax, {operand}")
         self._normalize_register("rax", typ)
 
-
     def _active_xmm_homes(self) -> dict[str, str]:
         """f64 locals that currently have an XMM home, innermost loop last."""
         merged: dict[str, str] = {}
@@ -513,12 +499,10 @@ class XmmMixin:
             merged.update(frame)
         return merged
 
-
     @staticmethod
     def _xmm_home_mirror_operand(info: dict[str, Any]) -> str:
         """The preserved register or frame slot that mirrors an XMM home."""
         return info.get("reg") or info.get("arg_reg") or f"qword [rbp - {info['offset']}]"
-
 
     def _xmm_home_needs_flush(self, info: dict[str, Any]) -> bool:
         """Whether an XMM home must be mirrored around a call."""
@@ -526,14 +510,12 @@ class XmmMixin:
         # A caller-saved mirror only survives because the value is dead there.
         return reg in CALLEE_SAVED_MIRROR_REGS or "offset" in info
 
-
     def _xmm_home_spill_operand(self, xmm: str) -> str:
         """The frame slot a call parks one XMM home in."""
         index = int(xmm[3:]) - 8
         # No size keyword: `movsd` takes its width from the mnemonic and NASM
         # rejects a size override on the store form.
         return f"[rbp - {self.xmm_home_spill_top - 8 * index}]"
-
 
     def _emit_xmm_home_sync(self, info: dict[str, Any], name: str | None = None) -> None:
         """Copy the mirror of an XMM-homed local into the XMM register.
@@ -549,13 +531,11 @@ class XmmMixin:
             if name is not None:
                 self.pending_home_syncs.pop(name, None)
 
-
     def _defer_home_mirror(self, name: str, info: dict[str, Any]) -> None:
         """Mark the mirror of a homed local as lagging behind its home."""
         home = info.get("xmm_reg")
         if home:
             self.pending_home_syncs[name] = home
-
 
     def _flush_home_mirrors(self) -> None:
         """Write every pending home back to its mirror."""
@@ -564,7 +544,6 @@ class XmmMixin:
             info = self.lookup(name)
             mirror = self._xmm_home_mirror_operand(info)
             self.emit(f"{'movsd' if mirror.startswith('[') else 'movq'} {mirror}, {home}")
-
 
     @staticmethod
     def _xmm_f64_loops_allowed(statements: list[dict[str, Any]]) -> bool:
@@ -584,12 +563,11 @@ class XmmMixin:
                 if any(value.get(marker) for marker in XMM_HOME_BLOCKERS):
                     return False
                 return all(walk(child) for child in value.values())
-            if (type(value) is list or type(value) is tuple):
+            if type(value) is list or type(value) is tuple:
                 return all(walk(child) for child in value)
             return True
 
         return walk(statements)
-
 
     def _xmm_home_first_access_is_write(self, body: list[dict[str, Any]], name: str) -> bool:
         """Whether the body assigns `name` before anything can read it.
@@ -608,7 +586,6 @@ class XmmMixin:
             if self._count_name_uses(statement, name):
                 return False
         return False
-
 
     def _xmm_home_stats(
         self,
@@ -666,10 +643,7 @@ class XmmMixin:
                 return native
             found: set[str] = set()
             all_names(value, found)
-            return {
-                name: self._count_name_uses(value, name)
-                for name in found & names
-            }
+            return {name: self._count_name_uses(value, name) for name in found & names}
 
         def updates_of(value: Any) -> set[str]:
             native = accel.ast_updated_var_names(value)
@@ -760,7 +734,6 @@ class XmmMixin:
         walk(body)
         return {name: (writes[name], ok[name], uses[name], dead_before_call[name]) for name in names}
 
-
     def _xmm_home_flush_operand(self, local_name: str, xmm: str) -> str:
         """Where a call parks one XMM home.
 
@@ -781,18 +754,15 @@ class XmmMixin:
             return self._xmm_home_spill_operand(xmm)
         return mirror.removeprefix("qword ")
 
-
     def _emit_xmm_home_park(self, local_name: str, xmm: str) -> None:
         """Write one XMM home to its call spill slot (or mirror)."""
         operand = self._xmm_home_flush_operand(local_name, xmm)
         # GPR-to-XMM moves use `movq`, memory operands `movsd`.
         self.emit(f"{'movsd' if operand.startswith('[') else 'movq'} {operand}, {xmm}")
 
-
     def _emit_xmm_home_restore(self, local_name: str, xmm: str) -> None:
         operand = self._xmm_home_flush_operand(local_name, xmm)
         self.emit(f"{'movsd' if operand.startswith('[') else 'movq'} {xmm}, {operand}")
-
 
     def _xmm_f64_loop_plan(self, st: dict[str, Any], require_frame: bool = False) -> tuple[dict[str, str], set[str]]:
         """Pick the f64 locals this loop keeps in XMM registers.
@@ -858,10 +828,14 @@ class XmmMixin:
                 # is not a home the allocator tracks. Read-only parameters are
                 # fine: they are loaded once and never stored back.
                 continue
-            if writes == 0 and loop_has_call and not (
-                # Only the function-wide body plan has the whole statement list
-                # in hand; a loop plan keeps the old conservative rule.
-                require_frame and dead_before_call
+            if (
+                writes == 0
+                and loop_has_call
+                and not (
+                    # Only the function-wide body plan has the whole statement list
+                    # in hand; a loop plan keeps the old conservative rule.
+                    require_frame and dead_before_call
+                )
             ):
                 # A read-only value that outlives a call would have to be
                 # reloaded after it, which costs more than the frame load it
@@ -901,7 +875,6 @@ class XmmMixin:
         store_back = {name for _uses, name, writes in chosen if writes > 0}
         return plan, store_back
 
-
     @staticmethod
     def _folded_float_literal(node: dict[str, Any]) -> float | None:
         """The value of a float literal, including a negated one.
@@ -923,7 +896,6 @@ class XmmMixin:
             return -number if node["op"] == "-" else number
         return None
 
-
     @staticmethod
     def _float64_cast_tree_source(node: dict[str, Any]) -> str | None:
         """Source type of an `<int or f32> as f64` cast that can stay in XMM.
@@ -939,7 +911,15 @@ class XmmMixin:
         value = node.get("value", {})
         source_type = node.get("_source_type") or FunctionCompiler.expr_type(node)
         if source_type not in (
-            "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "f32",
+            "bool",
+            "i8",
+            "i16",
+            "i32",
+            "i64",
+            "u8",
+            "u16",
+            "u32",
+            "f32",
         ):
             return None
         if source_type == "f32" and value.get("kind") not in ("var", "member", "index"):
@@ -949,7 +929,6 @@ class XmmMixin:
         if FunctionCompiler._tree_mentions_call_or_float(value):
             return None
         return source_type
-
 
     @staticmethod
     def _tree_mentions_call_or_float(node: Any) -> bool:
@@ -962,15 +941,12 @@ class XmmMixin:
             kind = node.get("kind")
             if kind == "call" or kind in ("float", "f16", "f32", "f64"):
                 return True
-            if kind == "cast" and any(
-                str(node.get(key, "")).startswith("f") for key in ("target", "_source_type")
-            ):
+            if kind == "cast" and any(str(node.get(key, "")).startswith("f") for key in ("target", "_source_type")):
                 return True
             return any(FunctionCompiler._tree_mentions_call_or_float(value) for value in node.values())
         if type(node) is list:
             return any(FunctionCompiler._tree_mentions_call_or_float(item) for item in node)
         return False
-
 
     def _float64_abs_source(self, node: dict[str, Any]) -> dict[str, Any] | None:
         """The operand of `from_bits_f64(to_bits_f64(x) & 0x7FFF...)`, if that.
@@ -984,10 +960,10 @@ class XmmMixin:
         if node.get("kind") != "call" or node.get("name") != "from_bits_f64":
             return None
         args = node.get("args")
-        if not type(args) is list or len(args) != 1:
+        if type(args) is not list or len(args) != 1:
             return None
         masked = args[0]
-        if not type(masked) is dict or masked.get("kind") != "binary" or masked.get("op") != "&":
+        if type(masked) is not dict or masked.get("kind") != "binary" or masked.get("op") != "&":
             return None
         operands = [masked.get("left"), masked.get("right")]
         for index, operand in enumerate(operands):
@@ -1006,10 +982,7 @@ class XmmMixin:
                 return operand["args"][0]
         return None
 
-
-    def _float64_select_source(
-        self, node: dict[str, Any]
-    ) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
+    def _float64_select_source(self, node: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
         """`if a > b { a } else { b }` as `maxsd`, and the `<` form as `minsd`.
 
         The operands have to appear in the same order as the arms: `MAXSD`
@@ -1021,15 +994,15 @@ class XmmMixin:
         if node.get("kind") != "if_expr" or self.expr_type(node) != "f64":
             return None
         cond = node.get("cond")
-        if not type(cond) is dict or cond.get("kind") != "compare_chain":
+        if type(cond) is not dict or cond.get("kind") != "compare_chain":
             return None
         operands, ops = cond.get("operands"), cond.get("ops")
-        if not type(operands) is list or len(operands) != 2 or ops not in ([">"], ["<"]):
+        if type(operands) is not list or len(operands) != 2 or ops not in ([">"], ["<"]):
             return None
         mnemonic = "max" if ops == [">"] else "min"
         arms = []
         for branch in (node.get("yes"), node.get("no")):
-            if not type(branch) is list or len(branch) != 1:
+            if type(branch) is not list or len(branch) != 1:
                 return None
             statement = branch[0]
             if statement.get("kind") != "tail" or statement.get("values") is not None:
@@ -1040,7 +1013,6 @@ class XmmMixin:
         if not self._same_expression(arms[0], operands[0]) or not self._same_expression(arms[1], operands[1]):
             return None
         return mnemonic, operands[0], operands[1]
-
 
     def _is_float64_tree(self, node: dict[str, Any], depth: int = 0) -> bool:
         """Whether a pure f64 arithmetic tree can stay in XMM registers."""
@@ -1074,12 +1046,10 @@ class XmmMixin:
             )
         return False
 
-
     @staticmethod
     def _is_float64_double_literal(node: dict[str, Any]) -> bool:
         """Whether a tree node is the literal 2.0."""
         return node.get("kind") == "float" and float(node["value"]) == 2.0
-
 
     def _emit_float64_tree(self, node: dict[str, Any], slot: int) -> int:
         """Emit a pure f64 tree into XMM registers and return its register."""
@@ -1158,7 +1128,6 @@ class XmmMixin:
         self.emit(f"{mnemonic}sd xmm{left}, xmm{right}")
         return left
 
-
     def _emit_float64_cast_leaf(self, node: dict[str, Any], dest: str, source_type: str) -> None:
         """Convert an integer or f32 leaf straight into an XMM register.
 
@@ -1177,7 +1146,6 @@ class XmmMixin:
         # dependency without using an execution port.
         self.emit(f"xorps {dest}, {dest}")
         self.emit(f"cvtsi2sd {dest}, rax")
-
 
     def _float64_tree_leaf_operand(self, node: dict[str, Any]) -> str | None:
         """An operand that reads a leaf's value without moving it first.
@@ -1199,7 +1167,6 @@ class XmmMixin:
                 return f"qword [rbp - {info['offset']}]"
         return None
 
-
     @staticmethod
     def _float64_tree_reads(node: dict[str, Any], name: str) -> int:
         """How many times a pure f64 tree reads `name`."""
@@ -1207,11 +1174,10 @@ class XmmMixin:
         if kind == "var":
             return 1 if node.get("name") == name else 0
         if kind == "binary":
-            return FunctionCompiler._float64_tree_reads(node.get("left", {}), name) + FunctionCompiler._float64_tree_reads(
-                node.get("right", {}), name
-            )
+            return FunctionCompiler._float64_tree_reads(
+                node.get("left", {}), name
+            ) + FunctionCompiler._float64_tree_reads(node.get("right", {}), name)
         return 0
-
 
     def _float64_tree_fits_home(self, node: dict[str, Any], name: str) -> bool:
         """Whether `node` can be computed straight into `name`'s XMM home.
@@ -1232,10 +1198,7 @@ class XmmMixin:
             return reads == 1
         return reads == 0
 
-
-    def _emit_xmm_home_accumulate(
-        self, name: str, info: dict[str, Any], op: str, rhs: dict[str, Any]
-    ) -> None:
+    def _emit_xmm_home_accumulate(self, name: str, info: dict[str, Any], op: str, rhs: dict[str, Any]) -> None:
         """Fold `value = value <op> rhs` into the XMM home of `value`.
 
         Every XMM register is caller-saved, so `call()` parks each live home in
@@ -1258,10 +1221,7 @@ class XmmMixin:
         # to be current when something other than the home reads it.
         self._defer_home_mirror(name, info)
 
-
-    def _emit_fma_home_accumulate(
-        self, name: str, info: dict[str, Any], node: dict[str, Any]
-    ) -> bool:
+    def _emit_fma_home_accumulate(self, name: str, info: dict[str, Any], node: dict[str, Any]) -> bool:
         """Fold `name = fma_f64(name, x, c)` into the XMM home of `name`.
 
         This is the fused twin of `_emit_xmm_home_accumulate`: without it the
@@ -1313,7 +1273,6 @@ class XmmMixin:
         self._defer_home_mirror(name, info)
         return True
 
-
     def _self_accumulation(self, node: dict[str, Any], name: str) -> bool:
         """Whether `node` is `name <op> something` for an op the home can fold.
 
@@ -1324,7 +1283,6 @@ class XmmMixin:
             return False
         left = node.get("left", {})
         return left.get("kind") == "var" and left.get("name") == name and not left.get("_move_out")
-
 
     def _emit_float64_tree_into_home(self, node: dict[str, Any], home: str, slot: int = 0) -> str:
         """Emit a pure f64 tree into `home` in place and return that register.
@@ -1413,7 +1371,6 @@ class XmmMixin:
         self.emit(f"{mnemonic}sd {home}, xmm{right}")
         return home
 
-
     def _emit_float_comparison(self, op: str, left_reg: str, typ: Any) -> None:
         if typ == "f16":
             self._emit_f16_to_f32()  # right operand in RAX
@@ -1438,7 +1395,6 @@ class XmmMixin:
                 self.emit("setnp dl")
                 self.emit("and al, dl")
         self.emit("movzx rax, al")
-
 
     def _load_local_to_register(self, info: dict[str, Any], target: str) -> None:
         typ = info["type"]
@@ -1479,7 +1435,6 @@ class XmmMixin:
             else:
                 self.emit(f"mov {target}, qword {addr}")
 
-
     def _store_register_to_local(self, info: dict[str, Any], source: str) -> None:
         typ = info["type"]
         if info.get("reg"):
@@ -1498,7 +1453,6 @@ class XmmMixin:
             target_part = self.REG_PARTS[info["arg_reg"]][source_part] if source_part is not None else info["arg_reg"]
             self.emit(f"mov {target_part}, {operand}")
 
-
     def _emit_float64_comparison(self, left: dict[str, Any], right: dict[str, Any]) -> None:
         """Emit `ucomisd` for two `f64` trees, keeping a leaf on the right.
 
@@ -1514,7 +1468,6 @@ class XmmMixin:
         if operand is None:
             operand = f"xmm{self._emit_float64_tree(right, 1)}"
         self.emit(f"ucomisd xmm{left_xmm}, {operand}")
-
 
     def _emit_float64_comparison_branch(
         self, left: dict[str, Any], right: dict[str, Any], op: str, target: str, jump_when_true: bool

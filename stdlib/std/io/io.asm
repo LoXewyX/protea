@@ -52,7 +52,7 @@ global __protea_io_print_i8_array
 
 ; Typed formatters used exclusively by std::io::print and std::io::println.
 ; They append to the shared buffer; they never issue a write syscall directly.
-; Compatibility wrapper for the old `use "lib/std/io.asm" { fn print_i64(...); }`
+; Compatibility wrapper for the old `use "stdlib/std/io.asm" { fn print_i64(...); }`
 ; spelling.  The old helper printed one line; keep that behavior without
 ; restoring the removed global `print_i64` symbol.
 __protea_io_legacy_print_i64:

@@ -123,9 +123,7 @@ def is_aggregate_return(typ: Any) -> bool:
     address in the ABI slot after the declared arguments, and the callee
     returns that address in RAX. Two-value returns keep the RAX/RDX pair.
     """
-    return isinstance(typ, (StructType, RangeType)) or (
-        isinstance(typ, MultiReturnType) and len(typ.items) > 2
-    )
+    return isinstance(typ, (StructType, RangeType)) or (isinstance(typ, MultiReturnType) and len(typ.items) > 2)
 
 
 def signed_division_magic(divisor: int) -> tuple[int, int]:
@@ -200,19 +198,161 @@ def _trace_errors(method):
     return wrapper
 
 
-NASM_RESERVED_IDENTIFIERS = frozenset(
-    ["abs", "align", "alignb", "at", "bits", "byte", "common", "cpu", "db", "dd", "default", "dq", "dt", "dw", "dy", "dz", "dword", "endstruc", "equ", "extern", "far", "global", "iend", "incbin", "istruc", "lock", "near", "nosplit", "o16", "o32", "o64", "org", "oword", "qword", "rel", "rep", "repe", "repne", "repnz", "repz", "resb", "resd", "reso", "resq", "rest", "resw", "resy", "resz", "section", "segment", "seg", "short", "static", "strict", "struc", "times", "tword", "use16", "use32", "use64", "word", "wrt", "yword", "zword"]
-) | frozenset(
-    reg
-    for width in ("", "b", "w", "d")
-    for index in range(8, 16)
-    for reg in (f"r{index}{width}",)
-) | frozenset(
-    ["ah", "al", "ax", "bh", "bl", "bp", "bpl", "bx", "ch", "cl", "cs", "cx", "dh", "dil", "di", "dl", "dr0", "dr1", "dr2", "dr3", "dr4", "dr5", "dr6", "dr7", "ds", "dx", "eax", "ebp", "ebx", "ecx", "edi", "edx", "eip", "es", "esi", "esp", "fs", "gs", "ip", "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rax", "rbp", "rbx", "rcx", "rdi", "rdx", "rip", "rsi", "rsp", "si", "sil", "sp", "spl", "ss", "st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7"]
-) | frozenset(f"xmm{index}" for index in range(32)) | frozenset(
-    f"ymm{index}" for index in range(32)
-) | frozenset(f"zmm{index}" for index in range(32)) | frozenset(
-    f"k{index}" for index in range(8)
+NASM_RESERVED_IDENTIFIERS = (
+    frozenset(
+        [
+            "abs",
+            "align",
+            "alignb",
+            "at",
+            "bits",
+            "byte",
+            "common",
+            "cpu",
+            "db",
+            "dd",
+            "default",
+            "dq",
+            "dt",
+            "dw",
+            "dy",
+            "dz",
+            "dword",
+            "endstruc",
+            "equ",
+            "extern",
+            "far",
+            "global",
+            "iend",
+            "incbin",
+            "istruc",
+            "lock",
+            "near",
+            "nosplit",
+            "o16",
+            "o32",
+            "o64",
+            "org",
+            "oword",
+            "qword",
+            "rel",
+            "rep",
+            "repe",
+            "repne",
+            "repnz",
+            "repz",
+            "resb",
+            "resd",
+            "reso",
+            "resq",
+            "rest",
+            "resw",
+            "resy",
+            "resz",
+            "section",
+            "segment",
+            "seg",
+            "short",
+            "static",
+            "strict",
+            "struc",
+            "times",
+            "tword",
+            "use16",
+            "use32",
+            "use64",
+            "word",
+            "wrt",
+            "yword",
+            "zword",
+        ]
+    )
+    | frozenset(reg for width in ("", "b", "w", "d") for index in range(8, 16) for reg in (f"r{index}{width}",))
+    | frozenset(
+        [
+            "ah",
+            "al",
+            "ax",
+            "bh",
+            "bl",
+            "bp",
+            "bpl",
+            "bx",
+            "ch",
+            "cl",
+            "cs",
+            "cx",
+            "dh",
+            "dil",
+            "di",
+            "dl",
+            "dr0",
+            "dr1",
+            "dr2",
+            "dr3",
+            "dr4",
+            "dr5",
+            "dr6",
+            "dr7",
+            "ds",
+            "dx",
+            "eax",
+            "ebp",
+            "ebx",
+            "ecx",
+            "edi",
+            "edx",
+            "eip",
+            "es",
+            "esi",
+            "esp",
+            "fs",
+            "gs",
+            "ip",
+            "mm0",
+            "mm1",
+            "mm2",
+            "mm3",
+            "mm4",
+            "mm5",
+            "mm6",
+            "mm7",
+            "r8",
+            "r9",
+            "r10",
+            "r11",
+            "r12",
+            "r13",
+            "r14",
+            "r15",
+            "rax",
+            "rbp",
+            "rbx",
+            "rcx",
+            "rdi",
+            "rdx",
+            "rip",
+            "rsi",
+            "rsp",
+            "si",
+            "sil",
+            "sp",
+            "spl",
+            "ss",
+            "st0",
+            "st1",
+            "st2",
+            "st3",
+            "st4",
+            "st5",
+            "st6",
+            "st7",
+        ]
+    )
+    | frozenset(f"xmm{index}" for index in range(32))
+    | frozenset(f"ymm{index}" for index in range(32))
+    | frozenset(f"zmm{index}" for index in range(32))
+    | frozenset(f"k{index}" for index in range(8))
 )
 
 
@@ -222,11 +362,7 @@ def asm_symbol_needs_escape(name: str) -> bool:
         # Inline-module names are already compiler-owned and namespaced; a
         # second `__protea_user_` prefix only made them harder to recognize.
         return False
-    return (
-        name in NASM_RESERVED_IDENTIFIERS
-        or name == "_start"
-        or name.startswith("__protea")
-    )
+    return name in NASM_RESERVED_IDENTIFIERS or name == "_start" or name.startswith("__protea")
 
 
 class _PressureProfile:

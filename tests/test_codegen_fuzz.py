@@ -13,9 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-@unittest.skipUnless(
-    shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld"
-)
+@unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
 class CodegenDifferentialFuzzTests(unittest.TestCase):
     def test_generated_programs_agree_across_optimization_levels(self):
         result = subprocess.run(

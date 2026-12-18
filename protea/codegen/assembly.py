@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import functools
 import os
 import re
@@ -103,7 +104,39 @@ def _split_assembly(line: str) -> tuple[str, list[str]] | None:
 
 
 _FLAG_WRITING_MNEMONICS = frozenset(
-    ["add", "sub", "cmp", "test", "and", "or", "xor", "inc", "dec", "neg", "imul", "mul", "idiv", "div", "shl", "shr", "sar", "sal", "adc", "sbb", "rol", "ror", "rcl", "rcr", "bt", "bts", "btr", "btc", "popcnt", "lzcnt", "tzcnt"]
+    [
+        "add",
+        "sub",
+        "cmp",
+        "test",
+        "and",
+        "or",
+        "xor",
+        "inc",
+        "dec",
+        "neg",
+        "imul",
+        "mul",
+        "idiv",
+        "div",
+        "shl",
+        "shr",
+        "sar",
+        "sal",
+        "adc",
+        "sbb",
+        "rol",
+        "ror",
+        "rcl",
+        "rcr",
+        "bt",
+        "bts",
+        "btr",
+        "btc",
+        "popcnt",
+        "lzcnt",
+        "tzcnt",
+    ]
 )
 
 
@@ -143,9 +176,7 @@ def _fuse_tail_loop_backedges(text: str) -> str:
         if len(block) != 3:
             continue
         (compare_mnemonic, compare_operands), (branch_mnemonic, branch_operands), (after_mnemonic, _) = block
-        branch_target = re.fullmatch(
-            r"\s*j(?:e|z)\s+(\S+)\s*", lines[label_index + 2]
-        )
+        branch_target = re.fullmatch(r"\s*j(?:e|z)\s+(\S+)\s*", lines[label_index + 2])
         if (
             compare_mnemonic != "cmp"
             or len(compare_operands) != 2
@@ -269,9 +300,7 @@ def eliminate_redundant_xmm_parking(assembly: str) -> str:
         body = lines[start:end]
         clobbers[name] = any(_HIGH_XMM_RE.search(line) for line in body)
         callees[name] = [
-            match.group(1)
-            for match in (_CALL_RE.match(line) or _TAIL_JUMP_RE.match(line) for line in body)
-            if match
+            match.group(1) for match in (_CALL_RE.match(line) or _TAIL_JUMP_RE.match(line) for line in body) if match
         ]
     known = set(clobbers)
     for name, targets in callees.items():
@@ -398,19 +427,21 @@ _GPR_FAMILIES: dict[str, set[str]] = {
 }
 
 
-_GPR_FAMILIES.update(
-    {f"r{index}": {f"r{index}", f"r{index}d", f"r{index}w", f"r{index}b"} for index in range(8, 16)}
-)
+_GPR_FAMILIES.update({f"r{index}": {f"r{index}", f"r{index}d", f"r{index}w", f"r{index}b"} for index in range(8, 16)})
 
 
-_GPR_ALIASES: dict[str, str] = {
-    alias: family for family, aliases in _GPR_FAMILIES.items() for alias in aliases
-}
+_GPR_ALIASES: dict[str, str] = {alias: family for family, aliases in _GPR_FAMILIES.items() for alias in aliases}
 
 
 _GPR_32: dict[str, str] = {
-    "rax": "eax", "rbx": "ebx", "rcx": "ecx", "rdx": "edx",
-    "rsi": "esi", "rdi": "edi", "rbp": "ebp", "rsp": "esp",
+    "rax": "eax",
+    "rbx": "ebx",
+    "rcx": "ecx",
+    "rdx": "edx",
+    "rsi": "esi",
+    "rdi": "edi",
+    "rbp": "ebp",
+    "rsp": "esp",
     **{f"r{index}": f"r{index}d" for index in range(8, 16)},
 }
 
@@ -422,8 +453,14 @@ _PEEPHOLE_ARG_REGS = frozenset({"rdi", "rsi", "rdx", "rcx", "r8", "r9"})
 
 
 _GPR_8: dict[str, str] = {
-    "rax": "al", "rbx": "bl", "rcx": "cl", "rdx": "dl",
-    "rsi": "sil", "rdi": "dil", "rbp": "bpl", "rsp": "spl",
+    "rax": "al",
+    "rbx": "bl",
+    "rcx": "cl",
+    "rdx": "dl",
+    "rsi": "sil",
+    "rdi": "dil",
+    "rbp": "bpl",
+    "rsp": "spl",
     **{f"r{index}": f"r{index}b" for index in range(8, 16)},
 }
 
@@ -486,19 +523,13 @@ def _instruction_registers(mnemonic: str, operands: list[str]) -> tuple[set[str]
         for operand in operands:
             if "[" in operand:
                 continue
-            defs |= {
-                family for family in _gpr_tokens(operand)
-                if _register_write_width(operand, family) >= 32
-            }
+            defs |= {family for family in _gpr_tokens(operand) if _register_write_width(operand, family) >= 32}
         return uses, defs
     if mnemonic in ("xadd", "cmpxchg"):
         uses = set().union(*(_gpr_tokens(operand) for operand in operands))
         defs = set()
         if operands and "[" not in operands[0]:
-            partial = {
-                family for family in _gpr_tokens(operands[0])
-                if _register_write_width(operands[0], family) < 32
-            }
+            partial = {family for family in _gpr_tokens(operands[0]) if _register_write_width(operands[0], family) < 32}
             defs |= _gpr_tokens(operands[0]) - partial
         if mnemonic == "cmpxchg":
             uses.add("rax")
@@ -683,9 +714,7 @@ def _live_after_lines(source: list[str]) -> list[set[str]]:
     while changed:
         changed = False
         for position in reversed(range(len(blocks))):
-            outgoing: set[str] = (
-                set(_ALL_GPR_FAMILIES) if position in external_jump_blocks else set()
-            )
+            outgoing: set[str] = set(_ALL_GPR_FAMILIES) if position in external_jump_blocks else set()
             for target in successors[position]:
                 outgoing |= live_in[target]
             incoming = block_uses[position] | (outgoing - block_defs[position])
@@ -968,6 +997,7 @@ _FUNCTION_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*:$")
 
 _ASM_LABEL_LINE_RE = re.compile(r"^([A-Za-z_.$][A-Za-z0-9_.$]*):")
 _ASM_TOKEN_RE = re.compile(r"[A-Za-z_.$][A-Za-z0-9_.$]*")
+_RBP_SLOT_RE = re.compile(r"\[rbp\s*-\s*\d+\]")
 
 
 def _asm_label_counts(lines: list[str]) -> dict[str, int]:
@@ -1118,15 +1148,13 @@ def _shutdown_peephole_pool() -> None:
     _PEEPHOLE_POOL = None
     _PEEPHOLE_POOL_WORKERS = 0
     if pool is not None:
-        try:
+        with contextlib.suppress(Exception):
             pool.shutdown(wait=True, cancel_futures=True)
-        except Exception:
-            pass
 
 
 def _get_peephole_pool(workers: int) -> ProcessPoolExecutor:
     global _PEEPHOLE_POOL, _PEEPHOLE_POOL_WORKERS
-    if _PEEPHOLE_POOL is not None and _PEEPHOLE_POOL_WORKERS >= workers:
+    if _PEEPHOLE_POOL is not None and workers <= _PEEPHOLE_POOL_WORKERS:
         return _PEEPHOLE_POOL
     if _PEEPHOLE_POOL is not None:
         _shutdown_peephole_pool()
@@ -1225,12 +1253,8 @@ def _peephole_chunk(source: list[str], slot_mentions: dict[str, int]) -> str:
         "r14d",
         "r15d",
     }
-    word_gprs = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"} | {
-        f"r{index}w" for index in range(8, 16)
-    }
-    byte_gprs = {"al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl"} | {
-        f"r{index}b" for index in range(8, 16)
-    }
+    word_gprs = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"} | {f"r{index}w" for index in range(8, 16)}
+    byte_gprs = {"al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl"} | {f"r{index}b" for index in range(8, 16)}
     while i < len(source):
         line = source[i]
         stripped = line.strip()
@@ -1392,9 +1416,8 @@ def _peephole_chunk(source: list[str], slot_mentions: dict[str, int]) -> str:
             window = [_split_assembly(source[i + offset]) for offset in range(4)]
             if all(item is not None for item in window):
                 staged, copied = window[:2], window[2:]
-                if (
-                    all(item[0] == "push" and len(item[1]) == 1 for item in staged)
-                    and all(item[0] == "pop" and len(item[1]) == 1 for item in copied)
+                if all(item[0] == "push" and len(item[1]) == 1 for item in staged) and all(
+                    item[0] == "pop" and len(item[1]) == 1 for item in copied
                 ):
                     pushed_a, pushed_b = staged[0][1][0], staged[1][1][0]
                     popped_c, popped_d = copied[0][1][0], copied[1][1][0]
@@ -1553,10 +1576,7 @@ def _peephole_chunk(source: list[str], slot_mentions: dict[str, int]) -> str:
                     and second[1][1] in (accumulator64, first[1][0])
                     and target32 not in ("esp", "ebp")
                     and first[1][1] != target32
-                    and (
-                        first[1][1] in _GPR_64_FROM_32
-                        or re.fullmatch(r"0x[0-9a-fA-F]+|\d+", first[1][1])
-                    )
+                    and (first[1][1] in _GPR_64_FROM_32 or re.fullmatch(r"0x[0-9a-fA-F]+|\d+", first[1][1]))
                     and first[1][1] not in ("rsp", "rbp", "esp", "ebp")
                     and (
                         _register_dead_after(source, i + 2, accumulator64)
@@ -1577,18 +1597,11 @@ def _peephole_chunk(source: list[str], slot_mentions: dict[str, int]) -> str:
         # carry-chain operation would still observe them.
         if stripped.lower() in ("xor eax, eax", "xor rax, rax") and i + 1 < len(source):
             following = _split_assembly(source[i + 1])
-            flags_consumer = (
-                following is not None
-                and (
-                    following[0].startswith(("j", "set", "cmov"))
-                    or following[0] in ("adc", "sbb", "rcl", "rcr", "loop", "pushf", "pushfq")
-                )
+            flags_consumer = following is not None and (
+                following[0].startswith(("j", "set", "cmov"))
+                or following[0] in ("adc", "sbb", "rcl", "rcr", "loop", "pushf", "pushfq")
             )
-            if (
-                following is not None
-                and not flags_consumer
-                and _rax_dead_after(source, i + 1)
-            ):
+            if following is not None and not flags_consumer and _rax_dead_after(source, i + 1):
                 i += 1
                 continue
 
@@ -1747,8 +1760,7 @@ def _peephole_chunk(source: list[str], slot_mentions: dict[str, int]) -> str:
                 and current[1][0] not in ("rsp", "rbp")
                 and current[1][1].startswith("qword [rbp - ")
                 and following[0] == "mov"
-                and following[1][0].replace("qword ", "").strip()
-                == current[1][1].replace("qword ", "").strip()
+                and following[1][0].replace("qword ", "").strip() == current[1][1].replace("qword ", "").strip()
                 and following[1][1] == current[1][0]
                 and not _register_live_after(live_after, i + 1, current[1][0])
             ):
@@ -1802,9 +1814,23 @@ def _peephole_chunk(source: list[str], slot_mentions: dict[str, int]) -> str:
                     safe_filler = (
                         mnemonic
                         in (
-                            "mov", "lea", "add", "sub", "xor", "or", "and",
-                            "shl", "shr", "sar", "sal", "inc", "dec", "neg",
-                            "not", "cmp", "test",
+                            "mov",
+                            "lea",
+                            "add",
+                            "sub",
+                            "xor",
+                            "or",
+                            "and",
+                            "shl",
+                            "shr",
+                            "sar",
+                            "sal",
+                            "inc",
+                            "dec",
+                            "neg",
+                            "not",
+                            "cmp",
+                            "test",
                         )
                         and (mnemonic == "lea" or "[" not in " ".join(operands))
                         and not _reads_register(" ".join(operands), register)
@@ -2135,8 +2161,10 @@ def peephole_assembly(text: str) -> str:
     slot_mentions: dict[str, int] = {}
     for chunk in chunks:
         for candidate in chunk:
-            for slot in re.findall(r"\[rbp\s*-\s*\d+\]", candidate):
-                normalized = re.sub(r"\s+", " ", slot)
+            if "[rbp" not in candidate:
+                continue
+            for slot in _RBP_SLOT_RE.findall(candidate):
+                normalized = " ".join(slot.split())
                 slot_mentions[normalized] = slot_mentions.get(normalized, 0) + 1
     if pool is not None and len(chunks) > 1:
         try:
@@ -2147,5 +2175,3 @@ def peephole_assembly(text: str) -> str:
     else:
         processed = [_peephole_chunk(chunk, slot_mentions) for chunk in chunks]
     return _fuse_tail_loop_backedges("\n".join(part for part in processed if part).rstrip() + "\n")
-
-

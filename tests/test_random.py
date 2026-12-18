@@ -129,4 +129,3 @@ class NativeRandomTests(unittest.TestCase):
                 timeout=120,
             )
         self.assertEqual(set(result.stdout.splitlines()), {"true"})
-

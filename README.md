@@ -122,7 +122,7 @@ fn main() {
 
 A Protea source module exports `pub fn` functions, `pub type` structs and `type` aliases, `pub enum` enums, and `pub iface` interfaces (`prot iface` is visible across the compilation unit); their class implementations travel with them. Unmarked declarations are private to that module. Type fields are private by default: mark each field `pub` to export it or `prot` to expose it to the whole compilation unit. A `class` block and each of its methods also need explicit visibility: `pub class` raises the block's maximum to public, but a method is still private unless it is marked `pub`. To call `foo` from an importer, write `pub class N { pub fn foo }`; either permission alone is not enough. Separate modules can export functions with the same name because each module has its own namespace (`math::parse`, `json::parse`). A root module can also define its own `parse`. A source module may also overload one name by arity: `pub fn pick(label: &str)` and `pub fn pick(label: &str, weight: i64)` coexist, each gets its own symbol, and `pick(...)` calls are resolved at compile time by argument count. Two definitions with the same name and the same arity remain compile errors. Imports are resolved relative to the importing source file first, then the project directory. Cyclic imports and importing a second `main` entry point are rejected.
 
-`use std::path::module;` resolves to `<lib-root>/std/path/module.pmod.yaml`, or to `<lib-root>/std/path/module.p` when no manifest exists. Fully qualified calls such as `std::io::println(...)` load the module automatically, without an import declaration. By default, `<lib-root>` is the bundled `lib/` directory. Set `PROTEA_STD_PATH` or pass `--std-path <directory>` to use another library root containing a `std/` folder. Module names are discovered from files, so a standard module can be written as ordinary Protea source without compiler changes. See [Standard-library modules](docs/stdlib-modules.md).
+`use std::path::module;` resolves to `<stdlib-root>/std/path/module.pmod.yaml`, or to `<stdlib-root>/std/path/module.p` when no manifest exists. Fully qualified calls such as `std::io::println(...)` load the module automatically, without an import declaration. By default, `<stdlib-root>` is the bundled `stdlib/` directory. Set `PROTEA_STD_PATH` or pass `--std-path <directory>` to use another library root containing a `std/` folder. Module names are discovered from files, so a standard module can be written as ordinary Protea source without compiler changes. See [Standard-library modules](docs/stdlib-modules.md).
 
 Quoted `.asm`, `.s`, and `.S` imports declare external Assembly functions and scalar globals; quoted `.p` imports expose another Protea module's public functions, types, enums, interfaces, constants, and globals. Import syntax, ABI rules, and the C-to-Assembly workflow are described in [Process termination and Assembly interoperability](#process-termination-and-assembly-interoperability). Assembly and source paths resolve relative to the importing file first, then the project directory. Selected functions use path-first braces: `use std::io::{println, print as write};` or `use "math.p"::{count_digits as count};`. A trailing `*` imports every public name from the module without a namespace: `use std::io::*;` or `use "math.p"::*;`. Groups can nest: `use dir1::{mod1::{fn1, var1}, fn2};`. An import whose public names are never referenced is a compile error; write `@unused` on the import to keep it intentionally (for example for a side-effect-only module). A short unquoted source import such as `use math;` resolves `math.p` relative to the importing file (then the project root). `mod math;` is the Rust-style declaration form and also accepts `math/mod.p`; inline `mod math { ... }` bodies are not supported yet. If two imported modules would use the same namespace, assign distinct aliases.
 
@@ -222,13 +222,13 @@ let failure: error? = window::open_backend(
 // Automatic (the default in window::open): window::BACKEND_AUTO.
 ```
 `std::io` exposes raw ALSA PCM output (`audio_open`, `audio_write`,
-`audio_close`), implemented in assembly without libc or libasound. `lib/game`
+`audio_close`), implemented in assembly without libc or libasound. `stdlib/game`
 builds a small non-std 2D engine on top of both:
 window and 60 Hz loop, action-based input, scene fades, drawing primitives, a
 bitmap font, hover/button helpers and synthesized sound effects. A project
-imports it through a path alias (`"game" = ["../lib/game/game.p"]`) and
+imports it through a path alias (`"game" = ["../stdlib/game/game.p"]`) and
 `use game;`; `examples/orb_drift` is a complete game project and
-`lib/game/templates/game.p` a starter. See the [X11, Wayland and game-engine
+`stdlib/game/templates/game.p` a starter. See the [X11, Wayland and game-engine
 section](docs/stdlib-modules.md#x11-windows) of the module guide.
 
 ### `std::string`
@@ -758,16 +758,16 @@ protea/
   driver.py             compilation pipeline, module imports, assembler/linker
   modules.py            Protea/assembly module loading and namespace resolution
   errors.py             compiler diagnostics
-lib/std/<module>/       one directory per standard module: manifest, sources, templates
-lib/std/io/io.asm       Buffered Linux x86-64 I/O runtime
-lib/std/array/array.asm Width-aware scalar dynamic-array runtime
-lib/std/time/time.asm   Linux x86-64 wall-clock and monotonic time functions
-lib/std/fs/fs.p         Filesystem helpers (Protea source over fs_native)
-lib/std/map/map.p       JSON-object maps with dynamic and fixed-capacity modes
-lib/std/btree/btree.p   Ordered string-to-i64 B-trees with arena-backed nodes
-lib/std/set/set.p       JSON-object sets over std::map
-lib/std/net/net.asm     Linux x86-64 TCP socket and poll runtime
-lib/std/http/http.p     HTTP/1.1 server helpers (Protea source module)
+stdlib/std/<module>/       one directory per standard module: manifest, sources, templates
+stdlib/std/io/io.asm       Buffered Linux x86-64 I/O runtime
+stdlib/std/array/array.asm Width-aware scalar dynamic-array runtime
+stdlib/std/time/time.asm   Linux x86-64 wall-clock and monotonic time functions
+stdlib/std/fs/fs.p         Filesystem helpers (Protea source over fs_native)
+stdlib/std/map/map.p       JSON-object maps with dynamic and fixed-capacity modes
+stdlib/std/btree/btree.p   Ordered string-to-i64 B-trees with arena-backed nodes
+stdlib/std/set/set.p       JSON-object sets over std::map
+stdlib/std/net/net.asm     Linux x86-64 TCP socket and poll runtime
+stdlib/std/http/http.p     HTTP/1.1 server helpers (Protea source module)
 examples/               language examples
 tests/                  compiler regression and optional native tests
 ```
@@ -888,7 +888,7 @@ Named-field types can be declared as local values, initialized with `Point { x: 
 
 Function values have an explicit `fn(ParamTypes...) -> ReturnType` type. Top-level functions can be used as values, and lambdas use `|name: Type| -> ReturnType { ... }` (or `|| -> ReturnType { ... }` for zero parameters). Lambdas are currently captureless: references to outer local variables are rejected. Function values use indirect calls and are not closures.
 
-Attributes use the `@name` form. The legacy `#[name]` bracketed form is no longer accepted. Function attributes include `@inline`, `@inline(always)`, `@inline(never)`, and `@noinline`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `@inline` opts a larger bounded leaf function into call-site expansion; `@inline(never)` and `@noinline` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `@uninit` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `lib/std/http/http.p` uses it for its connection buffers. `@unused` marks a local, function, public function, type, enum, variable, constant, or import that nothing references; without it such a declaration is a compile error. A later read or plain write counts as a use. Names beginning with `_` are exempt, and destructuring plus `for`/`for-in` bindings have no attribute position. `main`, test functions, trait methods, imported module internals, and trusted standard-library sources are not checked. Unreferenced imported declarations are also omitted from the generated Assembly.
+Attributes use the `@name` form. The legacy `#[name]` bracketed form is no longer accepted. Function attributes include `@inline`, `@inline(always)`, `@inline(never)`, and `@noinline`; the existing `inline fn` and `noinline fn` forms remain supported. At `-O2` and above, very small pure scalar leaf functions in the current source unit and imported Protea modules are automatically inlined to a fixed point. `@inline` opts a larger bounded leaf function into call-site expansion; `@inline(never)` and `@noinline` prevent body inlining, but a compatible scalar tail-position call may still become a jump. Inlining is restricted to expressions proven free of side effects and observable traps. Statement attributes include `@uninit` on a fixed-size array local: it skips the automatic zero-fill, so the program must write every element before reading it. This keeps large scratch buffers from expanding into per-byte initialization code; `stdlib/std/http/http.p` uses it for its connection buffers. `@unused` marks a local, function, public function, type, enum, variable, constant, or import that nothing references; without it such a declaration is a compile error. A later read or plain write counts as a use. Names beginning with `_` are exempt, and destructuring plus `for`/`for-in` bindings have no attribute position. `main`, test functions, trait methods, imported module internals, and trusted standard-library sources are not checked. Unreferenced imported declarations are also omitted from the generated Assembly.
 
 ### Conditional compilation
 
@@ -1059,7 +1059,7 @@ The current ABI does not pass fixed arrays by value as function parameters or re
 
 Constant out-of-range indices are compile-time errors. Dynamic indices into fixed-size arrays get a run-time bounds check; a failed check exits the process with status 101. When the index is the counter of an enclosing counted loop whose bound is a literal no larger than the array (`for i in 0..N` or `while i < N` with a straight-line body and a positive constant step, `i += 7` included), the check is hoisted out of the loop, and a negative starting index is still trapped by one guard before it. A `while` reduction over a local or dynamic `i64` array with a literal bound is additionally lowered as an SSE2 sum (eight `paddq` accumulators, scalar tail, same post-state and negative-start trap); a dynamic array pays one length check first. A strided accumulation (`i += 7`) is emitted as a pointer walk with the accumulator in a register. Raw-pointer indexing has no length information, so it cannot be bounds-checked, but it does receive a null check and exits with status 102 if the pointer is null. Safe references point to one element and cannot be used for pointer arithmetic or indexing.
 
-Dynamic arrays are supported for scalar element types (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f16`/`f32`/`f64`, `bool`, `char`, and `error`) through the Linux x86-64 `lib/std/array/array.asm` runtime, which the compiler links automatically when `std::array` is imported. A dynamic array is written `T[]` (for example, `i64[]` or `f32[]`); it is a handle to a 32-byte header containing length, capacity, data pointer, and element width. The header address stays stable when the data mapping grows; both header and data live in a static pool. Element storage uses the scalar's native width (1, 2, 4, or 8 bytes), and capacity grows automatically on `push` and `insert`. Struct, enum, and string-slice elements are not supported by this runtime yet.
+Dynamic arrays are supported for scalar element types (`i8`/`i16`/`i32`/`i64`, `u8`/`u16`/`u32`/`u64`, `f16`/`f32`/`f64`, `bool`, `char`, and `error`) through the Linux x86-64 `stdlib/std/array/array.asm` runtime, which the compiler links automatically when `std::array` is imported. A dynamic array is written `T[]` (for example, `i64[]` or `f32[]`); it is a handle to a 32-byte header containing length, capacity, data pointer, and element width. The header address stays stable when the data mapping grows; both header and data live in a static pool. Element storage uses the scalar's native width (1, 2, 4, or 8 bytes), and capacity grows automatically on `push` and `insert`. Struct, enum, and string-slice elements are not supported by this runtime yet.
 
 ### Ownership of dynamic arrays
 
@@ -1513,7 +1513,7 @@ fn main() {
 
 ### YAML manifests and expanded imports (0.11.30)
 
-Standard-library manifests use YAML (`lib/std/*.pmod.yaml`); only YAML manifests with the `.pmod.yaml` suffix are supported. Imports support aliases before or after module paths and selected functions from modules or `.p` files:
+Standard-library manifests use YAML (`stdlib/std/*.pmod.yaml`); only YAML manifests with the `.pmod.yaml` suffix are supported. Imports support aliases before or after module paths and selected functions from modules or `.p` files:
 
 ```protea
 use std::io as console;
@@ -1532,9 +1532,9 @@ Assembly files can also use a namespace-first alias while declaring their extern
 
 ### Standard-library manifests
 
-Bundled standard-library modules use YAML 1.2 manifests (`lib/std/*.pmod.yaml`) for their ABI. Install compiler dependencies with `python -m pip install -r requirements.txt`. YAML manifests are loaded with `yaml.safe_load`; JSON and TOML manifest fallbacks have been removed; use `.pmod.yaml` exclusively.
+Bundled standard-library modules use YAML 1.2 manifests (`stdlib/std/*.pmod.yaml`) for their ABI. Install compiler dependencies with `python -m pip install -r requirements.txt`. YAML manifests are loaded with `yaml.safe_load`; JSON and TOML manifest fallbacks have been removed; use `.pmod.yaml` exclusively.
 
-Each module's `<module>.pmod.yaml` manifest also carries its non-ABI `module` description plus any `attributes`/`derives` definitions it contributes. The compiler merges every `lib/std/**/*.pmod.yaml`, so `@route(...)` lives in `http.pmod.yaml`, `@derive(Json)` in `json.pmod.yaml`, and shared derives in `core.pmod.yaml`.
+Each module's `<module>.pmod.yaml` manifest also carries its non-ABI `module` description plus any `attributes`/`derives` definitions it contributes. The compiler merges every `stdlib/std/**/*.pmod.yaml`, so `@route(...)` lives in `http.pmod.yaml`, `@derive(Json)` in `json.pmod.yaml`, and shared derives in `core.pmod.yaml`.
 
 
 Current release: **0.0.1**. Ownership covers move-only dynamic arrays and local named-field types with custom `Drop`, deterministic cleanup at nested lexical-scope exits, whole-value moves, and last-use-based shared/exclusive local borrowing. Named-field type parameters and return values are passed by value (copied into the callee and into caller-provided storage on return) unless the type needs `Drop`, where a reference is still required. The checker is conservative and intentionally does not claim Rust-equivalent path-sensitive lifetime or alias analysis.
@@ -1567,7 +1567,7 @@ CPU placement from the outer process affinity mask.
 ### MPSC adaptive-spin tuning matrix
 
 The MPSC runtime exposes separate compile-time producer and consumer bounded
-spin budgets in `lib/std/channel/channel.asm`:
+spin budgets in `stdlib/std/channel/channel.asm`:
 
 - `MPSC_SEND_RETRY_PAUSES`: collision-only backoff after a lost `TAIL`
   CMPXCHG (default `256`). It gives the winning producer time to publish and
@@ -1592,7 +1592,7 @@ asymmetric E-core case 8/32 measured 11.006 ms, but had 13.0% MAD and should be
 repeated before being adopted. Zero receive spinning was consistently harmful
 (17.133 ms on the P-core case and 17.803 ms on the E-core case in the tested
 asymmetric variants). `benchmarks/rust_protea/run_mpsc_spin_matrix.sh` creates
-isolated temporary copies of `lib/std`, substitutes spin budgets, and runs the
+isolated temporary copies of `stdlib/std`, substitutes spin budgets, and runs the
 specialized MPSC affinity workloads. The source checkout is not modified. Use
 `RUNS=30 WARMUPS=5` for measured runs. The defaults are wrapped in NASM
 `%ifndef` guards so a build may override either budget independently.

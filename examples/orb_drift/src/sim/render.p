@@ -2,7 +2,7 @@
 
 use std::{gfx::{mix, rgb}, math::{clamp_f64, sin, sqrt}};
 
-use game::{App, slide_frame};
+use game::{App, capture_frame, slide_frame};
 
 use orb_drift::{
     core::{
@@ -644,18 +644,18 @@ pub fn draw_chest(app: &mut App, w: &World) {
 }
 
 // One ammo pack on the counter: a boxed stack with the rounds showing.
-pub fn draw_ammo_pack(app: &mut App, x: i64, y: i64, light: bool) {
+pub fn draw_ammo_pack(app: &mut App, x: i64, y: i64, medium: bool) {
     var {
         face: u32 = rgb(62, 24, 28),
         edge: u32 = rgb(255, 130, 120),
         tint_a: u32 = rgb(255, 120, 90),
         tint_b: u32 = rgb(255, 200, 120)
     };
-    if light {
-        face = rgb(24, 46, 72);
-        edge = rgb(120, 200, 255);
-        tint_a = rgb(150, 230, 255);
-        tint_b = rgb(210, 245, 255);
+    if medium {
+        face = rgb(62, 46, 18);
+        edge = rgb(255, 214, 110);
+        tint_a = rgb(255, 210, 90);
+        tint_b = rgb(255, 244, 170);
     }
     app.{
         fill_rect(x, y, 26, 18, face),
@@ -844,7 +844,7 @@ pub fn draw_play(w: &mut World, app: &mut App) {
     while draw_orb < ORB_COUNT {
         if w.orb_life[draw_orb] > 0.0 {
             let {
-                bob: f64 = app.time * 2.2 + sin(w.orb_phase[draw_orb]) * 4.0,
+                bob: f64 = sin(app.time * 2.2 + w.orb_phase[draw_orb]) * 4.0,
                 draw_x: i64 = w.orb_x[draw_orb] as i64,
                 draw_y: i64 = (w.orb_y[draw_orb] + bob) as i64,
                 stats: OrbStats = orb_stats(w.orb_kind[draw_orb])
@@ -893,7 +893,7 @@ pub fn draw_play(w: &mut World, app: &mut App) {
 
     // Heart pickup from the last cleared wave.
     if w.heart_active {
-        let heart_bob: f64 = app.time * sin(3.0) * 3.0;
+        let heart_bob: f64 = sin(app.time * 3.0) * 3.0;
         draw_heart(app, w.heart_x as i64 - 6, (w.heart_y + heart_bob) as i64 - 6, true);
         let heart_ring: i64 = 16 + (sin(app.time * 5.0) * 2.0) as i64;
         app.circle(w.heart_x as i64,
@@ -1130,12 +1130,17 @@ pub fn draw_play(w: &mut World, app: &mut App) {
 
     draw_aim(app, w);
     draw_player(app, w);
+    // Save a world-only frame for the room pan. It is frozen while the
+    // transition runs, and the HUD is drawn after the slide so it stays put.
+    if w.room_transition <= 0.0 {
+        capture_frame(app);
+    }
+    draw_room_transition(app, w);
     draw_hud_top(app, w);
     draw_hud_slots(app, w);
     draw_minimap(app, w);
     draw_owned_cards(app, w);
     draw_card_fx(app, w);
-    draw_room_transition(app, w);
 
     // The reset bar stays hidden during the first second of the hold.
     if w.reset_hold > 1.0 {

@@ -37,7 +37,6 @@ class LoopsMixin:
             return int(subscript.get("value", 0)) >= 0
         return bool(node.get("_non_negative_index"))
 
-
     def _loop_array_data_reg(self, node: dict[str, Any], base_type: Any) -> str | None:
         if not isinstance(base_type, DynamicArrayType):
             return None
@@ -51,7 +50,6 @@ class LoopsMixin:
             if array_name == base.get("name") and counter_name == index.get("name"):
                 return data_reg
         return None
-
 
     def _loop_array_index_proven(self, node: dict[str, Any], base_type: Any) -> bool:
         """Whether ``arr[i]`` was covered by a counted loop's length guard."""
@@ -68,21 +66,15 @@ class LoopsMixin:
             for array_name, counter_name in self.loop_array_bounds
         )
 
-
     def _module_constant_int(self, name: str) -> int | None:
         """The integer value of a module-level `const`, or None."""
         for constant in self.compiler.program.get("constants", []):
             if constant.get("name") != name:
                 continue
             value = constant.get("value")
-            if (
-                type(value) is dict
-                and value.get("kind") == "int"
-                and isinstance(value.get("value"), int)
-            ):
+            if type(value) is dict and value.get("kind") == "int" and isinstance(value.get("value"), int):
                 return int(value["value"])
         return None
-
 
     def _positive_counter_step(self, statement: dict[str, Any], counter: str) -> bool:
         """Whether the loop ends in `i = i + K` with a positive literal K.
@@ -109,11 +101,7 @@ class LoopsMixin:
             step = left
         else:
             return False
-        return (
-            type(step) is dict
-            and step.get("kind") == "int"
-            and step.get("value", 0) > 0
-        )
+        return type(step) is dict and step.get("kind") == "int" and step.get("value", 0) > 0
 
     def _literal_int_operand(self, node: Any) -> int | None:
         """A literal bound, also through the `(CONST as i64)` cast."""
@@ -150,17 +138,13 @@ class LoopsMixin:
         if self._active_xmm_homes():
             return False
         cond = st.get("cond", {})
-        if (
-            cond.get("kind") == "compare_chain"
-            and cond.get("ops") == ["<"]
-            and len(cond.get("operands", [])) == 2
-        ):
+        if cond.get("kind") == "compare_chain" and cond.get("ops") == ["<"] and len(cond.get("operands", [])) == 2:
             index, bound = cond["operands"]
         elif cond.get("kind") == "binary" and cond.get("op") == "<":
             index, bound = cond.get("left", {}), cond.get("right", {})
         else:
             return False
-        if not type(index) is dict or index.get("kind") != "var":
+        if type(index) is not dict or index.get("kind") != "var":
             return False
         limit = self._literal_int_operand(bound)
         if limit is None or limit < 16:
@@ -192,11 +176,7 @@ class LoopsMixin:
             return False
         base = element.get("base", {})
         subscript = element.get("index", {})
-        if (
-            base.get("kind") != "var"
-            or subscript.get("kind") != "var"
-            or subscript.get("name") != index_name
-        ):
+        if base.get("kind") != "var" or subscript.get("kind") != "var" or subscript.get("name") != index_name:
             return False
         array_info = self.vars.get(base["name"])
         array_type = array_info.get("type") if array_info else None
@@ -355,17 +335,13 @@ class LoopsMixin:
         if self._active_xmm_homes():
             return False
         cond = st.get("cond", {})
-        if (
-            cond.get("kind") == "compare_chain"
-            and cond.get("ops") == ["<"]
-            and len(cond.get("operands", [])) == 2
-        ):
+        if cond.get("kind") == "compare_chain" and cond.get("ops") == ["<"] and len(cond.get("operands", [])) == 2:
             index, bound = cond["operands"]
         elif cond.get("kind") == "binary" and cond.get("op") == "<":
             index, bound = cond.get("left", {}), cond.get("right", {})
         else:
             return False
-        if not type(index) is dict or index.get("kind") != "var":
+        if type(index) is not dict or index.get("kind") != "var":
             return False
         limit = self._literal_int_operand(bound)
         if limit is None or limit < 16:
@@ -385,11 +361,7 @@ class LoopsMixin:
             return False
         base = target.get("base", {})
         subscript = target.get("index", {})
-        if (
-            base.get("kind") != "var"
-            or subscript.get("kind") != "var"
-            or subscript.get("name") != index_name
-        ):
+        if base.get("kind") != "var" or subscript.get("kind") != "var" or subscript.get("name") != index_name:
             return False
         value = store.get("value", {})
         offset = 0
@@ -429,11 +401,7 @@ class LoopsMixin:
         fixed_offset: int | None = None
         dynamic_handle: str | None = None
         if isinstance(array_type, ArrayType):
-            if (
-                array_type.element != "i64"
-                or array_type.count < limit
-                or array_info.get("param")
-            ):
+            if array_type.element != "i64" or array_type.count < limit or array_info.get("param"):
                 return False
             array_offset = array_info.get("offset")
             if not isinstance(array_offset, int):
@@ -529,9 +497,7 @@ class LoopsMixin:
         self.emit(end + ":")
         return True
 
-    def _emit_fixed_counted_while_guard(
-        self, statement: dict[str, Any]
-    ) -> int | None:
+    def _emit_fixed_counted_while_guard(self, statement: dict[str, Any]) -> int | None:
         """Prove `i >= 0` for a fixed array indexed by a counted `while` loop.
 
         `while i < CONST { ... arr[i] ... }` only bounds `i` from above, so a
@@ -557,7 +523,7 @@ class LoopsMixin:
             return None
         if op not in ("<", "<=") or induction.get("kind") != "var":
             return None
-        if not type(bound) is dict:
+        if type(bound) is not dict:
             return None
         # A module `const` reaches the body as `(N as i64)`, so unwrap casts
         # down to the literal as well as accepting a plain integer.
@@ -601,12 +567,8 @@ class LoopsMixin:
                     return False
                 if node.get("kind") == "binary" and node.get("op") in ("&&", "||"):
                     return False
-                return all(
-                    straight_line(child)
-                    for key, child in node.items()
-                    if key != "_type"
-                )
-            if (type(node) is list or type(node) is tuple):
+                return all(straight_line(child) for key, child in node.items() if key != "_type")
+            if type(node) is list or type(node) is tuple:
                 return all(straight_line(child) for child in node)
             return True
 
@@ -631,11 +593,7 @@ class LoopsMixin:
                 if node.get("kind") == "index":
                     base = node.get("base", {})
                     index = node.get("index", {})
-                    if (
-                        base.get("kind") == "var"
-                        and index.get("kind") == "var"
-                        and index.get("name") == counter
-                    ):
+                    if base.get("kind") == "var" and index.get("kind") == "var" and index.get("name") == counter:
                         array_info = self.vars.get(base.get("name"))
                         array_type = array_info.get("type") if array_info else None
                         if isinstance(array_type, ArrayType) and limit <= array_type.count:
@@ -645,23 +603,18 @@ class LoopsMixin:
                 for key, child in node.items():
                     if key != "_type":
                         walk(child)
-            elif (type(node) is list or type(node) is tuple):
+            elif type(node) is list or type(node) is tuple:
                 for child in node:
                     walk(child)
 
         walk(body)
         if not candidates or unsafe:
             return None
-        operand = (
-            info.get("reg")
-            or info.get("arg_reg")
-            or f"qword [rbp - {info['offset']}]"
-        )
+        operand = info.get("reg") or info.get("arg_reg") or f"qword [rbp - {info['offset']}]"
         self.emit(f"cmp {operand}, 0")
         self.emit(f"jl {self.bounds_fail_label}")
         self.bounds_fail_used = True
         return limit
-
 
     def _emit_counted_loop_array_guards(
         self, statement: dict[str, Any], update: dict[str, Any]
@@ -707,9 +660,7 @@ class LoopsMixin:
             if bound_info is None or bound_info.get("external_global"):
                 return [], []
             bound_operand = (
-                bound_info.get("reg")
-                or bound_info.get("arg_reg")
-                or f"qword [rbp - {bound_info['offset']}]"
+                bound_info.get("reg") or bound_info.get("arg_reg") or f"qword [rbp - {bound_info['offset']}]"
             )
         else:
             return [], []
@@ -732,12 +683,8 @@ class LoopsMixin:
                     return bare_array_use(node.get("index"), name)
                 if node.get("kind") == "var":
                     return node.get("name") == name
-                return any(
-                    bare_array_use(child, name)
-                    for key, child in node.items()
-                    if key != "_type"
-                )
-            if (type(node) is list or type(node) is tuple):
+                return any(bare_array_use(child, name) for key, child in node.items() if key != "_type")
+            if type(node) is list or type(node) is tuple:
                 return any(bare_array_use(child, name) for child in node)
             return False
 
@@ -746,7 +693,7 @@ class LoopsMixin:
                 if node.get("kind") in ("break", "skip", "ret", "tail"):
                     return True
                 return any(transfers_control(child) for child in node.values())
-            if (type(node) is list or type(node) is tuple):
+            if type(node) is list or type(node) is tuple:
                 return any(transfers_control(child) for child in node)
             return False
 
@@ -760,32 +707,45 @@ class LoopsMixin:
                         array_info = self.vars.get(array_name)
                         if isinstance(array_info.get("type"), DynamicArrayType):
                             index = node.get("index", {})
-                            safe = (
-                                not conditional
-                                and index.get("kind") == "var"
-                                and index.get("name") == counter
-                            )
+                            safe = not conditional and index.get("kind") == "var" and index.get("name") == counter
                             candidates[array_name] = candidates.get(array_name, True) and safe
-                nested = conditional or kind in (
-                    "if",
-                    "while",
-                    "for",
-                    "for_in",
-                    "match",
-                    "ternary",
-                    "if_expr",
-                ) or (kind == "binary" and node.get("op") in ("&&", "||"))
+                nested = (
+                    conditional
+                    or kind
+                    in (
+                        "if",
+                        "while",
+                        "for",
+                        "for_in",
+                        "match",
+                        "ternary",
+                        "if_expr",
+                    )
+                    or (kind == "binary" and node.get("op") in ("&&", "||"))
+                )
                 for key, child in node.items():
                     if key != "_type":
                         walk(child, nested)
-            elif (type(node) is list or type(node) is tuple):
+            elif type(node) is list or type(node) is tuple:
                 for child in node:
                     walk(child, conditional)
 
         walk(prefix)
         register_names = {
-            "rax", "rbx", "rcx", "rdx", "rsi", "rdi",
-            "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+            "rax",
+            "rbx",
+            "rcx",
+            "rdx",
+            "rsi",
+            "rdi",
+            "r8",
+            "r9",
+            "r10",
+            "r11",
+            "r12",
+            "r13",
+            "r14",
+            "r15",
         }
         unavailable = set(self.local_regs) | set(self.loop_constant_regs.values()) | set(self.reserved_loop_regs)
         guards: list[tuple[str, str]] = []
@@ -798,16 +758,9 @@ class LoopsMixin:
                 continue
             if transfers_control(prefix):
                 continue
-            owner_operand = (
-                info.get("reg")
-                or info.get("arg_reg")
-                or f"qword [rbp - {info['offset']}]"
-            )
+            owner_operand = info.get("reg") or info.get("arg_reg") or f"qword [rbp - {info['offset']}]"
             used = {operand for operand in (owner_operand, bound_operand) if operand in register_names}
-            scratch = [
-                reg for reg in ("r10", "r11", "r8", "r9")
-                if reg not in unavailable and reg not in used
-            ]
+            scratch = [reg for reg in ("r10", "r11", "r8", "r9") if reg not in unavailable and reg not in used]
             if not scratch:
                 continue
             if owner_operand in register_names:
@@ -854,15 +807,12 @@ class LoopsMixin:
             counter_info = self.vars.get(counter)
             if counter_info is not None:
                 operand = (
-                    counter_info.get("reg")
-                    or counter_info.get("arg_reg")
-                    or f"qword [rbp - {counter_info['offset']}]"
+                    counter_info.get("reg") or counter_info.get("arg_reg") or f"qword [rbp - {counter_info['offset']}]"
                 )
                 self.emit(f"cmp {operand}, 0")
                 self.emit(f"jl {self.bounds_fail_label}")
                 self.bounds_fail_used = True
         return guards, caches
-
 
     def _counted_while_update(self, statement: dict[str, Any]) -> dict[str, Any] | None:
         """Recognize while i < bound { ...; i = i + 1 } with stable locals.
@@ -970,7 +920,6 @@ class LoopsMixin:
             return None
         return update
 
-
     def _emit_counted_while_backedge(self, condition: dict[str, Any], start: str, statement: dict[str, Any]) -> bool:
         """Use an equality latch for a canonical increasing ``i < bound`` loop.
 
@@ -1018,7 +967,6 @@ class LoopsMixin:
             self.emit(f"cmp {left}, {right}")
         self.emit(f"jne {start}")
         return True
-
 
     def _loop_counter_candidate(self, st: dict[str, Any]) -> str | None:
         """The induction name of a loop whose counter can stay in a register.
@@ -1116,7 +1064,7 @@ class LoopsMixin:
                     return
                 for child in value.values():
                     scan(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     scan(child)
 
@@ -1136,7 +1084,7 @@ class LoopsMixin:
                         return
                     for child in value.values():
                         scan_reads(child)
-                elif (type(value) is list or type(value) is tuple):
+                elif type(value) is list or type(value) is tuple:
                     for child in value:
                         scan_reads(child)
 
@@ -1144,7 +1092,6 @@ class LoopsMixin:
             if reads == 0:
                 return None
         return name
-
 
     def _pick_loop_counter_register(self, require_spare: bool = False) -> str | None:
         """A preserved temporary nothing else is using for this loop.
@@ -1157,22 +1104,14 @@ class LoopsMixin:
         candidate remains, so the body's expressions keep their scratch.
         """
         occupied = {
-            operand
-            for info in self.vars.values()
-            for operand in (info.get("reg"), info.get("arg_reg"))
-            if operand
+            operand for info in self.vars.values() for operand in (info.get("reg"), info.get("arg_reg")) if operand
         }
         occupied |= set(self.loop_constant_regs.values())
         occupied |= {reg for _kind, reg in self.active_temps if reg}
-        candidates = [
-            reg
-            for reg in self.temp_regs
-            if reg in CALLEE_SAVED_TEMP_REGS and reg not in occupied
-        ]
+        candidates = [reg for reg in self.temp_regs if reg in CALLEE_SAVED_TEMP_REGS and reg not in occupied]
         if require_spare and len(candidates) < 2:
             return None
         return candidates[0] if candidates else None
-
 
     def gen_stmt_while(self, st: dict[str, Any]) -> None:
         if self._gen_while_i64_sum(st):
@@ -1202,7 +1141,6 @@ class LoopsMixin:
             return
         self._gen_stmt_while_with_homes(st)
 
-
     def _gen_stmt_while_with_homes(self, st: dict[str, Any]) -> None:
         plan, store_back = self._xmm_f64_loop_plan(st)
         if not plan:
@@ -1225,7 +1163,6 @@ class LoopsMixin:
             # The loop owns these homes; once it ends the registers are free,
             # so nothing may still be waiting to write them into a mirror.
             self.pending_home_syncs.pop(name, None)
-
 
     def _gen_stmt_while(self, st: dict[str, Any]) -> None:
         # A hoisted packed reduction keeps its lane accumulators live across
@@ -1411,9 +1348,7 @@ class LoopsMixin:
                     self.emit(f"test {pair_bound_operand}, {pair_bound_operand}")
                     self.emit(f"jle {end}")
                 loop_array_guards, loop_array_caches = (
-                    self._emit_counted_loop_array_guards(st, counted_update)
-                    if pair_bound_operand is None
-                    else ([], [])
+                    self._emit_counted_loop_array_guards(st, counted_update) if pair_bound_operand is None else ([], [])
                 )
                 # 32-byte entry: a 16-byte-aligned loop can start across a
                 # fetch window and cost 2.5x on this CPU (the arity-5 row of
@@ -1450,9 +1385,7 @@ class LoopsMixin:
                     # subscript check compares against the array length.
                     if fixed_literal_limit is not None:
                         _rf_end = {"kind": "int", "value": fixed_literal_limit}
-                    self.range_for_in_bounds.append(
-                        (_rf_name, _rf_end, fixed_literal_limit is not None)
-                    )
+                    self.range_for_in_bounds.append((_rf_name, _rf_end, fixed_literal_limit is not None))
                 if loop_array_guards:
                     self.loop_array_bounds.extend(loop_array_guards)
                 if loop_array_caches:
@@ -1519,7 +1452,11 @@ class LoopsMixin:
                     _cond = st.get("cond", {})
                     _rf_name = None
                     _rf_end = None
-                    if _cond.get("kind") == "compare_chain" and _cond.get("ops") in (["<"], ["<="]) and len(_cond.get("operands", [])) == 2:
+                    if (
+                        _cond.get("kind") == "compare_chain"
+                        and _cond.get("ops") in (["<"], ["<="])
+                        and len(_cond.get("operands", [])) == 2
+                    ):
                         _l, _r = _cond["operands"]
                         if type(_l) is dict and _l.get("kind") == "var":
                             _rf_name = _l.get("name")
@@ -1535,9 +1472,7 @@ class LoopsMixin:
                     if _rf_name is not None:
                         if fixed_literal_limit is not None:
                             _rf_end = {"kind": "int", "value": fixed_literal_limit}
-                        self.range_for_in_bounds.append(
-                            (_rf_name, _rf_end, fixed_literal_limit is not None)
-                        )
+                        self.range_for_in_bounds.append((_rf_name, _rf_end, fixed_literal_limit is not None))
                     self._gen_scoped_statements(st["body"])
                     if _rf_name is not None:
                         self.range_for_in_bounds.pop()
@@ -1550,7 +1485,6 @@ class LoopsMixin:
             self._emit_hoisted_dynamic_simd_epilogue(hoisted_reduction["accumulator"])
         if hoisted_fixed_reduction:
             self._emit_hoisted_fixed_simd_epilogue(hoisted_fixed_reduction["accumulator"])
-
 
     def _counted_for_step(self, st: dict[str, Any]) -> tuple[str, int] | None:
         """Recognize a single `i++` / `i += k` post clause on an i64 counter."""
@@ -1582,7 +1516,6 @@ class LoopsMixin:
                     return target["name"], 1 if value["op"] == "++" else -1
         return None
 
-
     @staticmethod
     def _counted_for_condition(
         condition: dict[str, Any],
@@ -1604,11 +1537,9 @@ class LoopsMixin:
             return None
         return op, induction, bound
 
-
     @staticmethod
     def _local_operand(info: dict[str, Any]) -> str:
         return info.get("reg") or info.get("arg_reg") or f"qword [rbp - {info['offset']}]"
-
 
     def _counted_for_bound_operand(self, bound: dict[str, Any]) -> str | None:
         if bound.get("kind") == "int":
@@ -1619,7 +1550,6 @@ class LoopsMixin:
         if info is None:
             return None
         return self._local_operand(info)
-
 
     def _gen_counted_for(self, st: dict[str, Any], init_resources: list[str]) -> bool:
         """Emit a counted `for` loop with the condition in the latch.
@@ -1697,7 +1627,6 @@ class LoopsMixin:
         self.scope_cleanup_stack.pop()
         return True
 
-
     def gen_stmt_for(self, st: dict[str, Any]) -> None:
         init_resources = self._resource_names_in(st.get("init", []))
         self.scope_cleanup_stack.append(init_resources)
@@ -1722,7 +1651,6 @@ class LoopsMixin:
         self.emit(end + ":")
         self._emit_scope_cleanup(init_resources)
         self.scope_cleanup_stack.pop()
-
 
     def gen_stmt_for_in(self, st: dict[str, Any]) -> None:
         if st.get("_vector_dynamic_i64_xor_sum"):
@@ -1750,7 +1678,12 @@ class LoopsMixin:
                     # A literal exclusive range has a fixed end; check it once
                     # on entry and keep the per-iteration compare in the latch.
                     _ec = None
-                    if type(array_node) is dict and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                    if (
+                        type(array_node) is dict
+                        and array_node.get("kind") == "range"
+                        and isinstance(array_node.get("end"), dict)
+                        and array_node["end"].get("kind") == "int"
+                    ):
                         _ec = array_node["end"].get("value")
                     if _ec is not None and item_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {_ec}")
@@ -1767,7 +1700,12 @@ class LoopsMixin:
                 self.emit(start_label + ":")
                 if inclusive:
                     _ec = None
-                    if type(array_node) is dict and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                    if (
+                        type(array_node) is dict
+                        and array_node.get("kind") == "range"
+                        and isinstance(array_node.get("end"), dict)
+                        and array_node["end"].get("kind") == "int"
+                    ):
                         _ec = array_node["end"].get("value")
                     if _ec is not None and item_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {_ec}")
@@ -1792,9 +1730,7 @@ class LoopsMixin:
                     and _rf_start.get("kind") == "int"
                     and _rf_start.get("value", -1) >= 0
                 )
-                self.range_for_in_bounds.append(
-                    (st.get("name"), _rf_end, _rf_non_negative)
-                )
+                self.range_for_in_bounds.append((st.get("name"), _rf_end, _rf_non_negative))
                 self._gen_scoped_statements(st["body"])
                 self.range_for_in_bounds.pop()
                 self.loop_scope_depths.pop()
@@ -1804,7 +1740,12 @@ class LoopsMixin:
                     # Avoid incrementing the maximum value after the final
                     # inclusive iteration; this also prevents signed wrap.
                     _ec = None
-                    if type(array_node) is dict and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                    if (
+                        type(array_node) is dict
+                        and array_node.get("kind") == "range"
+                        and isinstance(array_node.get("end"), dict)
+                        and array_node["end"].get("kind") == "int"
+                    ):
                         _ec = array_node["end"].get("value")
                     if _ec is not None and item_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {_ec}")
@@ -1832,7 +1773,12 @@ class LoopsMixin:
                     self.emit(f"jmp {start_label}")
                 else:
                     _ec = None
-                    if type(array_node) is dict and array_node.get("kind") == "range" and isinstance(array_node.get("end"), dict) and array_node["end"].get("kind") == "int":
+                    if (
+                        type(array_node) is dict
+                        and array_node.get("kind") == "range"
+                        and isinstance(array_node.get("end"), dict)
+                        and array_node["end"].get("kind") == "int"
+                    ):
                         _ec = array_node["end"].get("value")
                     if _ec is not None and item_info.get("reg"):
                         self.emit(f"cmp {item_info['reg']}, {_ec}")
@@ -2091,16 +2037,13 @@ class LoopsMixin:
             self.emit(f"jmp {start}")
         self.emit(end + ":")
 
-
     def _push_loop(self, break_target: str, continue_target: str, label: str | None = None) -> None:
         self.loop_stack.append((break_target, continue_target))
         self.loop_labels.append(label)
 
-
     def _pop_loop(self) -> None:
         self.loop_stack.pop()
         self.loop_labels.pop()
-
 
     def _loop_target(self, label: str | None) -> tuple[tuple[str, str], int]:
         if not self.loop_stack:

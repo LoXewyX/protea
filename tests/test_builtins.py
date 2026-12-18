@@ -16,9 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class BuiltinCompileTests(unittest.TestCase):
     def test_slice_return_from_local_is_rejected(self):
-        with self.assertRaisesRegex(
-            ProteaError, "returned slice must come from a slice parameter"
-        ):
+        with self.assertRaisesRegex(ProteaError, "returned slice must come from a slice parameter"):
             compile_source(
                 self._write(
                     """
@@ -32,9 +30,7 @@ class BuiltinCompileTests(unittest.TestCase):
             )
 
     def test_slices_borrow_their_owner_until_last_use(self):
-        with self.assertRaisesRegex(
-            ProteaError, "cannot mutate 'values' while it is borrowed"
-        ):
+        with self.assertRaisesRegex(ProteaError, "cannot mutate 'values' while it is borrowed"):
             compile_source(
                 self._write(
                     """
@@ -49,9 +45,7 @@ class BuiltinCompileTests(unittest.TestCase):
                     """
                 )
             )
-        with self.assertRaisesRegex(
-            ProteaError, "cannot create mutable borrow of 'values'"
-        ):
+        with self.assertRaisesRegex(ProteaError, "cannot create mutable borrow of 'values'"):
             compile_source(
                 self._write(
                     """
@@ -67,9 +61,7 @@ class BuiltinCompileTests(unittest.TestCase):
                     """
                 )
             )
-        with self.assertRaisesRegex(
-            ProteaError, "cannot move or free 'values' while it is borrowed"
-        ):
+        with self.assertRaisesRegex(ProteaError, "cannot move or free 'values' while it is borrowed"):
             compile_source(
                 self._write(
                     """
@@ -87,9 +79,7 @@ class BuiltinCompileTests(unittest.TestCase):
             )
 
     def test_raw_pointer_length_api_requires_unsafe_caller(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"call to unsafe function 'recv'.*@unsafe"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"call to unsafe function 'recv'.*@unsafe"):
             compile_source(
                 self._write(
                     """
@@ -122,9 +112,7 @@ class BuiltinCompileTests(unittest.TestCase):
         self.assertIn("call net_recv", assembly)
 
     def test_bare_atomic_i64_name_is_rejected(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"use std::atomic::AtomicI64"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"use std::atomic::AtomicI64"):
             compile_source(
                 self._write(
                     """
@@ -182,29 +170,19 @@ class BuiltinCompileTests(unittest.TestCase):
         self.assertIn("mov rdx, 4", assembly)
 
     def test_unused_local_requires_the_unused_attribute(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"local variable 'scratch' is never used.*@unused"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"local variable 'scratch' is never used.*@unused"):
             compile_source(self._write("fn main() { let scratch: i64 = 1; }"))
 
     def test_unused_local_can_be_marked(self):
-        assembly, _imports, _ir = compile_source(
-            self._write("fn main() { @unused let scratch: i64 = 1; }")
-        )
+        assembly, _imports, _ir = compile_source(self._write("fn main() { @unused let scratch: i64 = 1; }"))
         self.assertIn("main:", assembly)
 
     def test_unused_function_requires_the_unused_attribute(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"function helper: is never used.*@unused"
-        ):
-            compile_source(
-                self._write("fn helper() -> i64 { 1 }\nfn main() { }")
-            )
+        with self.assertRaisesRegex(ProteaError, r"function helper: is never used.*@unused"):
+            compile_source(self._write("fn helper() -> i64 { 1 }\nfn main() { }"))
 
     def test_unused_function_can_be_marked(self):
-        compile_source(
-            self._write("@unused\nfn helper() -> i64 { 1 }\nfn main() { }")
-        )
+        compile_source(self._write("@unused\nfn helper() -> i64 { 1 }\nfn main() { }"))
 
     def test_repeat_array_literal_rejects_wrong_count(self):
         with self.assertRaisesRegex(ProteaError, "repeats 3 elements"):
@@ -266,11 +244,7 @@ class BuiltinCompileTests(unittest.TestCase):
             ProteaError,
             "f16 is experimental; mark the enclosing function @experimental_f16",
         ):
-            compile_source(
-                self._write(
-                    "use std::array;\nfn main() { var values = array::new<f16>(2); }"
-                )
-            )
+            compile_source(self._write("use std::array;\nfn main() { var values = array::new<f16>(2); }"))
 
     def test_suffixed_literals_reject_out_of_range_values(self):
         with self.assertRaisesRegex(ProteaError, "does not fit in i8"):
@@ -307,9 +281,7 @@ class BuiltinCompileTests(unittest.TestCase):
             )
 
     def test_f128_reports_the_missing_soft_float_abi(self):
-        with self.assertRaisesRegex(
-            ProteaError, "binary128 requires 16-byte values"
-        ):
+        with self.assertRaisesRegex(ProteaError, "binary128 requires 16-byte values"):
             compile_source(
                 self._write(
                     """
@@ -321,9 +293,7 @@ class BuiltinCompileTests(unittest.TestCase):
             )
 
     def test_prefix_update_rejects_immutable_binding(self):
-        with self.assertRaisesRegex(
-            ProteaError, "cannot modify immutable binding 'value'"
-        ):
+        with self.assertRaisesRegex(ProteaError, "cannot modify immutable binding 'value'"):
             compile_source(
                 self._write(
                     """
@@ -346,12 +316,7 @@ class BuiltinCompileTests(unittest.TestCase):
     def test_numeric_separators_must_join_digits(self):
         for literal in ("1__0", "1_000_", "0x_FF", "0b_10", "0o_7"):
             with self.subTest(literal=literal):
-                source = (
-                    "use std::io;\n"
-                    "fn main() {\n"
-                    f"    io::println({literal});\n"
-                    "}\n"
-                )
+                source = f"use std::io;\nfn main() {{\n    io::println({literal});\n}}\n"
                 with self.assertRaises(ProteaError):
                     compile_source(self._write(source))
 
@@ -563,9 +528,7 @@ class BuiltinCompileTests(unittest.TestCase):
             )
 
     def test_pair_try_requires_error_returning_enclosing_function(self):
-        with self.assertRaisesRegex(
-            ProteaError, "requires the enclosing function to return"
-        ):
+        with self.assertRaisesRegex(ProteaError, "requires the enclosing function to return"):
             compile_source(
                 self._write(
                     """
@@ -581,11 +544,8 @@ class BuiltinCompileTests(unittest.TestCase):
                 )
             )
 
-
     def test_array_field_requires_an_array_literal(self):
-        with self.assertRaisesRegex(
-            ProteaError, "array field 'nodes' must be initialized with an array literal"
-        ):
+        with self.assertRaisesRegex(ProteaError, "array field 'nodes' must be initialized with an array literal"):
             compile_source(
                 self._write(
                     """
@@ -606,8 +566,12 @@ class BuiltinCompileTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("nasm") and shutil.which("ld"), "requires NASM and GNU ld")
 class NativeBuiltinTests(unittest.TestCase):
     def compile_and_run(
-        self, source_text: str, *, check: bool = True,
-        extra_args: list[str] | None = None, optimize: str = "-O2",
+        self,
+        source_text: str,
+        *,
+        check: bool = True,
+        extra_args: list[str] | None = None,
+        optimize: str = "-O2",
     ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory(prefix="protea-builtins-run-") as temp:
             directory = Path(temp)
@@ -616,8 +580,12 @@ class NativeBuiltinTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             built = subprocess.run(
                 [
-                    str(ROOT / "proteac.py"), str(source),
-                    *(extra_args or []), optimize, "-o", str(executable),
+                    str(ROOT / "proteac.py"),
+                    str(source),
+                    *(extra_args or []),
+                    optimize,
+                    "-o",
+                    str(executable),
                 ],
                 cwd=ROOT,
                 check=False,
@@ -821,9 +789,7 @@ class NativeBuiltinTests(unittest.TestCase):
                 io::println(label.as_str());
             }
         """)
-        self.assertEqual(
-            result.stdout, "10\n12\n7\n-5\n8\n4\n-7\ntrue\n14\nrightleft\n"
-        )
+        self.assertEqual(result.stdout, "10\n12\n7\n-5\n8\n4\n-7\ntrue\n14\nrightleft\n")
 
     def test_skip_reexecutes_the_loop_condition(self):
         result = self.compile_and_run("""
@@ -1605,8 +1571,7 @@ class NativeBuiltinTests(unittest.TestCase):
 
             unmarked = Path(temp) / "unmarked.p"
             unmarked.write_text(
-                "use std::thread; fn worker(value: i64) { } "
-                "fn main() { var handle: *u8 = thread::spawn(worker, 1); }",
+                "use std::thread; fn worker(value: i64) { } fn main() { var handle: *u8 = thread::spawn(worker, 1); }",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ProteaError, "requires a @thread_entry function"):

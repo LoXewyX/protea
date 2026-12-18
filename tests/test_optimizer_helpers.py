@@ -174,14 +174,10 @@ def test_incremental_pressure_profile_matches_full_estimation():
     ]
     cache: dict[int, set[str]] = {}
     profile = FunctionCompiler._pressure_profile(statements, cache)
-    assert profile.maximum() == FunctionCompiler._pressure_with_register_locals(
-        statements, set(), cache
-    )
+    assert profile.maximum() == FunctionCompiler._pressure_with_register_locals(statements, set(), cache)
     for name in ("a", "b"):
         profile.set_name(name, True)
-        assert profile.maximum() == FunctionCompiler._pressure_with_register_locals(
-            statements, {name}, cache
-        )
+        assert profile.maximum() == FunctionCompiler._pressure_with_register_locals(statements, {name}, cache)
         profile.set_name(name, False)
 
 
@@ -216,15 +212,9 @@ def test_register_pressure_reuses_address_taken_analysis_across_trials():
         calls += 1
         return original(value)
 
-    with patch.object(
-        FunctionCompiler, "_address_taken_names", side_effect=count_address_analysis
-    ):
-        first = FunctionCompiler._pressure_with_register_locals(
-            statements, set(), cache
-        )
-        second = FunctionCompiler._pressure_with_register_locals(
-            statements, {"value"}, cache
-        )
+    with patch.object(FunctionCompiler, "_address_taken_names", side_effect=count_address_analysis):
+        first = FunctionCompiler._pressure_with_register_locals(statements, set(), cache)
+        second = FunctionCompiler._pressure_with_register_locals(statements, {"value"}, cache)
 
     assert calls == 3  # The root, `yes`, and `no` blocks are each scanned once.
     assert first == second
@@ -282,12 +272,11 @@ def test_address_taken_by_block_reuses_single_tree_walk():
     from unittest.mock import patch
 
     with patch.object(
-        FunctionCompiler, "_address_taken_names",
+        FunctionCompiler,
+        "_address_taken_names",
         side_effect=AssertionError("precomputed block analysis should be reused"),
     ):
-        pressure = FunctionCompiler._pressure_with_register_locals(
-            statements, {"scalar"}, by_block
-        )
+        pressure = FunctionCompiler._pressure_with_register_locals(statements, {"scalar"}, by_block)
     assert pressure >= 0
 
 
@@ -330,9 +319,7 @@ def test_affine_state_closed_form_matches_step_by_step_iteration():
             index += 1
             states.append(state)
         for steps in range(5):
-            factor, index_scale, offset = _affine_state_closed_form(
-                multiplier, increment, steps
-            )
+            factor, index_scale, offset = _affine_state_closed_form(multiplier, increment, steps)
             expected = states[steps]
             assert 5 * factor + 11 * index_scale + offset == expected
 

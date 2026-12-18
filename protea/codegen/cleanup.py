@@ -21,7 +21,6 @@ class CleanupMixin:
                 return external_name
         raise ProteaError("internal compiler error: array_free runtime symbol is unavailable")
 
-
     def _resource_names_in(self, statements: list[dict[str, Any]]) -> list[str]:
         """Collect owning resources declared in a lexical region, in source order."""
         names: list[str] = []
@@ -48,7 +47,6 @@ class CleanupMixin:
         walk(statements)
         return names
 
-
     def _emit_struct_drop_at(self, typ: StructType, base_offset: int, extra_offset: int = 0) -> None:
         """Emit custom Drop and recursively drop nested struct fields."""
         symbol = self.compiler.drop_methods.get(typ.name)
@@ -62,7 +60,6 @@ class CleanupMixin:
                 self.call(self._array_free_symbol())
             elif isinstance(field_type, StructType) and self.compiler.type_needs_drop(field_type):
                 self._emit_struct_drop_at(field_type, base_offset, extra_offset + field_offset)
-
 
     def _emit_one_resource_cleanup(self, name: str) -> None:
         info = self.lookup(name)
@@ -89,12 +86,10 @@ class CleanupMixin:
             self._emit_struct_drop_at(typ, info["offset"])
             self.emit(skip + ":")
 
-
     def _emit_scope_cleanup(self, names: list[str]) -> None:
         # Reverse declaration order, as deterministic destructors conventionally do.
         for name in reversed(names):
             self._emit_one_resource_cleanup(name)
-
 
     def _gen_scoped_statements(self, statements: list[dict[str, Any]]) -> None:
         names = self._resource_names_in(statements)
@@ -112,7 +107,6 @@ class CleanupMixin:
         self._emit_scope_cleanup(names)
         self.scope_cleanup_stack.pop()
 
-
     def _emit_loop_exit_cleanup(self, loop_index: int | None = None) -> None:
         if not self.loop_scope_depths:
             return
@@ -121,7 +115,6 @@ class CleanupMixin:
         depth = self.loop_scope_depths[loop_index]
         for names in reversed(self.scope_cleanup_stack[depth:]):
             self._emit_scope_cleanup(names)
-
 
     def _emit_ownership_cleanup(self) -> None:
         if not self.ownership_cleanup and not self.drop_cleanup:
@@ -139,7 +132,6 @@ class CleanupMixin:
         if not self.returns_no_value:
             self.emit(f"mov rax, qword [rbp - {self.ownership_return_rax_offset}]")
             self.emit(f"mov rdx, qword [rbp - {self.ownership_return_rdx_offset}]")
-
 
     def _emit_frame_teardown(self) -> None:
         """Restore this function's frame without emitting RET.

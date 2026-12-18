@@ -23,18 +23,14 @@ def string_bytes(text: str) -> str:
 
 class HttpModuleCompileTests(unittest.TestCase):
     def test_handler_example_compiles_and_resolves_net_and_io(self):
-        assembly, imports, _ir = compile_source(
-            ROOT / "examples" / "http_handler_server.p", optimize_level=2
-        )
+        assembly, imports, _ir = compile_source(ROOT / "examples" / "http_handler_server.p", optimize_level=2)
         names = {path.name for path in imports}
         self.assertIn("net.asm", names)
         self.assertIn("io.asm", names)
         self.assertIn("__protea_mod_std__http__serve", assembly)
 
     def test_routing_example_compiles_and_resolves_routes(self):
-        assembly, imports, _ir = compile_source(
-            ROOT / "examples" / "http_server.p", optimize_level=2
-        )
+        assembly, imports, _ir = compile_source(ROOT / "examples" / "http_server.p", optimize_level=2)
         names = {path.name for path in imports}
         self.assertIn("net.asm", names)
         self.assertIn("io.asm", names)
@@ -108,13 +104,18 @@ class HttpFramingHardeningTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             build = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if build.returncode:
                 raise AssertionError(build.stderr)
             server = subprocess.Popen(
-                [str(executable)], cwd=ROOT,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                [str(executable)],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
             )
             try:
                 deadline = time.time() + 5
@@ -127,35 +128,16 @@ class HttpFramingHardeningTests(unittest.TestCase):
                             raise AssertionError("server did not start") from None
                         time.sleep(0.05)
 
-                huge_cl = (
-                    b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: "
-                    + b"9" * 40 + b"\r\n\r\n"
-                )
-                self.assertTrue(
-                    self._probe(port, huge_cl).startswith(b"HTTP/1.1 413")
-                )
+                huge_cl = b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: " + b"9" * 40 + b"\r\n\r\n"
+                self.assertTrue(self._probe(port, huge_cl).startswith(b"HTTP/1.1 413"))
 
-                huge_chunk = (
-                    b"POST / HTTP/1.1\r\nHost: x\r\n"
-                    b"Transfer-Encoding: chunked\r\n\r\n"
-                    + b"F" * 40 + b"\r\n"
-                )
-                self.assertTrue(
-                    self._probe(port, huge_chunk).startswith(b"HTTP/1.1 413")
-                )
+                huge_chunk = b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + b"F" * 40 + b"\r\n"
+                self.assertTrue(self._probe(port, huge_chunk).startswith(b"HTTP/1.1 413"))
 
-                ambiguous = (
-                    b"POST / HTTP/1.1\r\nHost: x\r\n"
-                    b"Content-Length: 5, 5\r\n\r\nhello"
-                )
-                self.assertTrue(
-                    self._probe(port, ambiguous).startswith(b"HTTP/1.1 413")
-                )
+                ambiguous = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\nhello"
+                self.assertTrue(self._probe(port, ambiguous).startswith(b"HTTP/1.1 413"))
 
-                conflict = (
-                    b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n"
-                    b"Transfer-Encoding: chunked\r\n\r\nhello"
-                )
+                conflict = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello"
                 self.assertEqual(self._probe(port, conflict), b"")
             finally:
                 server.terminate()
@@ -769,14 +751,19 @@ class HttpSmugglingHardeningTests(unittest.TestCase):
         source.write_text(source_text, encoding="utf-8")
         build = subprocess.run(
             [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-            cwd=ROOT, check=False, text=True, capture_output=True,
+            cwd=ROOT,
+            check=False,
+            text=True,
+            capture_output=True,
         )
         if build.returncode:
             temp.cleanup()
             raise AssertionError(build.stderr)
         server = subprocess.Popen(
-            [str(executable)], cwd=ROOT,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            [str(executable)],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
         deadline = time.time() + 5
         while True:
@@ -802,8 +789,7 @@ class HttpSmugglingHardeningTests(unittest.TestCase):
                 # chunked must be the only coding, not merely present.
                 b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n",
                 # Repeated framing fields are ambiguous between parsers.
-                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n"
-                b"Transfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
+                b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
                 # Whitespace before the colon hides the field from this parser.
                 b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello",
                 # obs-fold continuation lines are forbidden by RFC 7230.
@@ -817,8 +803,7 @@ class HttpSmugglingHardeningTests(unittest.TestCase):
             self.assertEqual(
                 self._probe(
                     port,
-                    b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
-                    b"5\r\nhelloX0\r\n\r\n",
+                    b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloX0\r\n\r\n",
                 ),
                 b"",
             )
@@ -828,9 +813,7 @@ class HttpSmugglingHardeningTests(unittest.TestCase):
                 b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5 5\r\n\r\nhello",
             ]
             for request in rejected_with_status:
-                self.assertTrue(
-                    self._probe(port, request).startswith(b"HTTP/1.1 413"), request
-                )
+                self.assertTrue(self._probe(port, request).startswith(b"HTTP/1.1 413"), request)
         finally:
             server.terminate()
             try:

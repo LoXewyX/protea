@@ -34,7 +34,6 @@ class IntrinsicOpsMixin:
     def gen_expr_match(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         self.gen_match_expr(node)
 
-
     def gen_fma_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         """Lower `fma_f64(a, b, c)` to `a * b + c` in one rounded operation.
 
@@ -120,7 +119,6 @@ class IntrinsicOpsMixin:
             self.emit("movq rax, xmm0")
         self.emit(done + ":")
 
-
     def gen_float_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         """Lower the floating-point bit intrinsics.
 
@@ -130,11 +128,7 @@ class IntrinsicOpsMixin:
         """
         if len(args) != 1:
             raise ProteaError(f"intrinsic {name} expects exactly one argument")
-        if (
-            name == "sqrt_f64"
-            and self.expr_type(args[0]) == "f64"
-            and self._is_float64_tree(args[0])
-        ):
+        if name == "sqrt_f64" and self.expr_type(args[0]) == "f64" and self._is_float64_tree(args[0]):
             # The argument is already an XMM tree, so the value never has to
             # visit a GPR: square it where the tree left it. `f32` keeps the
             # old path because that tree only produces f64 values.
@@ -151,7 +145,6 @@ class IntrinsicOpsMixin:
             self.emit("movd xmm0, eax")
             self.emit("sqrtss xmm0, xmm0")
             self.emit("movd eax, xmm0")
-
 
     def gen_rounding_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         """Round an f64 to an integer value with SSE4.1 `roundsd`.
@@ -208,7 +201,6 @@ class IntrinsicOpsMixin:
         self.emit(f"jmp {done}")
         self.emit(integral + ":")
         self.emit(done + ":")
-
 
     def gen_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         if len(args) != 1:
@@ -274,7 +266,6 @@ class IntrinsicOpsMixin:
         if self.compiler.probe_cpu or name in ("leading_zeros", "trailing_zeros"):
             self.emit(done + ":")
 
-
     def gen_simd_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         """Emit a 256-bit SIMD operation with a scalar four-lane fallback."""
         spec = SIMD_INTRINSICS[name]
@@ -329,7 +320,6 @@ class IntrinsicOpsMixin:
             self.emit(done + ":")
         self.emit("xor eax, eax")
 
-
     def gen_avx2_compare_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         """Compare four i64 lanes and return a four-bit equality mask."""
         spec = AVX2_COMPARE_INTRINSICS[name]
@@ -375,7 +365,6 @@ class IntrinsicOpsMixin:
             self.emit(done + ":")
         self.emit("movzx rax, al")
 
-
     def gen_avx2_byte_compare_intrinsic(self, name: str, args: list[dict[str, Any]]) -> None:
         """Compare 32 bytes and return a 32-bit equality mask."""
         spec = AVX2_COMPARE_INTRINSICS[name]
@@ -419,7 +408,6 @@ class IntrinsicOpsMixin:
 
         if self.compiler.probe_cpu:
             self.emit(done + ":")
-
 
     def gen_power(self, node: dict[str, Any]) -> None:
         """Integer exponentiation by squaring; negative runtime exponents trap."""
@@ -474,7 +462,6 @@ class IntrinsicOpsMixin:
         self.emit(done + ":")
         self.release_temp(base)
 
-
     @staticmethod
     def _emits_canonical_bool(node: dict[str, Any]) -> bool:
         """True when evaluating ``node`` leaves exactly 0 or 1 in RAX.
@@ -494,7 +481,6 @@ class IntrinsicOpsMixin:
             return node.get("op") in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "and", "or")
         return False
 
-
     def gen_logic(self, node: dict[str, Any]) -> None:
         op = node["op"]
         is_and = op in ("&&", "and")
@@ -512,7 +498,6 @@ class IntrinsicOpsMixin:
         self.emit(short + ":")
         self.emit(f"mov rax, {0 if is_and else 1}")
         self.emit(done + ":")
-
 
     def gen_membership(self, node: dict[str, Any]) -> None:
         array = node["right"]
@@ -608,7 +593,6 @@ class IntrinsicOpsMixin:
         self.emit(done + ":")
         self.release_temp(needle)
 
-
     def _gen_range_membership(self, node: dict[str, Any], array: dict[str, Any], array_type: Any) -> None:
         element_type = array_type.element
         unsigned = is_unsigned_integer(element_type)
@@ -680,7 +664,6 @@ class IntrinsicOpsMixin:
         self.emit(f"{done}:")
         self.release_temp(needle)
 
-
     def _branchless_match_arms(
         self, node: dict[str, Any]
     ) -> tuple[Any, list[tuple[int, dict[str, Any]]], dict[str, Any]] | None:
@@ -694,11 +677,7 @@ class IntrinsicOpsMixin:
         cases: list[tuple[int, dict[str, Any]]] = []
         wildcard = None
         for index, arm in enumerate(arms):
-            if (
-                arm.get("guard") is not None
-                or arm.get("_binding") is not None
-                or arm.get("value") is None
-            ):
+            if arm.get("guard") is not None or arm.get("_binding") is not None or arm.get("value") is None:
                 return None
             patterns = arm.get("patterns", [])
             if len(patterns) != 1:
@@ -719,10 +698,7 @@ class IntrinsicOpsMixin:
             return None
         return scrutinee_type, cases, wildcard
 
-
-    def _try_gen_value_table_match(
-        self, node: dict[str, Any], reg: str, scrutinee: tuple[str, str]
-    ) -> bool:
+    def _try_gen_value_table_match(self, node: dict[str, Any], reg: str, scrutinee: tuple[str, str]) -> bool:
         """Dispatch a dense literal integer `match` through a `.rodata` table.
 
         When every arm (including the final wildcard) yields an integer
@@ -739,9 +715,7 @@ class IntrinsicOpsMixin:
         scrutinee_type = self.expr_type(node["value"])
         if scrutinee_type not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"):
             return False
-        if self.expr_type(node) not in (
-            "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "char", "bool"
-        ):
+        if self.expr_type(node) not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "char", "bool"):
             return False
         arms = node["arms"]
         if len(arms) < 4:
@@ -861,9 +835,7 @@ class IntrinsicOpsMixin:
             self.emit(f"mov {reg}, rax")
             for value, arm_value in reversed(cases):
                 self.gen_expr(arm_value)
-                self._emit_flags_compare(
-                    ("mem", "qword [rsp]", scrutinee_type), ("imm", value, scrutinee_type)
-                )
+                self._emit_flags_compare(("mem", "qword [rsp]", scrutinee_type), ("imm", value, scrutinee_type))
                 self.emit(f"cmove {reg}, rax")
             self.emit(f"mov rax, {reg}")
             self.pop(reg)
@@ -878,10 +850,7 @@ class IntrinsicOpsMixin:
         self.release_temp(scrutinee)
         return True
 
-
-    def _jump_table_match_arms(
-        self, node: dict[str, Any]
-    ) -> tuple[int, int, list[int], list[dict[str, Any]]] | None:
+    def _jump_table_match_arms(self, node: dict[str, Any]) -> tuple[int, int, list[int], list[dict[str, Any]]] | None:
         """Plan a jump table over literal patterns with arbitrary arm bodies."""
         scrutinee_type = self.expr_type(node["value"])
         if scrutinee_type not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"):
@@ -892,11 +861,7 @@ class IntrinsicOpsMixin:
         keys: dict[int, int] = {}
         default_index = None
         for index, arm in enumerate(arms):
-            if (
-                arm.get("guard") is not None
-                or arm.get("_binding") is not None
-                or arm.get("value") is None
-            ):
+            if arm.get("guard") is not None or arm.get("_binding") is not None or arm.get("value") is None:
                 return None
             patterns = arm.get("patterns", [])
             if not patterns:
@@ -928,7 +893,6 @@ class IntrinsicOpsMixin:
             slots[key - low] = arm_index
         return low, span, slots, [arm["value"] for arm in arms]
 
-
     def _prefer_jump_table_dispatch(self, node: dict[str, Any]) -> bool:
         """Pick the jump table once evaluating every arm costs more than a mispredict.
 
@@ -951,10 +915,7 @@ class IntrinsicOpsMixin:
         costs.append(arm_value_cost(wildcard))
         return prefers_jump_table(costs)
 
-
-    def _try_gen_jump_table_match(
-        self, node: dict[str, Any], reg: str, scrutinee: tuple[str, str]
-    ) -> bool:
+    def _try_gen_jump_table_match(self, node: dict[str, Any], reg: str, scrutinee: tuple[str, str]) -> bool:
         """Dispatch a dense literal `match` with one indirect jump per evaluation.
 
         Only the selected arm is evaluated, so the cost does not grow with the
@@ -976,9 +937,7 @@ class IntrinsicOpsMixin:
         busy.add(reg)
         busy |= set(self.reserved_loop_regs)
         # Caller-saved scratch only: the table lookup must not disturb a local.
-        scratch = [
-            name for name in ("r11", "rcx", "rdx", "r10", "r8", "r9") if name not in busy
-        ]
+        scratch = [name for name in ("r11", "rcx", "rdx", "r10", "r8", "r9") if name not in busy]
         if len(scratch) < 3:
             return False
         base, index_reg, limit_reg = scratch[0], scratch[1], scratch[2]
@@ -1001,7 +960,6 @@ class IntrinsicOpsMixin:
         self.emit("dd " + ", ".join(f"{arm_labels[index]} - {table_label}" for index in slots))
         self.emit(done + ":")
         return True
-
 
     def gen_match_arm_block(self, block: list[dict[str, Any]]) -> None:
         """Evaluate a `=> { ... }` arm, yielding its tail expression if any."""
@@ -1035,10 +993,7 @@ class IntrinsicOpsMixin:
 
         if self._try_gen_value_table_match(node, reg, scrutinee):
             return
-        if (
-            self._prefer_jump_table_dispatch(node)
-            and self._try_gen_jump_table_match(node, reg, scrutinee)
-        ):
+        if self._prefer_jump_table_dispatch(node) and self._try_gen_jump_table_match(node, reg, scrutinee):
             return
         if self._try_gen_branchless_match(node, reg, scrutinee):
             return

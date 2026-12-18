@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__
@@ -30,6 +30,7 @@ from .modules import (
 from .optimizer import optimize
 from .parser import Parser
 from .path_aliases import PathAlias, parse_path_aliases
+from .progress import report
 from .sema import SemanticAnalyzer
 from .synthesis import synthesize_attributes
 
@@ -71,7 +72,7 @@ def prune_unused_std_assembly(imports: list[Path], assembly: str, std_assembly_i
     different function in that same object.
     """
     # Only prune files pulled in by a standard-module manifest. A user may
-    # explicitly import an assembly file located under lib/std/ and must retain
+    # explicitly import an assembly file located under stdlib/std/ and must retain
     # that import even if its symbols do not match the manifest's conventions.
     candidates = [path for path in imports if path.suffix == ".asm" and path in std_assembly_imports]
     if not candidates:
@@ -148,6 +149,7 @@ def compile_source(
         cfg_context = CfgContext.from_specs(cfg)
     except ValueError as exc:
         raise ProteaError(str(exc)) from exc
+    report("Parsing", source_path.name)
     try:
         source = source_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
@@ -167,20 +169,16 @@ def compile_source(
         if any(function["name"] == "main" for function in parsed.get("funcs", [])):
             raise ProteaError("--test: source already defines main; remove it so the test runner can synthesize one")
         calls = "\n".join(
-            f"    {name}();\n    std::io::println(\"ok {index} - {name}\");"
-            for index, name in enumerate(tests, 1)
+            f'    {name}();\n    std::io::println("ok {index} - {name}");' for index, name in enumerate(tests, 1)
         )
-        source = (
-            f"{source}\nfn main() {{\n"
-            f"    std::io::println(\"1..{len(tests)}\");\n"
-            f"{calls}\n}}\n"
-        )
+        source = f'{source}\nfn main() {{\n    std::io::println("1..{len(tests)}");\n{calls}\n}}\n'
         try:
             parsed = Parser(tokenize(source), cfg=cfg_context, path=source_path).parse()
         except ProteaError as exc:
             exc.add_location(path=source_path)
             raise
     try:
+        report("Loading", "modules and imports")
         parsed = lower_async_await(parsed)
         parsed = expand_protea_modules(
             parsed,
@@ -198,6 +196,7 @@ def compile_source(
             # `@unused` attributes on used items still produce W0101.
             parsed["_allow_unused"] = True
         clear_warnings()
+        report("Checking", f"{len(parsed.get('funcs', []))} functions")
         checked = SemanticAnalyzer(parsed).run()
         checked = prune_unused_module_declarations(checked)
         ir = lower_to_ir(checked, take_ownership=True)
@@ -223,6 +222,7 @@ def compile_source(
     compiler_program = ir.to_dict()
     compiler_program["_asm_globals"] = checked.get("_asm_globals", {})
     compiler_program["_opt_level"] = optimize_level
+    report("Generating", f"{len(ir.functions)} functions")
     compiler = AssemblyCompiler(compiler_program, cpu_mode=cpu_mode)
     try:
         assembly = compiler.compile()
@@ -240,9 +240,7 @@ def compile_source(
     return assembly, imports, ir_text
 
 
-def report_warnings(
-    deny: bool = False, levels: dict[str, str] | None = None
-) -> None:
+def report_warnings(deny: bool = False, levels: dict[str, str] | None = None) -> None:
     """Print the warnings of the last compile and clear them.
 
     ``levels`` maps a diagnostic code to ``allow``, ``warn`` or ``deny``, from
@@ -309,8 +307,7 @@ def validate_static_imports(imports: list[Path]) -> None:
             raise ProteaError(f"cannot read imported assembly {path}: {exc}") from exc
         if _MAPPING_SYSCALL.search(text):
             raise ProteaError(
-                f"imported assembly module {path} allocates memory "
-                "with a mapping syscall; remove the mapping"
+                f"imported assembly module {path} allocates memory with a mapping syscall; remove the mapping"
             )
 
 
@@ -390,7 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--std-path",
         type=Path,
-        help="library root containing std/ (defaults to bundled lib/ or PROTEA_STD_PATH)",
+        help="library root containing std/ (defaults to bundled stdlib/ or PROTEA_STD_PATH)",
     )
     ap.add_argument(
         "--project-root",
@@ -439,14 +436,8 @@ def main(argv: list[str] | None = None) -> int:
             code, separator, level = entry.partition("=")
             code = code.strip()
             level = level.strip()
-            if (
-                not separator
-                or not re.fullmatch(r"[EW]\d{4}", code)
-                or level not in ("allow", "warn", "deny")
-            ):
-                raise ProteaError(
-                    "--warn expects CODE=LEVEL, for example W0301=allow"
-                )
+            if not separator or not re.fullmatch(r"[EW]\d{4}", code) or level not in ("allow", "warn", "deny"):
+                raise ProteaError("--warn expects CODE=LEVEL, for example W0301=allow")
             warn_levels[code] = level
         asm_text, imports, ir_text = compile_source(
             source_path,
@@ -475,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         asm_path = Path(args.emit_asm).resolve() if args.emit_asm else output_path.with_suffix(".asm")
         asm_path.parent.mkdir(parents=True, exist_ok=True)
+        report("Writing", asm_path.name)
         asm_path.write_text(asm_text, encoding="utf-8")
 
         nasm = shutil.which("nasm")
@@ -492,25 +484,34 @@ def main(argv: list[str] | None = None) -> int:
             # for the multi-megabyte generated file; -O1 emits the same program
             # (it only chooses shorter jump encodings) about ten times faster.
             nasm_flags = ["-f", "elf64", "-O1"]
-            generated_obj = tempdir / "program.o"
-            generated_asm = tempdir / "program.asm"
-            generated_asm.write_text(split_asm_sections(asm_text), encoding="utf-8")
             cc = shutil.which("cc") or shutil.which("gcc")
             object_cache = output_path.parent / ".protea-cache" / "objects"
             object_cache.mkdir(parents=True, exist_ok=True)
-            objects: list[str] = []
+            no_cache = bool(os.environ.get("PROTEA_NO_OBJECT_CACHE"))
+            split_program = split_asm_sections(asm_text)
+            program_digest = hashlib.sha256()
+            program_digest.update(b"program\0")
+            program_digest.update(" ".join(nasm_flags).encode())
+            program_digest.update(b"\0")
+            program_digest.update(split_program.encode())
+            cached_program = object_cache / f"program-{program_digest.hexdigest()[:32]}.o"
+            objects: list[str] = [str(cached_program)]
             # (command, temporary object path, final cached path); only tools
             # that actually need to run are launched, all in parallel below.
-            pending: list[tuple[list[str], Path, Path | None]] = [
-                (
-                    # The synthesized program initializes a few .bss slots;
-                    # NASM's generic warning is noise here, so keep it quiet.
-                    [nasm, *nasm_flags, "-w-other", str(generated_asm), "-o", str(generated_obj)],
-                    generated_obj,
-                    None,
+            pending: list[tuple[list[str], Path, Path | None]] = []
+            if no_cache or not cached_program.is_file():
+                generated_obj = tempdir / "program.o"
+                generated_asm = tempdir / "program.asm"
+                generated_asm.write_text(split_program, encoding="utf-8")
+                pending.append(
+                    (
+                        # The synthesized program initializes a few .bss slots;
+                        # NASM's generic warning is noise here, so keep it quiet.
+                        [nasm, *nasm_flags, "-w-other", str(generated_asm), "-o", str(generated_obj)],
+                        generated_obj,
+                        cached_program,
+                    )
                 )
-            ]
-            objects.append(str(generated_obj))
             scheduled_digests: dict[str, Path] = {}
             for index, imported in enumerate(imports):
                 digest = hashlib.sha256()
@@ -520,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
                 digest_hex = digest.hexdigest()[:32]
                 cached_obj = object_cache / f"{digest_hex}.o"
                 objects.append(str(cached_obj))
-                if cached_obj.is_file() and not os.environ.get("PROTEA_NO_OBJECT_CACHE"):
+                if cached_obj.is_file() and not no_cache:
                     continue
                 if digest_hex in scheduled_digests:
                     continue
@@ -549,16 +550,19 @@ def main(argv: list[str] | None = None) -> int:
                 wanted_jobs = max(1, int(raw_jobs)) if raw_jobs else min(8, os.cpu_count() or 1)
             except ValueError:
                 wanted_jobs = 1
-            worker_count = min(wanted_jobs, len(pending))
-            if worker_count > 1:
-                with ThreadPoolExecutor(max_workers=worker_count) as pool:
-                    list(pool.map(run_assembler, [command for command, _obj, _cached in pending]))
-            else:
-                for command, _obj, _cached in pending:
-                    run_assembler(command)
-            for _command, obj, cached_obj in pending:
-                if cached_obj is not None:
-                    shutil.move(str(obj), str(cached_obj))
+            if pending:
+                worker_count = min(wanted_jobs, len(pending))
+                report("Assembling", f"{len(pending)} input(s)")
+                if worker_count > 1:
+                    with ThreadPoolExecutor(max_workers=worker_count) as pool:
+                        list(pool.map(run_assembler, [command for command, _obj, _cached in pending]))
+                else:
+                    for command, _obj, _cached in pending:
+                        run_assembler(command)
+                for _command, obj, cached_target in pending:
+                    if cached_target is not None:
+                        shutil.move(str(obj), str(cached_target))
+            report("Linking", output_path.name)
             subprocess.run([linker, "--gc-sections", "-o", str(output_path), *objects], check=True)
 
         print(f"Built {output_path}")

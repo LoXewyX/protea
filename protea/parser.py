@@ -36,6 +36,7 @@ from .typesys import (
     type_name,
 )
 
+
 def _parse_integer_token(token: Token) -> int:
     try:
         return parse_integer_token(token.value)
@@ -262,7 +263,7 @@ class Parser:
             for key, child in value.items():
                 if key not in ("_line", "_col", "_path"):
                     self._fill_locations(child, token)
-        elif (type(value) is list or type(value) is tuple):
+        elif type(value) is list or type(value) is tuple:
             for child in value:
                 self._fill_locations(child, token)
 
@@ -296,10 +297,7 @@ class Parser:
 
     def _thread_fn_error(self, token: Any, *, method: bool = False) -> ProteaError:
         if method:
-            detail = (
-                "methods cannot be thread entry points; use a free function "
-                "marked `@thread_entry`"
-            )
+            detail = "methods cannot be thread entry points; use a free function marked `@thread_entry`"
         else:
             detail = "use `@thread_entry fn` for a spawn-compatible function"
         return ProteaError(
@@ -430,8 +428,7 @@ class Parser:
                 element = self._parse_type_core()
                 self.expect("]")
                 if not isinstance(element, str) or not (
-                    is_numeric(element)
-                    or element in ("bool", "char", "error", "&str")
+                    is_numeric(element) or element in ("bool", "char", "error", "&str")
                 ):
                     raise ProteaError("slices require a supported scalar or &str element type")
                 return SliceType(element, mutable)
@@ -632,14 +629,12 @@ class Parser:
                 raise ProteaError(
                     "multiple ret values must be scalar values; &str, slices, and arrays are not supported in a multi-ret signature"
                 )
+
         def error_like(t):
-            return (
-                    t == "error" or (isinstance(t, NullableType) and getattr(t, "element", None) == "error")
-                )
+            return t == "error" or (isinstance(t, NullableType) and getattr(t, "element", None) == "error")
+
         if any(error_like(typ) for typ in items) and not error_like(items[-1]):
-            raise ProteaError(
-                "when present, error must be the final function result (Go-style convention)"
-            )
+            raise ProteaError("when present, error must be the final function result (Go-style convention)")
         return MultiReturnType(tuple(items))
 
     def parse_return_type(self, default: Any, allow_bare_multi: bool = False) -> Any:
@@ -800,9 +795,7 @@ class Parser:
                 raise self._async_fn_error(async_token)
             is_async = True
         if self.at("thread"):
-            raise self._thread_fn_error(
-                self.tok(), method=method_owner is not None or declaration_only
-            )
+            raise self._thread_fn_error(self.tok(), method=method_owner is not None or declaration_only)
         self.expect("fn")
         previous_f16_allowed = self._f16_allowed
         previous_function_depth = self._function_depth
@@ -812,9 +805,7 @@ class Parser:
         type_params, lifetimes = self._parse_generic_params()
         params = self.parse_params()
         explicit_ret = self.at("->")
-        ret = self.parse_return_type(
-            "void" if declaration_only else "infer", allow_bare_multi=True
-        )
+        ret = self.parse_return_type("void" if declaration_only else "infer", allow_bare_multi=True)
         if declaration_only:
             self.expect(";")
             self._f16_allowed = previous_f16_allowed
@@ -915,9 +906,7 @@ class Parser:
                 return f"{name}({argument})"
             if values:
                 allowed = " or ".join(repr(value) for value in values)
-                raise ProteaError(
-                    f"@{name} accepts only the optional arguments {allowed}"
-                )
+                raise ProteaError(f"@{name} accepts only the optional arguments {allowed}")
             raise ProteaError(f"@{name} does not take an argument")
         suffix = f"({argument})" if argument is not None else ""
         raise ProteaError(f"unsupported function attribute @{name}{suffix}")
@@ -926,11 +915,7 @@ class Parser:
         """Parse a parameterised attribute declared in a module manifest."""
         args = list(spec.get("args", ()))
         required = list(spec.get("required", ()))
-        defaults = {
-            key: str(value)
-            for key, value in (spec.get("defaults") or {}).items()
-            if key in args
-        }
+        defaults = {key: str(value) for key, value in (spec.get("defaults") or {}).items() if key in args}
         self.expect("(")
         fields: dict[str, str] = {}
         if spec.get("positional") and self.tok().kind == "STRING":
@@ -939,14 +924,11 @@ class Parser:
                 value_token = self.take()
                 if value_token.kind != "STRING":
                     raise ProteaError(
-                        f"{value_token.line}:{value_token.col}: @{name} "
-                        "positional arguments must be string literals"
+                        f"{value_token.line}:{value_token.col}: @{name} positional arguments must be string literals"
                     )
                 value = ast.literal_eval(value_token.value)
                 if not isinstance(value, str):
-                    raise ProteaError(
-                        f"@{name} positional arguments must be string literals"
-                    )
+                    raise ProteaError(f"@{name} positional arguments must be string literals")
                 values.append(value)
                 if not self.at(","):
                     break
@@ -954,15 +936,10 @@ class Parser:
                 if self.at(")"):
                     break
                 if self.tok().kind != "STRING":
-                    raise ProteaError(
-                        f"@{name} cannot mix positional and named arguments"
-                    )
+                    raise ProteaError(f"@{name} cannot mix positional and named arguments")
             if len(values) > len(args):
                 expected = ", ".join(repr(item) for item in args)
-                raise ProteaError(
-                    f"@{name} accepts at most {len(args)} positional "
-                    f"arguments; expected {expected}"
-                )
+                raise ProteaError(f"@{name} accepts at most {len(args)} positional arguments; expected {expected}")
             offset = len(args) - len(values)
             for index, value in enumerate(values):
                 fields[args[offset + index]] = value
@@ -1008,7 +985,7 @@ class Parser:
                 raise ProteaError(f"@{name} {key} must be non-empty printable ASCII without quotes or backslashes")
         constraints = spec.get("constraints") or {}
         for key, rule in constraints.items():
-            if key not in ordered or not type(rule) is dict:
+            if key not in ordered or type(rule) is not dict:
                 continue
             prefix = rule.get("prefix")
             if prefix is not None and not ordered[key].startswith(prefix):
@@ -1076,9 +1053,7 @@ class Parser:
                     raise ProteaError(f"duplicate @{name}(...) attribute")
                 values = self._parse_spec_attribute(name, attribute_spec)
                 attribute_data[name] = values
-                rendered = name + "(" + ", ".join(
-                    f"{key}: " + json.dumps(value) for key, value in values.items()
-                ) + ")"
+                rendered = name + "(" + ", ".join(f"{key}: " + json.dumps(value) for key, value in values.items()) + ")"
                 attributes.append(rendered)
                 self._finish_attribute(bracketed)
                 continue
@@ -1139,7 +1114,7 @@ class Parser:
                 raise ProteaError(
                     "unsupported derive "
                     + repr(derive)
-                    + "; derives defined in lib/std/**/*.pmod.yaml: "
+                    + "; derives defined in stdlib/std/**/*.pmod.yaml: "
                     + ", ".join(sorted(specs))
                 )
             seen.append(derive)
@@ -1147,9 +1122,7 @@ class Parser:
             requires = specs[derive].get("requires", ())
             for dependency in requires:
                 if dependency not in seen:
-                    raise ProteaError(
-                        f"@derive({derive}) requires @derive({dependency}) as well"
-                    )
+                    raise ProteaError(f"@derive({derive}) requires @derive({dependency}) as well")
         methods: list[dict[str, Any]] = []
         for derive in seen:
             result = attributes.derive_methods(self, declaration, derive)
@@ -1235,9 +1208,7 @@ class Parser:
         self.expect("}")
         return {"name": name, "methods": methods}
 
-    def parse_trait_block(
-        self, *, class_visibility: str = "priv"
-    ) -> dict[str, Any]:
+    def parse_trait_block(self, *, class_visibility: str = "priv") -> dict[str, Any]:
         if self.at("class"):
             self.take()
         else:
@@ -1561,13 +1532,9 @@ class Parser:
         if isinstance(typ, ArrayType):
             return ArrayType(self._rewrite_inline_type(typ.element, names), typ.count)
         if isinstance(typ, DynamicArrayType):
-            return DynamicArrayType(
-                self._rewrite_inline_type(typ.element, names), typ.growth
-            )
+            return DynamicArrayType(self._rewrite_inline_type(typ.element, names), typ.growth)
         if isinstance(typ, SliceType):
-            return SliceType(
-                self._rewrite_inline_type(typ.element, names), typ.mutable, typ.step
-            )
+            return SliceType(self._rewrite_inline_type(typ.element, names), typ.mutable, typ.step)
         if isinstance(typ, RangeType):
             return RangeType(self._rewrite_inline_type(typ.element, names))
         if isinstance(typ, MultiReturnType):
@@ -1694,9 +1661,7 @@ class Parser:
             exc.add_location(path=self.path, line=token.line, col=token.col)
             raise
 
-    def _parse_module_const_entry(
-        self, public: bool, protected: bool | None, attributes: list[str]
-    ) -> dict[str, Any]:
+    def _parse_module_const_entry(self, public: bool, protected: bool | None, attributes: list[str]) -> dict[str, Any]:
         name = self.ident()
         self.expect(":")
         const_type = self._parse_type_core()
@@ -1733,9 +1698,7 @@ class Parser:
             typ = "infer"
         else:
             token = self.tok()
-            raise ProteaError(
-                f"{token.line}:{token.col}: expected ':' with a type or '=' with an inferred type"
-            )
+            raise ProteaError(f"{token.line}:{token.col}: expected ':' with a type or '=' with an inferred type")
         if typ == "void":
             raise ProteaError("variables cannot have type void")
         init = None
@@ -1789,11 +1752,7 @@ class Parser:
             if self.at("<eof>"):
                 token = self.tok()
                 raise ProteaError(f"{token.line}:{token.col}: unterminated declaration group")
-            entries.append(
-                self._parse_module_global_entry(
-                    mutable, public, protected, attributes
-                )
-            )
+            entries.append(self._parse_module_global_entry(mutable, public, protected, attributes))
             if self.at(",") or self.at(";"):
                 self.take()
             elif not self.at("}"):
@@ -1826,7 +1785,9 @@ class Parser:
             attributes, enabled, repr_c, derives, attribute_data = self._parse_item_attributes()
             if attribute_data:
                 token = self.tok()
-                on_function = self.at("fn") or self.at("pub") or self.at("prot") or self.at("noinline") or self.at("inline")
+                on_function = (
+                    self.at("fn") or self.at("pub") or self.at("prot") or self.at("noinline") or self.at("inline")
+                )
                 for attribute_name in attribute_data:
                     targets = _load_attribute_specs().get(attribute_name, {}).get("targets", ())
                     if on_function and (not targets or "fn" in targets):
@@ -1836,9 +1797,7 @@ class Parser:
                     )
             public_declaration = False
             protected_declaration = False
-            if (self.at("pub") or self.at("prot")) and self.peek().value in (
-                "type", "enum", "iface", "class"
-            ):
+            if (self.at("pub") or self.at("prot")) and self.peek().value in ("type", "enum", "iface", "class"):
                 protected_declaration = self.at("prot")
                 self.take()
                 public_declaration = True
@@ -1914,14 +1873,8 @@ class Parser:
             elif self.at("class"):
                 if invalid_attributes:
                     raise ProteaError("only @unused is valid on an implementation block")
-                class_visibility = (
-                    "prot" if protected_declaration
-                    else "pub" if public_declaration
-                    else "priv"
-                )
-                implementation = self.parse_trait_block(
-                    class_visibility=class_visibility
-                )
+                class_visibility = "prot" if protected_declaration else "pub" if public_declaration else "priv"
+                implementation = self.parse_trait_block(class_visibility=class_visibility)
                 implementation["public"] = public_declaration
                 implementation["protected"] = protected_declaration
                 implementation["attributes"] = list(attributes)
@@ -1966,9 +1919,7 @@ class Parser:
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif self.at("import"):
                 token = self.tok()
-                raise ProteaError(
-                    f"{token.line}:{token.col}: the `import` keyword was removed; use `use` instead"
-                )
+                raise ProteaError(f"{token.line}:{token.col}: the `import` keyword was removed; use `use` instead")
             elif self.at("use"):
                 keyword_token = self.tok()
                 self.take()
@@ -2126,59 +2077,35 @@ class Parser:
                 if self.at("const"):
                     self.take()
                     if self.at("{"):
-                        constants.extend(
-                            self._parse_grouped_module_consts(True, protected, attributes)
-                        )
+                        constants.extend(self._parse_grouped_module_consts(True, protected, attributes))
                     else:
-                        constants.append(
-                            self._parse_module_const_entry(True, protected, attributes)
-                        )
+                        constants.append(self._parse_module_const_entry(True, protected, attributes))
                         self.optional_semicolon()
                     self._rollback_item(enabled, lengths, struct_names, generated_before)
                     continue
                 mutable = self.take().value == "var"
                 if self.at("{"):
-                    globals.extend(
-                        self._parse_grouped_module_globals(
-                            mutable, True, protected, attributes
-                        )
-                    )
+                    globals.extend(self._parse_grouped_module_globals(mutable, True, protected, attributes))
                 else:
-                    globals.append(
-                        self._parse_module_global_entry(
-                            mutable, True, protected, attributes
-                        )
-                    )
+                    globals.append(self._parse_module_global_entry(mutable, True, protected, attributes))
                     self.optional_semicolon()
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
                 continue
             elif self.at("const"):
                 self.take()
                 if self.at("{"):
-                    constants.extend(
-                        self._parse_grouped_module_consts(False, None, attributes)
-                    )
+                    constants.extend(self._parse_grouped_module_consts(False, None, attributes))
                 else:
-                    constants.append(
-                        self._parse_module_const_entry(False, None, attributes)
-                    )
+                    constants.append(self._parse_module_const_entry(False, None, attributes))
                     self.optional_semicolon()
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
                 continue
             elif self.at("var") or self.at("let"):
                 mutable = self.take().value == "var"
                 if self.at("{"):
-                    globals.extend(
-                        self._parse_grouped_module_globals(
-                            mutable, False, None, attributes
-                        )
-                    )
+                    globals.extend(self._parse_grouped_module_globals(mutable, False, None, attributes))
                 else:
-                    globals.append(
-                        self._parse_module_global_entry(
-                            mutable, False, None, attributes
-                        )
-                    )
+                    globals.append(self._parse_module_global_entry(mutable, False, None, attributes))
                     self.optional_semicolon()
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
                 continue
@@ -2219,7 +2146,7 @@ class Parser:
                     # `prot` is public to the compilation unit and carries
                     # this marker for callers that later add stricter scopes.
                     protected=protected,
-                        noinline=noinline,
+                    noinline=noinline,
                     inline=is_inline,
                     attributes=attributes,
                     attribute_data=attribute_data,
@@ -2240,8 +2167,7 @@ class Parser:
         for implementation in impls:
             funcs.extend(implementation["methods"])
         if self.saw_regex_literal and not any(
-            item.get("kind") == "module" and item.get("path") == "std::regex"
-            for item in imports
+            item.get("kind") == "module" and item.get("path") == "std::regex" for item in imports
         ):
             # A `/pattern/` literal desugars to `regex::literal("pattern")`, so
             # the module is imported for the program whether or not the source
@@ -2349,9 +2275,7 @@ class Parser:
                     self.take()
                 if not self.at("}"):
                     token = self.tok()
-                    raise ProteaError(
-                        f"{token.line}:{token.col}: '..' must be the last item in a struct pattern"
-                    )
+                    raise ProteaError(f"{token.line}:{token.col}: '..' must be the last item in a struct pattern")
                 break
             field_name = self.ident()
             if self.at(":"):
@@ -2361,18 +2285,14 @@ class Parser:
                 binding = field_name
             if binding != "_":
                 if binding in seen_bindings:
-                    raise ProteaError(
-                        f"duplicate destination in destructuring declaration: {binding}"
-                    )
+                    raise ProteaError(f"duplicate destination in destructuring declaration: {binding}")
                 seen_bindings.add(binding)
             fields.append((field_name, binding))
             if self.at(","):
                 self.take()
             elif not self.at("}"):
                 token = self.tok()
-                raise ProteaError(
-                    f"{token.line}:{token.col}: expected ',' or '}}' after struct pattern field"
-                )
+                raise ProteaError(f"{token.line}:{token.col}: expected ',' or '}}' after struct pattern field")
         self.expect("}")
         if not fields:
             raise ProteaError("a struct pattern needs at least one field")
@@ -2410,18 +2330,14 @@ class Parser:
                 binding = self.ident()
                 if binding != "_":
                     if binding in seen_bindings:
-                        raise ProteaError(
-                            f"duplicate destination in destructuring declaration: {binding}"
-                        )
+                        raise ProteaError(f"duplicate destination in destructuring declaration: {binding}")
                     seen_bindings.add(binding)
                 items.append(binding)
             if self.at(","):
                 self.take()
             elif not self.at("]"):
                 token = self.tok()
-                raise ProteaError(
-                    f"{token.line}:{token.col}: expected ',' or ']' after array pattern item"
-                )
+                raise ProteaError(f"{token.line}:{token.col}: expected ',' or ']' after array pattern item")
         self.expect("]")
         if not any(item not in ("..", "_") for item in items):
             raise ProteaError("a destructuring declaration needs at least one binding")
@@ -2444,10 +2360,7 @@ class Parser:
         if kind in ("int", "float", "string", "char", "bool"):
             return True
         if kind == "arraylit":
-            return all(
-                type(item) is dict and Parser._is_literal_constant_value(item)
-                for item in node.get("items", [])
-            )
+            return all(type(item) is dict and Parser._is_literal_constant_value(item) for item in node.get("items", []))
         if kind == "unary" and node.get("op") in ("&", "&mut"):
             inner = node.get("value", {})
             return type(inner) is dict and inner.get("kind") == "arraylit" and Parser._is_literal_constant_value(inner)
@@ -2520,7 +2433,7 @@ class Parser:
                 if typ == "void":
                     raise ProteaError("variables cannot have type void")
                 self.expect("=")
-                init = self.parse_expr()
+                init: Any = self.parse_expr()
                 declarations.append(
                     {
                         "kind": "var",
@@ -2536,9 +2449,7 @@ class Parser:
                         break
                 elif not self.at("}"):
                     token = self.tok()
-                    raise ProteaError(
-                        f"{token.line}:{token.col}: expected ',' or '}}' after grouped declaration"
-                    )
+                    raise ProteaError(f"{token.line}:{token.col}: expected ',' or '}}' after grouped declaration")
             self.expect("}")
             if not declarations:
                 raise ProteaError("a grouped declaration needs at least one binding")
@@ -2616,7 +2527,7 @@ class Parser:
         if typ == "void":
             raise ProteaError("variables cannot have type void")
         init = None
-        map_fields = None
+        map_fields: list[tuple[str, dict[str, Any]]] | None = None
         if self.at("="):
             self.take()
             if self._looks_like_map_literal():
@@ -2947,12 +2858,7 @@ class Parser:
             self._finish_attribute(bracketed)
             spec = _load_attribute_specs().get(name)
             targets = spec.get("targets", ()) if spec is not None else ()
-            if (
-                spec is None
-                or spec.get("kind") != "marker"
-                or "statement" not in targets
-                or argument is not None
-            ):
+            if spec is None or spec.get("kind") != "marker" or "statement" not in targets or argument is not None:
                 suffix = f"({argument})" if argument is not None else ""
                 raise ProteaError(f"unsupported statement attribute @{name}{suffix}")
             if name in attributes:
@@ -3019,14 +2925,12 @@ class Parser:
         if self.at("continue"):
             token = self.tok()
             raise ProteaError(
-                f"{token.line}:{token.col}: 'continue' is not a keyword in Protea; "
-                "use 'skip' to continue the loop"
+                f"{token.line}:{token.col}: 'continue' is not a keyword in Protea; use 'skip' to continue the loop"
             )
         if self.at("return"):
             token = self.tok()
             raise ProteaError(
-                f"{token.line}:{token.col}: 'return' is not a keyword in Protea; "
-                "use 'ret' to return from a function"
+                f"{token.line}:{token.col}: 'return' is not a keyword in Protea; use 'ret' to return from a function"
             )
         if self.tok().kind == "LIFETIME" and self.peek().value == ":":
             return self._parse_labeled_loop()
@@ -3262,7 +3166,16 @@ class Parser:
             elif value in ("]", ")"):
                 bracket_depth = max(0, bracket_depth - 1)
             elif bracket_depth == 0 and value in (
-                "==", "!=", "&&", "||", "|>", "<|", "=", "+", "/", "%",
+                "==",
+                "!=",
+                "&&",
+                "||",
+                "|>",
+                "<|",
+                "=",
+                "+",
+                "/",
+                "%",
             ):
                 return False
             if value == "<":
@@ -3332,31 +3245,23 @@ class Parser:
                 # Bare identifier keys, as in `{name: "ada"}`.
                 key = token.value
             else:
-                raise ProteaError(
-                    f"{token.line}:{token.col}: map literal keys must be string literals or identifiers"
-                )
+                raise ProteaError(f"{token.line}:{token.col}: map literal keys must be string literals or identifiers")
             self.take()
             self.expect(":")
             value = self.parse_expr()
             for previous, _ in fields:
                 if previous == key:
-                    raise ProteaError(
-                        f"{token.line}:{token.col}: duplicate key '{key}' in map literal"
-                    )
+                    raise ProteaError(f"{token.line}:{token.col}: duplicate key '{key}' in map literal")
             fields.append((key, value))
             if self.at(","):
                 self.take()
             elif not self.at("}"):
                 token = self.tok()
-                raise ProteaError(
-                    f"{token.line}:{token.col}: expected ',' or '}}' in map literal"
-                )
+                raise ProteaError(f"{token.line}:{token.col}: expected ',' or '}}' in map literal")
         self.expect("}")
         return fields
 
-    def _pipeline_call(
-        self, target: dict[str, Any], value: dict[str, Any], token: Token, side: str
-    ) -> dict[str, Any]:
+    def _pipeline_call(self, target: dict[str, Any], value: dict[str, Any], token: Token, side: str) -> dict[str, Any]:
         """Lower a pipeline step to the call it abbreviates.
 
         `value |> f` becomes `f(value)` and `value |> a.b` becomes
@@ -3394,9 +3299,7 @@ class Parser:
                 "call `receiver.method(...)` directly",
             )
         else:
-            raise ProteaError(
-                f"{token.line}:{token.col}: '{operator}' needs a function or method on its {side} side"
-            )
+            raise ProteaError(f"{token.line}:{token.col}: '{operator}' needs a function or method on its {side} side")
         return self._attach_location(node, token)
 
     def parse_expr(self, min_prec: int = 0) -> dict[str, Any]:
@@ -3494,26 +3397,27 @@ class Parser:
                 # module path.
                 path_token = self.take()
                 body = self._parse_comma_separated_block(allow_tail=True)
-                transformed: list[dict[str, Any]] = []
+                module_transformed: list[dict[str, Any]] = []
                 for statement in body:
                     statement_kind = statement.get("kind")
-                    value = statement.get("value")
-                    if statement_kind in ("expr", "tail") and type(value) is dict and value.get("kind") == "call":
-                        call_name = str(value.get("name", ""))
+                    module_value = statement.get("value")
+                    if (
+                        statement_kind in ("expr", "tail")
+                        and type(module_value) is dict
+                        and module_value.get("kind") == "call"
+                    ):
+                        call_name = str(module_value.get("name", ""))
                         if not call_name.startswith(name + "::"):
                             call_name = f"{name}::{call_name}"
-                        call_node = {**value, "name": call_name}
-                        if statement_kind == "tail":
-                            transformed.append({"kind": "expr", "value": call_node})
-                        else:
-                            transformed.append({"kind": "expr", "value": call_node})
+                        module_call_node = {**module_value, "name": call_name}
+                        module_transformed.append({"kind": "expr", "value": module_call_node})
                     else:
                         raise ProteaError(
                             f"{path_token.line}:{path_token.col}: a module block may only contain function calls"
                         )
                 if self.at(";"):
                     self.take()
-                left = {"kind": "module_block", "body": transformed}
+                left = {"kind": "module_block", "body": module_transformed}
             elif name in ("true", "false"):
                 left = {"kind": "bool", "value": name == "true"}
             elif name == "null":
@@ -3641,9 +3545,13 @@ class Parser:
                     body = self._parse_comma_separated_block()
                     transformed: list[dict[str, Any]] = []
                     for statement in body:
-                        value = statement.get("value") if statement.get("kind") in ("expr", "tail") else None
-                        if statement.get("kind") == "expr" and type(value) is dict and value.get("kind") == "call":
-                            method_name = str(value.get("name", ""))
+                        method_value = statement.get("value") if statement.get("kind") in ("expr", "tail") else None
+                        if (
+                            statement.get("kind") == "expr"
+                            and type(method_value) is dict
+                            and method_value.get("kind") == "call"
+                        ):
+                            method_name = str(method_value.get("name", ""))
                             if "::" in method_name:
                                 raise ProteaError(
                                     f"{dot_token.line}:{dot_token.col}: method blocks call methods on the receiver, "
@@ -3653,13 +3561,17 @@ class Parser:
                                 "kind": "method_call",
                                 "receiver": deepcopy(left),
                                 "method": method_name,
-                                "args": value.get("args", []),
+                                "args": method_value.get("args", []),
                             }
-                            if "type_args" in value:
-                                call_node["type_args"] = value["type_args"]
+                            if "type_args" in method_value:
+                                call_node["type_args"] = method_value["type_args"]
                             transformed.append({"kind": "expr", "value": call_node})
-                        elif statement.get("kind") == "tail" and type(value) is dict and value.get("kind") == "call":
-                            method_name = str(value.get("name", ""))
+                        elif (
+                            statement.get("kind") == "tail"
+                            and type(method_value) is dict
+                            and method_value.get("kind") == "call"
+                        ):
+                            method_name = str(method_value.get("name", ""))
                             if "::" in method_name:
                                 raise ProteaError(
                                     f"{dot_token.line}:{dot_token.col}: method blocks call methods on the receiver, "
@@ -3669,12 +3581,16 @@ class Parser:
                                 "kind": "method_call",
                                 "receiver": deepcopy(left),
                                 "method": method_name,
-                                "args": value.get("args", []),
+                                "args": method_value.get("args", []),
                             }
-                            if "type_args" in value:
-                                call_node["type_args"] = value["type_args"]
+                            if "type_args" in method_value:
+                                call_node["type_args"] = method_value["type_args"]
                             transformed.append({"kind": "tail", "value": call_node})
-                        elif statement.get("kind") == "expr" and type(value) is dict and value.get("kind") == "method_call":
+                        elif (
+                            statement.get("kind") == "expr"
+                            and type(method_value) is dict
+                            and method_value.get("kind") == "method_call"
+                        ):
                             transformed.append(statement)
                         else:
                             raise ProteaError(

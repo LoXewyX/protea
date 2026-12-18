@@ -164,10 +164,7 @@ def ast_address_taken_by_block(value: Any) -> dict[int, set[str]] | None:
     if _native is None:
         return None
     try:
-        return {
-            int(block): set(names)
-            for block, names in dict(_native.ast_address_taken_by_block(value)).items()
-        }
+        return {int(block): set(names) for block, names in dict(_native.ast_address_taken_by_block(value)).items()}
     except Exception:
         return None
 
@@ -344,7 +341,7 @@ def constant_int_value(node: Any) -> int | None:
         except Exception:
             pass
     # pure-python fallback
-    if not type(node) is dict:
+    if type(node) is not dict:
         return None
     kind = node.get("kind")
     if kind in ("int", "char"):
@@ -420,7 +417,7 @@ def address_taken(statements: Any) -> set[str]:
                     result.add(target["name"])
             for child in value.values():
                 walk(child)
-        elif (type(value) is list or type(value) is tuple):
+        elif type(value) is list or type(value) is tuple:
             for child in value:
                 walk(child)
 
@@ -437,7 +434,7 @@ def replace_constants(node: Any, constants: dict[str, Any]) -> Any:
     # pure-python fallback
     if type(node) is list:
         return [replace_constants(item, constants) for item in node]
-    if not type(node) is dict:
+    if type(node) is not dict:
         return node
     kind = node.get("kind")
     if kind == "var" and node.get("name") in constants:
@@ -466,7 +463,7 @@ def is_literal(node: Any) -> bool:
         except Exception:
             pass
     # pure-python fallback
-    if not type(node) is dict:
+    if type(node) is not dict:
         return False
     if node.get("kind") in ("int", "bool", "char", "null", "string", "bytes"):
         return True
@@ -484,7 +481,7 @@ def is_non_negative_expr(node: Any, non_negative: set[str]) -> bool:
         except Exception:
             pass
     # pure-python fallback
-    if not type(node) is dict:
+    if type(node) is not dict:
         return False
     kind = node.get("kind")
     if kind == "int":
@@ -574,7 +571,7 @@ def try_fold_unary(op: str, inner: Any, type_hint: str) -> dict[str, Any] | None
         except Exception:
             pass
     # pure-python fallback
-    if not type(inner) is dict:
+    if type(inner) is not dict:
         return None
     kind = inner.get("kind")
     if kind == "int" and op in ("-", "+", "~"):

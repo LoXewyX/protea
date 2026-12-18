@@ -6,6 +6,7 @@ and report the checksum plus the nanoseconds spent in each loop. The runner
 keeps the best time per function over several runs and refuses to report if the
 two programs computed different checksums.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -50,9 +51,7 @@ def build(command: list[str], cwd: Path) -> None:
 
 
 def run(binary: Path, cwd: Path) -> tuple[dict[str, int], dict[str, int]]:
-    result = subprocess.run(
-        [str(binary)], cwd=cwd, text=True, capture_output=True, timeout=600
-    )
+    result = subprocess.run([str(binary)], cwd=cwd, text=True, capture_output=True, timeout=600)
     if result.returncode != 0:
         sys.stderr.write(result.stderr)
         raise SystemExit(f"benchmark failed: {binary}")

@@ -28,13 +28,19 @@ class ProteaModuleImportTests(unittest.TestCase):
         return compile_source(path, dump_ir=True, optimize_level=2)
 
     def test_protea_modules_can_export_same_function_name(self):
-        self.write("alpha.p", """
+        self.write(
+            "alpha.p",
+            """
             fn private_helper(value: i64) -> i64 { value + 1 }
             pub fn parse(value: i64) -> i64 { private_helper(value) + 10 }
-        """)
-        self.write("beta.p", """
+        """,
+        )
+        self.write(
+            "beta.p",
+            """
             pub fn parse(value: i64) -> i64 { value * 2 }
-        """)
+        """,
+        )
         asm, imports, ir = self.compile("""
             use \"alpha.p\";
             use \"beta.p\";
@@ -54,18 +60,17 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertIn("fn __protea_mod_alpha__private_helper", ir)
 
     def test_import_keyword_is_rejected_in_favor_of_use(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"`import` keyword was removed; use `use` instead"
-        ):
-            self.compile(
-                'import "math.p";\nfn main() { }'
-            )
+        with self.assertRaisesRegex(ProteaError, r"`import` keyword was removed; use `use` instead"):
+            self.compile('import "math.p";\nfn main() { }')
 
     def test_module_functions_can_overload_by_arity(self):
-        self.write("shape.p", """
+        self.write(
+            "shape.p",
+            """
             pub fn pick(label: &str) -> i64 { ret 1; }
             pub fn pick(label: &str, weight: i64) -> i64 { ret weight; }
-        """)
+        """,
+        )
         asm, _imports, _ir = self.compile("""
             use \"shape.p\";
             fn main() {
@@ -77,24 +82,26 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertIn("__protea_mod_shape__pick__a2", asm)
 
     def test_selected_import_of_overloaded_name_explains_arity(self):
-        self.write("shape.p", """
+        self.write(
+            "shape.p",
+            """
             pub fn pick(label: &str) -> i64 { ret 1; }
             pub fn pick(label: &str, weight: i64) -> i64 { ret weight; }
-        """)
+        """,
+        )
         with self.assertRaisesRegex(ProteaError, "overloaded by arity"):
-            self.compile(
-                'use "shape.p"::{pick}; fn main() { @unused var x: i64 = pick("a"); }'
-            )
+            self.compile('use "shape.p"::{pick}; fn main() { @unused var x: i64 = pick("a"); }')
 
     def test_module_overloads_require_distinct_arities(self):
-        self.write("shape.p", """
+        self.write(
+            "shape.p",
+            """
             pub fn pick(label: &str) -> i64 { ret 1; }
             pub fn pick(other: &str) -> i64 { ret 2; }
-        """)
+        """,
+        )
         with self.assertRaisesRegex(ProteaError, "duplicate function"):
-            self.compile(
-                'use "shape.p"; fn main() { @unused var x: i64 = shape::pick("a"); }'
-            )
+            self.compile('use "shape.p"; fn main() { @unused var x: i64 = shape::pick("a"); }')
 
     def test_private_module_function_is_not_accessible_to_importer(self):
         self.write("math.p", "fn hidden(value: i64) -> i64 { value + 1 }")
@@ -102,61 +109,67 @@ class ProteaModuleImportTests(unittest.TestCase):
             self.compile('use "math.p"; fn main() { @unused var x: i64 = math::hidden(1); }')
 
     def test_public_function_can_call_private_helper(self):
-        self.write("math.p", """
+        self.write(
+            "math.p",
+            """
             fn hidden(value: i64) -> i64 { value + 1 }
             pub fn visible(value: i64) -> i64 { hidden(value) }
-        """)
+        """,
+        )
         asm, _imports, _ir = self.compile('use "math.p"; fn main() { @unused var x: i64 = math::visible(1); }')
         self.assertNotIn("call __protea_mod_math__visible", asm)
         self.assertNotIn("call __protea_mod_math__hidden", asm)
 
     def test_protected_function_is_visible_inside_the_compilation_unit(self):
         self.write("math.p", "prot fn visible(value: i64) -> i64 { value + 1 }")
-        asm, _imports, _ir = self.compile(
-            'use "math.p"; fn main() { @unused let x: i64 = math::visible(1); }'
-        )
+        asm, _imports, _ir = self.compile('use "math.p"; fn main() { @unused let x: i64 = math::visible(1); }')
         self.assertIn("visible", asm)
 
     def test_private_class_method_is_not_accessible_from_importer(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub type Point { pub x: i64 }
             class Point {
                 fn hidden(self: &Point) -> i64 { self.x }
             }
-        """)
+        """,
+        )
         with self.assertRaisesRegex(ProteaError, "method Point.hidden is priv"):
-            self.compile('''
+            self.compile("""
                 use "shapes.p"::{Point};
                 fn main() {
                     let point: Point = Point { x: 1 };
                     @unused let value: i64 = point.hidden();
                 }
-            ''')
+            """)
 
     def test_private_type_field_is_not_accessible_from_importer(self):
         self.write("shapes.p", "pub type Point { x: i64 }")
         with self.assertRaisesRegex(ProteaError, "field Point.x is priv"):
-            self.compile('''
+            self.compile("""
                 use "shapes.p"::{Point};
                 fn main() { @unused let point: Point = Point { x: 1 }; }
-            ''')
+            """)
 
     def test_public_type_field_is_accessible_from_importer(self):
         self.write("shapes.p", "pub type Point { pub x: i64 }")
-        self.compile('''
+        self.compile("""
             use "shapes.p"::{Point};
             fn main() { @unused let point: Point = Point { x: 1 }; }
-        ''')
+        """)
 
     def test_protected_type_field_is_visible_inside_the_compilation_unit(self):
         self.write("shapes.p", "pub type Point { prot x: i64 }")
-        self.compile('''
+        self.compile("""
             use "shapes.p"::{Point};
             fn main() { @unused let point: Point = Point { x: 1 }; }
-        ''')
+        """)
 
     def test_protected_iface_is_visible_inside_the_compilation_unit(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             prot iface Get {
                 fn get(self: &Self) -> i64;
             }
@@ -164,84 +177,97 @@ class ProteaModuleImportTests(unittest.TestCase):
             pub class Point: Get {
                 pub fn get(self: &Point) -> i64 { self.x }
             }
-        """)
-        assembly, _imports, _ir = self.compile('''
+        """,
+        )
+        assembly, _imports, _ir = self.compile("""
             use "shapes.p"::{Point};
             fn main() {
                 let point: Point = Point { x: 1 };
                 @unused let value: i64 = point.get();
             }
-        ''')
+        """)
         self.assertIn("Point__get", assembly)
 
     def test_protected_class_and_method_are_visible_inside_the_compilation_unit(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub type Point { prot x: i64 }
             prot class Point {
                 prot fn get(self: &Point) -> i64 { self.x }
             }
-        """)
-        assembly, _imports, _ir = self.compile('''
+        """,
+        )
+        assembly, _imports, _ir = self.compile("""
             use "shapes.p"::{Point};
             fn main() {
                 let point: Point = Point { x: 1 };
                 @unused let value: i64 = point.get();
             }
-        ''')
+        """)
         self.assertIn("Point__get", assembly)
 
     def test_public_class_and_method_are_accessible_from_importer(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub type Point { pub x: i64 }
             pub class Point {
                 pub fn get(self: &Point) -> i64 { self.x }
             }
-        """)
-        assembly, _imports, _ir = self.compile('''
+        """,
+        )
+        assembly, _imports, _ir = self.compile("""
             use "shapes.p"::{Point};
             fn main() {
                 let point: Point = Point { x: 1 };
                 @unused let value: i64 = point.get();
             }
-        ''')
+        """)
         self.assertIn("Point__get", assembly)
 
     def test_public_class_private_method_is_not_accessible_from_importer(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub type Point { pub x: i64 }
             pub class Point {
                 fn get(self: &Point) -> i64 { self.x }
             }
-        """)
+        """,
+        )
         with self.assertRaisesRegex(ProteaError, "method Point.get is priv"):
-            self.compile('''
+            self.compile("""
                 use "shapes.p"::{Point};
                 fn main() {
                     let point: Point = Point { x: 1 };
                     @unused let value: i64 = point.get();
                 }
-            ''')
+            """)
 
     def test_private_class_blocks_public_method(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub type Point { pub x: i64 }
             class Point {
                 pub fn get(self: &Point) -> i64 { self.x }
             }
-        """)
-        with self.assertRaisesRegex(
-            ProteaError, "method Point.get is priv because its `class` block is priv"
-        ):
-            self.compile('''
+        """,
+        )
+        with self.assertRaisesRegex(ProteaError, "method Point.get is priv because its `class` block is priv"):
+            self.compile("""
                 use "shapes.p"::{Point};
                 fn main() {
                     let point: Point = Point { x: 1 };
                     @unused let value: i64 = point.get();
                 }
-            ''')
+            """)
 
     def test_public_class_interface_requires_a_public_method(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub iface Get {
                 fn get(self: &Self) -> i64;
             }
@@ -249,18 +275,21 @@ class ProteaModuleImportTests(unittest.TestCase):
             pub class Point: Get {
                 fn get(self: &Point) -> i64 { self.x }
             }
-        """)
+        """,
+        )
         with self.assertRaisesRegex(ProteaError, "method Point.get is priv"):
-            self.compile('''
+            self.compile("""
                 use "shapes.p"::{Point};
                 fn main() {
                     let point: Point = Point { x: 1 };
                     @unused let value: i64 = point.get();
                 }
-            ''')
+            """)
 
     def test_public_class_interface_public_method_is_accessible(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub iface Get {
                 fn get(self: &Self) -> i64;
             }
@@ -268,18 +297,19 @@ class ProteaModuleImportTests(unittest.TestCase):
             pub class Point: Get {
                 pub fn get(self: &Point) -> i64 { self.x }
             }
-        """)
-        assembly, _imports, _ir = self.compile('''
+        """,
+        )
+        assembly, _imports, _ir = self.compile("""
             use "shapes.p"::{Point};
             fn main() {
                 let point: Point = Point { x: 1 };
                 @unused let value: i64 = point.get();
             }
-        ''')
+        """)
         self.assertIn("Point__get", assembly)
 
     def test_private_class_member_is_visible_inside_its_module(self):
-        assembly, _imports, _ir = self.compile('''
+        assembly, _imports, _ir = self.compile("""
             type Point { x: i64 }
             class Point {
                 fn get(self: &Point) -> i64 { self.x }
@@ -288,15 +318,18 @@ class ProteaModuleImportTests(unittest.TestCase):
                 let point: Point = Point { x: 1 };
                 @unused let value: i64 = point.get();
             }
-        ''')
+        """)
         self.assertIn("Point__get", assembly)
 
     def test_public_module_constant_can_be_imported_by_value(self):
-        self.write("settings.p", """
+        self.write(
+            "settings.p",
+            """
             pub const ANSWER: i32 = 42;
             const PRIVATE_OFFSET: i32 = 1;
             pub fn answer_with_offset() -> i32 { ANSWER + PRIVATE_OFFSET }
-        """)
+        """,
+        )
         asm, _imports, _ir = self.compile("""
             use "settings.p";
             fn main() {
@@ -338,10 +371,13 @@ class ProteaModuleImportTests(unittest.TestCase):
             """)
 
     def test_private_module_constant_remains_available_inside_module(self):
-        self.write("settings.p", """
+        self.write(
+            "settings.p",
+            """
             const SECRET: i64 = 123;
             pub fn read_secret() -> i64 { SECRET }
-        """)
+        """,
+        )
         asm, _imports, _ir = self.compile("""
             use "settings.p";
             fn main() { @unused let value: i64 = settings::read_secret(); }
@@ -376,7 +412,9 @@ class ProteaModuleImportTests(unittest.TestCase):
             """)
 
     def test_assembly_import_uses_file_stem_as_namespace(self):
-        asm_path = self.write("native.asm", """
+        asm_path = self.write(
+            "native.asm",
+            """
             default rel
             section .text
             global fast_add
@@ -384,18 +422,21 @@ class ProteaModuleImportTests(unittest.TestCase):
                 mov rax, rdi
                 add rax, rsi
                 ret
-        """)
-        asm, imports, _ir = self.compile('''
+        """,
+        )
+        asm, imports, _ir = self.compile("""
             use "native.asm" { fn fast_add(a: i64, b: i64) -> i64; }
             @unsafe
             fn main() { @unused var result: i64 = native::fast_add(2, 3); }
-        ''')
+        """)
         self.assertIn("extern fast_add", asm)
         self.assertIn("call fast_add", asm)
         self.assertEqual(imports, [asm_path.resolve()])
 
     def test_assembly_import_declares_only_the_listed_symbols(self):
-        self.write("native.asm", """
+        self.write(
+            "native.asm",
+            """
             default rel
             section .text
             global used_entry
@@ -406,27 +447,28 @@ class ProteaModuleImportTests(unittest.TestCase):
             extra_entry:
                 mov rax, 99
                 ret
-        """)
-        asm, imports, _ir = self.compile('''
+        """,
+        )
+        asm, imports, _ir = self.compile("""
             use "native.asm" { fn used_entry() -> i64; }
             @unsafe
             fn main() { @unused let value: i64 = native::used_entry(); }
-        ''')
+        """)
         self.assertIn("extern used_entry", asm)
         self.assertIn("call used_entry", asm)
         self.assertNotIn("extra_entry", asm)
         self.assertEqual(imports, [self.root.joinpath("native.asm").resolve()])
-        with self.assertRaisesRegex(
-            ProteaError, "native::extra_entry.*was not declared in its import"
-        ):
-            self.compile('''
+        with self.assertRaisesRegex(ProteaError, "native::extra_entry.*was not declared in its import"):
+            self.compile("""
                 use "native.asm" { fn used_entry() -> i64; }
                 @unsafe
                 fn main() { @unused let value: i64 = native::extra_entry(); }
-            ''')
+            """)
 
     def test_unused_assembly_symbol_declaration_is_not_emitted(self):
-        self.write("native.asm", """
+        self.write(
+            "native.asm",
+            """
             default rel
             section .text
             global used_entry
@@ -437,26 +479,30 @@ class ProteaModuleImportTests(unittest.TestCase):
             unused_entry:
                 mov rax, 99
                 ret
-        """)
-        asm, _imports, _ir = self.compile('''
+        """,
+        )
+        asm, _imports, _ir = self.compile("""
             use "native.asm" {
                 fn used_entry() -> i64;
                 fn unused_entry() -> i64;
             }
             @unsafe
             fn main() { @unused let value: i64 = native::used_entry(); }
-        ''')
+        """)
         self.assertIn("extern used_entry", asm)
         self.assertNotIn("extern unused_entry", asm)
         self.assertNotIn("unused_entry", asm)
 
     def test_assembly_import_can_read_and_write_scalar_global(self):
-        asm_path = self.write("data.asm", """
+        asm_path = self.write(
+            "data.asm",
+            """
             default rel
             section .data
             global counter
             counter: dq 100
-        """)
+        """,
+        )
         asm, imports, _ir = self.compile("""
             use "data.asm" { var counter: i64; }
             fn main() {
@@ -470,13 +516,18 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertEqual(imports, [asm_path.resolve()])
 
     def test_assembly_globals_do_not_disable_optimization_for_other_functions(self):
-        self.write("globals.s", """
+        self.write(
+            "globals.s",
+            """
             .data
             .globl counter
             counter:
                 .quad 0
-        """)
-        source_path = self.write("main.p", """
+        """,
+        )
+        source_path = self.write(
+            "main.p",
+            """
             use "globals.s" { var counter: i64; }
             fn add(left: i64, right: i64) -> i64 { left + right }
             fn read_counter() -> i64 { globals::counter }
@@ -485,24 +536,26 @@ class ProteaModuleImportTests(unittest.TestCase):
                 @unused let value: i64 = add(20, 22);
                 @unused let current: i64 = read_counter();
             }
-        """)
+        """,
+        )
         for level in (2, 3):
             with self.subTest(optimize_level=level):
-                assembly, _imports, _ir = compile_source(
-                    source_path, optimize_level=level, dump_ir=True
-                )
+                assembly, _imports, _ir = compile_source(source_path, optimize_level=level, dump_ir=True)
                 self.assertNotIn("call add", assembly)
                 self.assertIn("call read_counter", assembly)
                 self.assertIn("qword [rel counter]", assembly)
                 self.assertIn("mov qword [rel counter], rax", assembly)
 
     def test_assembly_import_let_global_is_read_only(self):
-        self.write("readonly.asm", """
+        self.write(
+            "readonly.asm",
+            """
             default rel
             section .data
             global counter
             counter: dq 100
-        """)
+        """,
+        )
         asm, _imports, _ir = self.compile("""
             use "readonly.asm" { let counter: i64; }
             fn main() { @unused let value: i64 = readonly::counter; }
@@ -515,12 +568,15 @@ class ProteaModuleImportTests(unittest.TestCase):
             """)
 
     def test_assembly_import_const_global_is_read_only(self):
-        self.write("constants.asm", """
+        self.write(
+            "constants.asm",
+            """
             default rel
             section .rodata
             global LIMIT
             LIMIT: dq 4096
-        """)
+        """,
+        )
         asm, _imports, _ir = self.compile("""
             use "constants.asm" { const LIMIT: i64; }
             fn main() { @unused let value: i64 = constants::LIMIT; }
@@ -533,7 +589,9 @@ class ProteaModuleImportTests(unittest.TestCase):
             """)
 
     def test_two_assembly_modules_can_export_the_same_source_name(self):
-        self.write("math.asm", """
+        self.write(
+            "math.asm",
+            """
             default rel
             section .text
             global math_parse
@@ -541,8 +599,11 @@ class ProteaModuleImportTests(unittest.TestCase):
                 mov rax, rdi
                 add rax, 100
                 ret
-        """)
-        self.write("json.asm", """
+        """,
+        )
+        self.write(
+            "json.asm",
+            """
             default rel
             section .text
             global json_parse
@@ -550,7 +611,8 @@ class ProteaModuleImportTests(unittest.TestCase):
                 mov rax, rdi
                 add rax, 200
                 ret
-        """)
+        """,
+        )
         asm, _imports, _ir = self.compile("""
             use "math.asm" { fn math_parse(value: i64) -> i64; }
             use "json.asm" { fn json_parse(value: i64) -> i64; }
@@ -568,14 +630,13 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertIn("call json_parse", asm)
         self.assertIn("call parse", asm)
 
-
     def test_assembly_namespace_is_derived_from_file_stem(self):
         self.write("platform.asm", "default rel\nsection .text\nglobal platform_tag\nplatform_tag: mov rax, 7\nret\n")
-        asm, _imports, _ir = self.compile('''
+        asm, _imports, _ir = self.compile("""
             use "platform.asm" { fn platform_tag() -> i64; }
             @unsafe
             fn main() { @unused var value: i64 = platform::platform_tag(); }
-        ''')
+        """)
         self.assertIn("extern platform_tag", asm)
         self.assertIn("call platform_tag", asm)
 
@@ -599,8 +660,13 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertEqual(imported, {"io.asm", "array.asm", "time.asm"})
         self.assertNotIn("io_array.asm", imported)
         for symbol in (
-            "array_new_i64", "array_push", "array_free", "time_now_ns",
-            "__protea_io_print_i64_array", "__protea_io_print_str", "io_flush",
+            "array_new_i64",
+            "array_push",
+            "array_free",
+            "time_now_ns",
+            "__protea_io_print_i64_array",
+            "__protea_io_print_str",
+            "io_flush",
         ):
             self.assertIn(symbol, asm)
 
@@ -615,14 +681,17 @@ class ProteaModuleImportTests(unittest.TestCase):
     def test_configured_path_aliases_resolve_wildcard_and_exact_imports(self):
         self.write("src/utils/math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
         self.write("src/utils.p", "pub fn triple(value: i64) -> i64 { value * 3 }")
-        source = self.write("src/main.p", '''
+        source = self.write(
+            "src/main.p",
+            """
             use "@/math";
             use "@";
             fn main() {
                 @unused let first: i64 = math::double(21);
                 @unused let second: i64 = utils::triple(3);
             }
-        ''')
+        """,
+        )
         asm, _imports, _ir = compile_source(
             source,
             optimize_level=2,
@@ -633,19 +702,25 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertIn("__protea_mod_utils__triple", asm)
 
     def test_nested_modules_can_import_public_types_and_their_methods(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub type Point { pub x: i64 }
             pub class Point {
                 pub fn get(self: &Point) -> i64 { self.x }
             }
-        """)
+        """,
+        )
         # A module importing another module's type used to fail while the
         # root could import it, so a layered project could not share a World.
         # Loading shapes.p twice must also not duplicate its methods.
-        self.write("draw.p", """
+        self.write(
+            "draw.p",
+            """
             use "shapes.p";
             pub fn twice(p: &Point) -> i64 { p.get() * 2 }
-        """)
+        """,
+        )
         asm, _imports, _ir = self.compile("""
             use "shapes.p";
             use "draw.p";
@@ -658,10 +733,13 @@ class ProteaModuleImportTests(unittest.TestCase):
 
     def test_nested_modules_can_alias_an_imported_type(self):
         self.write("shapes.p", "pub type Point { pub x: i64 }")
-        self.write("draw.p", """
+        self.write(
+            "draw.p",
+            """
             use "shapes.p"::{Point as P};
             pub fn name(p: &P) -> i64 { p.x }
-        """)
+        """,
+        )
         asm, _imports, _ir = self.compile("""
             use "shapes.p";
             use "draw.p";
@@ -674,10 +752,13 @@ class ProteaModuleImportTests(unittest.TestCase):
 
     def test_path_alias_uses_fallback_targets_in_order(self):
         self.write("src/lib/value.p", "pub fn answer() -> i64 { 42 }")
-        source = self.write("src/main.p", '''
+        source = self.write(
+            "src/main.p",
+            """
             use "~/value";
             fn main() { @unused let value: i64 = value::answer(); }
-        ''')
+        """,
+        )
         asm, _imports, _ir = compile_source(
             source,
             optimize_level=2,
@@ -705,25 +786,21 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertIn("__protea_mod_math__answer", asm)
 
     def test_unquoted_import_falls_back_to_the_library_root(self):
-        self.write("lib/game/game.p", "pub fn ping() -> i64 { ret 7; }")
+        self.write("stdlib/game/game.p", "pub fn ping() -> i64 { ret 7; }")
         source = self.write(
             "src/main.p",
             "use game; fn main() { @unused let value: i64 = game::ping(); }",
         )
-        asm, _imports, _ir = compile_source(
-            source, optimize_level=2, project_root=self.root
-        )
+        asm, _imports, _ir = compile_source(source, optimize_level=2, project_root=self.root)
         self.assertIn("__protea_mod_game__ping", asm)
 
     def test_quoted_extensionless_import_falls_back_to_the_library_root(self):
-        self.write("lib/game/game.p", "pub fn ping() -> i64 { ret 7; }")
+        self.write("stdlib/game/game.p", "pub fn ping() -> i64 { ret 7; }")
         source = self.write(
             "src/main.p",
             'use "game"; fn main() { @unused let value: i64 = game::ping(); }',
         )
-        asm, _imports, _ir = compile_source(
-            source, optimize_level=2, project_root=self.root
-        )
+        asm, _imports, _ir = compile_source(source, optimize_level=2, project_root=self.root)
         self.assertIn("__protea_mod_game__ping", asm)
 
     def test_project_name_prefix_resolves_a_project_source_module(self):
@@ -736,9 +813,7 @@ class ProteaModuleImportTests(unittest.TestCase):
             "src/main.p",
             "use orb_drift::config; fn main() { @unused let value: i64 = config::answer(); }",
         )
-        asm, _imports, _ir = compile_source(
-            source, optimize_level=2, project_root=self.root
-        )
+        asm, _imports, _ir = compile_source(source, optimize_level=2, project_root=self.root)
         self.assertIn("__protea_mod_config__answer", asm)
 
     def test_dot_relative_import_resolves_next_to_the_importer(self):
@@ -776,27 +851,37 @@ class ProteaModuleImportTests(unittest.TestCase):
         std_root = self.root / "custom-std"
         std_modules = std_root / "std"
         std_modules.mkdir(parents=True)
-        (std_modules / "helper.asm").write_text("""
+        (std_modules / "helper.asm").write_text(
+            """
             default rel
             section .text
             global helper_value
             helper_value:
                 mov eax, 7
                 ret
-        """, encoding="utf-8")
-        (std_modules / "helper.pmod.yaml").write_text("""{
+        """,
+            encoding="utf-8",
+        )
+        (std_modules / "helper.pmod.yaml").write_text(
+            """{
             "assembly": ["helper.asm"],
             "functions": {}
-        }""", encoding="utf-8")
-        (std_modules / "unused.asm").write_text("""
+        }""",
+            encoding="utf-8",
+        )
+        (std_modules / "unused.asm").write_text(
+            """
             default rel
             section .text
             global unused_runtime_entry
             unused_runtime_entry:
                 mov eax, 99
                 ret
-        """, encoding="utf-8")
-        (std_modules / "math.asm").write_text("""
+        """,
+            encoding="utf-8",
+        )
+        (std_modules / "math.asm").write_text(
+            """
             default rel
             section .text
             extern helper_value
@@ -808,8 +893,11 @@ class ProteaModuleImportTests(unittest.TestCase):
                 ret
             %endmacro
             DEFINE_MATH_FUNCTION twice
-        """, encoding="utf-8")
-        (std_modules / "math.pmod.yaml").write_text("""{
+        """,
+            encoding="utf-8",
+        )
+        (std_modules / "math.pmod.yaml").write_text(
+            """{
             "assembly": ["math.asm", "unused.asm"],
             "dependencies": ["std::helper"],
             "functions": {
@@ -819,11 +907,16 @@ class ProteaModuleImportTests(unittest.TestCase):
                     "return": "i64"
                 }
             }
-        }""", encoding="utf-8")
-        source = self.write("main.p", """
+        }""",
+            encoding="utf-8",
+        )
+        source = self.write(
+            "main.p",
+            """
             use std::math;
             fn main() { @unused let answer: i64 = math::twice(21); }
-        """)
+        """,
+        )
 
         assembly, imports, _ir = compile_source(source, std_path=std_root)
 
@@ -839,22 +932,16 @@ class ProteaModuleImportTests(unittest.TestCase):
         std_root = self.root / "source-deps-std"
         std_modules = std_root / "std"
         std_modules.mkdir(parents=True)
-        (std_modules / "beta.pmod.yaml").write_text(
-            '{"source": "beta.p", "functions": {}}', encoding="utf-8"
-        )
-        (std_modules / "beta.p").write_text(
-            "pub fn value() -> i64 { ret 41; }", encoding="utf-8"
-        )
-        (std_modules / "alpha.pmod.yaml").write_text(
-            '{"source": "alpha.p", "functions": {}}', encoding="utf-8"
-        )
+        (std_modules / "beta.pmod.yaml").write_text('{"source": "beta.p", "functions": {}}', encoding="utf-8")
+        (std_modules / "beta.p").write_text("pub fn value() -> i64 { ret 41; }", encoding="utf-8")
+        (std_modules / "alpha.pmod.yaml").write_text('{"source": "alpha.p", "functions": {}}', encoding="utf-8")
         (std_modules / "alpha.p").write_text(
-            'use std::beta;\npub fn value() -> i64 { ret beta::value() + 1; }',
+            "use std::beta;\npub fn value() -> i64 { ret beta::value() + 1; }",
             encoding="utf-8",
         )
         source = self.write(
             "main.p",
-            'use std::alpha;\nfn main() { @unused let answer: i64 = alpha::value(); }',
+            "use std::alpha;\nfn main() { @unused let answer: i64 = alpha::value(); }",
         )
         # A source module resolves its own imports with `use`; the manifest does
         # not need a dependency entry to make expressions type-check.
@@ -866,27 +953,24 @@ class ProteaModuleImportTests(unittest.TestCase):
             '{"source": "alpha.p", "dependencies": ["std::beta"], "functions": {}}',
             encoding="utf-8",
         )
-        (std_modules / "alpha.p").write_text(
-            "pub fn value() -> i64 { ret beta::value(); }", encoding="utf-8"
-        )
+        (std_modules / "alpha.p").write_text("pub fn value() -> i64 { ret beta::value(); }", encoding="utf-8")
         with self.assertRaisesRegex(ProteaError, "beta"):
             compile_source(source, std_path=std_root)
 
     def test_all_runtime_externs_are_pruned_even_when_non_io_runtime_is_used(self):
-        source = self.write("main.p", """
+        source = self.write(
+            "main.p",
+            """
             use std::array;
             fn main() {
                 var values: i64[] = array::new<i64>(2);
                 values.push(7);
                 values.free();
             }
-        """)
+        """,
+        )
         assembly, imports, _ir = compile_source(source)
-        externs = {
-            line.split()[1]
-            for line in assembly.splitlines()
-            if line.startswith("extern ")
-        }
+        externs = {line.split()[1] for line in assembly.splitlines() if line.startswith("extern ")}
         self.assertEqual(
             externs,
             {"array_new_i64", "array_push", "array_free"},
@@ -905,21 +989,24 @@ class ProteaModuleImportTests(unittest.TestCase):
         self.assertNotIn("extern ", asm)
         self.assertNotIn("call io_flush", asm)
 
-
     def test_standard_modules_are_discovered_from_manifests_without_compiler_changes(self):
         std_root = self.root / "custom-std"
         std_root.mkdir()
         std_modules = std_root / "std"
         std_modules.mkdir()
-        (std_modules / "math.asm").write_text("""
+        (std_modules / "math.asm").write_text(
+            """
             default rel
             section .text
             global custom_twice
             custom_twice:
                 lea rax, [rdi + rdi]
                 ret
-        """, encoding="utf-8")
-        (std_modules / "math.pmod.yaml").write_text("""{
+        """,
+            encoding="utf-8",
+        )
+        (std_modules / "math.pmod.yaml").write_text(
+            """{
             "assembly": ["math.asm"],
             "functions": {
                 "twice": {
@@ -928,13 +1015,18 @@ class ProteaModuleImportTests(unittest.TestCase):
                     "return": "i64"
                 }
             }
-        }""", encoding="utf-8")
-        source = self.write("main.p", """
+        }""",
+            encoding="utf-8",
+        )
+        source = self.write(
+            "main.p",
+            """
             use std::math;
             fn main() {
                 @unused let answer: i64 = math::twice(21);
             }
-        """)
+        """,
+        )
         assembly, imports, _ir = compile_source(source, std_path=std_root)
         self.assertEqual(imports, [(std_modules / "math.asm").resolve()])
         self.assertIn("extern custom_twice", assembly)
@@ -960,15 +1052,19 @@ class ProteaModuleImportTests(unittest.TestCase):
         std_root.mkdir()
         std_modules = std_root / "std"
         std_modules.mkdir()
-        (std_modules / "math.asm").write_text("""
+        (std_modules / "math.asm").write_text(
+            """
             default rel
             section .text
             global custom_twice
             custom_twice:
                 lea rax, [rdi + rdi]
                 ret
-        """, encoding="utf-8")
-        (std_modules / "math.pmod.yaml").write_text("""
+        """,
+            encoding="utf-8",
+        )
+        (std_modules / "math.pmod.yaml").write_text(
+            """
 assembly:
   - math.asm
 functions:
@@ -977,11 +1073,16 @@ functions:
     params:
       - [value, i64]
     return: i64
-""", encoding="utf-8")
-        source = self.write("main.p", """
+""",
+            encoding="utf-8",
+        )
+        source = self.write(
+            "main.p",
+            """
             use std::math;
             fn main() { @unused let answer: i64 = math::twice(21); }
-        """)
+        """,
+        )
         assembly, imports, _ir = compile_source(source, std_path=std_root)
         self.assertEqual(imports, [(std_modules / "math.asm").resolve()])
         self.assertIn("call custom_twice", assembly)
@@ -989,9 +1090,7 @@ functions:
     def test_manifest_assembly_cannot_escape_the_standard_library_root(self):
         std_root = self.root / "escaped-std"
         outside = self.root / "outside.asm"
-        outside.write_text(
-            "global outside_entry\noutside_entry:\n    ret\n", encoding="utf-8"
-        )
+        outside.write_text("global outside_entry\noutside_entry:\n    ret\n", encoding="utf-8")
         manifest = std_root / "std" / "evil" / "evil.pmod.yaml"
         manifest.parent.mkdir(parents=True)
         manifest.write_text(
@@ -1004,9 +1103,7 @@ functions:
             encoding="utf-8",
         )
         source = self.write("main.p", "use std::evil;\nfn main() {}\n")
-        with self.assertRaisesRegex(
-            ProteaError, "outside the standard-library root"
-        ) as raised:
+        with self.assertRaisesRegex(ProteaError, "outside the standard-library root") as raised:
             compile_source(source, std_path=std_root)
         self.assertIn(str(manifest), str(raised.exception))
 
@@ -1016,9 +1113,7 @@ functions:
         manifest.parent.mkdir(parents=True)
         manifest.write_text("functions: []\n", encoding="utf-8")
         source = self.write("main.p", "use std::bad;\nfn main() {}\n")
-        with self.assertRaisesRegex(
-            ProteaError, "invalid standard module manifest"
-        ) as raised:
+        with self.assertRaisesRegex(ProteaError, "invalid standard module manifest") as raised:
             compile_source(source, std_path=std_root)
         self.assertIn(str(manifest), str(raised.exception))
 
@@ -1040,7 +1135,8 @@ functions:
         std_root.mkdir()
         std_modules = std_root / "std"
         std_modules.mkdir()
-        (std_modules / "math.pmod.yaml").write_text("""{
+        (std_modules / "math.pmod.yaml").write_text(
+            """{
             "functions": {
                 "twice": {
                     "symbol": "custom_twice",
@@ -1048,27 +1144,37 @@ functions:
                     "return": "i64"
                 }
             }
-        }""", encoding="utf-8")
-        source = self.write("main.p", """
+        }""",
+            encoding="utf-8",
+        )
+        source = self.write(
+            "main.p",
+            """
             use std::math;
             fn main() { @unused let answer: bool = math::twice(21); }
-        """)
+        """,
+        )
         with self.assertRaisesRegex(ProteaError, "expects bool, got i64"):
             compile_source(source, std_path=std_root)
 
     def test_array_mutation_contract_comes_from_module_manifest(self):
-        source = self.write("main.p", """
+        source = self.write(
+            "main.p",
+            """
             use std::array;
             fn main() {
                 let values: i64[] = array::new<i64>(2);
                 values.push(3);
             }
-        """)
+        """,
+        )
         with self.assertRaisesRegex(ProteaError, "requires a mutable dynamic array"):
             compile_source(source)
 
     def test_source_module_can_import_manifest_driven_standard_module(self):
-        self.write("stdroot/std/math.pmod.yaml", """{
+        self.write(
+            "stdroot/std/math.pmod.yaml",
+            """{
             "assembly": [],
             "functions": {
                 "twice": {
@@ -1077,29 +1183,38 @@ functions:
                     "return": "i64"
                 }
             }
-        }""")
-        self.write("math_user.p", """
+        }""",
+        )
+        self.write(
+            "math_user.p",
+            """
             use std::math;
             pub fn compute(value: i64) -> i64 { math::twice(value) }
-        """)
-        source = self.write("main.p", """
+        """,
+        )
+        source = self.write(
+            "main.p",
+            """
             use "math_user.p";
             fn main() { @unused let answer: i64 = math_user::compute(21); }
-        """)
+        """,
+        )
         # A source module imports and resolves the same manifest-driven std API.
         assembly, imports, _ir = compile_source(source, std_path=self.root / "stdroot")
         self.assertIn("jmp external_twice", assembly)
         self.assertNotIn("call external_twice", assembly)
         self.assertEqual(imports, [])
 
-
     def test_standard_module_process_exit_hooks_are_manifest_driven(self):
         std_root = self.root / "custom-std"
         std_root.mkdir()
         std_modules = std_root / "std"
         std_modules.mkdir()
-        (std_modules / "hook.asm").write_text("default rel\nsection .text\nglobal hook_finish\nhook_finish: xor edx, edx\nret\n", encoding="utf-8")
-        (std_modules / "hook.pmod.yaml").write_text("""{
+        (std_modules / "hook.asm").write_text(
+            "default rel\nsection .text\nglobal hook_finish\nhook_finish: xor edx, edx\nret\n", encoding="utf-8"
+        )
+        (std_modules / "hook.pmod.yaml").write_text(
+            """{
             "assembly": ["hook.asm"],
             "process_exit": [{
                 "symbol": "hook_finish",
@@ -1107,7 +1222,9 @@ functions:
                 "error_exit_status": 7
             }],
             "functions": {}
-        }""", encoding="utf-8")
+        }""",
+            encoding="utf-8",
+        )
         source = self.write("main.p", "use std::hook; fn main() {}")
         assembly, imports, _ir = compile_source(source, std_path=std_root)
         self.assertEqual([path.name for path in imports], ["hook.asm"])
@@ -1130,16 +1247,22 @@ functions:
     def test_standard_module_can_be_implemented_as_protea_source(self):
         std_root = self.root / "source-std"
         (std_root / "std" / "math").mkdir(parents=True)
-        (std_root / "std" / "math" / "math.p").write_text("""
+        (std_root / "std" / "math" / "math.p").write_text(
+            """
             fn double_impl(value: i64) -> i64 { value * 2 }
             pub fn double(value: i64) -> i64 { double_impl(value) }
-        """, encoding="utf-8")
-        source = self.write("main.p", """
+        """,
+            encoding="utf-8",
+        )
+        source = self.write(
+            "main.p",
+            """
             use std::math;
             fn main() {
                 @unused let answer: i64 = math::double(21);
             }
-        """)
+        """,
+        )
         assembly, imports, _ir = compile_source(source, std_path=std_root)
         self.assertIn("__protea_mod_std__math__double", assembly)
         self.assertNotIn("math.p", " ".join(str(path) for path in imports))
@@ -1190,7 +1313,7 @@ functions:
     def test_c_abi_supports_float_register_arguments_and_returns(self):
         assembly, _imports, _ir = self.compile(
             'extern "C" fn c_mix(count: i32, scale: f64, ratio: f32) -> f64; '
-            '@unsafe fn main() { @unused let result: f64 = c_mix(3, 1.5, 0.25); }'
+            "@unsafe fn main() { @unused let result: f64 = c_mix(3, 1.5, 0.25); }"
         )
         self.assertIn("movq xmm0, rax", assembly)
         self.assertIn("movq xmm1, rax", assembly)
@@ -1199,15 +1322,10 @@ functions:
 
     def test_c_abi_rejects_more_than_six_general_register_arguments(self):
         with self.assertRaisesRegex(ProteaError, "at most six declared parameters"):
-            self.compile(
-                'extern "C" fn too_many(a: i64, b: i64, c: i64, d: i64, '
-                'e: i64, f: i64, g: i64); fn main() {}'
-            )
+            self.compile('extern "C" fn too_many(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64); fn main() {}')
 
     def test_c_abi_accepts_raw_pointers(self):
-        assembly, _imports, _ir = self.compile(
-            'extern "C" fn c_identity(value: *i8) -> *i8; fn main() {}'
-        )
+        assembly, _imports, _ir = self.compile('extern "C" fn c_identity(value: *i8) -> *i8; fn main() {}')
         self.assertNotIn("extern c_identity", assembly)
 
     def test_c_abi_rejects_protea_string_slice(self):
@@ -1215,10 +1333,13 @@ functions:
             self.compile('extern "C" fn takes_text(value: &str); fn main() {}')
 
     def test_process_exit_module_exports_numeric_exit_status(self):
-        source = self.write("main.p", """
+        source = self.write(
+            "main.p",
+            """
             use std::process;
             fn main() { process::exit(23); }
-        """)
+        """,
+        )
         assembly, imports, _ir = compile_source(source)
         self.assertIn("extern protea_process_exit", assembly)
         self.assertIn("call protea_process_exit", assembly)
@@ -1233,13 +1354,16 @@ functions:
             self.compile('use "helper.c"; fn main() {}')
 
     def test_gnu_assembly_import_uses_c_abi_declaration(self):
-        asm_path = self.write("c_library.s", """
+        asm_path = self.write(
+            "c_library.s",
+            """
             .text
             .globl c_add
             c_add:
                 leal (%rdi,%rsi), %eax
                 ret
-        """)
+        """,
+        )
         asm, imports, _ir = self.compile("""
             use "c_library.s" { extern "C" fn c_add(left: i32, right: i32) -> i32; }
             @unsafe
@@ -1255,16 +1379,16 @@ functions:
         self.assertIn("mov rsi,", asm)
 
     def test_imported_extern_call_requires_unsafe_caller(self):
-        with self.assertRaisesRegex(
-            ProteaError, "call to unsafe function 'c_add' .* @unsafe"
-        ):
+        with self.assertRaisesRegex(ProteaError, "call to unsafe function 'c_add' .* @unsafe"):
             self.compile(
                 'extern "C" fn c_add(left: i32, right: i32) -> i32; '
-                'fn main() { @unused let result: i32 = c_add(20, 22); }'
+                "fn main() { @unused let result: i32 = c_add(20, 22); }"
             )
 
     def test_imported_assembly_call_requires_unsafe_caller(self):
-        self.write("native.asm", """
+        self.write(
+            "native.asm",
+            """
             default rel
             section .text
             global native_add
@@ -1272,17 +1396,18 @@ functions:
                 mov rax, rdi
                 add rax, rsi
                 ret
-        """)
-        with self.assertRaisesRegex(
-            ProteaError, "call to unsafe function '.*native_add' .* @unsafe"
-        ):
+        """,
+        )
+        with self.assertRaisesRegex(ProteaError, "call to unsafe function '.*native_add' .* @unsafe"):
             self.compile("""
                 use "native.asm" { fn native_add(a: i64, b: i64) -> i64; }
                 fn main() { @unused let value: i64 = native::native_add(2, 3); }
             """)
 
     def test_unsafe_caller_can_call_imported_assembly(self):
-        asm_path = self.write("native.asm", """
+        asm_path = self.write(
+            "native.asm",
+            """
             default rel
             section .text
             global native_add
@@ -1290,7 +1415,8 @@ functions:
                 mov rax, rdi
                 add rax, rsi
                 ret
-        """)
+        """,
+        )
         asm, imports, _ir = self.compile("""
             use "native.asm" { fn native_add(a: i64, b: i64) -> i64; }
             @unsafe
@@ -1301,13 +1427,16 @@ functions:
         self.assertEqual(imports, [asm_path.resolve()])
 
     def test_preprocessed_gnu_assembly_import_accepts_uppercase_S(self):
-        asm_path = self.write("generated.S", """
+        asm_path = self.write(
+            "generated.S",
+            """
             #define EXPORTED_VALUE generated_value
             .data
             .globl EXPORTED_VALUE
             EXPORTED_VALUE:
                 .quad 123
-        """)
+        """,
+        )
         asm, imports, _ir = self.compile("""
             use "generated.S" { const generated_value: i64; }
             fn main() { @unused let value: i64 = generated::generated_value; }
@@ -1317,16 +1446,22 @@ functions:
         self.assertEqual(imports, [asm_path.resolve()])
 
     def test_imported_assembly_const_is_readonly_inside_protea_module(self):
-        self.write("constants.s", """
+        self.write(
+            "constants.s",
+            """
             .data
             .globl EXTERNAL_LIMIT
             EXTERNAL_LIMIT:
                 .quad 4096
-        """)
-        self.write("settings.p", """
+        """,
+        )
+        self.write(
+            "settings.p",
+            """
             use "constants.s" { const EXTERNAL_LIMIT: i64; }
             pub fn read_limit() -> i64 { constants::EXTERNAL_LIMIT }
-        """)
+        """,
+        )
         asm, imports, _ir = self.compile("""
             use "settings.p";
             fn main() { @unused let value: i64 = settings::read_limit(); }
@@ -1336,33 +1471,45 @@ functions:
         self.assertTrue(any(path.name == "constants.s" for path in imports))
 
     def test_imported_assembly_const_cannot_be_written_inside_protea_module(self):
-        self.write("constants.s", """
+        self.write(
+            "constants.s",
+            """
             .data
             .globl EXTERNAL_LIMIT
             EXTERNAL_LIMIT:
                 .quad 4096
-        """)
-        self.write("settings.p", """
+        """,
+        )
+        self.write(
+            "settings.p",
+            """
             use "constants.s" { const EXTERNAL_LIMIT: i64; }
             pub fn overwrite() { constants::EXTERNAL_LIMIT = 10; }
-        """)
+        """,
+        )
         with self.assertRaisesRegex(ProteaError, "immutable"):
             self.compile('use "settings.p"; fn main() { settings::overwrite(); }')
 
     def test_imported_assembly_var_remains_mutable_inside_protea_module(self):
-        self.write("state.s", """
+        self.write(
+            "state.s",
+            """
             .data
             .globl SHARED_COUNTER
             SHARED_COUNTER:
                 .quad 0
-        """)
-        self.write("state.p", """
+        """,
+        )
+        self.write(
+            "state.p",
+            """
             use "state.s" { var SHARED_COUNTER: i64; }
             pub fn increment() -> i64 {
                 state::SHARED_COUNTER = state::SHARED_COUNTER + 1;
                 state::SHARED_COUNTER
             }
-        """)
+        """,
+        )
         asm, imports, _ir = self.compile("""
             use "state.p";
             fn main() { @unused let current: i64 = state::increment(); }
@@ -1375,9 +1522,7 @@ functions:
         std_root = self.root / "custom-std"
         std_modules = std_root / "std"
         std_modules.mkdir(parents=True)
-        (std_modules / "math.pmod.json").write_text(
-            '{"functions": {}}', encoding="utf-8"
-        )
+        (std_modules / "math.pmod.json").write_text('{"functions": {}}', encoding="utf-8")
         source = self.write("main.p", "use std::math; fn main() {}")
         with self.assertRaisesRegex(ProteaError, "cannot find standard module 'std::math'"):
             compile_source(source, std_path=std_root)
@@ -1399,11 +1544,11 @@ functions:
 
     def test_uppercase_array_module_alias_is_not_available(self):
         with self.assertRaisesRegex(ProteaError, "unknown function 'Array::new_i64'"):
-            self.compile('use std::array; fn main() { var values: i64[] = Array::new_i64(1); }')
+            self.compile("use std::array; fn main() { var values: i64[] = Array::new_i64(1); }")
 
     def test_dot_is_not_a_module_path_separator(self):
         with self.assertRaisesRegex(ProteaError, r"expected ';', found '\.'"):
-            self.compile('use std.io; fn main() {}')
+            self.compile("use std.io; fn main() {}")
 
     def test_duplicate_file_stem_imports_are_rejected(self):
         self.write("left/math.p", "pub fn parse(value: i64) -> i64 { value }")
@@ -1420,17 +1565,17 @@ functions:
             self.compile('fn main() { print("old API"); }')
 
     def test_io_eprintln_alone_compiles_and_imports_stderr_formatter(self):
-        assembly, imports, _ir = self.compile('''
+        assembly, imports, _ir = self.compile("""
             use std::io;
             fn main() { io::eprintln(error("failure")); }
-        ''')
+        """)
         self.assertIn("io.asm", {path.name for path in imports})
         self.assertIn("extern io_write_stderr_error", assembly)
         self.assertIn("call io_write_stderr_error", assembly)
         self.assertLess(assembly.index("call io_flush"), assembly.index("call io_write_stderr_error"))
 
     def test_fallible_io_write_automatically_flushes_before_exit(self):
-        assembly, imports, _ir = self.compile('''
+        assembly, imports, _ir = self.compile("""
             use std::io;
             fn main() {
                 var count: i64;
@@ -1438,19 +1583,18 @@ functions:
                 count, err = io::write(b"buffered");
                 if err != null { ret; }
             }
-        ''')
+        """)
         self.assertIn("io.asm", {path.name for path in imports})
         self.assertIn("call io_flush", assembly)
 
-
     def test_selected_imports_from_standard_module_path(self):
-        asm, _imports, _ir = self.compile('''
+        asm, _imports, _ir = self.compile("""
             use std::io::{println, print as write};
             fn main() {
                 println("selected");
                 write("alias");
             }
-        ''')
+        """)
         self.assertEqual(asm.count("syscall"), 3)  # write, write-error exit, process exit
         expected = b"selected\nalias"
         byte_list = ", ".join(str(byte) for byte in expected)
@@ -1465,39 +1609,44 @@ functions:
 
     def test_namespace_first_standard_module_alias_is_rejected(self):
         with self.assertRaisesRegex(ProteaError, "import aliases must follow the module path"):
-            self.compile('use io as std::io; fn main() {}')
+            self.compile("use io as std::io; fn main() {}")
 
     def test_selected_imports_from_protea_file(self):
-        self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }\npub fn triple(value: i64) -> i64 { value * 3 }")
-        asm, _imports, _ir = self.compile('''
+        self.write(
+            "math.p", "pub fn double(value: i64) -> i64 { value * 2 }\npub fn triple(value: i64) -> i64 { value * 3 }"
+        )
+        asm, _imports, _ir = self.compile("""
             use "math.p"::{double as twice};
             fn main() { @unused let value: i64 = twice(21); }
-        ''')
+        """)
         self.assertNotIn("call __protea_mod_math__double", asm)
 
     def test_mod_keyword_imports_a_file_module(self):
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
-        asm, _imports, _ir = self.compile('''
+        asm, _imports, _ir = self.compile("""
             mod math;
             fn main() { @unused let value: i64 = math::double(21); }
-        ''')
+        """)
         self.assertIn("__protea_mod_math__double", asm)
 
     def test_mod_keyword_falls_back_to_directory_mod_file(self):
         self.write("math/mod.p", "pub fn triple(value: i64) -> i64 { value * 3 }")
-        asm, _imports, _ir = self.compile('''
+        asm, _imports, _ir = self.compile("""
             mod math;
             fn main() { @unused let value: i64 = math::triple(14); }
-        ''')
+        """)
         self.assertIn("__protea_mod_math__triple", asm)
 
     def test_nested_selected_import_groups(self):
         self.write("dir1.p", "pub fn fn2() -> i64 { 20 }")
-        self.write("dir1/mod1.p", """
+        self.write(
+            "dir1/mod1.p",
+            """
             pub fn fn1() -> i64 { 10 }
             pub const var1: i64 = 5;
-        """)
-        asm, _imports, _ir = self.compile('''
+        """,
+        )
+        asm, _imports, _ir = self.compile("""
             use dir1::{mod1::{fn1, var1}, fn2};
             fn main() {
                 @unused let first: i64 = fn1();
@@ -1505,24 +1654,24 @@ functions:
                 @unused
                 let third: i64 = fn2();
             }
-        ''')
+        """)
         self.assertIn("__protea_mod_mod1__fn1", asm)
         self.assertIn("mov rax, 5", asm)
 
     def test_nested_inline_modules_expose_namespaced_functions(self):
-        asm, _imports, _ir = self.compile('''
+        asm, _imports, _ir = self.compile("""
             mod foo {
                 mod bar {
                     fn baz() {}
                 }
             }
             fn main() { foo::bar::baz(); }
-        ''')
+        """)
         self.assertIn("__protea_inline_foo__bar__baz:", asm)
         self.assertIn("call __protea_inline_foo__bar__baz", asm)
 
     def test_inline_module_type_alias_accepts_tuple_target(self):
-        asm, _imports, _ir = self.compile('''
+        asm, _imports, _ir = self.compile("""
             mod foo {
                 mod bar {
                     type MyType = (u8, u8);
@@ -1530,104 +1679,105 @@ functions:
                 }
             }
             fn main() {}
-        ''')
+        """)
         self.assertIn("__protea_inline_foo__bar__baz:", asm)
 
     def test_small_pure_module_function_is_inlined_before_side_effecting_call(self):
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
-        asm, _imports, _ir = self.compile('''
+        asm, _imports, _ir = self.compile("""
             use std::io;
             use "math.p";
             fn main() { io::println(math::double(21)); }
-        ''')
+        """)
         self.assertNotIn("call __protea_mod_math__double", asm)
         self.assertIn("__protea_output_0: db 52, 50, 10", asm)
         self.assertNotIn("__protea_io_print_i64", asm)
 
     def test_path_first_protea_file_alias(self):
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
-        asm, _imports, _ir = self.compile('use "math.p" as math; fn main() { @unused let value: i64 = math::double(21); }')
+        asm, _imports, _ir = self.compile(
+            'use "math.p" as math; fn main() { @unused let value: i64 = math::double(21); }'
+        )
         self.assertNotIn("call __protea_mod_math__double", asm)
 
     def test_path_first_assembly_file_alias(self):
-        asm_path = self.write("native.asm", "default rel\nsection .text\nglobal native_add\nnative_add: mov rax, rdi\nadd rax, rsi\nret\n")
-        asm, imports, _ir = self.compile('''
+        asm_path = self.write(
+            "native.asm", "default rel\nsection .text\nglobal native_add\nnative_add: mov rax, rdi\nadd rax, rsi\nret\n"
+        )
+        asm, imports, _ir = self.compile("""
             use "native.asm" as native { fn native_add(a: i64, b: i64) -> i64; };
             @unsafe
             fn main() { @unused let value: i64 = native::native_add(2, 3); }
-        ''')
+        """)
         self.assertIn("call native_add", asm)
         self.assertEqual(imports, [asm_path.resolve()])
 
     def test_namespace_and_selected_imports_can_share_a_source_file(self):
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
-        asm, _imports, _ir = self.compile('''
+        asm, _imports, _ir = self.compile("""
             use "math.p" as math;
             use "math.p"::{double as twice};
             fn main() {
                 @unused let a: i64 = math::double(10);
                 @unused let b: i64 = twice(11);
             }
-        ''')
+        """)
         self.assertEqual(asm.count("__protea_mod_math__double:"), 1)
         self.assertNotIn("call __protea_mod_math__double", asm)
 
     def test_selected_import_name_collisions_are_rejected(self):
         self.write("alpha.p", "pub fn foo() -> i64 { 1 }")
         self.write("beta.p", "pub fn foo() -> i64 { 2 }")
-        with self.assertRaisesRegex(
-            ProteaError, "imported name 'foo'.*conflicts with an imported name"
-        ):
-            self.compile('''
+        with self.assertRaisesRegex(ProteaError, "imported name 'foo'.*conflicts with an imported name"):
+            self.compile("""
                 use "alpha.p"::{foo};
                 use "beta.p"::{foo};
                 fn main() { @unused let value: i64 = foo(); }
-            ''')
+            """)
         self.write("alpha.p", "pub fn foo() -> i64 { 1 }")
-        with self.assertRaisesRegex(
-            ProteaError, "imported name 'foo'.*conflicts with local function 'foo'"
-        ):
-            self.compile('''
+        with self.assertRaisesRegex(ProteaError, "imported name 'foo'.*conflicts with local function 'foo'"):
+            self.compile("""
                 use "alpha.p"::{foo};
                 @unused fn foo() -> i64 { 3 }
                 fn main() { @unused let value: i64 = foo(); }
-            ''')
+            """)
 
     def test_wildcard_import_name_collision_is_rejected(self):
         self.write("alpha.p", "pub fn foo() -> i64 { 1 }")
-        with self.assertRaisesRegex(
-            ProteaError, "imported name 'foo'.*conflicts with local function 'foo'"
-        ):
-            self.compile('''
+        with self.assertRaisesRegex(ProteaError, "imported name 'foo'.*conflicts with local function 'foo'"):
+            self.compile("""
                 use "alpha.p"::*;
                 @unused fn foo() -> i64 { 3 }
                 fn main() { @unused let value: i64 = foo(); }
-            ''')
+            """)
 
     def test_quoted_source_brace_selection_imports_only_requested_symbols(self):
-        self.write("math.p", """
+        self.write(
+            "math.p",
+            """
             pub fn used(value: i64) -> i64 { value + 1 }
             pub fn extra(value: i64) -> i64 { value + 100 }
             pub const LIMIT: i64 = 7;
-        """)
-        asm, _imports, _ir = self.compile('''
+        """,
+        )
+        asm, _imports, _ir = self.compile("""
             use "math.p" { used as apply, LIMIT };
             fn main() {
                 @unused let first: i64 = apply(20);
                 @unused let second: i64 = LIMIT;
             }
-        ''')
+        """)
         self.assertIn("__protea_mod_math__used", asm)
         self.assertNotIn("__protea_mod_math__extra", asm)
         with self.assertRaisesRegex(ProteaError, "unknown function 'extra'"):
-            self.compile('''
+            self.compile("""
                 use "math.p" { used };
                 fn main() { @unused let value: i64 = extra(1); }
-            ''')
+            """)
 
     def test_selected_imports_inside_protea_module(self):
         self.write("math.p", "pub fn double(value: i64) -> i64 { value * 2 }")
-        self.write("wrapper.p", "use \"math.p\"::{double as twice}; pub fn run(value: i64) -> i64 { twice(value) }")
+        self.write("wrapper.p", 'use "math.p"::{double as twice}; pub fn run(value: i64) -> i64 { twice(value) }')
         asm, _imports, _ir = self.compile('use "wrapper.p"; fn main() { @unused let value: i64 = wrapper::run(21); }')
         self.assertNotIn("call __protea_mod_wrapper__math__double", asm)
         self.assertNotIn("call __protea_mod_wrapper__run", asm)
@@ -1639,9 +1789,7 @@ functions:
             self.compile("fn main() { @unused let pid: i64 = std::os_native::getpid(); }")
 
     def test_public_standard_module_can_use_its_internal_helper(self):
-        asm, _imports, _ir = self.compile(
-            "use std::os; fn main() { @unused let pid: i64 = os::getpid(); }"
-        )
+        asm, _imports, _ir = self.compile("use std::os; fn main() { @unused let pid: i64 = os::getpid(); }")
         self.assertIn("jmp os_getpid", asm)
 
     def test_module_cannot_define_an_entry_point(self):
@@ -1650,7 +1798,9 @@ functions:
             self.compile('use "bad.p"; fn main() {}')
 
     def test_source_module_exports_types_enums_and_methods_without_dead_symbols(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub iface Describe {
                 fn label(self: &Self) -> i64;
                 fn unused_method(self: &Self) -> i64;
@@ -1666,8 +1816,9 @@ functions:
             }
             pub fn never_called() -> i64 { 99 }
             pub var counter: i64 = 0;
-        """)
-        assembly, _imports, _ir = self.compile('''
+        """,
+        )
+        assembly, _imports, _ir = self.compile("""
             use "shapes.p"::{Point, Color, make};
             fn main() {
                 var point: Point = make(3, 4);
@@ -1676,7 +1827,7 @@ functions:
                 @unused let value: Color = color;
                 @unused let x: i64 = point.x;
             }
-        ''')
+        """)
         self.assertIn("__protea_mod_shapes__make", assembly)
         self.assertIn("Point__label", assembly)
         self.assertNotIn("Point__unused_method", assembly)
@@ -1684,14 +1835,17 @@ functions:
         self.assertNotIn("counter", assembly)
 
     def test_imported_type_and_enum_aliases_work_in_annotations_and_literals(self):
-        self.write("shapes.p", """
+        self.write(
+            "shapes.p",
+            """
             pub type Point { pub x: i64, pub y: i64 }
             pub enum Color { Red, Green }
             pub fn make(x: i64, y: i64) -> Point {
                 ret Point { x: x, y: y };
             }
-        """)
-        assembly, _imports, _ir = self.compile('''
+        """,
+        )
+        assembly, _imports, _ir = self.compile("""
             use "shapes.p"::{Point as P, Color as C, make as build};
             fn main() {
                 var point: P = build(3, 4);
@@ -1699,49 +1853,40 @@ functions:
                 @unused let x: i64 = point.x;
                 @unused let value: C = color;
             }
-        ''')
+        """)
         self.assertIn("__protea_mod_shapes__make", assembly)
 
     def test_imported_public_variable_is_emitted_only_when_used(self):
-        self.write("state.p", """
+        self.write(
+            "state.p",
+            """
             pub var counter: i64 = 7;
             pub fn read_counter() -> i64 { counter }
-        """)
-        assembly, _imports, _ir = self.compile('''
+        """,
+        )
+        assembly, _imports, _ir = self.compile("""
             use "state.p"::{counter};
             fn main() { @unused let value: i64 = counter; }
-        ''')
+        """)
         self.assertIn("__protea_mod_state__counter", assembly)
 
     def test_unused_exported_type_requires_the_unused_attribute(self):
         self.write("shapes.p", "pub type Unused { value: i64 }")
-        with self.assertRaisesRegex(
-            ProteaError, r"unused import 'shapes.p'.*@unused"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"unused import 'shapes.p'.*@unused"):
             self.compile('use "shapes.p"::{Unused}; fn main() {}')
-        assembly, _imports, _ir = self.compile(
-            '@unused use "shapes.p"::{Unused}; fn main() {}'
-        )
+        assembly, _imports, _ir = self.compile('@unused use "shapes.p"::{Unused}; fn main() {}')
         self.assertIn("main:", assembly)
 
     def test_unused_root_type_requires_the_unused_attribute(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"type Unused: is never used.*@unused"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"type Unused: is never used.*@unused"):
             self.compile("type Unused { value: i64 }\nfn main() {}")
-        assembly, _imports, _ir = self.compile(
-            "@unused type Unused { value: i64 }\nfn main() {}"
-        )
+        assembly, _imports, _ir = self.compile("@unused type Unused { value: i64 }\nfn main() {}")
         self.assertIn("main:", assembly)
 
     def test_unused_public_variable_and_constant_require_the_unused_attribute(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"variable counter: is never used.*@unused"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"variable counter: is never used.*@unused"):
             self.compile("var counter: i64 = 0;\nfn main() {}")
-        with self.assertRaisesRegex(
-            ProteaError, r"constant LIMIT: is never used.*@unused"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"constant LIMIT: is never used.*@unused"):
             self.compile("const LIMIT: i64 = 10;\nfn main() {}")
         assembly, _imports, _ir = self.compile(
             "@unused var counter: i64 = 0;\n@unused const LIMIT: i64 = 10;\nfn main() {}"
@@ -1749,59 +1894,48 @@ functions:
         self.assertIn("main:", assembly)
 
     def test_unused_public_function_requires_the_unused_attribute(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"function helper: is never used.*@unused"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"function helper: is never used.*@unused"):
             self.compile("pub fn helper() -> i64 { 1 }\nfn main() {}")
 
     def test_unused_import_requires_the_unused_attribute(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"unused import 'std::io'.*@unused"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"unused import 'std::io'.*@unused"):
             self.compile("use std::io; fn main() {}")
         assembly, _imports, _ir = self.compile("@unused use std::io; fn main() {}")
         self.assertIn("main:", assembly)
 
     def test_unused_selected_import_requires_the_unused_attribute(self):
-        with self.assertRaisesRegex(
-            ProteaError, r"unused import 'std::io'.*@unused"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"unused import 'std::io'.*@unused"):
             self.compile("use std::io::{println}; fn main() {}")
-        assembly, _imports, _ir = self.compile(
-            "@unused use std::io::{println}; fn main() {}"
-        )
+        assembly, _imports, _ir = self.compile("@unused use std::io::{println}; fn main() {}")
         self.assertIn("main:", assembly)
 
     def test_wildcard_import_exposes_public_names_and_prunes_unreachable_functions(self):
-        self.write("math.p", """
+        self.write(
+            "math.p",
+            """
             fn helper(value: i64) -> i64 { value + 1 }
             pub fn used(value: i64) -> i64 { helper(value) }
             pub fn unused(value: i64) -> i64 { value * 2 }
-        """)
-        assembly, _imports, _ir = self.compile('''
+        """,
+        )
+        assembly, _imports, _ir = self.compile("""
             use "math.p"::*;
             fn main() { @unused let value: i64 = used(20); }
-        ''')
+        """)
         self.assertIn("__protea_mod_math__used", assembly)
         self.assertIn("__protea_mod_math__helper", assembly)
         self.assertNotIn("__protea_mod_math__unused", assembly)
 
     def test_unused_wildcard_import_requires_the_unused_attribute(self):
         self.write("math.p", "pub fn used(value: i64) -> i64 { value }")
-        with self.assertRaisesRegex(
-            ProteaError, r"unused import 'math.p'.*@unused"
-        ):
+        with self.assertRaisesRegex(ProteaError, r"unused import 'math.p'.*@unused"):
             self.compile('use "math.p"::*; fn main() {}')
-        assembly, _imports, _ir = self.compile(
-            '@unused use "math.p"::*; fn main() {}'
-        )
+        assembly, _imports, _ir = self.compile('@unused use "math.p"::*; fn main() {}')
         self.assertIn("main:", assembly)
         self.assertNotIn("__protea_mod_math__used", assembly)
 
     def test_wildcard_import_does_not_link_unused_runtime_modules(self):
-        assembly, imports, _ir = self.compile(
-            'use std::io::*; fn main() { println("wildcard"); }'
-        )
+        assembly, imports, _ir = self.compile('use std::io::*; fn main() { println("wildcard"); }')
         self.assertIn("__protea_output_0", assembly)
         self.assertNotIn("array.asm", {path.name for path in imports})
         self.assertNotIn("io_array.asm", {path.name for path in imports})
@@ -1826,12 +1960,12 @@ functions:
 
 
 class ProteaStandardModuleDescriptorTests(unittest.TestCase):
-    """Every std module ships its own manifest under lib/std."""
+    """Every std module ships its own manifest under stdlib/std."""
 
     def test_every_standard_module_has_a_described_manifest(self):
         import yaml
 
-        std_root = Path(__file__).resolve().parent.parent / "lib" / "std"
+        std_root = Path(__file__).resolve().parent.parent / "stdlib" / "std"
         manifests = sorted(std_root.rglob("*.pmod.yaml"))
         self.assertTrue(manifests)
         for manifest in manifests:
@@ -1842,12 +1976,8 @@ class ProteaStandardModuleDescriptorTests(unittest.TestCase):
             self.assertIsInstance(name, str, f"{manifest} has no module name")
             self.assertTrue(name.startswith("std::"), name)
             parts = name.split("::")[1:]
-            expected_dir = std_root.joinpath(
-                *parts[:-1], parts[-1], f"{parts[-1]}.pmod.yaml"
-            )
-            expected_nested = std_root.joinpath(
-                *parts[:-1], f"{parts[-1]}.pmod.yaml"
-            )
+            expected_dir = std_root.joinpath(*parts[:-1], parts[-1], f"{parts[-1]}.pmod.yaml")
+            expected_nested = std_root.joinpath(*parts[:-1], f"{parts[-1]}.pmod.yaml")
             allowed = {expected_dir}
             if len(parts) > 1:
                 allowed.add(expected_nested)
@@ -1856,9 +1986,7 @@ class ProteaStandardModuleDescriptorTests(unittest.TestCase):
                 allowed,
                 f"{name} must live in its module directory",
             )
-            self.assertTrue(
-                info.get("description"), f"{manifest} has no description"
-            )
+            self.assertTrue(info.get("description"), f"{manifest} has no description")
 
         # Every source file is bound by a manifest next to it. Templates are
         # implementation details, not modules.
@@ -1871,15 +1999,11 @@ class ProteaStandardModuleDescriptorTests(unittest.TestCase):
                 referenced_sources.add((manifest.parent / source).resolve())
             for assembly in data.get("assembly", []):
                 if isinstance(assembly, str) and assembly:
-                    referenced_assembly.add(
-                        (manifest.parent / assembly).resolve()
-                    )
+                    referenced_assembly.add((manifest.parent / assembly).resolve())
         for source in std_root.rglob("*.p"):
             if "templates" in source.parts:
                 continue
-            self.assertIn(
-                source.resolve(), referenced_sources, f"{source} has no manifest"
-            )
+            self.assertIn(source.resolve(), referenced_sources, f"{source} has no manifest")
         for assembly in std_root.rglob("*.asm"):
             self.assertIn(
                 assembly.resolve(),
@@ -1893,24 +2017,14 @@ class ProteaStandardModuleDescriptorTests(unittest.TestCase):
         attributes.load_spec.cache_clear()
         spec = attributes.load_spec()
         self.assertIn("route", spec["attributes"])
+        self.assertEqual(spec["attributes"]["route"]["dispatch"]["function"], "routes")
         self.assertEqual(
-            spec["attributes"]["route"]["dispatch"]["function"], "routes"
-        )
-        self.assertEqual(
-            {
-                name
-                for name, item in spec["attributes"].items()
-                if item.get("kind") == "marker"
-            },
+            {name for name, item in spec["attributes"].items() if item.get("kind") == "marker"},
             {"unused", "inline", "noinline", "unsafe", "test", "experimental_f16", "uninit", "nonnull", "thread_entry"},
         )
-        self.assertEqual(
-            spec["attributes"]["inline"]["values"], ["always", "never"]
-        )
+        self.assertEqual(spec["attributes"]["inline"]["values"], ["always", "never"])
         self.assertTrue(spec["attributes"]["unused"]["repeatable"])
-        self.assertEqual(
-            set(spec["derives"]), {"PartialEq", "Eq", "Json", "Bincode"}
-        )
+        self.assertEqual(set(spec["derives"]), {"PartialEq", "Eq", "Json", "Bincode"})
         self.assertEqual(spec["derives"]["Eq"]["requires"], ["PartialEq"])
 
 

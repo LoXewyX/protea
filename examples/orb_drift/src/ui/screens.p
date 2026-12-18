@@ -276,7 +276,7 @@ pub fn draw_card_choices(app: &mut App, w: &mut World) {
     if w.card_level_up {
         // A slow fan of light rays behind the offer marks the level-up moment.
         let {
-            level_pulse: f64 = app.time * sin(5.0) * 0.5 + 0.5,
+            level_pulse: f64 = sin(app.time * 5.0) * 0.5 + 0.5,
             ray_color: u32 = mix(rgb(24, 70, 46), rgb(120, 240, 170), 0.35 + level_pulse * 0.35)
         };
         var ray: i64 = 0;
@@ -589,7 +589,7 @@ pub fn draw_pause_menu(app: &mut App, w: &mut World) {
 fn shop_ware_title(w: &World, ware: i64) -> &str {
     match ware {
         0 => "HEART",
-        1 => "LIGHT AMMO",
+        1 => "MEDIUM AMMO",
         2 => "HEAVY AMMO",
         _ => card_title(w.shop_card[ware - 3]),
     }
@@ -600,11 +600,11 @@ fn draw_ware_icon(app: &mut App, w: &World, ware: i64, cx: i64, cy: i64) {
         0 => draw_heart(app, cx - 6, cy - 6, true),
         1 => {
             app.{
-                fill_rect(cx - 14, cy - 10, 28, 20, rgb(24, 46, 72)),
-                rect(cx - 14, cy - 10, 28, 20, rgb(120, 200, 255)),
-                fill_rect(cx - 8, cy - 4, 5, 12, rgb(150, 230, 255)),
-                fill_rect(cx - 1, cy - 4, 5, 12, rgb(210, 245, 255)),
-                fill_rect(cx + 6, cy - 4, 5, 12, rgb(255, 255, 255)),
+                fill_rect(cx - 14, cy - 10, 28, 20, rgb(62, 46, 18)),
+                rect(cx - 14, cy - 10, 28, 20, rgb(255, 214, 110)),
+                fill_rect(cx - 8, cy - 4, 5, 12, rgb(255, 210, 90)),
+                fill_rect(cx - 1, cy - 4, 5, 12, rgb(255, 240, 160)),
+                fill_rect(cx + 6, cy - 4, 5, 12, rgb(255, 255, 220)),
             }
         },
         2 => {
@@ -623,7 +623,7 @@ fn draw_ware_icon(app: &mut App, w: &World, ware: i64, cx: i64, cy: i64) {
 fn shop_ware_desc(w: &World, ware: i64) -> &str {
     match ware {
         0 => "Restore one heart container.",
-        1 => "Top up the primary magazine.",
+        1 => "Add four medium rounds to the reserve.",
         2 => "Add four heavy shells to the reserve.",
         _ => card_desc(w.shop_card[ware - 3]),
     }

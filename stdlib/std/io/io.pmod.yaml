@@ -205,6 +205,12 @@ functions:
     - - frames
       - i64
     return: i64
+  audio_flush:
+    symbol: io_audio_flush
+    params:
+    - - handle
+      - i64
+    return: void
   audio_close:
     symbol: io_audio_close
     params:

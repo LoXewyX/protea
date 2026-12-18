@@ -103,7 +103,9 @@ const {
     SHM_POOL_DESTROY: i64 = 1,
     SEAT_GET_POINTER: i64 = 0,
     SEAT_GET_KEYBOARD: i64 = 1,
-    POINTER_SET_CURSOR: i64 = 0
+    POINTER_SET_CURSOR: i64 = 0,
+    VIEWPORTER_GET_VIEWPORT: i64 = 1,
+    VIEWPORT_SET_DESTINATION: i64 = 2
 };
 
 // wl_shm pixel formats.
@@ -132,9 +134,19 @@ pub type WaylandWindow {
         windowed_width: i64,
         windowed_height: i64,
         // Size of the surface currently presented. The compositor can resize it
-        // through xdg_toplevel.configure; the pool and buffer follow that size.
+        // through xdg_toplevel.configure.
         surface_width: i64,
         surface_height: i64,
+        // Size of the shared-memory buffer. With wp_viewporter it stays at the
+        // size given by set_content_size and the viewport scales it to the
+        // surface; without a viewport it follows the surface size.
+        buffer_width: i64,
+        buffer_height: i64,
+        content_width: i64,
+        content_height: i64,
+        viewporter_global: i64,
+        viewporter: i64,
+        viewport: i64,
         stride: i64,
         fd: i64,
         compositor: i64,
@@ -207,6 +219,13 @@ pub fn empty_window() -> WaylandWindow {
         windowed_height: 0,
         surface_width: 0,
         surface_height: 0,
+        buffer_width: 0,
+        buffer_height: 0,
+        content_width: 0,
+        content_height: 0,
+        viewporter_global: 0,
+        viewporter: 0,
+        viewport: 0,
         stride: 0,
         fd: -1,
         compositor: 0,
@@ -584,7 +603,7 @@ fn commit_surface(window: &WaylandWindow) -> error? {
 
 fn create_shm_pool(window: &mut WaylandWindow) -> error? {
     let {
-        size: i64 = window.stride * window.surface_height,
+        size: i64 = window.stride * window.buffer_height,
         fd: i64 = wayland::wl_create_shm_fd(size)
     };
     if fd < 0 {
@@ -613,8 +632,8 @@ fn create_buffer(window: &mut WaylandWindow) -> error? {
     push_u32(&mut request, buffer_id);
     push_u32(&mut request, 0);
     // offset
-    push_u32(&mut request, window.surface_width);
-    push_u32(&mut request, window.surface_height);
+    push_u32(&mut request, window.buffer_width);
+    push_u32(&mut request, window.buffer_height);
     push_u32(&mut request, window.stride);
     push_u32(&mut request, FORMAT_XRGB8888);
     finish_request(&mut request, window.pool, SHM_POOL_CREATE_BUFFER);
@@ -657,23 +676,24 @@ fn destroy_object(window: &WaylandWindow, object: i64, opcode: i64) -> error? {
     failure
 }
 
-// Allocate a fresh pool and buffer at the current surface size and present
-// them. Any previous buffer is released afterwards, once the new one has been
-// committed.
-fn resize_surface(window: &mut WaylandWindow, width: i64, height: i64) -> error? {
-    var {new_width: i64 = width, new_height: i64 = height};
-    if new_width < 1 {
-        new_width = 1
+fn set_viewport_destination(window: &WaylandWindow) -> error? {
+    if window.viewport == 0 {
+        ret null
     }
-    if new_height < 1 {
-        new_height = 1
-    }
+    var request: u8[] = begin_request();
+    push_u32(&mut request, window.surface_width);
+    push_u32(&mut request, window.surface_height);
+    finish_request(&mut request, window.viewport, VIEWPORT_SET_DESTINATION);
+    let failure: error? = send_request(window.socket, &request);
+    request.free();
+    failure
+}
+
+// Allocate a fresh pool and buffer at buffer_width x buffer_height, attach it
+// and release the previous buffer after the commit that replaces it.
+fn replace_buffer(window: &mut WaylandWindow) -> error? {
     let {old_buffer: i64 = window.buffer, old_pool: i64 = window.pool, old_fd: i64 = window.fd};
-
-    window.surface_width = new_width;
-    window.surface_height = new_height;
-    window.stride = new_width * 4;
-
+    window.stride = window.buffer_width * 4;
     var failure: error? = create_shm_pool(window);
     if failure != null {
         ret failure
@@ -682,11 +702,16 @@ fn resize_surface(window: &mut WaylandWindow, width: i64, height: i64) -> error?
     if failure != null {
         ret failure
     }
+    if window.viewport != 0 {
+        failure = set_viewport_destination(window);
+        if failure != null {
+            ret failure
+        }
+    }
     failure = attach_and_commit(window);
     if failure != null {
         ret failure
     }
-
     if old_buffer != 0 {
         failure = destroy_object(window, old_buffer, BUFFER_DESTROY);
         if failure != null {
@@ -702,6 +727,63 @@ fn resize_surface(window: &mut WaylandWindow, width: i64, height: i64) -> error?
     if old_fd >= 0 {
         net::close(old_fd);
     }
+}
+
+// Set the client image size for the viewport path. The buffer is reallocated
+// when the size changes and the compositor scales it to the surface.
+pub fn set_content_size(window: &mut WaylandWindow, width: i64, height: i64) -> error? {
+    if !window.open || window.fd < 0 || !window.configured {
+        ret error("wayland: window is not ready")
+    }
+    var {new_width: i64 = width, new_height: i64 = height};
+    if new_width < 1 {
+        new_width = 1
+    }
+    if new_height < 1 {
+        new_height = 1
+    }
+    if window.content_width == new_width && window.content_height == new_height && window.buffer_width == new_width && window.buffer_height == new_height {
+        ret null
+    }
+    window.content_width = new_width;
+    window.content_height = new_height;
+    window.buffer_width = new_width;
+    window.buffer_height = new_height;
+    replace_buffer(window)
+}
+
+// Follow a surface resize. With wp_viewporter the buffer stays at its content
+// size and only the destination size changes, so the compositor scales the
+// frame. Without it, allocate a fresh pool and buffer at the surface size and
+// present them; the previous buffer is released once the new one is committed.
+fn resize_surface(window: &mut WaylandWindow, width: i64, height: i64) -> error? {
+    var {new_width: i64 = width, new_height: i64 = height};
+    if new_width < 1 {
+        new_width = 1
+    }
+    if new_height < 1 {
+        new_height = 1
+    }
+
+    window.surface_width = new_width;
+    window.surface_height = new_height;
+
+    if window.viewport != 0 && window.buffer != 0 {
+        var destination_failure: error? = set_viewport_destination(window);
+        if destination_failure != null {
+            ret destination_failure
+        }
+        ret attach_and_commit(window)
+    }
+
+    if window.viewport != 0 {
+        window.buffer_width = window.content_width;
+        window.buffer_height = window.content_height;
+    } else {
+        window.buffer_width = new_width;
+        window.buffer_height = new_height;
+    }
+    replace_buffer(window)
 }
 
 fn toplevel_size_limit(window: &WaylandWindow, opcode: i64, width: i64, height: i64) -> error? {
@@ -1354,6 +1436,8 @@ fn dispatch(
             window.decoration_global = name
         } else if iface.as_str() == "wl_seat" {
             window.seat_global = name
+        } else if iface.as_str() == "wp_viewporter" {
+            window.viewporter_global = name
         }
         iface.free();
         ret null;
@@ -1433,7 +1517,7 @@ fn dispatch(
             window.inside = true;
             window.mouse_x = signed_at(base, 12) / 256;
             window.mouse_y = signed_at(base, 16) / 256;
-            if window.csd && window.mouse_y < CSD_TITLEBAR {
+            if window.csd && !window.fullscreen && window.mouse_y < CSD_TITLEBAR {
                 // The client-drawn titlebar is not application content.
                 window.in_titlebar = true;
                 event.kind = EVENT_LEAVE;
@@ -1469,7 +1553,7 @@ fn dispatch(
             // motion: time, surface_x, surface_y
             window.mouse_x = signed_at(base, 4) / 256;
             window.mouse_y = signed_at(base, 8) / 256;
-            if window.csd && window.mouse_y < CSD_TITLEBAR {
+            if window.csd && !window.fullscreen && window.mouse_y < CSD_TITLEBAR {
                 if !window.in_titlebar {
                     window.in_titlebar = true;
                     event.kind = EVENT_LEAVE;
@@ -1495,7 +1579,7 @@ fn dispatch(
                 button: i64 = u32_at(base, 8),
                 state: i64 = u32_at(base, 12)
             };
-            if window.csd && window.mouse_y < CSD_TITLEBAR && window.mouse_y >= 0 {
+            if window.csd && !window.fullscreen && window.mouse_y < CSD_TITLEBAR && window.mouse_y >= 0 {
                 if state == 1 && button == 272 {
                     let hit: i64 = csd_button_at(window, window.mouse_x, window.mouse_y);
                     if hit == 3 {
@@ -1546,8 +1630,10 @@ fn dispatch(
             ret null;
         }
         if opcode == 4 {
-            // axis: serial, time, axis (0 vertical, 1 horizontal), fixed value.
-            let {axis: i64 = u32_at(base, 8), value: i64 = signed_at(base, 12) / 256};
+            // axis: time, axis (0 vertical, 1 horizontal), fixed value.
+            // Any nonzero raw value counts, so smooth or fractional wheel
+            // steps are not truncated to zero.
+            let {axis: i64 = u32_at(base, 4), value: i64 = signed_at(base, 8)};
             if axis == 0 && value != 0 && !window.in_titlebar {
                 event.kind = EVENT_MOUSE_DOWN;
                 event.pressed = true;
@@ -1614,6 +1700,10 @@ fn open_mode(
     window.unlock_size = false;
     window.surface_width = width;
     window.surface_height = height;
+    window.buffer_width = width;
+    window.buffer_height = height;
+    window.content_width = width;
+    window.content_height = height;
     window.stride = width * 4;
 
     let socket_path: String = display_path();
@@ -1712,10 +1802,34 @@ fn open_mode(
         window.seat = seat_id;
     }
 
+    if window.viewporter_global != 0 {
+        let viewporter_id: i64 = alloc_id(window);
+        failure = bind(window, window.viewporter_global, "wp_viewporter", 1, viewporter_id);
+        if failure != null {
+            close(window);
+            ret failure;
+        }
+        window.viewporter = viewporter_id;
+    }
+
     failure = create_surface(window);
     if failure != null {
         close(window);
         ret failure;
+    }
+    if window.viewporter != 0 {
+        let viewport_id: i64 = alloc_id(window);
+        var viewport_request: u8[] = begin_request();
+        push_u32(&mut viewport_request, viewport_id);
+        push_u32(&mut viewport_request, window.surface);
+        finish_request(&mut viewport_request, window.viewporter, VIEWPORTER_GET_VIEWPORT);
+        failure = send_request(window.socket, &viewport_request);
+        viewport_request.free();
+        if failure != null {
+            close(window);
+            ret failure;
+        }
+        window.viewport = viewport_id;
     }
     failure = create_xdg_surface(window);
     if failure != null {
@@ -1824,19 +1938,19 @@ pub fn put_image(window: &WaylandWindow, width: i64, height: i64, pixels: *u32) 
     if !window.open || window.fd < 0 || !window.configured {
         ret 0, error("wayland: window is not ready")
     }
-    if width != window.width || height != window.height {
-        ret 0, error("wayland: image size does not match the window")
+    if width != window.buffer_width || height != window.buffer_height {
+        ret 0, error("wayland: image size does not match the buffer")
     }
     // The compositor may have resized the surface. Copy the application image
-    // clipped to the new size, row by row when the strides differ, so resizing
-    // never presents a buffer that disagrees with its pool.
+    // clipped to the buffer size, row by row when the strides differ, so
+    // resizing never presents a buffer that disagrees with its pool.
     var copy_width: i64 = width;
-    if copy_width > window.surface_width {
-        copy_width = window.surface_width
+    if copy_width > window.buffer_width {
+        copy_width = window.buffer_width
     }
     var copy_height: i64 = height;
-    if copy_height > window.surface_height {
-        copy_height = window.surface_height
+    if copy_height > window.buffer_height {
+        copy_height = window.buffer_height
     }
     var written: i64 = 0;
     if copy_width == width && window.stride == width * 4 {
@@ -1873,7 +1987,7 @@ pub fn put_image(window: &WaylandWindow, width: i64, height: i64, pixels: *u32) 
             row += 1;
         }
     }
-    if window.csd {
+    if window.csd && !window.fullscreen {
         var hover: i64 = 0;
         if window.inside {
             hover = csd_button_at(window, window.mouse_x, window.mouse_y)

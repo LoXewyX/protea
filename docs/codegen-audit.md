@@ -410,7 +410,7 @@ __protea_user___protea_mod_std__os__getenv:
     rep stosb
 ```
 
-El `var buffer: u8[32768]` (`lib/std/os/os.p:95`) se materializa en la pila y se
+El `var buffer: u8[32768]` (`stdlib/std/os/os.p:95`) se materializa en la pila y se
 pone a cero con `rep stosb` antes de que `read_environ` escriba el buffer
 completo. Se pagan 32 KiB de páginas de pila y una pasada de escritura por cada
 `getenv`, y la función se vuelve peligrosa en hilos con pila pequeña.
@@ -1044,10 +1044,10 @@ sigue en la pila, con un comentario en `calls.py` que explica por qué.
 |---|---|---|---|
 | 1 | ~~Argumentos `f64`/`f32` en XMM~~ (medido y adoptado en la segunda vuelta; el retorno sigue en RAX; ver arriba) | `protea/codegen/` (ABI, prólogo, retorno, `extern`) | alto |
 | 2 | ~~Parqueo de hogares sólo si están vivos a través de la llamada~~ (medido y descartado; ver arriba) | `protea/codegen/` + `eliminate_redundant_xmm_parking` | medio |
-| 3 | Inliner con coste para cuerpos con memoria; `inline` en helpers de `x11` | `optimizer.py`, `lib/std/x11/x11.p` | medio |
+| 3 | Inliner con coste para cuerpos con memoria; `inline` en helpers de `x11` | `optimizer.py`, `stdlib/std/x11/x11.p` | medio |
 | 4 | Asignación de registros para contadores y parámetros en bucles | `protea/codegen/` | medio |
 | 5 | `new(n)` + `push` → almacenes directos | `optimizer.py` | medio |
-| 6 | Diagnóstico de arrays de pila grandes; `getenv` sin 32 KiB | `protea/codegen/`/`semantics`, `lib/std/os/os.p` | bajo |
+| 6 | Diagnóstico de arrays de pila grandes; `getenv` sin 32 KiB | `protea/codegen/`/`semantics`, `stdlib/std/os/os.p` | bajo |
 | 7 | Pase de limpieza del asm (movs, movzx, imul, etiquetas) | post-proceso del texto | bajo |
 | 8 | Contracción `a*b+c` a FMA (opt-in) | `protea/codegen/` + bandera | medio |
 | 9 | Carga única de constantes de bucle y pool de bits | `protea/codegen/` | bajo |

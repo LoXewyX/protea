@@ -1,10 +1,10 @@
 // A small 2D game engine built on std::display::window (Wayland when
 // available, X11 otherwise), std::gfx, std::io and std::time.
 //
-// This module is deliberately outside `lib/std`: it is a library, not part of
+// This module is deliberately outside `stdlib/std`: it is a library, not part of
 // the language runtime, and games import it by path:
 //
-//     use "../lib/game/game.p";
+//     use "../stdlib/game/game.p";
 //
 // What it provides:
 //
@@ -39,13 +39,10 @@
 // available for code that prefers them; the methods are thin forwarding
 // wrappers.
 
-use std::{array, channel, display::window, gfx, io, math, thread, time};
+use std::{array, channel, display::window, font, gfx, io, math, thread, time};
 
 use game::audio::chiptune;
 
-use "font.asm" {
-    fn game_font_row(code: i64, row: i64) -> i64;
-}
 
 // Extra glyphs the bitmap font draws beyond ASCII 32..126. Pass them straight
 // to `glyph`/`App.glyph`; they have no byte spelling in a `&str`.
@@ -227,7 +224,6 @@ pub type App {
     pub {
         window: Surface,
         canvas: Canvas,
-        present: Canvas,
         // Last presented frame and a scratch buffer for camera slides.
         snapshot: Canvas,
         scratch: Canvas,
@@ -251,6 +247,9 @@ pub type App {
         height: i64,
         window_width: i64,
         window_height: i64,
+        // Physical pixels per logical coordinate, 16.16 fixed point.
+        scale_x: i64,
+        scale_y: i64,
         text_scale: i64,
         // 0 presents frames as fast as the display accepts them; any other value
         // paces the loop at that many frames per second.
@@ -265,7 +264,6 @@ pub fn empty_app() -> App {
     ret App {
         window: window::empty_window(),
         canvas: Canvas { width: 0, height: 0, pixels: null, arena: null },
-        present: Canvas { width: 0, height: 0, pixels: null, arena: null },
         snapshot: Canvas { width: 0, height: 0, pixels: null, arena: null },
         scratch: Canvas { width: 0, height: 0, pixels: null, arena: null },
         keymap: window::empty_keymap(),
@@ -305,6 +303,8 @@ pub fn empty_app() -> App {
         height: 0,
         window_width: 0,
         window_height: 0,
+        scale_x: 65536,
+        scale_y: 65536,
         text_scale: DEFAULT_TEXT_SCALE,
         fps_cap: DEFAULT_FPS_CAP,
         sample_rate: chiptune::AUDIO_RATE,
@@ -319,9 +319,9 @@ pub fn open(app: &mut App, width: i64, height: i64, title: &str) -> error? {
     app |> open_mode(width, height, title, false)
 }
 
-// Open a fullscreen window while keeping the game's logical resolution fixed.
-// The canvas is scaled to the real window surface on presentation, and mouse
-// coordinates are mapped back to the logical size.
+// Open a fullscreen window while keeping the game's logical coordinate space
+// fixed. The canvas is allocated at the real window size; drawing and mouse
+// input are mapped between logical and physical pixels.
 pub fn open_fullscreen(app: &mut App, width: i64, height: i64, title: &str) -> error? {
     app |> open_mode(width, height, title, true)
 }
@@ -336,11 +336,6 @@ fn open_mode(app: &mut App, width: i64, height: i64, title: &str, fullscreen: bo
     if failure != null {
         ret failure
     }
-    app.canvas = width |> gfx::new(height);
-    if !gfx::ready(&app.canvas) {
-        window::close(&mut app.window);
-        ret "game: cannot allocate the canvas" |> error();
-    }
     var {surface_width: i64 = width, surface_height: i64 = height};
     surface_width, surface_height = &app.window |> window::window_size();
     if surface_width <= 0 {
@@ -351,13 +346,12 @@ fn open_mode(app: &mut App, width: i64, height: i64, title: &str, fullscreen: bo
     }
     app.window_width = surface_width;
     app.window_height = surface_height;
-    if surface_width != width || surface_height != height {
-        app.present = surface_width |> gfx::new(surface_height);
-        if !gfx::ready(&app.present) {
-            gfx::free(&mut app.canvas);
-            window::close(&mut app.window);
-            ret "game: cannot allocate the presentation canvas" |> error();
-        }
+    app.width = width;
+    app.height = height;
+    let present_failure: error? = app |> setup_canvas();
+    if present_failure != null {
+        window::close(&mut app.window);
+        ret present_failure
     }
     app.keymap = &app.window |> window::load_keymap();
     if app.sample_rate <= 0 {
@@ -367,8 +361,6 @@ fn open_mode(app: &mut App, width: i64, height: i64, title: &str, fullscreen: bo
     if app.audio >= 0 {
         app |> start_audio_worker(app.audio);
     }
-    app.width = width;
-    app.height = height;
     app.fullscreen = fullscreen;
     app.resize_pending = false;
     app.resize_frames = 0;
@@ -389,7 +381,6 @@ fn open_mode(app: &mut App, width: i64, height: i64, title: &str, fullscreen: bo
 pub fn close(app: &mut App) {
     gfx::{
         free(&mut app.canvas),
-        free(&mut app.present),
         free(&mut app.snapshot),
         free(&mut app.scratch),
     }
@@ -525,6 +516,8 @@ pub fn begin_frame(app: &mut App) {
         }
         var {mouse_x: i64 = event.x, mouse_y: i64 = event.y};
         if app.window_width > 0 && app.window_height > 0 && (app.window_width != app.width || app.window_height != app.height) {
+            // The canvas fills the whole window; map the pointer back to
+            // logical coordinates.
             mouse_x = event.x * app.width / app.window_width;
             mouse_y = event.y * app.height / app.window_height;
         }
@@ -702,24 +695,65 @@ pub fn clear(app: &mut App, color: u32) {
     gfx::clear(&mut app.canvas, color);
 }
 
+// Map logical coordinates to physical canvas pixels. The canvas is allocated at
+// the window size, so the game is rendered at native resolution and fills the
+// whole window.
+@inline
+fn map_x(app: &App, x: i64) -> i64 {
+    (x * app.scale_x) >> 16
+}
+
+@inline
+fn map_y(app: &App, y: i64) -> i64 {
+    (y * app.scale_y) >> 16
+}
+
 pub fn fill_rect(app: &mut App, x: i64, y: i64, width: i64, height: i64, color: u32) {
-    gfx::fill_rect(&mut app.canvas, x, y, width, height, color);
+    let {
+        left: i64 = map_x(app, x),
+        top: i64 = map_y(app, y),
+        right: i64 = map_x(app, x + width),
+        bottom: i64 = map_y(app, y + height)
+    };
+    gfx::fill_rect(&mut app.canvas, left, top, right - left, bottom - top, color);
 }
 
 pub fn rect(app: &mut App, x: i64, y: i64, width: i64, height: i64, color: u32) {
-    gfx::rect(&mut app.canvas, x, y, width, height, color);
+    let {
+        left: i64 = map_x(app, x),
+        top: i64 = map_y(app, y),
+        right: i64 = map_x(app, x + width),
+        bottom: i64 = map_y(app, y + height)
+    };
+    gfx::rect(&mut app.canvas, left, top, right - left, bottom - top, color);
 }
 
 pub fn line(app: &mut App, x0: i64, y0: i64, x1: i64, y1: i64, color: u32) {
-    gfx::line(&mut app.canvas, x0, y0, x1, y1, color);
+    let {
+        left: i64 = map_x(app, x0),
+        top: i64 = map_y(app, y0),
+        right: i64 = map_x(app, x1),
+        bottom: i64 = map_y(app, y1)
+    };
+    gfx::line(&mut app.canvas, left, top, right, bottom, color);
 }
 
 pub fn fill_circle(app: &mut App, x: i64, y: i64, radius: i64, color: u32) {
-    gfx::fill_circle(&mut app.canvas, x, y, radius, color);
+    let {
+        cx: i64 = map_x(app, x),
+        cy: i64 = map_y(app, y),
+        r: i64 = (radius * ((app.scale_x + app.scale_y) / 2)) >> 16
+    };
+    gfx::fill_circle(&mut app.canvas, cx, cy, r, color);
 }
 
 pub fn circle(app: &mut App, x: i64, y: i64, radius: i64, color: u32) {
-    gfx::circle(&mut app.canvas, x, y, radius, color);
+    let {
+        cx: i64 = map_x(app, x),
+        cy: i64 = map_y(app, y),
+        r: i64 = (radius * ((app.scale_x + app.scale_y) / 2)) >> 16
+    };
+    gfx::circle(&mut app.canvas, cx, cy, r, color);
 }
 
 pub fn gradient(app: &mut App, top: u32, bottom: u32) {
@@ -731,26 +765,23 @@ pub fn glyph(app: &mut App, x: i64, y: i64, code: i64, color: u32, scale: i64) {
     if scale < 1 {
         ret
     }
+    // Font cells use a uniform integer pixel size so strokes stay crisp.
+    var {step_x: i64 = (app.scale_x + 32768) >> 16, step_y: i64 = (app.scale_y + 32768) >> 16};
+    if step_x < 1 {
+        step_x = 1
+    }
+    if step_y < 1 {
+        step_y = 1
+    }
     var row: i64 = 0;
     while row < FONT_HEIGHT {
-        var bits: i64 = 0;
-        unsafe {
-            bits = code |> font::game_font_row(row);
-        }
+        let bits: i64 = font::row(code, row);
         var column: i64 = 0;
         while column < FONT_WIDTH {
             let {mask: i64 = (1 as i64) << FONT_WIDTH - 1 - column, set: i64 = bits & mask};
             if set != 0 {
-                if scale == 1 {
-                    gfx::plot(&mut app.canvas, x + column, y + row, color);
-                } else {
-                    gfx::fill_rect(&mut app.canvas,
-                        x + column * scale,
-                        y + row * scale,
-                        scale,
-                        scale,
-                        color);
-                }
+                let {left: i64 = map_x(app, x + column * scale), top: i64 = map_y(app, y + row * scale)};
+                gfx::fill_rect(&mut app.canvas, left, top, step_x * scale, step_y * scale, color);
             }
             column += 1;
         }
@@ -1123,6 +1154,36 @@ pub fn set_music_from(app: &mut App, track: i64, step: i64) {
     chiptune::request_track_from(track, step);
 }
 
+// Token of the last from-step request. The music editor compares it with the
+// started token to align its playhead with the sound.
+pub fn music_request_token() -> i64 {
+    chiptune::request_sequence()
+}
+
+pub fn music_started_token() -> i64 {
+    chiptune::started_sequence()
+}
+
+// Seconds on the same monotonic clock as the audio anchor, or -1 while no
+// from-step playback is running.
+pub fn music_anchor_seconds() -> f64 {
+    let ns: i64 = chiptune::anchor_ns();
+    if ns <= 0 {
+        ret -1.0
+    }
+    (ns as f64) * SECONDS_PER_NANO
+}
+
+pub fn clock_seconds() -> f64 {
+    var now: i64 = 0;
+    var failure: error? = null;
+    now, failure = time::now_ns();
+    if failure != null {
+        ret 0.0
+    }
+    (now as f64) * SECONDS_PER_NANO
+}
+
 // Music and effect levels are percentages, independent of each other.
 pub fn set_music_volume(percent: i64) {
     chiptune::set_music_volume(percent);
@@ -1146,9 +1207,36 @@ pub fn set_fps_cap(app: &mut App, cap: i64) {
 
 // --- Runtime window and frame helpers ---------------------------------------
 
-// Follow a window resize or fullscreen change: reallocate the presentation
-// canvas at the new surface size. When the window matches the logical size the
-// logical canvas is presented directly, as before.
+// Follow a window resize or fullscreen change: reallocate the drawing canvas
+// at the window size and recompute the logical-to-physical scale.
+fn setup_canvas(app: &mut App) -> error? {
+    var {width: i64 = app.window_width, height: i64 = app.window_height};
+    if width <= 0 {
+        width = app.width
+    }
+    if height <= 0 {
+        height = app.height
+    }
+    if gfx::ready(&app.canvas) && app.canvas.width == width && app.canvas.height == height {
+        app.scale_x = width * 65536 / app.width;
+        app.scale_y = height * 65536 / app.height;
+        ret null
+    }
+    let present_failure: error? = &mut app.window |> window::set_present_size(width, height);
+    if present_failure != null {
+        ret present_failure
+    }
+    var canvas: Canvas = width |> gfx::new(height);
+    if !gfx::ready(&canvas) {
+        ret error("game: cannot allocate the canvas")
+    }
+    gfx::free(&mut app.canvas);
+    app.canvas = canvas;
+    app.scale_x = width * 65536 / app.width;
+    app.scale_y = height * 65536 / app.height;
+    null
+}
+
 fn sync_window(app: &mut App) {
     if !app.running {
         ret
@@ -1158,35 +1246,20 @@ fn sync_window(app: &mut App) {
     if width <= 0 || height <= 0 {
         ret
     }
-    let size_changed: bool = width != app.window_width || height != app.window_height;
-    var present_ok: bool = false;
-    if width == app.width && height == app.height {
-        present_ok = !gfx::ready(&app.present)
-    } else {
-        present_ok = &app.present |> gfx::ready() && app.present.width == width && app.present.height == height;
-    }
-    if !size_changed && present_ok {
+    if width == app.window_width && height == app.window_height {
         ret
-    }
-    if width == app.width && height == app.height {
-        gfx::free(&mut app.present);
-    } else {
-        var resized_canvas: Canvas = width |> gfx::new(height);
-        if !gfx::ready(&resized_canvas) {
-            app.running = false;
-            ret;
-        }
-        gfx::free(&mut app.present);
-        app.present = resized_canvas;
     }
     app.window_width = width;
     app.window_height = height;
+    let failure: error? = app |> setup_canvas();
+    if failure != null {
+        app.running = false;
+        ret
+    }
     app.resize_pending = false;
     app.resize_frames = 0;
 }
 
-// Switch between fullscreen and the windowed size. The new size arrives through
-// a resize event from the backend; presenting is paused until it does.
 // Show or hide the pointer over the game window. The backend is only told
 // when the requested state changes.
 pub fn set_cursor_visible(app: &mut App, visible: bool) {
@@ -1200,6 +1273,8 @@ pub fn set_cursor_visible(app: &mut App, visible: bool) {
     }
 }
 
+// Switch between fullscreen and the windowed size. The new size arrives through
+// a resize event from the backend; presenting is paused until it does.
 pub fn toggle_fullscreen(app: &mut App) {
     if !app.running {
         ret
@@ -1282,18 +1357,10 @@ pub fn end_frame(app: &mut App) {
     }
     if !app.resize_pending {
         var {written: i64 = 0, failure: error? = null};
-        if &app.present |> gfx::ready() {
-            let source_canvas: Canvas = app.canvas;
-            var target_canvas: Canvas = app.present;
-            gfx::scale_nearest(&source_canvas, &mut target_canvas);
-            written,
-            failure = &app.window |> window::put_image(app.window_width,
-                app.window_height,
-                app.present.pixels);
-        } else {
-            written,
-            failure = &app.window |> window::put_image(app.width, app.height, app.canvas.pixels);
-        }
+        written,
+        failure = &app.window |> window::put_image(app.canvas.width,
+            app.canvas.height,
+            app.canvas.pixels);
         if failure != null {
             app.running = false
         }

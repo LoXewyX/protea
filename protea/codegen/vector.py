@@ -44,15 +44,17 @@ class VectorMixin:
             return steps + [(node["op"], rhs)]
         return None
 
-
     def _emit_register_update_step(self, target_reg: str, op: str, rhs: dict[str, Any]) -> None:
         mnemonic = {"+": "add", "-": "sub", "*": "imul", "&": "and", "|": "or", "^": "xor"}[op]
         # Module constants are substituted as `(N as i64)`, which
         # `_simple_scalar_operand` accepts as a literal; unwrap the cast so the
         # immediate path still applies instead of looking for a local name.
-        if rhs.get("kind") == "cast" and isinstance(rhs.get("value"), dict):
-            if rhs["value"].get("kind") in ("int", "bool", "char"):
-                rhs = rhs["value"]
+        if (
+            rhs.get("kind") == "cast"
+            and isinstance(rhs.get("value"), dict)
+            and rhs["value"].get("kind") in ("int", "bool", "char")
+        ):
+            rhs = rhs["value"]
         if rhs.get("kind") in ("int", "bool", "char"):
             value = int(rhs["value"])
             if op == "*" and value != 0:
@@ -107,7 +109,6 @@ class VectorMixin:
             operand = f"qword [rbp - {info['offset']}]"
         self.emit(f"{mnemonic} {target_reg}, {operand}")
 
-
     def _direct_i64_operand(self, node: dict[str, Any]) -> str | None:
         """Return a directly encodable i64 local operand, without staging in RAX."""
         if node.get("kind") != "var":
@@ -128,7 +129,6 @@ class VectorMixin:
             return f"qword [rel {info['link_name']}]"
         return f"qword [rbp - {info['offset']}]"
 
-
     @staticmethod
     def _mul_by_power_neighbor(value: int) -> tuple[int, str] | None:
         """Return (shift, op) for a positive coefficient 2**shift +/- 1.
@@ -147,7 +147,6 @@ class VectorMixin:
             shift = minus_power.bit_length() - 1
             return (shift, "sub") if shift >= 4 else None
         return None
-
 
     def _match_i64_constant_product(self, node: dict[str, Any]) -> tuple[str, int] | None:
         """Match a pure ``i64 local * positive integer literal`` term."""
@@ -173,7 +172,6 @@ class VectorMixin:
         if operand in ("rax", "r10", "r11"):
             return None
         return operand, constant
-
 
     def _emit_parallel_i64_mul_sum(self, node: dict[str, Any]) -> bool:
         """Schedule two independent ``(2**k +/- 1)`` products before adding.
@@ -260,7 +258,6 @@ class VectorMixin:
                 self.emit("add rax, r11")
         return True
 
-
     def _emit_register_update(self, target_name: str, target_reg: str, value: dict[str, Any]) -> bool:
         steps = self._register_update_steps(value, target_name)
         if steps is None:
@@ -276,7 +273,6 @@ class VectorMixin:
             self.gen_expr(rhs)
             self.emit(f"{mnemonic[op]} {target_reg}, rax")
         return True
-
 
     def _emit_self_xor_shift_update(self, target_name: str, target_reg: str, value: dict[str, Any]) -> bool:
         """Lower ``x = x ^ (x <<|>> k)`` in place.
@@ -315,7 +311,6 @@ class VectorMixin:
         self.emit(f"{shift} {scratch}, {int(shift_node['right']['value']) & 63}")
         self.emit(f"xor {target_reg}, {scratch}")
         return True
-
 
     def gen_vectorized_i64_xor_sum(self, st: dict[str, Any], spec: dict[str, str]) -> None:
         """Emit an SSE2 four-accumulator reduction for a stable i64 XOR loop."""
@@ -416,7 +411,6 @@ class VectorMixin:
             self.emit(f"add {accumulator['arg_reg']}, rax")
         else:
             self.emit(f"add qword [rbp - {accumulator['offset']}], rax")
-
 
     def gen_vectorized_affine_i64_reduction(self, st: dict[str, Any], spec: dict[str, Any]) -> None:
         """Emit SSE2 for ``total += ((base + i*factor) ^ (i<<shift))``."""
@@ -563,7 +557,6 @@ class VectorMixin:
         else:
             self.emit(f"mov qword [rbp - {counter['offset']}], r10")
 
-
     def _preload_dynamic_array_cache(self, name: str) -> None:
         cache = self.dynamic_array_cache_regs.get(name)
         if cache is None:
@@ -579,7 +572,6 @@ class VectorMixin:
         self.emit(f"mov {length_cache}, qword [{data_cache}]")
         self.emit(f"mov {data_cache}, qword [{data_cache} + 16]")
         self.emit(ready + ":")
-
 
     def gen_vectorized_dynamic_i64_xor_sum(self, st: dict[str, Any], spec: dict[str, str]) -> None:
         """Emit an SSE2 reduction for ``for item in i64[]`` XOR updates.
@@ -697,7 +689,6 @@ class VectorMixin:
         self.emit(empty + ":")
         self.emit(after + ":")
 
-
     def gen_vectorized_i64_pointer_sum(self, st: dict[str, Any], spec: dict[str, str]) -> None:
         """Emit an SSE2 reduction for a canonical ``*i64`` slice sum.
 
@@ -786,7 +777,6 @@ class VectorMixin:
         else:
             self.emit(f"mov qword [rbp - {counter['offset']}], rcx")
 
-
     def gen_vectorized_array_map(self, st: dict[str, Any], spec: dict[str, Any]) -> None:
         """Emit an SSE2 element-wise loop over fixed integer arrays.
 
@@ -799,11 +789,7 @@ class VectorMixin:
         source_info = self.lookup(spec["source"])
         target_info = self.lookup(spec["target"])
         counter_info = self.lookup(spec["counter"])
-        if (
-            not source_info.get("offset")
-            or not target_info.get("offset")
-            or counter_info.get("type") != "i64"
-        ):
+        if not source_info.get("offset") or not target_info.get("offset") or counter_info.get("type") != "i64":
             raise ProteaError("internal compiler error: invalid SIMD array map storage")
 
         count = int(spec["bound"])
@@ -814,9 +800,7 @@ class VectorMixin:
         scale = 8 if lanes == 2 else 4
         # A full vector starts at most `lanes - 1` elements before the end.
         pair_limit = count - (lanes - 1)
-        counter_operand = self._direct_i64_operand(
-            {"kind": "var", "name": spec["counter"], "_type": "i64"}
-        )
+        counter_operand = self._direct_i64_operand({"kind": "var", "name": spec["counter"], "_type": "i64"})
         if counter_operand is None:
             raise ProteaError("internal compiler error: invalid SIMD map counter")
 
@@ -912,7 +896,6 @@ class VectorMixin:
         else:
             self.emit(f"mov qword [rbp - {counter_info['offset']}], rax")
 
-
     def gen_vectorized_i64_array_sum(self, st: dict[str, Any], accumulator_name: str) -> None:
         """Emit an SSE2 eight-accumulator reduction for a fixed i64 array."""
         array_node = st["iterable"]
@@ -986,7 +969,6 @@ class VectorMixin:
             else:
                 self.emit(f"add qword [rbp - {accumulator['offset']}], rax")
 
-
     @staticmethod
     def _writes_local(statements: Any, name: str) -> bool:
         """Find assignments/postfix updates to a local in a statement subtree."""
@@ -1011,7 +993,6 @@ class VectorMixin:
         if isinstance(statements, (list, tuple)):
             return any(FunctionCompiler._writes_local(child, name) for child in statements)
         return False
-
 
     def gen_pair_affine_state_update(self, statement: dict[str, Any]) -> bool:
         """Emit the closed-form second step of a paired affine recurrence.
@@ -1095,7 +1076,6 @@ class VectorMixin:
             self.emit(f"mov qword [rbp - {target_info['offset']}], rax")
         return True
 
-
     def gen_affine_square_increment(self, statement: dict[str, Any]) -> bool:
         """Lower ``c = a * c + c`` as ``c *= a + 1``.
 
@@ -1132,7 +1112,6 @@ class VectorMixin:
             self.emit(f"lea rax, [{multiplier} + 1]")
         self.emit(f"imul {target_reg}, rax")
         return True
-
 
     def gen_cse_mul_add_initializer(self, statement: dict[str, Any]) -> bool:
         """Materialize a register-backed CSE ``x * y + z`` without RAX.
@@ -1176,7 +1155,6 @@ class VectorMixin:
         self._emit_register_update_step(target_reg, "+", addend)
         return True
 
-
     def gen_register_expression_initializer(self, statement: dict[str, Any]) -> bool:
         """Keep a simple register-local binary initializer out of RAX."""
         target_info = self.lookup(statement["name"])
@@ -1209,7 +1187,6 @@ class VectorMixin:
         self.emit(f"mov {target_reg}, {left}")
         self._emit_register_update_step(target_reg, init["op"], right)
         return True
-
 
     def gen_affine_state_step_to_register(self, metadata: dict[str, Any], target_reg: str) -> bool:
         """Emit a proven affine state step directly into ``target_reg``."""
@@ -1259,14 +1236,12 @@ class VectorMixin:
         self.emit(f"lea {target_reg}, [{target_reg} + {scratch} + {offset}]")
         return True
 
-
     def _store_rax_at_local_offset(self, offset: int, typ: Any) -> None:
         addr = f"[rbp - {offset}]"
         width = scalar_size(typ)
         suffix = {1: "byte", 2: "word", 4: "dword", 8: "qword"}[width]
         source = {1: "al", 2: "ax", 4: "eax", 8: "rax"}[width]
         self.emit(f"mov {suffix} {addr}, {source}")
-
 
     def _emit_hoisted_dynamic_simd_epilogue(self, accumulator: str) -> None:
         """Fold a hoisted packed reduction into its scalar accumulator.
@@ -1295,7 +1270,6 @@ class VectorMixin:
             self.emit(f"add {info['arg_reg']}, rax")
         else:
             self.emit(f"add qword [rbp - {info['offset']}], rax")
-
 
     def _emit_hoisted_fixed_simd_epilogue(self, accumulator: str) -> None:
         """Fold a hoisted fixed-array packed reduction into its scalar accumulator.

@@ -1,0 +1,8 @@
+module:
+  name: std::font
+  description: 5x7 bitmap font glyph data and row lookup for text rendering.
+
+assembly:
+- font.asm
+
+source: font.p

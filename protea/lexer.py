@@ -24,8 +24,18 @@ _TOKEN_RE = re.compile(
     r"(?P<NEWLINE>\n)|"
     r"(?P<ATTRIBUTE_AT>@(?=[A-Za-z_]))|"
     r"(?P<COMMENT>//[^\n]*|\@^\n*)|"
-    r"(?P<FLOAT>(?:[0-9](?:_?[0-9])*\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[0-9](?:_?[0-9])*[eE][+-]?[0-9](?:_?[0-9])*)" + _FLOAT_SUFFIX + r")|"
-    r"(?P<NUMBER>0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*" + _INT_SUFFIX + r"|0[bB][01](?:_?[01])*" + _INT_SUFFIX + r"|0[oO][0-7](?:_?[0-7])*" + _INT_SUFFIX + r"|[0-9](?:_?[0-9])*" + _NUMERIC_SUFFIX + r")|"
+    r"(?P<FLOAT>(?:[0-9](?:_?[0-9])*\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9](?:_?[0-9])*)?|[0-9](?:_?[0-9])*[eE][+-]?[0-9](?:_?[0-9])*)"
+    + _FLOAT_SUFFIX
+    + r")|"
+    r"(?P<NUMBER>0[xX][0-9a-fA-F](?:_?[0-9a-fA-F])*"
+    + _INT_SUFFIX
+    + r"|0[bB][01](?:_?[01])*"
+    + _INT_SUFFIX
+    + r"|0[oO][0-7](?:_?[0-7])*"
+    + _INT_SUFFIX
+    + r"|[0-9](?:_?[0-9])*"
+    + _NUMERIC_SUFFIX
+    + r")|"
     r'(?P<BYTES>b"(?:\\.|[^"\\])*")|'
     r'(?P<STRING>"(?:\\.|[^"\\])*")|'
     r"(?P<LIFETIME>'[A-Za-z_][A-Za-z0-9_]*(?!'))|"
@@ -134,7 +144,7 @@ def _tokenize_python(source: str) -> list[Token]:
                 close = None
                 j = i
                 while j < len(source):
-                    if source[j] == '"' :
+                    if source[j] == '"':
                         # check hashes
                         k = j + 1
                         ok = True
@@ -168,7 +178,7 @@ def _tokenize_python(source: str) -> list[Token]:
             continue
         match = _TOKEN_RE.match(source, pos)
         if not match:
-            snippet = source[pos:pos + 20].split("\n", 1)[0]
+            snippet = source[pos : pos + 20].split("\n", 1)[0]
             raise ProteaError(
                 f"unexpected character near {snippet!r}",
                 line=line,

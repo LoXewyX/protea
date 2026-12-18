@@ -60,10 +60,7 @@ def gen_expr(rng: random.Random, depth: int, variables: list[str]) -> str:
         # report generator errors as failures.
         return f"(0 - {gen_expr(rng, depth - 1, variables)})"
     op = rng.choice(BINARY_OPS)
-    return (
-        f"({gen_expr(rng, depth - 1, variables)} {op} "
-        f"{gen_expr(rng, depth - 1, variables)})"
-    )
+    return f"({gen_expr(rng, depth - 1, variables)} {op} {gen_expr(rng, depth - 1, variables)})"
 
 
 def gen_loop(rng: random.Random, shape: str, addend: str, limit: str) -> str:
@@ -83,18 +80,8 @@ def gen_loop(rng: random.Random, shape: str, addend: str, limit: str) -> str:
             f"    s"
         )
     if shape == "down":
-        return (
-            f"var s: i64 = 0;\n"
-            f"    var i: i64 = {limit};\n"
-            f"    while i != 0 {{ s = s + {addend}; i = i - 1; }}\n"
-            f"    s"
-        )
-    return (
-        f"var s: i64 = 0;\n"
-        f"    var i: i64 = {limit};\n"
-        f"    while i != 0 {{ s = s + {addend}; i = i - 2; }}\n"
-        f"    s"
-    )
+        return f"var s: i64 = 0;\n    var i: i64 = {limit};\n    while i != 0 {{ s = s + {addend}; i = i - 1; }}\n    s"
+    return f"var s: i64 = 0;\n    var i: i64 = {limit};\n    while i != 0 {{ s = s + {addend}; i = i - 2; }}\n    s"
 
 
 def gen_program(seed: int) -> str:
@@ -111,10 +98,7 @@ def gen_program(seed: int) -> str:
 
     # Six live arguments exercise stack-passed parameters and call staging.
     six = gen_expr(rng, 2, ["a", "b", "c", "d", "e", "f"])
-    lines.append(
-        "noinline fn six(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 "
-        f"{{ {six} }}"
-    )
+    lines.append(f"noinline fn six(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {{ {six} }}")
     calls.append("io::println(six(1, -2, 3, -4, 5, -6));")
 
     # Nested calls keep the argument registers live across two callees; a
@@ -126,10 +110,7 @@ def gen_program(seed: int) -> str:
         f" + mix({gen_expr(rng, 1, ['c', 'a'])}, {gen_expr(rng, 1, ['a', 'b'])})"
         f" + {gen_expr(rng, 1, ['a', 'b', 'c'])}"
     )
-    lines.append(
-        "noinline fn combo(a: i64, b: i64, c: i64) -> i64 "
-        f"{{ {combo_body} }}"
-    )
+    lines.append(f"noinline fn combo(a: i64, b: i64, c: i64) -> i64 {{ {combo_body} }}")
     for a, b, c in ((3, -5, 7), (-11, 0, 13), (999_999, -999_999, 1)):
         calls.append(f"io::println(combo({a}, {b}, {c}));")
 
@@ -165,7 +146,7 @@ def gen_program(seed: int) -> str:
 
     lines.append(
         "noinline fn checked(value: i64) -> (i64, error?) {\n"
-        "    if value < 0 { ret 0, error(\"negative\"); }\n"
+        '    if value < 0 { ret 0, error("negative"); }\n'
         "    ret value * 2, null;\n"
         "}"
     )
@@ -176,9 +157,7 @@ def gen_program(seed: int) -> str:
         "}"
     )
     for index, value in enumerate((5, 0, -5)):
-        calls.append(
-            f"let (forwarded_value_{index}, forwarded_error_{index}) = forwarded({value});"
-        )
+        calls.append(f"let (forwarded_value_{index}, forwarded_error_{index}) = forwarded({value});")
         calls.append(
             f"if forwarded_error_{index} != null {{ io::println(-1); }} "
             f"else {{ io::println(forwarded_value_{index}); }}"
@@ -188,7 +167,7 @@ def gen_program(seed: int) -> str:
     # resulting builder is an ordinary owned i8 array with cleanup at scope end.
     lines.append(
         "noinline fn labeled(n: i64) -> i64 {\n"
-        "    var text: i8[] = string::concat(\"protea\", \"-fuzz\");\n"
+        '    var text: i8[] = string::concat("protea", "-fuzz");\n'
         "    var count: i64 = text.len();\n"
         "    text.free();\n"
         "    count + (n & 7)\n"
@@ -201,8 +180,7 @@ def gen_program(seed: int) -> str:
     # returned expression and the accumulator is the second argument.
     addend = gen_expr(rng, 1, ["n", "acc"])
     lines.append(
-        "noinline fn tail(n: i64, acc: i64) -> i64 "
-        f"{{ if n <= 0 {{ ret acc; }} ret tail(n - 1, acc + {addend}); }}"
+        f"noinline fn tail(n: i64, acc: i64) -> i64 {{ if n <= 0 {{ ret acc; }} ret tail(n - 1, acc + {addend}); }}"
     )
     calls.append("io::println(tail(37, 0));")
     calls.append("io::println(tail(0, -5));")
@@ -212,11 +190,7 @@ def gen_program(seed: int) -> str:
     for index in range(2):
         shape = rng.choice(["lt", "le", "ne", "step", "down", "downstep"])
         addend = gen_expr(rng, rng.randint(1, 2), ["i", "a"])
-        lines.append(
-            f"noinline fn g{index}(n: i64, a: i64) -> i64 {{\n"
-            f"    {gen_loop(rng, shape, addend, 'n')}\n"
-            "}"
-        )
+        lines.append(f"noinline fn g{index}(n: i64, a: i64) -> i64 {{\n    {gen_loop(rng, shape, addend, 'n')}\n}}")
         bounds = EVEN_LOOP_INPUTS if shape in ("step", "downstep") else LOOP_INPUTS
         for bound in bounds:
             calls.append(f"io::println(g{index}({bound}, 7));")
@@ -268,11 +242,7 @@ def gen_program(seed: int) -> str:
     for n, a in ((3, -5), (0, 11), (-7, 4)):
         calls.append(f"io::println(pair_mix({n}, {a}));")
 
-    lines.append(
-        "noinline fn rotate(p: Pair) -> Pair {\n"
-        "    ret Pair { left: p.right, right: p.left + 1 };\n"
-        "}"
-    )
+    lines.append("noinline fn rotate(p: Pair) -> Pair {\n    ret Pair { left: p.right, right: p.left + 1 };\n}")
     calls.append("var rotated: Pair = rotate(Pair { left: 4, right: 9 });")
     calls.append("io::println(rotated.left);")
     calls.append("io::println(rotated.right);")
@@ -462,10 +432,7 @@ def main() -> int:
                     break
             break
 
-    print(
-        f"casos: {args.cases}, discrepancias: {failures}, "
-        f"errores de generador: {generator_errors}"
-    )
+    print(f"casos: {args.cases}, discrepancias: {failures}, errores de generador: {generator_errors}")
     return 1 if failures else 0
 
 

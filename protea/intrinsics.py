@@ -119,29 +119,29 @@ AVX2_COMPARE_INTRINSICS = {
     },
 }
 
-BUILTIN_NAMES = frozenset(INTRINSICS) | frozenset(SIMD_INTRINSICS) | frozenset(
-    AVX2_COMPARE_INTRINSICS
-) | frozenset(
-    FMA_INTRINSICS
-) | frozenset(
-    FLOAT_INTRINSICS
-) | frozenset(
-    ROUNDING_INTRINSICS
-) | frozenset(
-    {
-        "assert",
-        "panic",
-        "error",
-        "type",
-        "len",
-        "size_of",
-        "align_of",
-        "offset_of",
-        "unreachable",
-        "as_slice",
-        "as_mut_slice",
-        "union_tag",
-    }
+BUILTIN_NAMES = (
+    frozenset(INTRINSICS)
+    | frozenset(SIMD_INTRINSICS)
+    | frozenset(AVX2_COMPARE_INTRINSICS)
+    | frozenset(FMA_INTRINSICS)
+    | frozenset(FLOAT_INTRINSICS)
+    | frozenset(ROUNDING_INTRINSICS)
+    | frozenset(
+        {
+            "assert",
+            "panic",
+            "error",
+            "type",
+            "len",
+            "size_of",
+            "align_of",
+            "offset_of",
+            "unreachable",
+            "as_slice",
+            "as_mut_slice",
+            "union_tag",
+        }
+    )
 )
 
 FEATURE_FLAGS = {

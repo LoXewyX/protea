@@ -88,9 +88,7 @@ class ConcurrencyMixin:
                     # handoff and lifecycle calls are known and do not mutate
                     # this endpoint's local sequence.
                     elif link_name not in lifecycle_or_spawn_calls and any(
-                        contains_channel_var(arg, name)
-                        for arg in args
-                        for _direction, name, _index in selected_calls
+                        contains_channel_var(arg, name) for arg in args for _direction, name, _index in selected_calls
                     ):
                         opaque_channel_escape = True
                 next_depth = loop_depth + (1 if kind in ("while", "for", "for_in") else 0)
@@ -135,11 +133,7 @@ class ConcurrencyMixin:
         def has_channel_alias(value: Any) -> bool:
             if isinstance(value, dict):
                 kind = value.get("kind")
-                if (
-                    kind == "var"
-                    and value.get("name") != channel_name
-                    and is_direct_channel_alias(value.get("init"))
-                ):
+                if kind == "var" and value.get("name") != channel_name and is_direct_channel_alias(value.get("init")):
                     return True
                 if kind == "assign":
                     target = value.get("target", {})
@@ -240,7 +234,6 @@ class ConcurrencyMixin:
             "channel_nonnull": channel_nonnull,
         }
 
-
     def _all_spsc_calls_in_loop(
         self, statements: list[dict[str, Any]], channel_name: str, fast_links: dict[str, str]
     ) -> bool:
@@ -266,7 +259,6 @@ class ConcurrencyMixin:
 
         walk(statements)
         return found and valid
-
 
     def _spsc_peer_volatile_loop(
         self, statements: list[dict[str, Any]], channel_name: str, fast_links: dict[str, str]
@@ -412,7 +404,6 @@ class ConcurrencyMixin:
                 return loop
         return None
 
-
     def _spsc_cursor_for_call(self, node: dict[str, Any], direction: str) -> str | None:
         plan = self.spsc_cursor_plan
         if plan is None or plan.get("direction") != direction:
@@ -422,7 +413,6 @@ class ConcurrencyMixin:
             return plan.get("reg")
         return None
 
-
     def _spsc_peer_cursor_for_call(self, node: dict[str, Any], direction: str) -> str | None:
         plan = self.spsc_cursor_plan
         if plan is None or plan.get("direction") != direction:
@@ -431,7 +421,6 @@ class ConcurrencyMixin:
         if args and args[0].get("kind") == "var" and args[0].get("name") == plan["channel"]:
             return plan.get("peer_reg")
         return None
-
 
     def _spsc_channel_preloaded_for_call(self, node: dict[str, Any]) -> bool:
         plan = self.spsc_cursor_plan
@@ -453,7 +442,6 @@ class ConcurrencyMixin:
                 "protea_channel_spsc_try_recv",
             }
         )
-
 
     def _spsc_direct_receive_result_registers(self, statement: dict[str, Any]) -> tuple[str, str | None] | None:
         """Select local registers for a hot SPSC receive tuple assignment.
@@ -519,7 +507,6 @@ class ConcurrencyMixin:
         if value_reg == available_reg or available_reg in reserved:
             return None
         return value_reg, available_reg
-
 
     def _spsc_loop_preserves_metadata_registers(self, loop_node: dict[str, Any]) -> bool:
         """Whether the recognized call-free SPSC loop leaves R8/RDX/R10 intact.
@@ -659,7 +646,6 @@ class ConcurrencyMixin:
         body = loop_node.get("body", [])
         return safe_expr(condition) and all(safe_stmt(item) for item in body)
 
-
     def _emit_spsc_peer_cursor_preheader(self, loop_node: dict[str, Any]) -> None:
         plan = self.spsc_cursor_plan
         if plan is None:
@@ -703,7 +689,6 @@ class ConcurrencyMixin:
             if not plan.get("channel_nonnull"):
                 self.emit(ready + ":")
 
-
     def _emit_spsc_cursor_init(self, *, parameter: bool = False) -> None:
         plan = self.spsc_cursor_plan
         if plan is None:
@@ -732,7 +717,6 @@ class ConcurrencyMixin:
         if peer_reg and peer_reg != "r11":
             self.emit(f"mov {peer_reg}, qword [r9 + {peer_offset}]")
         self.emit(ready + ":")
-
 
     def _spsc_retry_availability_names(self, statements: list[dict[str, Any]]) -> set[str]:
         """Availability flags of SPSC retry loops that codegen fuses away.
@@ -788,7 +772,6 @@ class ConcurrencyMixin:
 
         walk(statements)
         return names
-
 
     def _emit_slab_inline(self, link_name: str) -> None:
         """Inline the hot path of the generational slot-table runtime.
@@ -865,11 +848,10 @@ class ConcurrencyMixin:
         self.deferred_slab_blocks.append((slow, done, link_name))
         self.emit(f"{done}:")
 
-
     def _emit_spsc_send_inline(self, name: str) -> None:
         """Inline the uncontended SPSC send path; retain the blocking slow path.
 
-        The channel header layout is shared with lib/std/channel/channel.asm. The TAIL
+        The channel header layout is shared with stdlib/std/channel/channel.asm. The TAIL
         publish is followed by a single locked XCHG on RECV_WAITERS, which is
         both the Store->Load barrier and the waiter handoff: publishing with
         MOV + MFENCE and then loading the waiter count costs measurably more
@@ -958,7 +940,6 @@ class ConcurrencyMixin:
         self.emit("mov eax, 1")
         self.emit(done + ":")
 
-
     def _emit_spsc_recv_inline(self, name: str) -> None:
         """Inline the SPSC receive fast path; block/close via runtime on empty.
 
@@ -1032,7 +1013,6 @@ class ConcurrencyMixin:
         self.emit("mov rax, r8")
         self.emit("mov edx, 1")
         self.emit(done + ":")
-
 
     def _emit_mpmc_send_inline(self, name: str) -> None:
         """Inline the uncontended MPMC/MPSC send fast path.
@@ -1137,7 +1117,6 @@ class ConcurrencyMixin:
         self.emit("mov rsi, r8")
         self.call(name)
         self.emit(done + ":")
-
 
     def _emit_mpmc_recv_inline(self, name: str, *, cas_claim: bool = True) -> None:
         """Inline the uncontended MPMC/MPSC receive fast path.
@@ -1246,7 +1225,6 @@ class ConcurrencyMixin:
         self.call(name)
         self.emit(done + ":")
 
-
     def _emit_spsc_try_send_inline(
         self,
         cursor_reg: str | None = None,
@@ -1336,7 +1314,6 @@ class ConcurrencyMixin:
         self.emit(fail + ":")
         self.emit("xor eax, eax")
         self.emit(done + ":")
-
 
     def _emit_spsc_try_recv_inline(
         self,
@@ -1438,7 +1415,6 @@ class ConcurrencyMixin:
             self.emit("xor edx, edx")
         self.emit(done + ":")
 
-
     def _emit_spsc_spin_send_inline(
         self,
         cursor_reg: str | None = None,
@@ -1514,7 +1490,6 @@ class ConcurrencyMixin:
             if result_used:
                 self.emit("xor eax, eax")
                 self.emit(done + ":")
-
 
     def _emit_spsc_spin_recv_inline(
         self,
@@ -1604,7 +1579,6 @@ class ConcurrencyMixin:
                 self.emit("xor edx, edx")
             self.emit(done + ":")
 
-
     def _emit_spsc_receive_accumulate(self, statements: list[dict[str, Any]], index: int) -> int:
         """Fuse `value, ok = spsc_recv(...); total += value` into one add.
 
@@ -1686,7 +1660,6 @@ class ConcurrencyMixin:
         finally:
             self.spsc_accumulate_reg = previous
         return 2
-
 
     def _emit_xorshift_pipeline(self, statements: list[dict[str, Any]], index: int) -> int:
         """Fuse an adjacent final/next xorshift step around an accumulation.
@@ -1790,7 +1763,6 @@ class ConcurrencyMixin:
         self.emit(f"add {total_reg}, rax")
         return 3
 
-
     def _spsc_try_recv_break_retry_parts(
         self, statement: dict[str, Any]
     ) -> tuple[dict[str, Any], dict[str, Any], str] | None:
@@ -1871,7 +1843,6 @@ class ConcurrencyMixin:
             return None
         return call, payload_target, payload_reg
 
-
     def _emit_spsc_try_recv_break_retry_loop(self, statement: dict[str, Any], start: str, end: str) -> bool:
         """Fuse `recv; if available { break }; spin_loop()` into a branchy poll.
 
@@ -1898,7 +1869,6 @@ class ConcurrencyMixin:
         )
         self.emit(end + ":")
         return True
-
 
     def _emit_spsc_try_send_retry_while(self, statement: dict[str, Any], start: str, end: str) -> bool:
         """Fuse `while not try_send(...) { pause; }` into a branchy poll.
@@ -1956,7 +1926,6 @@ class ConcurrencyMixin:
             raise ProteaError("internal compiler error: validated SPSC try-send condition became ineligible")
         self.emit(end + ":")
         return True
-
 
     def _emit_spsc_try_send_condition(
         self, node: dict[str, Any], target: str, branch_when_success: bool, failure_target: str | None = None

@@ -98,9 +98,7 @@ class UnsafeModuleNativeTests(unittest.TestCase):
                 text=True,
                 capture_output=True,
             )
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, EXPECTED)
 
 

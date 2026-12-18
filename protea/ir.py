@@ -34,9 +34,7 @@ class IRProgram:
     externs: list[dict[str, Any]]
     functions: list[IRFunction]
     process_exit_hooks: list[dict[str, Any]] = field(default_factory=list)
-    passes: list[str] = field(
-        default_factory=lambda: ["parse", "semantic-analysis", "typed-tree-ir"]
-    )
+    passes: list[str] = field(default_factory=lambda: ["parse", "semantic-analysis", "typed-tree-ir"])
 
     def function_dicts(self) -> list[dict[str, Any]]:
         return [
@@ -82,9 +80,7 @@ def lower_to_ir(program: dict[str, Any], *, take_ownership: bool = False) -> IRP
     for fn in source["funcs"]:
         for expression in _expressions(fn["body"]):
             if "_type" not in expression:
-                raise ProteaError(
-                    f"internal IR error: expression in {fn['name']} has no resolved type"
-                )
+                raise ProteaError(f"internal IR error: expression in {fn['name']} has no resolved type")
         functions.append(
             IRFunction(
                 fn["name"],
@@ -156,16 +152,12 @@ def format_ir(program: IRProgram) -> str:
         params = ", ".join(f"{name}: {typ}" for name, typ in fn.params)
         attributes = " ".join(f"@{attribute}" for attribute in fn.attributes)
         prefix = f"{attributes} " if attributes else ""
-        lines.append(
-            f"  {prefix}fn {fn.name}({params}) -> {type_name(fn.return_type)}"
-        )
+        lines.append(f"  {prefix}fn {fn.name}({params}) -> {type_name(fn.return_type)}")
         _format_stmts(fn.body, lines, 2)
     return "\n".join(lines)
 
 
-def _format_stmts(
-    statements: list[dict[str, Any]], lines: list[str], depth: int
-) -> None:
+def _format_stmts(statements: list[dict[str, Any]], lines: list[str], depth: int) -> None:
     pad = "  " * depth
     for st in statements:
         kind = st["kind"]
@@ -175,16 +167,10 @@ def _format_stmts(
             if st["init"] is not None:
                 lines.append(f"{pad}  = {_format_expr(st['init'])}")
         elif kind == "discard":
-            annotation = (
-                f": {type_name(st['type'])}"
-                if st.get("type") not in (None, "infer")
-                else ""
-            )
+            annotation = f": {type_name(st['type'])}" if st.get("type") not in (None, "infer") else ""
             lines.append(f"{pad}let _{annotation} = {_format_expr(st['init'])}")
         elif kind == "assign":
-            lines.append(
-                f"{pad}{_format_expr(st['target'])} = {_format_expr(st['value'])}"
-            )
+            lines.append(f"{pad}{_format_expr(st['target'])} = {_format_expr(st['value'])}")
         elif kind == "assign_multi":
             targets = ", ".join(_format_expr(x) for x in st["targets"])
             lines.append(f"{pad}{targets} = {_format_expr(st['value'])}")

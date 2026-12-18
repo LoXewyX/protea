@@ -33,7 +33,7 @@ the call count drops from five to two and the time with it (1.9x). The win is
 the four skipped calls, each with its own capacity check and bounds handling,
 not the bytes copied, which are the same.
 
-`lib/std/unicode` is the largest run in the tree (14 adjacent literal appends
+`stdlib/std/unicode` is the largest run in the tree (14 adjacent literal appends
 building the composition table), and every program that imports the module
 drops those calls from its startup.
 

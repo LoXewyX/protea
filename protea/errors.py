@@ -147,11 +147,7 @@ def suggest_name(name: str, candidates: Iterable[object], *, limit: int = 3) -> 
         return None
     if len(matches) == 1:
         return f"did you mean `{matches[0]}`?"
-    return (
-        "did you mean "
-        + ", ".join(f"`{match}`" for match in matches[:-1])
-        + f" or `{matches[-1]}`?"
-    )
+    return "did you mean " + ", ".join(f"`{match}`" for match in matches[:-1]) + f" or `{matches[-1]}`?"
 
 
 def default_hint(message: str) -> str | None:
@@ -176,9 +172,7 @@ def emit_warning(
     code: str | None = None,
 ) -> ProteaWarning:
     """Record a non-fatal diagnostic for the current compilation."""
-    warning = ProteaWarning(
-        message, path=path, line=line, col=col, hint=hint, code=code
-    )
+    warning = ProteaWarning(message, path=path, line=line, col=col, hint=hint, code=code)
     _WARNINGS.append(warning)
     return warning
 
@@ -307,11 +301,7 @@ class ProteaError(Exception):
                 text += f"\n{help_label}: {hint}"
             return text
 
-        location = (
-            f"{self.path}:{self.line}"
-            if self.path is not None
-            else f"line {self.line}"
-        )
+        location = f"{self.path}:{self.line}" if self.path is not None else f"line {self.line}"
         if self.col is not None:
             location += f":{self.col}"
 
@@ -330,10 +320,7 @@ class ProteaError(Exception):
                 len(source_line[: column - 1].expandtabs(4)),
                 len(display),
             )
-            text += (
-                f"\n{gutter} |\n{paint('34', number)} | {display}\n"
-                f"{gutter} | {paint('1;31', ' ' * caret + '^')}"
-            )
+            text += f"\n{gutter} |\n{paint('34', number)} | {display}\n{gutter} | {paint('1;31', ' ' * caret + '^')}"
         if hint:
             text += f"\n{gutter} |\n{help_label}: {hint}"
         return text
@@ -350,9 +337,7 @@ class ProteaWarning(ProteaError):
 def render_json(error: BaseException) -> str:
     """Render a diagnostic as one JSON object for editors and CI tools."""
     if not isinstance(error, ProteaError):
-        return json.dumps(
-            {"severity": "error", "message": str(error)}, ensure_ascii=False
-        )
+        return json.dumps({"severity": "error", "message": str(error)}, ensure_ascii=False)
     return json.dumps(error.to_dict(), ensure_ascii=False)
 
 
@@ -361,11 +346,7 @@ def render_error(error: BaseException, *, color: bool | None = None) -> str:
     if not isinstance(error, ProteaError):
         return str(error)
     if color is None:
-        color = (
-            sys.stderr.isatty()
-            and "NO_COLOR" not in os.environ
-            and os.environ.get("TERM") != "dumb"
-        )
+        color = sys.stderr.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
     return error.render(color=color)
 
 

@@ -110,8 +110,12 @@ def benchmark_cpus() -> list[int]:
 
 def build(source: Path, output: Path, std_path: Path | None = None) -> None:
     command = [
-        sys.executable, str(ROOT / "proteac.py"), str(source),
-        "-O2", "-o", str(output),
+        sys.executable,
+        str(ROOT / "proteac.py"),
+        str(source),
+        "-O2",
+        "-o",
+        str(output),
     ]
     if std_path is not None:
         command.extend(["--std-path", str(std_path)])
@@ -119,7 +123,7 @@ def build(source: Path, output: Path, std_path: Path | None = None) -> None:
 
 
 def patched_std(destination: Path, *, unlock: bool = False, shared_only: bool = False) -> None:
-    shutil.copytree(ROOT / "lib", destination)
+    shutil.copytree(ROOT / "stdlib", destination)
     array_asm = destination / "std" / "array" / "array.asm"
     text = array_asm.read_text(encoding="utf-8")
     if unlock:
@@ -140,7 +144,10 @@ def run_once(executable: Path, cpus: list[int]) -> list[str]:
     prefix = ["taskset", "-c", ",".join(str(cpu) for cpu in cpus)] if cpus else []
     completed = subprocess.run(
         [*prefix, str(executable)],
-        check=True, capture_output=True, text=True, timeout=300,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=300,
     )
     fields = completed.stdout.split()
     if not fields:
@@ -158,9 +165,7 @@ def measure(executable: Path, cpus: list[int], runs: int) -> list[float]:
     return [elapsed_ms(executable, cpus) for _ in range(runs)]
 
 
-def paired_measure(
-    first: Path, second: Path, cpus: list[int], runs: int
-) -> tuple[list[float], list[float]]:
+def paired_measure(first: Path, second: Path, cpus: list[int], runs: int) -> tuple[list[float], list[float]]:
     first_samples: list[float] = []
     second_samples: list[float] = []
     for index in range(runs):
@@ -181,19 +186,26 @@ def median_min_max(samples: list[float]) -> tuple[float, float, float]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--runs", type=int, default=DEFAULT_RUNS,
+        "--runs",
+        type=int,
+        default=DEFAULT_RUNS,
         help=f"measured repetitions per configuration (default {DEFAULT_RUNS})",
     )
     parser.add_argument(
-        "--check", action="store_true",
+        "--check",
+        action="store_true",
         help="exit non-zero when a regression threshold is violated",
     )
     parser.add_argument(
-        "--min-shard-speedup", type=float, default=3.0,
+        "--min-shard-speedup",
+        type=float,
+        default=3.0,
         help="minimum four-thread shard speedup over the shared pool (default 3.0)",
     )
     parser.add_argument(
-        "--max-lock-overhead", type=float, default=150.0,
+        "--max-lock-overhead",
+        type=float,
+        default=150.0,
         help="maximum uncontended shared-lock overhead in percent (default 150)",
     )
     args = parser.parse_args()
@@ -225,12 +237,8 @@ def main() -> int:
         if len(checksum) != 2 or int(checksum[1]) != SINGLE_ROUNDS:
             raise SystemExit(f"unexpected single-thread checksum: {checksum}")
 
-        locked_samples, unlocked_samples = paired_measure(
-            single_locked, single_unlocked, single_cpus, runs
-        )
-        shard_samples, shared_samples = paired_measure(
-            threaded_shards, threaded_shared, threaded_cpus, runs
-        )
+        locked_samples, unlocked_samples = paired_measure(single_locked, single_unlocked, single_cpus, runs)
+        shard_samples, shared_samples = paired_measure(threaded_shards, threaded_shared, threaded_cpus, runs)
 
     locked = median_min_max(locked_samples)
     unlocked = median_min_max(unlocked_samples)
@@ -246,42 +254,46 @@ def main() -> int:
 
     print("Static array/string pool benchmark")
     print(f"  host CPUs: {len(cpus)}")
-    print(f"  pinning: single {single_cpus or 'none'}, "
-          f"four threads {threaded_cpus or 'none'}")
+    print(f"  pinning: single {single_cpus or 'none'}, four threads {threaded_cpus or 'none'}")
     print(f"  runs: {runs} measured, {WARMUPS} warm-up, consecutive pairs alternate order")
     print()
-    print(f"  single thread, locked:   {locked[0]:8.2f} ms  "
-          f"(min {locked[1]:.2f}, max {locked[2]:.2f})  "
-          f"{locked_ns:.2f} ns/allocation")
-    print(f"  single thread, unlocked: {unlocked[0]:8.2f} ms  "
-          f"(min {unlocked[1]:.2f}, max {unlocked[2]:.2f})  "
-          f"{unlocked_ns:.2f} ns/allocation")
-    print(f"  spinlock cost: {overhead:+.1f}% "
-          f"({locked_ns - unlocked_ns:+.2f} ns/allocation, "
-          f"{SINGLE_ALLOCATIONS} allocations)")
+    print(
+        f"  single thread, locked:   {locked[0]:8.2f} ms  "
+        f"(min {locked[1]:.2f}, max {locked[2]:.2f})  "
+        f"{locked_ns:.2f} ns/allocation"
+    )
+    print(
+        f"  single thread, unlocked: {unlocked[0]:8.2f} ms  "
+        f"(min {unlocked[1]:.2f}, max {unlocked[2]:.2f})  "
+        f"{unlocked_ns:.2f} ns/allocation"
+    )
+    print(
+        f"  spinlock cost: {overhead:+.1f}% "
+        f"({locked_ns - unlocked_ns:+.2f} ns/allocation, "
+        f"{SINGLE_ALLOCATIONS} allocations)"
+    )
     print()
-    print(f"  four threads, shards:    {shards[0]:8.2f} ms  "
-          f"(min {shards[1]:.2f}, max {shards[2]:.2f})  "
-          f"{shard_rate / 1e6:.2f} M allocations/s")
-    print(f"  four threads, shared:    {shared[0]:8.2f} ms  "
-          f"(min {shared[1]:.2f}, max {shared[2]:.2f})  "
-          f"{shared_rate / 1e6:.2f} M allocations/s")
-    print(f"  shard speedup: {speedup:.2f}x over the shared locked pool "
-          f"({THREADED_ALLOCATIONS} allocations)")
+    print(
+        f"  four threads, shards:    {shards[0]:8.2f} ms  "
+        f"(min {shards[1]:.2f}, max {shards[2]:.2f})  "
+        f"{shard_rate / 1e6:.2f} M allocations/s"
+    )
+    print(
+        f"  four threads, shared:    {shared[0]:8.2f} ms  "
+        f"(min {shared[1]:.2f}, max {shared[2]:.2f})  "
+        f"{shared_rate / 1e6:.2f} M allocations/s"
+    )
+    print(f"  shard speedup: {speedup:.2f}x over the shared locked pool ({THREADED_ALLOCATIONS} allocations)")
 
     if not args.check:
         return 0
 
     failures: list[str] = []
     if speedup < args.min_shard_speedup:
-        failures.append(
-            f"four-thread shard speedup {speedup:.2f}x is below the "
-            f"{args.min_shard_speedup:.2f}x floor"
-        )
+        failures.append(f"four-thread shard speedup {speedup:.2f}x is below the {args.min_shard_speedup:.2f}x floor")
     if overhead > args.max_lock_overhead:
         failures.append(
-            f"uncontended lock overhead {overhead:+.1f}% is above the "
-            f"{args.max_lock_overhead:.1f}% ceiling"
+            f"uncontended lock overhead {overhead:+.1f}% is above the {args.max_lock_overhead:.1f}% ceiling"
         )
     for failure in failures:
         print(f"  REGRESSION: {failure}")

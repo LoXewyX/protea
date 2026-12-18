@@ -165,6 +165,16 @@ pub fn set_cursor_visible(window: &mut Surface, visible: bool) -> error? {
     error("window: the window is not open")
 }
 
+// Change the size of the image the application presents when the compositor
+// scales it (Wayland viewporter). The buffer is reallocated to the new size;
+// put_image must then receive images of that size.
+pub fn set_present_size(window: &mut Surface, width: i64, height: i64) -> error? {
+    if window.backend == BACKEND_WAYLAND && window.wayland_window.viewport != 0 {
+        ret wayland::set_content_size(&mut window.wayland_window, width, height)
+    }
+    null
+}
+
 // Size of the active window surface in pixels.
 pub fn window_size(window: &Surface) -> (i64, i64) {
     if window.backend == BACKEND_WAYLAND {

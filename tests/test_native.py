@@ -62,12 +62,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             self.assertEqual(result.stdout, "7:0:30:40\n")
 
@@ -100,12 +106,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             self.assertEqual(result.stdout, "336728078\n")
 
@@ -142,16 +154,22 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             expected_sum = 0
             for x in range(-5, 6):
-                expected = { -3: 100, -2: 200, -1: 300, 0: 400, 1: 500, 2: 600 }.get(x, 999)
+                expected = {-3: 100, -2: 200, -1: 300, 0: 400, 1: 500, 2: 600}.get(x, 999)
                 expected_sum = expected_sum * 31 + expected
             self.assertEqual(
                 result.stdout,
@@ -190,12 +208,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
 
             def mix(x, y):
@@ -255,12 +279,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
 
             def heavy(x, y):
@@ -321,12 +351,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
 
             def const(x):
@@ -380,12 +416,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             expected = {-2: 100, 0: 200, 5: 300, 9: 400}
             expected_sum = 0
@@ -431,12 +473,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             expr_arms = {-2: 100, 0: 200, 5: 300, 9: 400}
             assign_arms = {0: 11, 1: 23, 2: 37, 3: 41}
@@ -505,12 +553,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
 
             def armed(x, enabled):
@@ -529,12 +583,7 @@ class NativeProteaTests(unittest.TestCase):
             for i in range(-1, 6):
                 expected = wrap(expected * 31 + armed(i, True) * 3)
                 expected = wrap(expected * 17 + armed(i, False) * 3)
-                expected = wrap(
-                    expected * 13
-                    + mixed(i, True, True)
-                    + mixed(i, False, True)
-                    + mixed(i, True, False)
-                )
+                expected = wrap(expected * 13 + mixed(i, True, True) + mixed(i, False, True) + mixed(i, True, False))
             self.assertEqual(
                 result.stdout,
                 f"s {expected} m {mixed(1, False, True)} {mixed(1, True, False)}\n",
@@ -587,12 +636,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             self.assertEqual(result.stdout, "297:0:8:25:528:32:23:32\n")
 
@@ -635,12 +690,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             self.assertEqual(result.stdout, "10:11:12\n1:2:3:4\n8:true\n0:false\n")
 
@@ -676,12 +737,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             self.assertEqual(
                 result.stdout,
@@ -735,11 +802,12 @@ class NativeProteaTests(unittest.TestCase):
             checked_source_path.write_text(checked_source, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(checked_source_path), "-o", str(checked_executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
-            checked = subprocess.run(
-                [str(checked_executable)], check=False, capture_output=True, text=True
-            )
+            checked = subprocess.run([str(checked_executable)], check=False, capture_output=True, text=True)
             self.assertEqual(checked.returncode, 101)
 
             unchecked_source_path = tempdir / "unchecked.p"
@@ -747,11 +815,12 @@ class NativeProteaTests(unittest.TestCase):
             unchecked_source_path.write_text(unchecked_source, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(unchecked_source_path), "-o", str(unchecked_executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
-            unchecked = subprocess.run(
-                [str(unchecked_executable)], check=False, capture_output=True, text=True
-            )
+            unchecked = subprocess.run([str(unchecked_executable)], check=False, capture_output=True, text=True)
             self.assertEqual(unchecked.returncode, 0)
             self.assertEqual(
                 unchecked.stdout,
@@ -787,12 +856,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             # serve_loop's request path: one mapping for "GET" header + data, the
             # same for "/", one header-only mapping for the empty query and body,
@@ -827,12 +902,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             self.assertEqual(result.stdout, "true:0:2\n")
 
@@ -864,13 +945,19 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
             result = subprocess.run(
-                [str(executable)], input="abcdefgh", check=True,
-                capture_output=True, text=True,
+                [str(executable)],
+                input="abcdefgh",
+                check=True,
+                capture_output=True,
+                text=True,
             )
             self.assertEqual(result.stdout, "read=5\nfghcopied=3\n")
 
@@ -889,7 +976,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "--test", "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if result.returncode:
                 raise AssertionError(result.stderr)
@@ -930,7 +1020,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
@@ -940,8 +1033,10 @@ class NativeProteaTests(unittest.TestCase):
             # The allocation runtime must not carry even an unused syscall path.
             for runtime in ("array", "arena"):
                 preprocessed = subprocess.run(
-                    ["nasm", "-E", str(ROOT / "lib" / "std" / runtime / f"{runtime}.asm")],
-                    check=True, text=True, capture_output=True,
+                    ["nasm", "-E", str(ROOT / "stdlib" / "std" / runtime / f"{runtime}.asm")],
+                    check=True,
+                    text=True,
+                    capture_output=True,
                 )
                 self.assertNotIn("syscall", preprocessed.stdout)
 
@@ -982,13 +1077,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=20
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=20)
             # 40 sequential spawn/join cycles only fit the 32-stack static pool
             # if join returns each stack for reuse.
             self.assertEqual(result.stdout, "40\ntrue\n")
@@ -1023,13 +1119,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=20
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.stdout, "true\nfalse\nfalse\ntrue\nfalse\n")
 
     def test_thread_guard_joins_on_explicit_join_and_scope_exit(self):
@@ -1064,13 +1161,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=20
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=20)
             # The first join is explicit; the second scope relies on Drop to wait
             # before `main` prints its line.
             self.assertEqual(result.stdout, "1\ntrue\n2\nmain\n")
@@ -1108,13 +1206,14 @@ class NativeProteaTests(unittest.TestCase):
                 source.write_text(source_text, encoding="utf-8")
                 compile_result = subprocess.run(
                     [str(ROOT / "proteac.py"), str(source), "-O2", *extra, "-o", str(executable)],
-                    cwd=ROOT, check=False, text=True, capture_output=True,
+                    cwd=ROOT,
+                    check=False,
+                    text=True,
+                    capture_output=True,
                 )
                 if compile_result.returncode:
                     raise AssertionError(compile_result.stderr)
-                result = subprocess.run(
-                    [str(executable)], check=True, capture_output=True, text=True, timeout=20
-                )
+                result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=20)
                 # The payload was copied before the caller zeroed its own struct.
                 self.assertEqual(result.stdout, "42\n")
 
@@ -1154,21 +1253,22 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=20
-            )
-            self.assertEqual(result.stdout, (
-                "true\ntrue\ntrue\n10:true\n20:true\n0:false\ntrue\ntrue\n7:true\n"
-            ))
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.stdout, ("true\ntrue\ntrue\n10:true\n20:true\n0:false\ntrue\ntrue\n7:true\n"))
 
             # The channel runtime must not carry a mapping syscall.
             preprocessed = subprocess.run(
-                ["nasm", "-E", str(ROOT / "lib" / "std" / "channel" / "channel.asm")],
-                check=True, text=True, capture_output=True,
+                ["nasm", "-E", str(ROOT / "stdlib" / "std" / "channel" / "channel.asm")],
+                check=True,
+                text=True,
+                capture_output=True,
             )
             self.assertNotIn("SYS_MMAP", preprocessed.stdout)
             self.assertNotIn("SYS_MUNMAP", preprocessed.stdout)
@@ -1219,17 +1319,15 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=20
-            )
-            self.assertEqual(result.stdout, (
-                "true\ntrue\n11:true\n0:false\nfalse\n"
-                "true\n7:true\ntrue\n9:true\ndone\n"
-            ))
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.stdout, ("true\ntrue\n11:true\n0:false\nfalse\ntrue\n7:true\ntrue\n9:true\ndone\n"))
 
     def test_owned_task_pool_guard_frees_on_scope_exit(self):
         source_text = """
@@ -1260,16 +1358,15 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=20
-            )
-            self.assertEqual(result.stdout, (
-                "true\ntrue\ntrue\ntrue\nfalse\ntrue\ndone\n"
-            ))
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.stdout, ("true\ntrue\ntrue\ntrue\nfalse\ntrue\ndone\n"))
 
     def test_async_join_all_and_select_helpers(self):
         source_text = """
@@ -1311,13 +1408,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=20
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.stdout, "2\n1:42\n-1:0\n")
 
     def test_channels_return_null_when_the_static_region_is_exhausted(self):
@@ -1346,13 +1444,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=60
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=60)
             # The 8 MiB region holds far more than 1000 minimal SPSC rings, and
             # all constructors share it, so once it is full every one fails.
             self.assertEqual(result.stdout, "true\ntrue\ntrue\ntrue\n")
@@ -1414,13 +1513,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=60
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=60)
             # Four threads allocate arrays and strings concurrently; a shared
             # bump pointer without the lock overlaps blocks and corrupts values.
             self.assertEqual(result.stdout, "0\n")
@@ -1488,13 +1588,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=60
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=60)
             # Two threads reserving the same arena would share its bump offset
             # and either observe used != 8 or read a peer's overwritten tag.
             self.assertEqual(result.stdout, "0\n")
@@ -1578,13 +1679,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=120
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=120)
             # The long worker crosses its shard into the shared pool while the
             # short worker stays in its own shard; both must keep intact arrays.
             self.assertEqual(result.stdout, "0\n1\n")
@@ -1609,7 +1711,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             # Assignment drops the previous destination (2); function exit
@@ -1636,13 +1741,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "1\n")
 
     def test_arena_allocator_supports_alignment_marks_and_drop_cleanup(self):
@@ -1680,13 +1786,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "4084\n6566\ntrue\ntrue\n8\ntrue\n0\n")
 
     def test_arena_free_reuses_only_the_most_recent_block(self):
@@ -1719,13 +1826,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "true\nfalse\ntrue\n")
 
     def test_raw_pointer_struct_index_uses_constant_offset(self):
@@ -1757,13 +1865,14 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             compile_result = subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=False, text=True, capture_output=True,
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
             )
             if compile_result.returncode:
                 raise AssertionError(compile_result.stderr)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "11 22 33\n7 9\n")
 
     def test_spsc_spin_send_and_recv_preserve_order_and_drain_after_close(self):
@@ -1797,14 +1906,13 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
-            )
-            self.assertEqual(result.stdout, (
-                "true\ntrue\ntrue\n10:true\n20:true\n30:true\n0:false\nfalse\n"
-            ))
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(result.stdout, ("true\ntrue\ntrue\n10:true\n20:true\n30:true\n0:false\nfalse\n"))
 
     def test_spsc_try_send_and_recv_are_nonblocking_and_preserve_order(self):
         source_text = """
@@ -1840,15 +1948,15 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+            self.assertEqual(
+                result.stdout, ("true\ntrue\nfalse\n10:true\n20:true\n0:false\ntrue\n30:true\nfalse\n0:false\n")
             )
-            self.assertEqual(result.stdout, (
-                "true\ntrue\nfalse\n10:true\n20:true\n0:false\n"
-                "true\n30:true\nfalse\n0:false\n"
-            ))
 
     def test_first_class_range_values_execute(self):
         with tempfile.TemporaryDirectory(prefix="protea-range-values-") as temp:
@@ -1856,18 +1964,24 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "range_values.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
-            self.assertEqual(result.stdout, (
-                "type: Range<i64>\n"
-                "stored range: 2..=4\n"
-                "stored sum: 9\n"
-                "literal sum: 15\n"
-                "adjusted range: 10..=12\n"
-                "adjusted sum: 33\n"
-                "iteration:\n2\n3\n4\n"
-            ))
+            self.assertEqual(
+                result.stdout,
+                (
+                    "type: Range<i64>\n"
+                    "stored range: 2..=4\n"
+                    "stored sum: 9\n"
+                    "literal sum: 15\n"
+                    "adjusted range: 10..=12\n"
+                    "adjusted sum: 33\n"
+                    "iteration:\n2\n3\n4\n"
+                ),
+            )
 
     def test_range_values_returned_from_functions_iterate(self):
         source_text = """
@@ -1885,13 +1999,7 @@ class NativeProteaTests(unittest.TestCase):
                 io::println(closed(40));
             }
         """
-        expected = (
-            "1\n2\n3\n"
-            "10\n11\n12\n"
-            "20\n21\n"
-            "30\n31\n"
-            "40..=42\n"
-        )
+        expected = "1\n2\n3\n10\n11\n12\n20\n21\n30\n31\n40..=42\n"
         with tempfile.TemporaryDirectory(prefix="protea-range-return-") as temp:
             tempdir = Path(temp)
             source = tempdir / "range_return.p"
@@ -1901,10 +2009,16 @@ class NativeProteaTests(unittest.TestCase):
                     executable = tempdir / f"range_return{optimize}"
                     subprocess.run(
                         [str(ROOT / "proteac.py"), str(source), optimize, "-o", str(executable)],
-                        cwd=ROOT, check=True, text=True, capture_output=True,
+                        cwd=ROOT,
+                        check=True,
+                        text=True,
+                        capture_output=True,
                     )
                     result = subprocess.run(
-                        [str(executable)], check=True, capture_output=True, text=True,
+                        [str(executable)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
                     )
                     self.assertEqual(result.stdout, expected)
 
@@ -1945,10 +2059,16 @@ class NativeProteaTests(unittest.TestCase):
                     executable = tempdir / f"struct_print{optimize}"
                     subprocess.run(
                         [str(ROOT / "proteac.py"), str(source), optimize, "-o", str(executable)],
-                        cwd=ROOT, check=True, text=True, capture_output=True,
+                        cwd=ROOT,
+                        check=True,
+                        text=True,
+                        capture_output=True,
                     )
                     result = subprocess.run(
-                        [str(executable)], check=True, capture_output=True, text=True,
+                        [str(executable)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
                     )
                     self.assertEqual(result.stdout, expected)
 
@@ -1988,13 +2108,19 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
-            self.assertEqual(result.stdout, (
-                "signed=-1 unsigned=255 upper=127 lower=-128 clamped=0 "
-                "nan=0 nan_bool=true u64_roundtrip=-1 replacement=�\n"
-            ))
+            self.assertEqual(
+                result.stdout,
+                (
+                    "signed=-1 unsigned=255 upper=127 lower=-128 clamped=0 "
+                    "nan=0 nan_bool=true u64_roundtrip=-1 replacement=�\n"
+                ),
+            )
 
     def test_examples_execute(self):
         with tempfile.TemporaryDirectory(prefix="protea-native-") as temp:
@@ -2034,7 +2160,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "500000500000\n")
@@ -2086,9 +2215,7 @@ class NativeProteaTests(unittest.TestCase):
             # re-entry skips the body's home loads, so the transfer has to
             # refresh the home from that mirror first.
             self.assertIn("movq xmm8, r12\n    jmp .L_countdown_tail_body", body)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "13\n")
 
     def test_homed_f64_parameter_is_reloaded_at_the_tail_loop_label(self):
@@ -2134,9 +2261,7 @@ class NativeProteaTests(unittest.TestCase):
             # function needs no callee-saved register for it.
             self.assertIn(".L_refine_tail_loop:\n    movq xmm8, xmm0", body)
             self.assertNotIn("push rbx", body)
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "88573.5\n")
 
     def test_function_call_argument_register_fastpath_checksum(self):
@@ -2145,10 +2270,16 @@ class NativeProteaTests(unittest.TestCase):
             executable = Path(temp) / "benchmark-calls"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             lines = result.stdout.splitlines()
             self.assertEqual(len(lines), 2)
@@ -2161,10 +2292,16 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "time.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             lines = result.stdout.splitlines()
             self.assertEqual(len(lines), 2)
@@ -2177,15 +2314,21 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "dynamic_arrays.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
-            self.assertEqual(result.stdout, (
-                "values:\n5\n15\n25\nlength = 3\ncapacity = 4\n"
-                "element type = i64[]\ntrue\nindex 1 = 15\nremoved = 15\n"
-                "popped = 25\noriginal after clone = 5\nmutable copy = 99\n"
-                "snapshot type = i64[]\nsnapshot length = 1\n0\n"
-            ))
+            self.assertEqual(
+                result.stdout,
+                (
+                    "values:\n5\n15\n25\nlength = 3\ncapacity = 4\n"
+                    "element type = i64[]\ntrue\nindex 1 = 15\nremoved = 15\n"
+                    "popped = 25\noriginal after clone = 5\nmutable copy = 99\n"
+                    "snapshot type = i64[]\nsnapshot length = 1\n0\n"
+                ),
+            )
 
     def test_typed_dynamic_arrays_execute_for_all_supported_scalar_widths(self):
         with tempfile.TemporaryDirectory(prefix="protea-typed-arrays-") as temp:
@@ -2193,10 +2336,16 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "dynamic_array_types.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             self.assertEqual(result.stdout, "")
 
@@ -2206,17 +2355,25 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "namespaced_arrays_and_print.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run(
-                [str(executable), "arg with spaces"], check=True,
-                capture_output=True, text=True,
+                [str(executable), "arg with spaces"],
+                check=True,
+                capture_output=True,
+                text=True,
             )
-            self.assertEqual(result.stdout, (
-                "values = [10, 15, 20]\n3\ni64[]\n"
-                f"argv = [{executable}, arg with spaces]\n"
-                "original = [10, 15, 20]\nclone = [99, 15, 20]\n"
-            ))
+            self.assertEqual(
+                result.stdout,
+                (
+                    "values = [10, 15, 20]\n3\ni64[]\n"
+                    f"argv = [{executable}, arg with spaces]\n"
+                    "original = [10, 15, 20]\nclone = [99, 15, 20]\n"
+                ),
+            )
 
     def test_command_line_arguments_are_available_as_immutable_string_slice(self):
         with tempfile.TemporaryDirectory(prefix="protea-argv-") as temp:
@@ -2224,16 +2381,28 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "command_line_args.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run(
-                [str(executable), "first", "second"], check=True,
-                capture_output=True, text=True,
+                [str(executable), "first", "second"],
+                check=True,
+                capture_output=True,
+                text=True,
             )
             lines = result.stdout.splitlines()
-            self.assertEqual(lines[:5], [
-                "argument slice type:", "&str[]", "argument count:", "3", "arguments:",
-            ])
+            self.assertEqual(
+                lines[:5],
+                [
+                    "argument slice type:",
+                    "&str[]",
+                    "argument count:",
+                    "3",
+                    "arguments:",
+                ],
+            )
             self.assertEqual(lines[5:], [str(executable), "first", "second", "first user argument:", "first"])
 
     def test_command_line_arguments_can_return_an_error_from_main(self):
@@ -2242,7 +2411,10 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "command_line_args_error.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             success = subprocess.run([str(executable)], capture_output=True, text=True)
             self.assertEqual(success.returncode, 0)
@@ -2256,7 +2428,10 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "array_error_exit.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 1)
@@ -2266,7 +2441,7 @@ class NativeProteaTests(unittest.TestCase):
     def test_o3_sse2_fixed_array_reduction_matches_scalar_sum_with_tail(self):
         values = ", ".join(str(value) for value in range(1, 66))
         source_text = f"""
-            use "lib/std/io/io.asm" {{ fn print_i64(value: i64); }}
+            use "stdlib/std/io/io.asm" {{ fn print_i64(value: i64); }}
             @unsafe
             fn main() {{
                 var values: i64[65] = [{values}];
@@ -2283,7 +2458,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "2145\n")
@@ -2341,7 +2519,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             assembly = Path(str(executable) + ".asm").read_text(encoding="utf-8")
             self.assertIn("movdqu xmm10, [r11 + rax*8]", assembly)
@@ -2404,7 +2585,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             assembly = Path(str(executable) + ".asm").read_text(encoding="utf-8")
             self.assertIn("pxor xmm10, xmm11", assembly)
@@ -2448,8 +2632,7 @@ class NativeProteaTests(unittest.TestCase):
             return value - (1 << 64) if value & sign else value
 
         expected = "".join(
-            f"{signed_i64(sum(((base + i * 17) ^ (i << 3)) for i in range(span)))}\n"
-            for base, span in cases
+            f"{signed_i64(sum(((base + i * 17) ^ (i << 3)) for i in range(span)))}\n" for base, span in cases
         )
         with tempfile.TemporaryDirectory(prefix="protea-affine-simd-wrap-") as temp:
             tempdir = Path(temp)
@@ -2458,17 +2641,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
-            result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True
-            )
+            result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, expected)
 
     def test_o3_sse2_array_reduction_uses_unaligned_safe_loads_for_256_elements(self):
         values = ", ".join(str(1 + 3 * index) for index in range(256))
         source_text = f"""
-            use "lib/std/io/io.asm" {{ fn print_i64(value: i64); }}
+            use "stdlib/std/io/io.asm" {{ fn print_i64(value: i64); }}
             @unsafe
             fn main() {{
                 var values: i64[256] = [{values}];
@@ -2490,7 +2674,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "--cpu", "baseline", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, expected)
@@ -2534,7 +2721,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "119\n8\n600\n5\n")
@@ -2582,12 +2772,13 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
-            self.assertEqual(
-                result.stdout, "3\n7\n7\n7\n-7\n9\n7\n40\n2\n13\n"
-            )
+            self.assertEqual(result.stdout, "3\n7\n7\n7\n-7\n9\n7\n40\n2\n13\n")
 
     def test_aggregate_and_string_arguments_at_the_six_slot_boundary(self):
         source_text = """
@@ -2655,10 +2846,17 @@ class NativeProteaTests(unittest.TestCase):
                 executable = tempdir / f"call_slots{level}"
                 subprocess.run(
                     [str(ROOT / "proteac.py"), str(source), level, "-o", str(executable)],
-                    cwd=ROOT, check=True, text=True, capture_output=True,
+                    cwd=ROOT,
+                    check=True,
+                    text=True,
+                    capture_output=True,
                 )
                 outputs[level] = subprocess.run(
-                    [str(executable)], check=True, capture_output=True, text=True, timeout=60,
+                    [str(executable)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
                 ).stdout
         expected = "6\n9\n51\n12346\n9\n3\n6\n99\n123456789\nabcdefg\n"
         self.assertEqual(outputs["-O0"], expected)
@@ -2667,7 +2865,7 @@ class NativeProteaTests(unittest.TestCase):
 
     def test_array_range_registers_survive_calls_inside_the_loop(self):
         source_text = """
-            use "lib/std/io/io.asm" { fn print_i64(value: i64); }
+            use "stdlib/std/io/io.asm" { fn print_i64(value: i64); }
             fn increment(value: i64) -> i64 { value + 1 }
             @unsafe
             fn main() {
@@ -2687,7 +2885,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "14\n")
@@ -2717,10 +2918,17 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True, timeout=10,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
             )
             self.assertEqual(result.stdout, "0\n1\n2\n")
 
@@ -2749,15 +2957,20 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
-            self.assertEqual(result.stdout, (
-                "11\n12\n6\n13\n6\n1250000025000000\n"
-                "-4611686018427387904\n-4611686018427387862\n"
-            ))
+            self.assertEqual(
+                result.stdout, ("11\n12\n6\n13\n6\n1250000025000000\n-4611686018427387904\n-4611686018427387862\n")
+            )
 
     def test_o3_descending_triangular_sum_matches_loop_semantics(self):
         source_text = """
@@ -2806,15 +3019,18 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run(
-                [str(executable)], check=True, capture_output=True, text=True,
+                [str(executable)],
+                check=True,
+                capture_output=True,
+                text=True,
             )
-            self.assertEqual(result.stdout, (
-                "0\n1\n55\n185\n1250000025000000\n"
-                "-4611686018427387904\n28\n"
-            ))
+            self.assertEqual(result.stdout, ("0\n1\n55\n185\n1250000025000000\n-4611686018427387904\n28\n"))
 
     def test_o3_closed_form_loop_shapes_match_loop_semantics(self):
         source_text = """
@@ -2869,10 +3085,17 @@ class NativeProteaTests(unittest.TestCase):
                 executable = tempdir / f"shapes{level}"
                 subprocess.run(
                     [str(ROOT / "proteac.py"), str(source), level, "-o", str(executable)],
-                    cwd=ROOT, check=True, text=True, capture_output=True,
+                    cwd=ROOT,
+                    check=True,
+                    text=True,
+                    capture_output=True,
                 )
                 outputs[level] = subprocess.run(
-                    [str(executable)], check=True, capture_output=True, text=True, timeout=120,
+                    [str(executable)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
                 ).stdout
         self.assertEqual(outputs["-O3"], outputs["-O0"])
         self.assertEqual(outputs["-O3"].splitlines()[0], "0")
@@ -2912,10 +3135,17 @@ class NativeProteaTests(unittest.TestCase):
                 executable = tempdir / f"division{level}"
                 subprocess.run(
                     [str(ROOT / "proteac.py"), str(source), level, "-o", str(executable)],
-                    cwd=ROOT, check=True, text=True, capture_output=True,
+                    cwd=ROOT,
+                    check=True,
+                    text=True,
+                    capture_output=True,
                 )
                 outputs[level] = subprocess.run(
-                    [str(executable)], check=True, capture_output=True, text=True, timeout=60,
+                    [str(executable)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
                 ).stdout
         self.assertEqual(outputs["-O3"], outputs["-O0"])
         self.assertEqual(outputs["-O3"].splitlines()[0], "0")
@@ -2923,10 +3153,19 @@ class NativeProteaTests(unittest.TestCase):
     def test_signed_constant_division_and_remainder_match_i64_semantics(self):
         divisors = [3, -3, 5, -5, 7, -7, 10, -10, 13, -13]
         numerators = [
-            -(1 << 63), -(1 << 63) + 1, -100, -10, -1, 0, 1, 10, 100,
-            (1 << 63) - 2, (1 << 63) - 1,
+            -(1 << 63),
+            -(1 << 63) + 1,
+            -100,
+            -10,
+            -1,
+            0,
+            1,
+            10,
+            100,
+            (1 << 63) - 2,
+            (1 << 63) - 1,
         ]
-        source_lines = ['use "lib/std/io/io.asm" { fn print_i64(value: i64); }']
+        source_lines = ['use "stdlib/std/io/io.asm" { fn print_i64(value: i64); }']
         for index, divisor in enumerate(divisors):
             source_lines.append(f"fn divide_{index}(value: i64) -> i64 {{ value / ({divisor}) }}")
             source_lines.append(f"fn remainder_{index}(value: i64) -> i64 {{ value % ({divisor}) }}")
@@ -2957,7 +3196,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text("\n".join(source_lines), encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "".join(line + "\n" for line in expected_lines))
@@ -2965,7 +3207,7 @@ class NativeProteaTests(unittest.TestCase):
     def test_o3_affine_recurrence_exponentiation_matches_scalar_results(self):
         iterations = (0, 1, 7, 8, 9, 15, 16, 17, -1, -9, 31, 32, 33)
         source_lines = [
-            'use "lib/std/io/io.asm" { fn print_i64(value: i64); }',
+            'use "stdlib/std/io/io.asm" { fn print_i64(value: i64); }',
             "fn workload(iterations: i64) -> i64 {",
             "    var state: i64 = 1;",
             "    var i: i64 = 0;",
@@ -2996,14 +3238,17 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O3", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, capture_output=True, text=True)
             self.assertEqual(result.stdout, "".join(f"{scalar_result(count)}\n" for count in iterations))
 
     def test_cross_statement_cse_reuses_values_and_invalidates_after_writes(self):
         source_text = """
-            use "lib/std/io/io.asm" { fn print_i64(value: i64); }
+            use "stdlib/std/io/io.asm" { fn print_i64(value: i64); }
             fn reuse(a: i64, b: i64, c: i64) -> i64 {
                 let first: i64 = a * b + c;
                 let unrelated: i64 = a + 1;
@@ -3031,7 +3276,10 @@ class NativeProteaTests(unittest.TestCase):
             source.write_text(source_text, encoding="utf-8")
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-O2", "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], check=True, text=True, capture_output=True)
             self.assertEqual(result.stdout, "38\n38\n")
@@ -3042,7 +3290,10 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "error_handling.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             result = subprocess.run([str(executable)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0)
@@ -3058,7 +3309,10 @@ class NativeProteaTests(unittest.TestCase):
             source = ROOT / "examples" / "error_handling.p"
             subprocess.run(
                 [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                cwd=ROOT, check=True, text=True, capture_output=True,
+                cwd=ROOT,
+                check=True,
+                text=True,
+                capture_output=True,
             )
             with full_device.open("wb") as sink:
                 result = subprocess.run([str(executable)], stdout=sink, stderr=subprocess.PIPE, text=True)
@@ -3066,8 +3320,7 @@ class NativeProteaTests(unittest.TestCase):
             self.assertEqual(result.stderr, "division by zero\nError: write: system call failed\n")
 
     def test_cpu_dispatch_matches_baseline_at_all_optimization_levels(self):
-        cases = (("cpu_dispatch", self.CASES["cpu_dispatch"]),
-                 ("simd_avx", self.CASES["simd_avx"]))
+        cases = (("cpu_dispatch", self.CASES["cpu_dispatch"]), ("simd_avx", self.CASES["simd_avx"]))
         with tempfile.TemporaryDirectory(prefix="protea-cpu-modes-") as temp:
             tempdir = Path(temp)
             for example, expected in cases:
@@ -3077,15 +3330,24 @@ class NativeProteaTests(unittest.TestCase):
                         with self.subTest(example=example, level=level, cpu=mode):
                             executable = tempdir / f"{example}-{level}-{mode}"
                             subprocess.run(
-                                [str(ROOT / "proteac.py"), str(source), f"-O{level}",
-                                 f"--cpu={mode}", "-o", str(executable)],
+                                [
+                                    str(ROOT / "proteac.py"),
+                                    str(source),
+                                    f"-O{level}",
+                                    f"--cpu={mode}",
+                                    "-o",
+                                    str(executable),
+                                ],
                                 cwd=ROOT,
                                 check=True,
                                 text=True,
                                 capture_output=True,
                             )
                             result = subprocess.run(
-                                [str(executable)], check=True, capture_output=True, text=True,
+                                [str(executable)],
+                                check=True,
+                                capture_output=True,
+                                text=True,
                             )
                             self.assertEqual(result.stdout, expected)
 
@@ -3140,10 +3402,16 @@ class NativeProteaTests(unittest.TestCase):
                 executable = tempdir / f"f64_home{level}"
                 subprocess.run(
                     [str(ROOT / "proteac.py"), str(source), level, "-o", str(executable)],
-                    cwd=ROOT, check=True, text=True, capture_output=True,
+                    cwd=ROOT,
+                    check=True,
+                    text=True,
+                    capture_output=True,
                 )
                 result = subprocess.run(
-                    [str(executable)], check=True, capture_output=True, text=True,
+                    [str(executable)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
                 )
                 outputs.append(result.stdout)
         self.assertEqual(outputs[0], outputs[1])
@@ -3164,7 +3432,10 @@ class NativeProteaTests(unittest.TestCase):
                     source = ROOT / "examples" / f"{example}.p"
                     subprocess.run(
                         [str(ROOT / "proteac.py"), str(source), "-o", str(executable)],
-                        cwd=ROOT, check=True, text=True, capture_output=True,
+                        cwd=ROOT,
+                        check=True,
+                        text=True,
+                        capture_output=True,
                     )
                     result = subprocess.run([str(executable)], capture_output=True, text=True)
                     self.assertEqual(result.returncode, status)

@@ -15,9 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class DictCompileTests(unittest.TestCase):
     def test_dict_example_compiles_and_uses_arena(self):
-        assembly, imports, _ir = compile_source(
-            ROOT / "examples" / "dict.p", optimize_level=2
-        )
+        assembly, imports, _ir = compile_source(ROOT / "examples" / "dict.p", optimize_level=2)
         names = {path.name for path in imports}
         self.assertIn("arena.asm", names)
         self.assertIn("__protea_mod_std__dict__set", assembly)

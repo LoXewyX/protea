@@ -21,6 +21,7 @@ class ReferenceType(str):
         instance.lifetime = lifetime
         return instance
 
+
 SIGNED_INTEGERS = {"i8": 8, "i16": 16, "i32": 32, "i64": 64}
 UNSIGNED_INTEGERS = {"u8": 8, "u16": 16, "u32": 32, "u64": 64}
 FLOAT_TYPES = {"f16": 16, "f32": 32, "f64": 64}
@@ -45,6 +46,7 @@ class FunctionType:
 class NullableType:
     """A nullable wrapper: ``T?``. Representation matches the underlying type's
     nullable ABI (pointer-sized, null means absent)."""
+
     element: Any
 
     def __str__(self) -> str:
@@ -55,6 +57,7 @@ class NullableType:
 class UnionType:
     """A sum/union of several types: ``A | B``. Stored as the largest member's
     representation (untagged, C-style union); membership is a static property."""
+
     members: tuple[Any, ...]
 
     def __post_init__(self) -> None:
@@ -149,9 +152,7 @@ class MultiReturnType:
 
     def __post_init__(self) -> None:
         if len(self.items) < 2:
-            raise ProteaError(
-                "a multi-value ret needs at least two values"
-            )
+            raise ProteaError("a multi-value ret needs at least two values")
 
 
 @dataclass(frozen=True)
@@ -253,9 +254,7 @@ def is_integer_type(typ: Any) -> bool:
 
 
 def is_integer_union(typ: Any) -> bool:
-    return isinstance(typ, UnionType) and bool(typ.members) and all(
-        is_integer_type(m) for m in typ.members
-    )
+    return isinstance(typ, UnionType) and bool(typ.members) and all(is_integer_type(m) for m in typ.members)
 
 
 def is_signed_integer(typ: Any) -> bool:
@@ -309,9 +308,7 @@ def is_raw_pointer_type(typ: Any) -> bool:
 
 
 def is_ref_type(typ: Any) -> bool:
-    return isinstance(typ, str) and (
-        typ.startswith("&mut ") or (typ.startswith("&") and typ != "&str")
-    )
+    return isinstance(typ, str) and (typ.startswith("&mut ") or (typ.startswith("&") and typ != "&str"))
 
 
 def is_address_type(typ: Any) -> bool:
@@ -391,7 +388,7 @@ def is_numeric(typ: Any) -> bool:
 
 
 def is_numeric_literal_expression(node: dict[str, Any] | None) -> bool:
-    if not type(node) is dict:
+    if type(node) is not dict:
         return False
     if node.get("kind") in ("int", "float"):
         return True
@@ -403,7 +400,7 @@ def is_numeric_literal_expression(node: dict[str, Any] | None) -> bool:
 
 
 def _constant_integer(node: dict[str, Any] | None) -> int | None:
-    if not type(node) is dict:
+    if type(node) is not dict:
         return None
     kind = node.get("kind")
     if kind == "int":
@@ -418,7 +415,7 @@ def _constant_integer(node: dict[str, Any] | None) -> int | None:
 
 
 def _constant_float(node: dict[str, Any] | None) -> float | None:
-    if not type(node) is dict:
+    if type(node) is not dict:
         return None
     kind = node.get("kind")
     if kind == "float":
@@ -446,15 +443,15 @@ def can_coerce(got: Any, expected: Any, node: dict[str, Any] | None = None) -> b
             return True
         # A tagged union stores its payload in the first word, so reading
         # it as any integer/float member type just reinterprets that word.
-        return bool((is_integer_type(expected) or is_float_type(expected)) and any(is_integer_type(m) or is_float_type(m) for m in got.members))
+        return bool(
+            (is_integer_type(expected) or is_float_type(expected))
+            and any(is_integer_type(m) or is_float_type(m) for m in got.members)
+        )
     # The current owning String representation is i8[]. Borrowing it as &str
     # is a zero-copy view conversion performed by std::string.string_as_str.
     if got == DynamicArrayType("i8") and expected == "&str":
         return True
-    if got == "null" and (
-        is_raw_pointer_type(expected)
-        or isinstance(expected, (DynamicArrayType, NullableType))
-    ):
+    if got == "null" and (is_raw_pointer_type(expected) or isinstance(expected, (DynamicArrayType, NullableType))):
         return True
     if isinstance(expected, NullableType) and (
         got == expected.element
@@ -465,11 +462,7 @@ def can_coerce(got: Any, expected: Any, node: dict[str, Any] | None = None) -> b
         return True
     # Integer literals are contextually representable in any fixed-width integer
     # type. Non-literal integer expressions remain strictly typed.
-    if (
-        got == "f64"
-        and expected in ("f32", "f16")
-        and is_numeric_literal_expression(node)
-    ):
+    if got == "f64" and expected in ("f32", "f16") and is_numeric_literal_expression(node):
         value = _constant_float(node)
         limit = 65504.0 if expected == "f16" else 3.4028234663852886e38
         return value is not None and abs(value) <= limit

@@ -8,6 +8,7 @@ from typing import Any
 
 from .intrinsics import FLOAT_INTRINSICS, FMA_INTRINSICS, ROUNDING_INTRINSICS
 from .ir import IRProgram
+from .progress import report
 from .registers import arm_value_cost, is_pure_scalar_expression, prefers_jump_table
 from .typesys import (
     FLOAT_TYPES,
@@ -75,17 +76,11 @@ def _structural_equal(left: Any, right: Any) -> bool:
         left_keys = [key for key in left if key not in _LOCATION_KEYS]
         if len(left_keys) != len(right) - sum(1 for key in right if key in _LOCATION_KEYS):
             return False
-        for key in left_keys:
-            if key not in right or not _structural_equal(left[key], right[key]):
-                return False
-        return True
+        return all(key in right and _structural_equal(left[key], right[key]) for key in left_keys)
     if left_kind is list or left_kind is tuple:
         if len(left) != len(right):
             return False
-        for a, b in zip(left, right, strict=True):
-            if not _structural_equal(a, b):
-                return False
-        return True
+        return all(_structural_equal(a, b) for a, b in zip(left, right, strict=True))
     return left == right
 
 
@@ -193,11 +188,7 @@ def mark_vectorizable_array_maps(statements: list[dict[str, Any]]) -> int:
     def array_info(node: dict[str, Any]) -> tuple[int, str] | None:
         base = node.get("base", {})
         array_type = base.get("_type")
-        if (
-            base.get("kind") == "var"
-            and isinstance(array_type, ArrayType)
-            and array_type.element in mappable
-        ):
+        if base.get("kind") == "var" and isinstance(array_type, ArrayType) and array_type.element in mappable:
             return array_type.count, array_type.element
         return None
 
@@ -222,18 +213,12 @@ def mark_vectorizable_array_maps(statements: list[dict[str, Any]]) -> int:
             if cond.get("kind") == "binary" and cond.get("op") == "<":
                 induction, bound = cond.get("left", {}), cond.get("right", {})
             elif (
-                cond.get("kind") == "compare_chain"
-                and len(cond.get("operands", [])) == 2
-                and cond.get("ops") == ["<"]
+                cond.get("kind") == "compare_chain" and len(cond.get("operands", [])) == 2 and cond.get("ops") == ["<"]
             ):
                 induction, bound = cond["operands"]
             else:
                 continue
-            if (
-                induction.get("kind") != "var"
-                or induction.get("_type") != "i64"
-                or bound.get("kind") != "int"
-            ):
+            if induction.get("kind") != "var" or induction.get("_type") != "i64" or bound.get("kind") != "int":
                 continue
             counter = induction["name"]
             trip_count = int(bound["value"])
@@ -287,11 +272,7 @@ def mark_vectorizable_array_maps(statements: list[dict[str, Any]]) -> int:
             while source_node.get("kind") == "binary":
                 source_node = source_node.get("left", {})
             source_info = array_info(source_node)
-            if (
-                source_info is None
-                or source_info[0] < trip_count
-                or source_info[1] != element
-            ):
+            if source_info is None or source_info[0] < trip_count or source_info[1] != element:
                 continue
             if not (
                 increment.get("kind") == "assign"
@@ -991,14 +972,14 @@ def _expr_uses_name(node: Any, name: str) -> bool:
         if node.get("kind") == "var" and node.get("name") == name:
             return True
         return any(_expr_uses_name(child, name) for key, child in node.items() if key != "_type")
-    if (type(node) is list or type(node) is tuple):
+    if type(node) is list or type(node) is tuple:
         return any(_expr_uses_name(child, name) for child in node)
     return False
 
 
 def _pure_scalar_expression(node: Any, pure_calls: set[str] | frozenset[str] = frozenset()) -> bool:
     """Return true for side-effect-free scalar expressions accepted by unrolling."""
-    if not type(node) is dict:
+    if type(node) is not dict:
         return False
     kind = node.get("kind")
     if kind in ("int", "float", "bool", "char", "null", "var"):
@@ -1148,7 +1129,7 @@ def unroll_periodic_bit_branch_by_mask(
                             mask_candidates.add(int(node["right"]["value"]))
                         for child in node.values():
                             find_masks(child)
-                    elif (type(node) is list or type(node) is tuple):
+                    elif type(node) is list or type(node) is tuple:
                         for child in node:
                             find_masks(child)
 
@@ -1327,7 +1308,7 @@ def unroll_simple_counted_while_by2(
                             return node.get("kind") == "call" or any(
                                 contains_call(child) for key, child in node.items() if key != "_type"
                             )
-                        if (type(node) is list or type(node) is tuple):
+                        if type(node) is list or type(node) is tuple:
                             return any(contains_call(child) for child in node)
                         return False
 
@@ -1513,7 +1494,7 @@ def unroll_simple_counted_while_by2(
 
                             def accumulator_has_left_additive_base(expression: Any, name: str) -> bool:
                                 """Match a left-associated sum rooted at the accumulator."""
-                                if not type(expression) is dict:
+                                if type(expression) is not dict:
                                     return False
                                 if expression.get("kind") == "var":
                                     return expression.get("name") == name
@@ -2097,7 +2078,7 @@ def _match_induction_scaled_expression(
     invariant. The returned key is hashable and the third element is the
     expression used to initialize the running value before the loop.
     """
-    if not type(node) is dict or node.get("kind") != "binary" or node.get("op") != "+":
+    if type(node) is not dict or node.get("kind") != "binary" or node.get("op") != "+":
         return None
     left, right = node.get("left", {}), node.get("right", {})
     if left.get("kind") == "binary" and left.get("op") == "*":
@@ -2278,7 +2259,7 @@ def strength_reduce_induction_affine_expressions(
                             for key, child in node.items():
                                 if key != "_type":
                                     find(child)
-                        elif (type(node) is list or type(node) is tuple):
+                        elif type(node) is list or type(node) is tuple:
                             for child in node:
                                 find(child)
 
@@ -2379,7 +2360,7 @@ def strength_reduce_negated_induction_values(
             ):
                 return True
             return any(has_negated_counter(value, counter) for key, value in node.items() if key != "_type")
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return any(has_negated_counter(value, counter) for value in node)
         return False
 
@@ -2555,7 +2536,7 @@ def _expression_stats(node: Any) -> tuple[int, dict[str, int]]:
                         child,
                         count_size=count_size and key != "_field_values",
                     )
-        elif (type(value) is list or type(value) is tuple):
+        elif type(value) is list or type(value) is tuple:
             for child in value:
                 walk(child, count_size=count_size)
 
@@ -2570,7 +2551,7 @@ def _if_statement_as_expression(statement: dict[str, Any], result_type: Any) -> 
     then the value of whichever branch ran, which is exactly an `if_expr`.
     """
     for branch in (statement.get("yes"), statement.get("no")):
-        if not type(branch) is list or not branch:
+        if type(branch) is not list or not branch:
             return None
         last = branch[-1]
         if last.get("kind") != "tail" or last.get("values") is not None:
@@ -2586,7 +2567,7 @@ def _if_statement_as_expression(statement: dict[str, Any], result_type: Any) -> 
 
 def _pure_block(statements: Any, allow_cast: bool) -> bool:
     """Whether a block only computes a value: pure `let`s plus one tail."""
-    if not type(statements) is list or not statements:
+    if type(statements) is not list or not statements:
         return False
     last = statements[-1]
     if last.get("kind") != "tail" or last.get("values") is not None:
@@ -2629,7 +2610,7 @@ def _inlinable_body(
         expression = statement.get("value")
     else:
         return None
-    if not type(expression) is dict or not _pure_expr(expression, allow_cast=True):
+    if type(expression) is not dict or not _pure_expr(expression, allow_cast=True):
         return None
     declarations: list[tuple[str, dict[str, Any]]] = []
     seen = {name for name, _typ in function.params}
@@ -2638,7 +2619,7 @@ def _inlinable_body(
             return None
         name = declaration.get("name")
         init = declaration.get("init")
-        if not isinstance(name, str) or name in seen or not type(init) is dict:
+        if not isinstance(name, str) or name in seen or type(init) is not dict:
             return None
         if declaration.get("type") not in scalar_types or init.get("_type") != declaration.get("type"):
             return None
@@ -2685,7 +2666,7 @@ def inline_forwarding_calls(program: IRProgram) -> int:
             call = statement.get("value")
         else:
             continue
-        if not type(call) is dict or call.get("kind") != "call":
+        if type(call) is not dict or call.get("kind") != "call":
             continue
         target_name = call.get("name")
         if (
@@ -2700,7 +2681,7 @@ def inline_forwarding_calls(program: IRProgram) -> int:
             continue
         if any(
             arg.get("kind") != "var" or arg.get("name") != parameter
-            for arg, (parameter, _typ) in zip(args, function.params)
+            for arg, (parameter, _typ) in zip(args, function.params, strict=True)
         ):
             continue
         target = functions[target_name]
@@ -2710,9 +2691,7 @@ def inline_forwarding_calls(program: IRProgram) -> int:
             continue
         if any(
             type_key(target_type) != type_key(wrapper_type)
-            for (_name, wrapper_type), (_other, target_type) in zip(
-                function.params, target.params
-            )
+            for (_name, wrapper_type), (_other, target_type) in zip(function.params, target.params, strict=True)
         ):
             continue
         aliases[function.name] = target_name
@@ -2726,11 +2705,7 @@ def inline_forwarding_calls(program: IRProgram) -> int:
             seen.add(name)
         return name
 
-    resolved = {
-        name: target
-        for name in aliases
-        if (target := resolve(name)) and target != name
-    }
+    resolved = {name: target for name in aliases if (target := resolve(name)) and target != name}
     if not resolved:
         return 0
 
@@ -2742,7 +2717,7 @@ def inline_forwarding_calls(program: IRProgram) -> int:
             return [rewrite(item) for item in value]
         if type(value) is tuple:
             return tuple(rewrite(item) for item in value)
-        if not type(value) is dict:
+        if type(value) is not dict:
             return value
         if value.get("kind") == "call":
             target = resolved.get(value.get("name"))
@@ -2780,9 +2755,7 @@ def inline_small_functions(program: IRProgram) -> int:
     total_inlined = 0
 
     while True:
-        candidates: dict[
-            str, tuple[list[str], list[tuple[str, dict[str, Any]]], dict[str, Any], dict[str, int]]
-        ] = {}
+        candidates: dict[str, tuple[list[str], list[tuple[str, dict[str, Any]]], dict[str, Any], dict[str, int]]] = {}
         for function in program.functions:
             if function.noinline or function.name == "main":
                 continue
@@ -2843,7 +2816,7 @@ def inline_small_functions(program: IRProgram) -> int:
                 return [rewrite(item) for item in value]
             if type(value) is tuple:
                 return tuple(rewrite(item) for item in value)
-            if not type(value) is dict:
+            if type(value) is not dict:
                 return value
             if value.get("kind") == "call":
                 name = value.get("name")
@@ -2868,12 +2841,14 @@ def inline_small_functions(program: IRProgram) -> int:
                         def substitute(node: Any) -> Any:
                             if type(node) is list:
                                 return [substitute(item) for item in node]
-                            if not type(node) is dict:
+                            if type(node) is not dict:
                                 return node
                             if node.get("kind") == "var" and node.get("name") in replacements:
                                 return deepcopy(replacements[node["name"]])
                             return {
-                                key: substitute(child) if (type(child) is dict or type(child) is list or type(child) is tuple) else child
+                                key: substitute(child)
+                                if (type(child) is dict or type(child) is list or type(child) is tuple)
+                                else child
                                 for key, child in node.items()
                             }
 
@@ -2888,7 +2863,8 @@ def inline_small_functions(program: IRProgram) -> int:
                         inlined_this_round += 1
                         return rewrite(expanded)
             return {
-                key: rewrite(child) if (type(child) is dict or type(child) is list or type(child) is tuple) else child for key, child in value.items()
+                key: rewrite(child) if (type(child) is dict or type(child) is list or type(child) is tuple) else child
+                for key, child in value.items()
             }
 
         for function in program.functions:
@@ -2903,12 +2879,24 @@ def inline_small_functions(program: IRProgram) -> int:
 
 def _uses_external_global(value: Any) -> bool:
     """Return whether an AST/IR subtree directly accesses an imported global."""
-    if type(value) is dict:
-        return bool(value.get("_external_global")) or any(
-            _uses_external_global(child) for key, child in value.items() if key != "_type"
-        )
-    if (type(value) is list or type(value) is tuple):
-        return any(_uses_external_global(child) for child in value)
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            if node.get("_external_global"):
+                return True
+            for key, child in node.items():
+                if key == "_type":
+                    continue
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
+        elif kind is list or kind is tuple:
+            for child in node:
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
     return False
 
 
@@ -2934,7 +2922,7 @@ def optimize_tail_recursive_accumulator(program: IRProgram) -> int:
         return type(node) is dict and node.get("kind") == "var" and node.get("name") == name
 
     def is_base_value(node: Any) -> bool:
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         if node.get("kind") == "null":
             return True
@@ -2942,17 +2930,14 @@ def optimize_tail_recursive_accumulator(program: IRProgram) -> int:
 
     def is_self_call(node: Any, name: str) -> bool:
         return (
-            type(node) is dict
-            and node.get("kind") == "call"
-            and node.get("name") == name
-            and not node.get("_indirect")
+            type(node) is dict and node.get("kind") == "call" and node.get("name") == name and not node.get("_indirect")
         )
 
     inverse = {"<": ">=", "<=": ">", "==": "!=", "!=": "==", ">": "<=", ">=": "<"}
 
     def pure_load(node: Any) -> bool:
         """Whether evaluating this expression can only read values."""
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "float", "bool", "char", "null", "var"):
@@ -2960,9 +2945,7 @@ def optimize_tail_recursive_accumulator(program: IRProgram) -> int:
         if kind == "cast":
             return pure_load(node.get("value"))
         if kind == "unary":
-            return node.get("op") in ("+", "-", "!", "~", "&", "&mut", "&raw") and pure_load(
-                node.get("value")
-            )
+            return node.get("op") in ("+", "-", "!", "~", "&", "&mut", "&raw") and pure_load(node.get("value"))
         if kind == "binary":
             return pure_load(node.get("left")) and pure_load(node.get("right"))
         if kind == "member":
@@ -3003,11 +2986,7 @@ def optimize_tail_recursive_accumulator(program: IRProgram) -> int:
         if base_operand is None or base_op is None:
             continue
         base_body = base_if.get("yes") or []
-        if (
-            len(base_body) != 1
-            or base_body[0].get("kind") != "ret"
-            or not is_base_value(base_body[0].get("value"))
-        ):
+        if len(base_body) != 1 or base_body[0].get("kind") != "ret" or not is_base_value(base_body[0].get("value")):
             continue
         final = fn.body[-1]
         if final.get("kind") != "ret":
@@ -3017,7 +2996,7 @@ def optimize_tail_recursive_accumulator(program: IRProgram) -> int:
             continue
         call_right = expression.get("right")
         head = expression.get("left")
-        if not is_self_call(call_right, fn.name) or not type(head) is dict:
+        if not is_self_call(call_right, fn.name) or type(head) is not dict:
             continue
         if head.get("kind") != "binary" or head.get("op") != "+":
             continue
@@ -3134,15 +3113,12 @@ def optimize_tail_recursive_binary_sums(program: IRProgram) -> int:
 
     def is_self_call(node: Any, name: str) -> bool:
         return (
-            type(node) is dict
-            and node.get("kind") == "call"
-            and node.get("name") == name
-            and not node.get("_indirect")
+            type(node) is dict and node.get("kind") == "call" and node.get("name") == name and not node.get("_indirect")
         )
 
     def pure(node: Any) -> bool:
         """Whether this is arithmetic over parameters/literals and nothing else."""
-        if not type(node) is dict:
+        if type(node) is not dict:
             return False
         kind = node.get("kind")
         if kind in ("int", "bool", "char", "null", "var"):
@@ -3153,9 +3129,24 @@ def optimize_tail_recursive_binary_sums(program: IRProgram) -> int:
             return pure(node.get("value"))
         if kind == "binary":
             return (
-                node.get("op") in (
-                    "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>",
-                    "<", "<=", "==", "!=", ">", ">=",
+                node.get("op")
+                in (
+                    "+",
+                    "-",
+                    "*",
+                    "/",
+                    "%",
+                    "&",
+                    "|",
+                    "^",
+                    "<<",
+                    ">>",
+                    "<",
+                    "<=",
+                    "==",
+                    "!=",
+                    ">",
+                    ">=",
                 )
                 and pure(node.get("left"))
                 and pure(node.get("right"))
@@ -3297,7 +3288,7 @@ def optimize_tail_recursive_triangular_sums(program: IRProgram) -> int:
 
         call = recursive_return.get("value")
         if (
-            not type(call) is dict
+            type(call) is not dict
             or call.get("kind") != "call"
             or call.get("name") != fn.name
             or call.get("_indirect")
@@ -3373,7 +3364,6 @@ def optimize_tail_recursive_triangular_sums(program: IRProgram) -> int:
     return changed
 
 
-
 def optimize_self_tail_call_to_loop(program: IRProgram) -> int:
     """Turn a direct self tail call into a loop with the test at the bottom.
 
@@ -3405,12 +3395,8 @@ def optimize_self_tail_call_to_loop(program: IRProgram) -> int:
                 return False
             if node.get("kind") == "var":
                 return node.get("name") in params
-            return all(
-                pure_over_params(child, params)
-                for key, child in node.items()
-                if key != "_type"
-            )
-        if (type(node) is list or type(node) is tuple):
+            return all(pure_over_params(child, params) for key, child in node.items() if key != "_type")
+        if type(node) is list or type(node) is tuple:
             return all(pure_over_params(child, params) for child in node)
         return True
 
@@ -3439,7 +3425,7 @@ def optimize_self_tail_call_to_loop(program: IRProgram) -> int:
             continue
         call = final.get("value")
         if (
-            not type(call) is dict
+            type(call) is not dict
             or call.get("kind") != "call"
             or call.get("name") != fn.name
             or call.get("_indirect")
@@ -3525,6 +3511,7 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
     zero when descending) so later uses keep their meaning.
     """
     import copy as _copy
+
     changed = 0
 
     def _deepcopy_expr(x):
@@ -3726,7 +3713,13 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
                         affine_d = 1
                         power_degree = 0
                         power_coefficient = 1
-                        if canonical_inc and total_name is not None and total_name != ind_name and total_info is not None and total_info.get("type") == "i64":
+                        if (
+                            canonical_inc
+                            and total_name is not None
+                            and total_name != ind_name
+                            and total_info is not None
+                            and total_info.get("type") == "i64"
+                        ):
                             addend = None
                             val = update.get("value", {})
                             if update.get("kind") == "assign" and update.get("op", "=") in ("=", "+="):
@@ -3779,8 +3772,13 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
                                             if is_var(lhs, ind_name) and is_int(rhs):
                                                 affine_a, affine_d = rhs.get("value", 0), 1
                                                 ok = True
-                                            elif (is_var(rhs, ind_name) and is_int(lhs)) or (is_int(lhs) and is_var(rhs, ind_name)):
-                                                affine_a, affine_d = lhs.get("value", 0) if is_int(lhs) else rhs.get("value", 0), 1
+                                            elif (is_var(rhs, ind_name) and is_int(lhs)) or (
+                                                is_int(lhs) and is_var(rhs, ind_name)
+                                            ):
+                                                affine_a, affine_d = (
+                                                    lhs.get("value", 0) if is_int(lhs) else rhs.get("value", 0),
+                                                    1,
+                                                )
                                                 ok = True
                                         if addend.get("op") == "*":
                                             lhs, rhs = addend.get("left", {}), addend.get("right", {})
@@ -3796,13 +3794,22 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
                                                 if is_int(side_const):
                                                     inner = side_ind
                                                     if inner.get("kind") == "binary" and inner.get("op") == "*":
-                                                        inner_lhs, inner_rhs = inner.get("left", {}), inner.get("right", {})
+                                                        inner_lhs, inner_rhs = (
+                                                            inner.get("left", {}),
+                                                            inner.get("right", {}),
+                                                        )
                                                         if is_var(inner_lhs, ind_name) and is_int(inner_rhs):
-                                                            affine_a, affine_d = side_const.get("value", 0), inner_rhs.get("value", 1)
+                                                            affine_a, affine_d = (
+                                                                side_const.get("value", 0),
+                                                                inner_rhs.get("value", 1),
+                                                            )
                                                             ok = True
                                                             break
                                                         if is_var(inner_rhs, ind_name) and is_int(inner_lhs):
-                                                            affine_a, affine_d = side_const.get("value", 0), inner_lhs.get("value", 1)
+                                                            affine_a, affine_d = (
+                                                                side_const.get("value", 0),
+                                                                inner_lhs.get("value", 1),
+                                                            )
                                                             ok = True
                                                             break
                                     if ok:
@@ -3902,7 +3909,7 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
                                     ),
                                 )
                                 thirds = {0: 0, 1: 2, 2: 1}
-                                power_scale = power_coefficient * (step ** 2)
+                                power_scale = power_coefficient * (step**2)
                                 branches = []
                                 for residue in (0, 1, 2):
                                     halves = []
@@ -3932,9 +3939,7 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
                                                             _int_expr(2),
                                                             _binary_expr(
                                                                 "/",
-                                                                _binary_expr(
-                                                                    "-", _deepcopy_expr(m_expr), _int_expr(1)
-                                                                ),
+                                                                _binary_expr("-", _deepcopy_expr(m_expr), _int_expr(1)),
                                                                 _int_expr(3),
                                                             ),
                                                         ),
@@ -3980,7 +3985,7 @@ def optimize_imperative_triangular_sums(program: IRProgram) -> int:
                                         _int_expr(1),
                                     ),
                                 )
-                                power_scale = power_coefficient * (step ** 3)
+                                power_scale = power_coefficient * (step**3)
                                 body_statements.append(
                                     add_branch(
                                         total_name,
@@ -4057,7 +4062,7 @@ def _block_declares_locals(value: Any) -> bool:
         if value.get("kind") == "var" and "type" in value:
             return True
         return any(_block_declares_locals(child) for key, child in value.items() if key != "_type")
-    if (type(value) is list or type(value) is tuple):
+    if type(value) is list or type(value) is tuple:
         return any(_block_declares_locals(child) for child in value)
     return False
 
@@ -4065,32 +4070,50 @@ def _block_declares_locals(value: Any) -> bool:
 def _loop_written_names(value: Any) -> set[str]:
     """Names assigned anywhere in a statement subtree."""
     names: set[str] = set()
-    if type(value) is dict:
-        if value.get("kind") == "assign":
-            target = value.get("target", {})
-            if target.get("kind") == "var" and isinstance(target.get("name"), str):
-                names.add(target["name"])
-        for key, child in value.items():
-            if key != "_type":
-                names.update(_loop_written_names(child))
-    elif (type(value) is list or type(value) is tuple):
-        for child in value:
-            names.update(_loop_written_names(child))
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            if node.get("kind") == "assign":
+                target = node.get("target", {})
+                if target.get("kind") == "var" and isinstance(target.get("name"), str):
+                    names.add(target["name"])
+            for key, child in node.items():
+                if key == "_type":
+                    continue
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
+        elif kind is list or kind is tuple:
+            for child in node:
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
     return names
 
 
 def _names_read(value: Any) -> set[str]:
     """Variable names referenced by an expression or statement subtree."""
     names: set[str] = set()
-    if type(value) is dict:
-        if value.get("kind") == "var" and isinstance(value.get("name"), str) and "type" not in value:
-            names.add(value["name"])
-        for key, child in value.items():
-            if key != "_type":
-                names.update(_names_read(child))
-    elif (type(value) is list or type(value) is tuple):
-        for child in value:
-            names.update(_names_read(child))
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            if node.get("kind") == "var" and isinstance(node.get("name"), str) and "type" not in node:
+                names.add(node["name"])
+            for key, child in node.items():
+                if key == "_type":
+                    continue
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
+        elif kind is list or kind is tuple:
+            for child in node:
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
     return names
 
 
@@ -4106,25 +4129,33 @@ def _mark_non_negative_indices(value: Any, non_negative: set[str] | frozenset[st
     here, where the range information lives, and consumed by the backend.
     """
     marked = 0
-    if type(value) is dict:
-        if value.get("kind") == "index":
-            subscript = value.get("index")
-            if (
-                type(subscript) is dict
-                and "kind" in subscript
-                and not value.get("_non_negative_index")
-                and _is_non_negative_expr(subscript, non_negative)
-            ):
-                value["_non_negative_index"] = True
-                marked += 1
-            return marked
-        return sum(
-            _mark_non_negative_indices(child, non_negative)
-            for key, child in value.items()
-            if key != "_type"
-        )
-    if (type(value) is list or type(value) is tuple):
-        return sum(_mark_non_negative_indices(child, non_negative) for child in value)
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            if node.get("kind") == "index":
+                subscript = node.get("index")
+                if (
+                    type(subscript) is dict
+                    and "kind" in subscript
+                    and not node.get("_non_negative_index")
+                    and _is_non_negative_expr(subscript, non_negative)
+                ):
+                    node["_non_negative_index"] = True
+                    marked += 1
+                continue
+            for key, child in node.items():
+                if key == "_type":
+                    continue
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
+        elif kind is list or kind is tuple:
+            for child in node:
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
     return marked
 
 
@@ -4202,32 +4233,42 @@ def _mark_non_negative_remainders(
     if "*" in unsafe:
         safe: set[str] = set()
     else:
-        safe = (set(trusted) | {name for name in body_scope if name.startswith("__protea_induction_affine_")}) - set(unsafe)
-    marked = 0
-    if type(value) is dict:
-        if (
-            value.get("kind") == "binary"
-            and value.get("op") == "%"
-            and value.get("_type") == "i64"
-            and not value.get("_non_negative_dividend")
-            and isinstance(value.get("right"), dict)
-            and value["right"].get("kind") == "int"
-            and value["right"].get("value", 0) > 1
-            and _is_non_negative_expr(value.get("left"), safe)
-            and all(
-                name in trusted or name.startswith("__protea_induction_affine_")
-                for name in _expr_names(value.get("left"))
-            )
-        ):
-            value["_non_negative_dividend"] = True
-            marked += 1
-        return marked + sum(
-            _mark_non_negative_remainders(child, trusted, body_scope, unsafe)
-            for key, child in value.items()
-            if key != "_type"
+        safe = (set(trusted) | {name for name in body_scope if name.startswith("__protea_induction_affine_")}) - set(
+            unsafe
         )
-    if (type(value) is list or type(value) is tuple):
-        return sum(_mark_non_negative_remainders(child, trusted, body_scope, unsafe) for child in value)
+    marked = 0
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            if (
+                node.get("kind") == "binary"
+                and node.get("op") == "%"
+                and node.get("_type") == "i64"
+                and not node.get("_non_negative_dividend")
+                and isinstance(node.get("right"), dict)
+                and node["right"].get("kind") == "int"
+                and node["right"].get("value", 0) > 1
+            ):
+                left = node.get("left")
+                # Check the cheap name condition before the recursive proof.
+                if all(
+                    name in trusted or name.startswith("__protea_induction_affine_") for name in _expr_names(left)
+                ) and _is_non_negative_expr(left, safe):
+                    node["_non_negative_dividend"] = True
+                    marked += 1
+            for key, child in node.items():
+                if key == "_type":
+                    continue
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
+        elif kind is list or kind is tuple:
+            for child in node:
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
     return marked
 
 
@@ -4305,7 +4346,7 @@ def unswitch_invariant_loop_guards(
                 if item.get("kind") != "if":
                     continue
                 cond = item.get("cond", {})
-                if not type(cond) is dict or not _pure_scalar_expression(cond, pure_calls):
+                if type(cond) is not dict or not _pure_scalar_expression(cond, pure_calls):
                     continue
                 used = _names_read(cond)
                 if not used or not used <= scalar_params or used & address_taken or used & written:
@@ -4319,13 +4360,9 @@ def unswitch_invariant_loop_guards(
             index, item = split
             output.pop()
             yes_loop = deepcopy(st)
-            yes_loop["body"] = (
-                deepcopy(body[:index]) + deepcopy(item.get("yes", [])) + deepcopy(body[index + 1 :])
-            )
+            yes_loop["body"] = deepcopy(body[:index]) + deepcopy(item.get("yes", [])) + deepcopy(body[index + 1 :])
             no_loop = deepcopy(st)
-            no_loop["body"] = (
-                deepcopy(body[:index]) + deepcopy(item.get("no", [])) + deepcopy(body[index + 1 :])
-            )
+            no_loop["body"] = deepcopy(body[:index]) + deepcopy(item.get("no", [])) + deepcopy(body[index + 1 :])
             output.append(
                 {
                     "kind": "if",
@@ -4354,7 +4391,7 @@ def _loop_body_exits(body: list[dict[str, Any]], label: str | None) -> bool:
     def walk(value: Any, nested: bool) -> bool:
         if type(value) is list:
             return any(walk(child, nested) for child in value)
-        if not type(value) is dict:
+        if type(value) is not dict:
             return False
         kind = value.get("kind")
         if kind in ("break", "skip"):
@@ -4363,10 +4400,7 @@ def _loop_body_exits(body: list[dict[str, Any]], label: str | None) -> bool:
                 return not nested
             return target == label
         if kind in LOOP_STATEMENT_KINDS:
-            return any(
-                walk(value.get(part, []), True)
-                for part in ("init", "body", "post")
-            )
+            return any(walk(value.get(part, []), True) for part in ("init", "body", "post"))
         return any(
             walk(child, nested)
             for key, child in value.items()
@@ -4410,10 +4444,10 @@ def annotate_loop_exits(statements: list[dict[str, Any]]) -> int:
 
 def _literal_append_statement(st: Any) -> tuple[Any, dict[str, Any]] | None:
     """The receiver and text node of a discarded `append_str("literal")`."""
-    if not type(st) is dict or st.get("kind") != "expr":
+    if type(st) is not dict or st.get("kind") != "expr":
         return None
     call = st.get("value")
-    if not type(call) is dict or call.get("kind") != "call":
+    if type(call) is not dict or call.get("kind") != "call":
         return None
     if call.get("_method_name") != "append_str":
         return None
@@ -4421,7 +4455,7 @@ def _literal_append_statement(st: Any) -> tuple[Any, dict[str, Any]] | None:
     if len(args) != 2:
         return None
     text = args[1]
-    if not type(text) is dict or text.get("kind") != "string":
+    if type(text) is not dict or text.get("kind") != "string":
         return None
     return args[0], text
 
@@ -4430,7 +4464,7 @@ def _same_receiver(left: Any, right: Any) -> bool:
     def strip(node: Any) -> Any:
         if type(node) is dict:
             return {key: strip(value) for key, value in node.items() if not key.startswith("_")}
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return [strip(value) for value in node]
         return node
 
@@ -4476,14 +4510,14 @@ def fold_adjacent_literal_appends(statements: list[dict[str, Any]]) -> int:
 
 def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     """Run progressively stronger, semantics-preserving optimization passes."""
+    total_functions = len(program.functions)
+    report("Optimizing", f"level {level}: {total_functions} functions")
     if level <= 0:
         program.passes.append("optimizations-disabled")
         return program
     for fn in program.functions:
         annotate_loop_exits(fn.body)
-    accumulator_loops = (
-        optimize_tail_recursive_accumulator(program) if level >= 3 else 0
-    )
+    accumulator_loops = optimize_tail_recursive_accumulator(program) if level >= 3 else 0
     binary_sums_optimized = optimize_tail_recursive_binary_sums(program) if level >= 3 else 0
     triangular_sums_optimized = optimize_tail_recursive_triangular_sums(program) if level >= 3 else 0
     optimize_imperative_triangular_sums(program) if level >= 3 else 0
@@ -4514,7 +4548,10 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     protected_functions = 0
     literal_appends_folded = 0
     literal_dispatches_folded = 0
-    for fn in program.functions:
+    progress_step = max(1, total_functions // 10)
+    for function_index, fn in enumerate(program.functions, 1):
+        if function_index == 1 or function_index % progress_step == 0 or function_index == total_functions:
+            report("Optimizing", f"level {level}: {function_index}/{total_functions} functions")
         if _uses_external_global(fn.body):
             protected_functions += 1
             # Functions that touch a global skip the speculative passes, but a
@@ -4522,17 +4559,13 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
             # hoisting it out of a loop is safe on its own.
             hoistable = read_only_globals.get(fn.name)
             if level >= 3 and hoistable:
-                fn.body, hoisted = loop_invariant_code_motion(
-                    fn.body, hoistable, known_functions
-                )
+                fn.body, hoisted = loop_invariant_code_motion(fn.body, hoistable, known_functions)
                 invariant_expressions_hoisted += hoisted
             # If every global this function reads is read-only within its call
             # graph, the global is effectively a constant for the whole function
             # and the speculative passes are sound: run them instead of skipping.
             read_set, _w, _e, _c, unknown = _scan_global_effects(fn.body)
-            all_read_only = (not unknown) and read_set.issubset(
-                read_only_globals.get(fn.name, frozenset())
-            )
+            all_read_only = (not unknown) and read_set.issubset(read_only_globals.get(fn.name, frozenset()))
             if not all_read_only:
                 continue
         fn.body = optimize_block(fn.body)
@@ -4559,13 +4592,13 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
             # Iterate to a small fixed point: propagating a constant can expose
             # a constant branch, which in turn exposes more dead stores.
             for _ in range(4):
-                before = _structural_repr(fn.body)
+                before = _strip_locations(fn.body)
                 fn.body = propagate_constants(fn.body)
                 fn.body = optimize_block(fn.body)
                 fn.body = eliminate_dead_loop_accumulators(fn.body)
                 fn.body = eliminate_dead_stores(fn.body)
                 fn.body = optimize_block(fn.body)
-                if _structural_repr(fn.body) == before:
+                if _structural_equal(before, fn.body):
                     break
             immutable_scalar_inlines += inline_single_use_immutable_scalars(fn.body)
             fn.body = optimize_block(fn.body)
@@ -4624,9 +4657,7 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
                 fn.body, reserved_names={name for name, _typ in fn.params}
             )
             common_subexpressions_eliminated += cse_count
-            fn.body, unswitched = unswitch_invariant_loop_guards(
-                fn.body, fn.params, pure_scalar_leaf_names
-            )
+            fn.body, unswitched = unswitch_invariant_loop_guards(fn.body, fn.params, pure_scalar_leaf_names)
             unswitched_guards += unswitched
         literal_appends_folded += fold_adjacent_literal_appends(fn.body)
     program.passes.extend(["constant-folding", "control-flow-simplification", "dead-code-elimination"])
@@ -4721,21 +4752,30 @@ def _replace_var_with_int(value: Any, name: str, constant: int) -> Any:
 def _mutated_names(value: Any) -> set[str]:
     """Names written by any mutation form inside a statement subtree."""
     names: set[str] = set()
-    if type(value) is dict:
-        kind = value.get("kind")
-        target: Any = None
-        if kind == "assign":
-            target = value.get("target")
-        elif kind in ("postfix", "prefix", "update"):
-            target = value.get("target") or value.get("value")
-        if type(target) is dict and target.get("kind") == "var" and isinstance(target.get("name"), str):
-            names.add(target["name"])
-        for key, child in value.items():
-            if key != "_type":
-                names.update(_mutated_names(child))
-    elif (type(value) is list or type(value) is tuple):
-        for child in value:
-            names.update(_mutated_names(child))
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            node_kind = node.get("kind")
+            target: Any = None
+            if node_kind == "assign":
+                target = node.get("target")
+            elif node_kind in ("postfix", "prefix", "update"):
+                target = node.get("target") or node.get("value")
+            if type(target) is dict and target.get("kind") == "var" and isinstance(target.get("name"), str):
+                names.add(target["name"])
+            for key, child in node.items():
+                if key == "_type":
+                    continue
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
+        elif kind is list or kind is tuple:
+            for child in node:
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
     return names
 
 
@@ -4746,7 +4786,7 @@ def _statement_count(value: Any) -> int:
     if type(value) is dict:
         own = 1 if value.get("kind") in _STATEMENT_KINDS else 0
         return own + sum(_statement_count(child) for key, child in value.items() if key != "_type")
-    if (type(value) is list or type(value) is tuple):
+    if type(value) is list or type(value) is tuple:
         return sum(_statement_count(child) for child in value)
     return 0
 
@@ -4798,7 +4838,7 @@ def unroll_constant_trip_loops(
             if value.get("kind") == "ret":
                 return True
             return any(contains_ret(child) for key, child in value.items() if key != "_type")
-        if (type(value) is list or type(value) is tuple):
+        if type(value) is list or type(value) is tuple:
             return any(contains_ret(child) for child in value)
         return False
 
@@ -5245,11 +5285,7 @@ def _licm_loop_writes(value: Any) -> set[str]:
                 target = node.get("target", {})
                 if target.get("kind") == "var":
                     written.add(target.get("name"))
-            elif (
-                node_kind == "call"
-                and node.get("_method")
-                and node.get("_method_name") in mutating_methods
-            ):
+            elif node_kind == "call" and node.get("_method") and node.get("_method_name") in mutating_methods:
                 args = node.get("args", [])
                 if args and args[0].get("kind") == "var":
                     written.add(args[0].get("name"))
@@ -5297,7 +5333,7 @@ def _licm_candidate(
     that the whole program never assigns or exposes is a plain load, so it
     qualifies as well.
     """
-    if not type(node) is dict:
+    if type(node) is not dict:
         return False
     kind = node.get("kind")
     if kind in ("int", "bool", "char", "null"):
@@ -5346,9 +5382,7 @@ def _licm_candidate(
             return False
         return _licm_candidate(
             node.get("left"), written, declared, address_taken, read_only_globals
-        ) and _licm_candidate(
-            node.get("right"), written, declared, address_taken, read_only_globals
-        )
+        ) and _licm_candidate(node.get("right"), written, declared, address_taken, read_only_globals)
     if kind == "compare_chain":
         if any(op not in ("==", "!=", "<", "<=", ">", ">=") for op in node.get("ops", [])):
             return False
@@ -5384,11 +5418,7 @@ def _scan_global_effects(
     unknown_call = False
 
     def note_target(target: Any) -> None:
-        if (
-            type(target) is dict
-            and target.get("kind") == "var"
-            and target.get("_external_global")
-        ):
+        if type(target) is dict and target.get("kind") == "var" and target.get("_external_global"):
             written.add(target["name"])
 
     def walk(node: Any) -> None:
@@ -5404,11 +5434,7 @@ def _scan_global_effects(
                 note_target(node.get("target"))
             elif kind == "unary" and node.get("op") in ("&raw", "&", "&mut"):
                 operand = node.get("value")
-                if (
-                    type(operand) is dict
-                    and operand.get("kind") == "var"
-                    and operand.get("_external_global")
-                ):
+                if type(operand) is dict and operand.get("kind") == "var" and operand.get("_external_global"):
                     escaped.add(operand["name"])
             elif kind == "var" and node.get("_external_global"):
                 read.add(node["name"])
@@ -5420,7 +5446,7 @@ def _scan_global_effects(
                     unknown_call = True
             for child in node.values():
                 walk(child)
-        elif (type(node) is list or type(node) is tuple):
+        elif type(node) is list or type(node) is tuple:
             for child in node:
                 walk(child)
 
@@ -5438,9 +5464,7 @@ def _read_only_globals_by_function(program: IRProgram) -> dict[str, set[str]]:
     unsynchronized writes are a data race the optimizer does not model, the
     same contract C and LLVM use for hoisting plain loads.
     """
-    effects = {
-        fn.name: _scan_global_effects(fn.body) for fn in program.functions
-    }
+    effects = {fn.name: _scan_global_effects(fn.body) for fn in program.functions}
     names = set(effects)
     memo: dict[str, set[str] | None] = {}
 
@@ -5494,7 +5518,7 @@ def _has_unknown_call(value: Any, known_functions: frozenset[str]) -> bool:
                 elif not (isinstance(name, str) and name in known_functions):
                     return True
             return any(walk(child) for child in node.values())
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return any(walk(child) for child in node)
         return False
 
@@ -5548,16 +5572,12 @@ def loop_invariant_code_motion(
                 # callee-saved value that must survive the call. Recomputing a
                 # one-operation expression is cheaper than pinning a register
                 # across the loop (measured on a recursive loop benchmark).
-                if (
-                    _expr_names(value)
-                    and cost > 0
-                    and not (skip_cheap and cost <= 1 and value.get("kind") != "call")
-                ):
+                if _expr_names(value) and cost > 0 and not (skip_cheap and cost <= 1 and value.get("kind") != "call"):
                     found.setdefault(_structural_repr(value), deepcopy(value))
                 return
             for child in value.values():
                 collect_candidates(child, written, declared, found, hoistable_globals, skip_cheap)
-        elif (type(value) is list or type(value) is tuple):
+        elif type(value) is list or type(value) is tuple:
             for child in value:
                 collect_candidates(child, written, declared, found, hoistable_globals, skip_cheap)
 
@@ -5566,7 +5586,7 @@ def loop_invariant_code_motion(
             return [replace_candidates(item, replacements) for item in value]
         if type(value) is tuple:
             return tuple(replace_candidates(item, replacements) for item in value)
-        if not type(value) is dict:
+        if type(value) is not dict:
             return value
         kind = value.get("kind")
         if kind in ("int", "bool", "char", "null", "var", "unary", "binary", "compare_chain", "call"):
@@ -5637,9 +5657,7 @@ def loop_invariant_code_motion(
                 hoistable_globals = frozenset()
             candidates: dict[str, dict[str, Any]] = {}
             loop_has_call = _has_unknown_call(hot_region, frozenset())
-            collect_candidates(
-                hot_region, written, declared, candidates, hoistable_globals, loop_has_call
-            )
+            collect_candidates(hot_region, written, declared, candidates, hoistable_globals, loop_has_call)
             if not candidates:
                 output.append(st)
                 continue
@@ -5681,32 +5699,34 @@ def loop_invariant_code_motion(
 
 def _all_declared_names(statements: list[dict[str, Any]]) -> set[str]:
     names: set[str] = set()
-
-    def walk(value: Any) -> None:
-        if type(value) is dict:
-            if value.get("kind") == "var" and isinstance(value.get("name"), str):
-                names.add(value["name"])
-            for child in value.values():
-                walk(child)
-        elif type(value) is list:
-            for child in value:
-                walk(child)
-
-    walk(statements)
+    stack: list[Any] = [statements]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            if node.get("kind") == "var" and isinstance(node.get("name"), str):
+                names.add(node["name"])
+            for child in node.values():
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list:
+                    stack.append(child)
+        elif kind is list:
+            for child in node:
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list:
+                    stack.append(child)
     return names
 
 
 _DISPATCH_LITERAL_KINDS = frozenset({"int", "bool", "char"})
-_DISPATCH_SCRUTINEE_TYPES = frozenset(
-    {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"}
-)
+_DISPATCH_SCRUTINEE_TYPES = frozenset({"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"})
 _DISPATCH_RESULT_TYPES = _DISPATCH_SCRUTINEE_TYPES | {"char", "bool"}
 _DISPATCH_MIN_ARMS = 4
 
 
 def _dispatch_literal_value(expression: Any) -> int | None:
     """The integer value of a literal expression, or None if it is not one."""
-    if not type(expression) is dict:
+    if type(expression) is not dict:
         return None
     if expression.get("kind") in _DISPATCH_LITERAL_KINDS:
         return int(expression["value"])
@@ -5746,7 +5766,7 @@ def _dispatch_pattern_kind(expression: Any) -> str:
 
 def _parse_equality(expression: Any) -> tuple[str, int, dict[str, Any]] | None:
     """Parse `<var> == <literal>` (either operand order) into its three parts."""
-    if not type(expression) is dict or expression.get("kind") != "binary":
+    if type(expression) is not dict or expression.get("kind") != "binary":
         return None
     if expression.get("op") != "==":
         return None
@@ -5866,9 +5886,7 @@ def _dispatch_wrap_guard(
     }
 
 
-def _literal_dispatch_run(
-    statements: list[dict[str, Any]], start: int
-) -> tuple[int, dict[str, Any]] | None:
+def _literal_dispatch_run(statements: list[dict[str, Any]], start: int) -> tuple[int, dict[str, Any]] | None:
     """Fold a flat run of early returns: `if x == c { ret v; } ... ret d;`."""
     head = statements[start]
     if head.get("kind") != "if":
@@ -5885,9 +5903,7 @@ def _literal_dispatch_run(
     while cursor < len(statements):
         statement = statements[cursor]
         value = _dispatch_ret_body(statement) if statement.get("kind") == "if" else None
-        arm_scrutinee = (
-            _dispatch_scrutinee(statement) if statement.get("kind") == "if" else None
-        )
+        arm_scrutinee = _dispatch_scrutinee(statement) if statement.get("kind") == "if" else None
         if (
             statement.get("no")
             or value is None
@@ -5969,14 +5985,7 @@ def _nested_literal_dispatch(statement: dict[str, Any]) -> dict[str, Any] | None
             scrutinee[0] != name
             or not _structural_equal(scrutinee[3], guard)
             or body[0] != shape
-            or (
-                shape == "assign"
-                and (
-                    body[1] is None
-                    or target is None
-                    or body[1].get("name") != target.get("name")
-                )
-            )
+            or (shape == "assign" and (body[1] is None or target is None or body[1].get("name") != target.get("name")))
         ):
             return None
         value = body[2]
@@ -6001,9 +6010,7 @@ def _nested_literal_dispatch(statement: dict[str, Any]) -> dict[str, Any] | None
     if default_body[0] != shape:
         return None
     if shape == "assign" and (
-        default_body[1] is None
-        or target is None
-        or default_body[1].get("name") != target.get("name")
+        default_body[1] is None or target is None or default_body[1].get("name") != target.get("name")
     ):
         return None
     default_value = default_body[2]
@@ -6127,11 +6134,7 @@ def _if_expr_dispatch_match(node: dict[str, Any]) -> dict[str, Any] | None:
         elif arm_name != name or not _structural_equal(arm_guard, guard):
             return None
         value = yes[0]["value"]
-        if (
-            key in seen
-            or not _dispatch_arm_value(value, guard)
-            or _value_type(value) not in _DISPATCH_RESULT_TYPES
-        ):
+        if key in seen or not _dispatch_arm_value(value, guard) or _value_type(value) not in _DISPATCH_RESULT_TYPES:
             return None
         seen.add(key)
         arms.append((key, value))
@@ -6217,10 +6220,7 @@ def optimize_block(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
             st["value"] = fold_expr(st["value"])
             target = st["target"]
             if target.get("kind") == "var":
-                if (
-                    st.get("op", "=") in ("=", "+=")
-                    and _is_non_negative_expr(st["value"], non_negative)
-                ):
+                if st.get("op", "=") in ("=", "+=") and _is_non_negative_expr(st["value"], non_negative):
                     non_negative.add(target.get("name"))
                 else:
                     non_negative.discard(target.get("name"))
@@ -6533,7 +6533,7 @@ def _constant_int_value(node: Any) -> int | None:
                 return int(result)
     except Exception:
         pass
-    if not type(node) is dict:
+    if type(node) is not dict:
         return None
     if node.get("kind") in ("int", "char"):
         return int(node["value"])
@@ -6561,7 +6561,7 @@ def _is_non_negative_expr(node: Any, non_negative: set[str] | frozenset[str]) ->
             return bool(_accel_inne(node, non_negative))
     except Exception:
         pass
-    if not type(node) is dict:
+    if type(node) is not dict:
         return False
     kind = node.get("kind")
     if kind == "int":
@@ -6602,7 +6602,7 @@ def _expr_parity(node: Any, parity: dict[str, int]) -> int | None:
             return _accel_ep(node, parity)
     except Exception:
         pass
-    if not type(node) is dict:
+    if type(node) is not dict:
         return None
     kind = node.get("kind")
     if kind == "int":
@@ -6658,7 +6658,7 @@ def _pure_expr(node: Any, *, allow_cast: bool = False) -> bool:
                 return bool(_accel_pe(node))
         except Exception:
             pass
-    if not type(node) is dict:
+    if type(node) is not dict:
         return True
     kind = node.get("kind")
     if node.get("_external_global"):
@@ -6712,12 +6712,8 @@ def _pure_expr(node: Any, *, allow_cast: bool = False) -> bool:
                 return False
         if op in ("&&", "||", "and", "or"):
             # A candidate cannot move work across a short-circuit boundary.
-            return _pure_expr(node["left"], allow_cast=allow_cast) and _pure_expr(
-                node["right"], allow_cast=allow_cast
-            )
-        return _pure_expr(node["left"], allow_cast=allow_cast) and _pure_expr(
-            node["right"], allow_cast=allow_cast
-        )
+            return _pure_expr(node["left"], allow_cast=allow_cast) and _pure_expr(node["right"], allow_cast=allow_cast)
+        return _pure_expr(node["left"], allow_cast=allow_cast) and _pure_expr(node["right"], allow_cast=allow_cast)
     if kind == "if_expr":
         # A value-level `if` is a select: it runs one branch and no statement
         # in either branch may have an effect. `max_f64` and `min_f64` are
@@ -6801,7 +6797,7 @@ def eliminate_dead_loop_accumulators(
             for item in value:
                 names |= read_names(item, include_compound_targets=include_compound_targets)
             return names
-        if not type(value) is dict:
+        if type(value) is not dict:
             return names
         kind = value.get("kind")
         if kind == "var" and "init" in value:
@@ -6855,7 +6851,7 @@ def eliminate_dead_loop_accumulators(
                 for name, nodes in assignments(item).items():
                     found.setdefault(name, []).extend(nodes)
             return found
-        if not type(value) is dict:
+        if type(value) is not dict:
             return found
         kind = value.get("kind")
         if kind == "assign":
@@ -6873,7 +6869,7 @@ def eliminate_dead_loop_accumulators(
     def remove_targets(value: Any, dead_names: set[str]) -> Any:
         if type(value) is list:
             return [item for item in (remove_targets(child, dead_names) for child in value) if item is not None]
-        if not type(value) is dict:
+        if type(value) is not dict:
             return value
         kind = value.get("kind")
         if kind == "assign":
@@ -6889,7 +6885,7 @@ def eliminate_dead_loop_accumulators(
         if kind in ("while", "for", "for_in"):
             return value
         for key, child in list(value.items()):
-            if (type(child) is dict or type(child) is list):
+            if type(child) is dict or type(child) is list:
                 value[key] = remove_targets(child, dead_names)
         return value
 
@@ -7109,7 +7105,7 @@ def eliminate_dead_stores(statements: list[dict[str, Any]], live_out: set[str] |
             reversed_result.append(st)
             live |= _statement_reads(st)
         result = list(reversed(reversed_result))
-        if _structural_repr(result) == _structural_repr(current):
+        if _structural_equal(result, current):
             return result
         current = result
     return current
@@ -7129,7 +7125,7 @@ def _cse_expression_cost(node: dict[str, Any]) -> int:
 
 def _cse_candidate(node: Any) -> bool:
     """Accept only eager, side-effect-free scalar expressions that cannot trap."""
-    if not type(node) is dict:
+    if type(node) is not dict:
         return False
     typ = node.get("_type")
     if typ not in (INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}):
@@ -7278,7 +7274,7 @@ def common_subexpression_elimination(
                         writes.add(target.get("name"))
                 for child in node.values():
                     find_writes(child)
-            elif (type(node) is list or type(node) is tuple):
+            elif type(node) is list or type(node) is tuple:
                 for child in node:
                     find_writes(child)
 
@@ -7301,7 +7297,7 @@ def common_subexpression_elimination(
                 for item in value:
                     count_candidates(item)
                 return
-            if not type(value) is dict:
+            if type(value) is not dict:
                 return
             if _cse_candidate(value):
                 dependencies = _expr_names(value)
@@ -7338,7 +7334,7 @@ def common_subexpression_elimination(
                 nonlocal eliminated
                 if type(node) is list:
                     return [rewrite_node(item) for item in node]
-                if not type(node) is dict:
+                if type(node) is not dict:
                     return node
 
                 key = None
@@ -7517,10 +7513,7 @@ def substitute_immutable_scalar_literals(
                 replacement = deepcopy(literals[node["name"]])
                 replacement["_type"] = node.get("_type", replacement.get("_type", "i64"))
                 return replacement
-            return {
-                key: replace_expr(value) if key != "_type" else value
-                for key, value in node.items()
-            }
+            return {key: replace_expr(value) if key != "_type" else value for key, value in node.items()}
         if type(node) is list:
             return [replace_expr(item) for item in node]
         if type(node) is tuple:
@@ -7536,10 +7529,7 @@ def substitute_immutable_scalar_literals(
                 rewritten["base"] = replace_inside_subscripts(node.get("base"))
                 rewritten["index"] = replace_expr(node.get("index"))
                 return rewritten
-            return {
-                key: replace_inside_subscripts(value) if key != "_type" else value
-                for key, value in node.items()
-            }
+            return {key: replace_inside_subscripts(value) if key != "_type" else value for key, value in node.items()}
         if type(node) is list:
             return [replace_inside_subscripts(item) for item in node]
         if type(node) is tuple:
@@ -7551,7 +7541,7 @@ def substitute_immutable_scalar_literals(
     def replace_target(node: Any) -> None:
         # A variable l-value must stay an l-value; only its index expressions
         # are ordinary r-values eligible for substitution.
-        if not type(node) is dict:
+        if type(node) is not dict:
             return
         if node.get("kind") == "index":
             node["base"] = replace_expr(node.get("base"))
@@ -7616,7 +7606,7 @@ def inline_single_use_immutable_scalars(statements: list[dict[str, Any]]) -> int
             if node.get("kind") == "var" and node.get("name") == name:
                 return 1
             return sum(count_name(child, name) for key, child in node.items() if key != "_type")
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return sum(count_name(child, name) for child in node)
         return 0
 
@@ -7627,7 +7617,7 @@ def inline_single_use_immutable_scalars(statements: list[dict[str, Any]]) -> int
             for key, child in node.items():
                 if key != "_type":
                     used_names(child, out)
-        elif (type(node) is list or type(node) is tuple):
+        elif type(node) is list or type(node) is tuple:
             for child in node:
                 used_names(child, out)
 
@@ -7638,8 +7628,7 @@ def inline_single_use_immutable_scalars(statements: list[dict[str, Any]]) -> int
                 value["_type"] = node.get("_type", value.get("_type", "i64"))
                 return value
             return {
-                key: replace_name(child, name, replacement) if key != "_type" else child
-                for key, child in node.items()
+                key: replace_name(child, name, replacement) if key != "_type" else child for key, child in node.items()
             }
         if type(node) is list:
             return [replace_name(child, name, replacement) for child in node]
@@ -7694,7 +7683,7 @@ def inline_single_use_immutable_scalars(statements: list[dict[str, Any]]) -> int
                 or name is None
                 or st.get("mutable", True)
                 or name in address_taken
-                or not type(init) is dict
+                or type(init) is not dict
                 or st.get("type") not in ("i64", "i32", "u64", "u32", "bool", "char")
                 or not _pure_scalar_expression(init)
             ):
@@ -7733,7 +7722,7 @@ def _literal(node: dict[str, Any] | None) -> bool:
             return bool(_accel_il(node))
     except Exception:
         pass
-    if not type(node) is dict:
+    if type(node) is not dict:
         return False
     if node.get("kind") in ("int", "bool", "char", "null", "string", "bytes"):
         return True
@@ -7756,7 +7745,7 @@ def _replace_constants(node: Any, constants: dict[str, dict[str, Any]]) -> Any:
         pass
     if type(node) is list:
         return [_replace_constants(item, constants) for item in node]
-    if not type(node) is dict:
+    if type(node) is not dict:
         return node
     kind = node.get("kind")
     if kind == "var" and node.get("name") in constants:
@@ -7803,7 +7792,7 @@ def _address_taken(statements: list[dict[str, Any]]) -> set[str]:
                     result.add(target["name"])
             for child in value.values():
                 walk(child)
-        elif (type(value) is list or type(value) is tuple):
+        elif type(value) is list or type(value) is tuple:
             for child in value:
                 walk(child)
 
@@ -7833,7 +7822,7 @@ def propagate_constant_ranges(statements: list[dict[str, Any]]) -> list[dict[str
         return expression
 
     def fold_range_array_cast(expression: Any, env: dict[str, dict[str, Any]]) -> Any:
-        if not type(expression) is dict or expression.get("kind") != "cast":
+        if type(expression) is not dict or expression.get("kind") != "cast":
             return expression
         if not expression.get("_range_to_array"):
             return expression
@@ -8081,7 +8070,7 @@ def _float_literal_value(node: Any) -> float | None:
     `const PI: f64` reaches here as `{"kind": "float"}`; the unary arm covers
     the `-PI / 2.0` spelling of a negative constant.
     """
-    if not type(node) is dict:
+    if type(node) is not dict:
         return None
     if node.get("kind") == "float":
         try:
@@ -8129,8 +8118,28 @@ def _fold_float_binary(op: str, left: Any, right: Any, type_hint: str) -> dict[s
     return {"kind": "float", "value": value, "_suffix": "f64", "_type": "f64"}
 
 
+_FOLDABLE_EXPR_KINDS = frozenset(
+    {
+        "range",
+        "cast",
+        "unary",
+        "postfix",
+        "try",
+        "if_expr",
+        "match",
+        "compare_chain",
+        "binary",
+        "call",
+        "index",
+        "arraylit",
+    }
+)
+
+
 def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
     kind = node["kind"]
+    if kind not in _FOLDABLE_EXPR_KINDS:
+        return node
     if kind == "range":
         node["start"] = fold_expr(node["start"])
         node["end"] = fold_expr(node["end"])
@@ -8469,11 +8478,7 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 return left
             if right.get("kind") == "bool" and right.get("value") is True and _pure_expr(left):
                 return {"kind": "bool", "value": True, "_type": "bool"}
-        if (
-            op in ("-", "^", "==", "!=", "<", "<=", ">", ">=")
-            and _structural_equal(left, right)
-            and _pure_expr(left)
-        ):
+        if op in ("-", "^", "==", "!=", "<", "<=", ">", ">=") and _structural_equal(left, right) and _pure_expr(left):
             if op in ("-", "^"):
                 return {"kind": "int", "value": 0, "_type": node.get("_type", "i64")}
             return {"kind": "bool", "value": op in ("==", "<=", ">="), "_type": "bool"}
@@ -8528,7 +8533,13 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                     fixup = {
                         "kind": "binary",
                         "op": "&",
-                        "left": {"kind": "binary", "op": ">>", "left": left, "right": {"kind": "int", "value": bits - 1, "_type": typ}, "_type": typ},
+                        "left": {
+                            "kind": "binary",
+                            "op": ">>",
+                            "left": left,
+                            "right": {"kind": "int", "value": bits - 1, "_type": typ},
+                            "_type": typ,
+                        },
                         "right": {"kind": "int", "value": mask, "_type": typ},
                         "_type": typ,
                     }
@@ -8656,40 +8667,28 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 op == "&"
                 and right.get("kind") == "binary"
                 and right.get("op") == "|"
-                and (
-                    _structural_equal(left, right.get("left"))
-                    or _structural_equal(left, right.get("right"))
-                )
+                and (_structural_equal(left, right.get("left")) or _structural_equal(left, right.get("right")))
             ):
                 return left
             if (
                 op == "&"
                 and left.get("kind") == "binary"
                 and left.get("op") == "|"
-                and (
-                    _structural_equal(right, left.get("left"))
-                    or _structural_equal(right, left.get("right"))
-                )
+                and (_structural_equal(right, left.get("left")) or _structural_equal(right, left.get("right")))
             ):
                 return right
             if (
                 op == "|"
                 and right.get("kind") == "binary"
                 and right.get("op") == "&"
-                and (
-                    _structural_equal(left, right.get("left"))
-                    or _structural_equal(left, right.get("right"))
-                )
+                and (_structural_equal(left, right.get("left")) or _structural_equal(left, right.get("right")))
             ):
                 return left
             if (
                 op == "|"
                 and left.get("kind") == "binary"
                 and left.get("op") == "&"
-                and (
-                    _structural_equal(right, left.get("left"))
-                    or _structural_equal(right, left.get("right"))
-                )
+                and (_structural_equal(right, left.get("left")) or _structural_equal(right, left.get("right")))
             ):
                 return right
             # 0 - x == -x.

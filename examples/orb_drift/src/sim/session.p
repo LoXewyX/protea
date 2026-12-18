@@ -2,7 +2,7 @@
 
 use std::random;
 
-use game::{App, capture_frame};
+use game::App;
 
 use orb_drift::{
     core::{
@@ -74,8 +74,6 @@ pub fn enter_room(w: &mut World, app: &mut App, nx: i64, ny: i64) {
     if room_at(w, nx, ny) == 0 {
         ret
     }
-    // Keep the previous frame for the camera pan to the next room.
-    capture_frame(app);
     // Leave this room's drops and heart in its own slots before switching.
     stash_room_items(w);
     let {

@@ -51,11 +51,7 @@ from .common import (
 )
 
 _accel.configure_ast_intrinsics(
-    set(INTRINSICS)
-    | set(SIMD_INTRINSICS)
-    | set(FLOAT_INTRINSICS)
-    | set(FMA_INTRINSICS)
-    | set(ROUNDING_INTRINSICS)
+    set(INTRINSICS) | set(SIMD_INTRINSICS) | set(FLOAT_INTRINSICS) | set(FMA_INTRINSICS) | set(ROUNDING_INTRINSICS)
 )
 _accel.configure_ast_builtins(set(BUILTIN_NAMES))
 
@@ -139,14 +135,8 @@ class SupportMixin:
             for name, info in self.vars.items()
             if not info.get("external_global")
             and (
-                (
-                    isinstance(info.get("type"), DynamicArrayType)
-                    and not is_str_type(info["type"].element)
-                )
-                or (
-                    isinstance(info.get("type"), StructType)
-                    and compiler.type_needs_drop(info["type"])
-                )
+                (isinstance(info.get("type"), DynamicArrayType) and not is_str_type(info["type"].element))
+                or (isinstance(info.get("type"), StructType) and compiler.type_needs_drop(info["type"]))
             )
         ]
         self.ownership_cleanup = bool(self.owned_array_names)
@@ -192,9 +182,7 @@ class SupportMixin:
         # Function-scoped deferred blocks, executed LIFO at the single return
         # label. They stay in the body for type/liveness analysis and are
         # skipped at their declaration point by gen_stmt.
-        self.defers: list[dict[str, Any]] = [
-            statement for statement in fn["body"] if statement.get("defer")
-        ]
+        self.defers: list[dict[str, Any]] = [statement for statement in fn["body"] if statement.get("defer")]
         self.has_call = self._has_nonintrinsic_call(fn["body"]) or self.ownership_cleanup or self.drop_cleanup
         # Reusing the frame for a direct self-tail call turns the whole body
         # into a loop. That saves the prologue and callee-saved pops, but a
@@ -362,7 +350,7 @@ class SupportMixin:
                 ):
                     return True
                 return any(body_uses_division(child) for child in node.values())
-            if (type(node) is list or type(node) is tuple):
+            if type(node) is list or type(node) is tuple:
                 return any(body_uses_division(child) for child in node)
             return False
 
@@ -383,7 +371,7 @@ class SupportMixin:
                 ):
                     return True
                 return any(body_uses_variable_shift(child) for child in node.values())
-            if (type(node) is list or type(node) is tuple):
+            if type(node) is list or type(node) is tuple:
                 return any(body_uses_variable_shift(child) for child in node)
             return False
 
@@ -393,10 +381,7 @@ class SupportMixin:
             # A floating-point parameter has no GPR home to keep it in: its
             # value arrives in an XMM register and is stored in a frame slot
             # unless the allocator gave it a mirror register.
-            or any(
-                kind == "sse" and not self.vars[name].get("reg")
-                for name, _typ, kind, _index in self._param_slots()
-            )
+            or any(kind == "sse" and not self.vars[name].get("reg") for name, _typ, kind, _index in self._param_slots())
         )
         if self.frameless:
             for name, _typ, kind, index in self._param_slots():
@@ -427,7 +412,6 @@ class SupportMixin:
             elif scalar_size(typ) == 4:
                 info["arg_dword_reg"] = self.ARG_DWORD_REGS[index]
         self.layout_vars()
-
 
     def _fallthrough_returns_null(self) -> bool:
         """Whether zero is a valid result when the body reaches its end.
@@ -473,7 +457,6 @@ class SupportMixin:
         external = self.compiler.externs.get(name)
         return external.get("link_name", name) if external is not None else name
 
-
     @classmethod
     def _node_contains_call(cls, node: Any) -> bool:
         native = _accel.ast_contains_call(node)
@@ -483,10 +466,9 @@ class SupportMixin:
             if node.get("kind") == "call":
                 return True
             return any(cls._node_contains_call(value) for value in node.values())
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return any(cls._node_contains_call(item) for item in node)
         return False
-
 
     @staticmethod
     def _has_nonintrinsic_call(statements: Any) -> bool:
@@ -505,13 +487,12 @@ class SupportMixin:
                         has_call = True
                 for child in value.values():
                     walk(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     walk(child)
 
         walk(statements)
         return has_call
-
 
     @staticmethod
     def _nonintrinsic_call_count(statements: Any) -> int:
@@ -530,22 +511,19 @@ class SupportMixin:
                         count += 1
                 for child in value.values():
                     walk(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     walk(child)
 
         walk(statements)
         return count
 
-
     def emit(self, line: str = "") -> None:
         self.lines.append("    " + line if line and not line.endswith(":") else line)
-
 
     def label(self, prefix: str) -> str:
         self.label_id += 1
         return f".L_{self.name}_{prefix}_{self.label_id}"
-
 
     def layout_vars(self) -> None:
         if self.frameless:
@@ -614,7 +592,6 @@ class SupportMixin:
             cursor += 8 * len(XMM_F64_HOME_REGS)
             self.xmm_home_spill_top = cursor
 
-
         if self.ownership_cleanup or self.drop_cleanup:
             cursor = (cursor + 7) // 8 * 8
             cursor += 8
@@ -634,7 +611,6 @@ class SupportMixin:
         target_mod = 8 if saved_register_count % 2 else 0
         self.frame_size = local_bytes + ((target_mod - local_bytes) % 16)
 
-
     @property
     def returns_no_value(self) -> bool:
         """True when the caller reads nothing out of the result registers.
@@ -653,7 +629,6 @@ class SupportMixin:
             )
         return self.vars[name]
 
-
     def direct_i64_source_register(self, node: dict[str, Any]) -> str | None:
         """Return the register holding an i64 variable, if it has one."""
         if node.get("kind") != "var" or self.expr_type(node) != "i64":
@@ -663,21 +638,17 @@ class SupportMixin:
             return None
         return info.get("reg") or info.get("arg_reg")
 
-
     def push_rax(self) -> None:
         self.emit("push rax")
         self.stack_depth += 8
-
 
     def push_reg(self, reg: str) -> None:
         self.emit(f"push {reg}")
         self.stack_depth += 8
 
-
     def pop(self, reg: str) -> None:
         self.emit(f"pop {reg}")
         self.stack_depth -= 8
-
 
     def save_rax_temp(self, allow_r10: bool = False) -> tuple[str, str | None]:
         used_regs = {reg for kind, reg in self.active_temps if kind == "reg"}
@@ -703,7 +674,6 @@ class SupportMixin:
         ref = ("stack", None)
         self.active_temps.append(ref)
         return ref
-
 
     def release_temp(self, ref: tuple[str, str | None], stack_target: str | None = None) -> str:
         if not self.active_temps or self.active_temps[-1] != ref:
@@ -731,13 +701,11 @@ class SupportMixin:
         self.pop(target)
         return target
 
-
     @staticmethod
     def mem_at(base: str, offset: int, add: int = 0) -> str:
         # Offset is measured downward from RBP; add moves toward higher addresses.
         value = offset - add
         return f"[{base} - {value}]" if value else f"[{base}]"
-
 
     def _normalize_register(self, reg: str, typ: Any) -> None:
         """Normalize the low scalar bits in a 64-bit GPR to the source type."""
@@ -754,7 +722,6 @@ class SupportMixin:
                 self.emit(f"movsxd {reg}, {dword}")
             elif typ != "f32":
                 self.emit(f"mov {dword}, {dword}")
-
 
     def emit_load(self, addr_reg: str, typ: Any) -> None:
         if is_str_type(typ):
@@ -775,7 +742,6 @@ class SupportMixin:
         else:
             self.emit(f"mov rax, qword [{addr_reg}]")
 
-
     def emit_store(self, addr_reg: str, typ: Any) -> None:
         if is_str_type(typ):
             self.emit(f"mov qword [{addr_reg}], rax")
@@ -785,7 +751,6 @@ class SupportMixin:
         suffix = {1: "byte", 2: "word", 4: "dword", 8: "qword"}[width]
         source = {1: "al", 2: "ax", 4: "eax", 8: "rax"}[width]
         self.emit(f"mov {suffix} [{addr_reg}], {source}")
-
 
     @staticmethod
     def _is_statement_node(node: dict[str, Any]) -> bool:
@@ -798,7 +763,6 @@ class SupportMixin:
         if kind == "var":
             return "init" in node
         return kind in STATEMENT_KINDS
-
 
     @classmethod
     def _count_calls_in(cls, node: Any, cache: dict[int, int] | None = None) -> int:
@@ -832,14 +796,13 @@ class SupportMixin:
                 if not lowered:
                     own = 1
             count = own + sum(cls._count_calls_in(child, cache) for child in node.values())
-        elif (type(node) is list or type(node) is tuple):
+        elif type(node) is list or type(node) is tuple:
             count = sum(cls._count_calls_in(child, cache) for child in node)
         else:
             count = 0
         if cache is not None:
             cache[key] = count
         return count
-
 
     @classmethod
     def _statement_contains_call(cls, node: Any) -> bool:
@@ -850,10 +813,9 @@ class SupportMixin:
             if node.get("kind") == "call":
                 return True
             return any(cls._statement_contains_call(child) for child in node.values())
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return any(cls._statement_contains_call(child) for child in node)
         return False
-
 
     @staticmethod
     def _count_name_uses(value: Any, name: str) -> int:
@@ -863,10 +825,9 @@ class SupportMixin:
         if type(value) is dict:
             count = 1 if value.get("kind") == "var" and value.get("name") == name else 0
             return count + sum(FunctionCompiler._count_name_uses(child, name) for child in value.values())
-        if (type(value) is list or type(value) is tuple):
+        if type(value) is list or type(value) is tuple:
             return sum(FunctionCompiler._count_name_uses(child, name) for child in value)
         return 0
-
 
     @staticmethod
     def _same_expression(left: Any, right: Any) -> bool:
@@ -882,17 +843,14 @@ class SupportMixin:
             )
         return left == right
 
-
     def expr_type(self, node: dict[str, Any]) -> Any:
         if "_type" in node:
             return node["_type"]
         raise ProteaError(f"internal IR error: missing type annotation on {node.get('kind', 'expression')}")
 
-
     def check_expected(self, got: Any, expected: Any, where: str, node: dict[str, Any] | None = None) -> None:
         if not can_coerce(got, expected, node):
             raise ProteaError(f"function {self.name}: {where} expects {type_name(expected)}, got {type_name(got)}")
-
 
     @staticmethod
     def _enum_variant_immediate(node: dict[str, Any]) -> int | None:
@@ -901,11 +859,9 @@ class SupportMixin:
             return None
         return int(node["_enum_value"])
 
-
     @staticmethod
     def _fits_signed_imm32(value: int) -> bool:
         return -(1 << 31) <= value < (1 << 31)
-
 
     def _has_var_read_outside_node(self, statements: Any, name: str, excluded: dict[str, Any]) -> bool:
         """Return whether ``name`` is read anywhere except one known AST node.
@@ -929,12 +885,11 @@ class SupportMixin:
                     if visit(child):
                         return True
                 return False
-            if (type(value) is list or type(value) is tuple):
+            if type(value) is list or type(value) is tuple:
                 return any(visit(child) for child in value)
             return False
 
         return visit(statements)
-
 
     def _has_var_read_outside_statement(self, statements: Any, name: str, excluded: dict[str, Any]) -> bool:
         """Return whether ``name`` is read outside one whole statement.
@@ -966,12 +921,11 @@ class SupportMixin:
                     if visit(child):
                         return True
                 return False
-            if (type(value) is list or type(value) is tuple):
+            if type(value) is list or type(value) is tuple:
                 return any(visit(child) for child in value)
             return False
 
         return visit(statements)
-
 
     @staticmethod
     def _format_int_immediate(value: int) -> str:
@@ -981,13 +935,11 @@ class SupportMixin:
             return f"0x{value:016X}"
         return str(value)
 
-
     def _union_member_index(self, source_type: Any, union_type: UnionType) -> int:
         for index, member in enumerate(union_type.members):
             if can_coerce(source_type, member):
                 return index
         return 0
-
 
     def emit_cmp_imm(self, reg: str, value: int) -> None:
         if -(1 << 31) <= value < (1 << 31):
@@ -995,7 +947,6 @@ class SupportMixin:
         else:
             self.emit(f"mov r10, {value}")
             self.emit(f"cmp {reg}, r10")
-
 
     def compile(self) -> str:
         self._param_slots()  # Validate ABI register usage before generating code.
@@ -1216,10 +1167,7 @@ class SupportMixin:
         # Without any of those the epilogue reads nothing, so the store-back is
         # dead and every homed local exits without touching memory.
         mirrors_live = bool(
-            self.defers
-            or self.owned_array_names
-            or self.droppable_struct_names
-            or self.deferred_early_returns
+            self.defers or self.owned_array_names or self.droppable_struct_names or self.deferred_early_returns
         )
         for name in sorted(body_store_back):
             if not mirrors_live:

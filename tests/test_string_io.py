@@ -15,9 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class StandaloneDisplayCodegenTests(unittest.TestCase):
-    def compile_text(
-        self, source_text: str, *, optimize_level: int = 2
-    ) -> tuple[str, list[Path]]:
+    def compile_text(self, source_text: str, *, optimize_level: int = 2) -> tuple[str, list[Path]]:
         with tempfile.TemporaryDirectory(prefix="protea-static-display-") as temp:
             source = Path(temp) / "main.p"
             source.write_text(source_text, encoding="utf-8")
@@ -100,7 +98,6 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
         self.assertIn("__protea_io_print_i64", assembly)
         self.assertNotIn("__protea_output_0: db 52, 48, 10", assembly)
 
-
     def test_multi_result_assignment_invalidates_scalar_display_constant(self):
         source = """
             use std::array;
@@ -132,9 +129,7 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
         """
         for optimize_level in range(4):
             with self.subTest(optimize_level=optimize_level):
-                assembly, imports = self.compile_text(
-                    source, optimize_level=optimize_level
-                )
+                assembly, imports = self.compile_text(source, optimize_level=optimize_level)
                 self.assertTrue(imports)
                 for symbol in ("array_get_i64", "array_remove_i64", "array_pop_i64"):
                     self.assertIn(f"call {symbol}", assembly)
@@ -147,7 +142,6 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
                 # directly. The copy through RAX is folded away.
                 self.assertGreaterEqual(assembly.count("mov rdi, rbx"), 3)
                 self.assertNotIn("mov rax, rbx", assembly)
-
 
     def test_runtime_range_to_array_cast_can_be_printed_as_an_rvalue_at_o0_and_o1(self):
         source = """
@@ -169,17 +163,13 @@ class StandaloneDisplayCodegenTests(unittest.TestCase):
         """
         for optimize_level in (0, 1):
             with self.subTest(optimize_level=optimize_level):
-                assembly, imports = self.compile_text(
-                    source, optimize_level=optimize_level
-                )
+                assembly, imports = self.compile_text(source, optimize_level=optimize_level)
                 self.assertTrue(imports)
                 # The temporary array is filled only after its runtime range
                 # descriptor has been validated, then formatted as a value.
                 self.assertIn("range_array_endpoint_ready", assembly)
                 self.assertIn("__protea_io_print_i64", assembly)
-                self.assertGreaterEqual(
-                    assembly.count("call __protea_io_print_i64"), 3
-                )
+                self.assertGreaterEqual(assembly.count("call __protea_io_print_i64"), 3)
                 self.assertIn("call io_write_newline", assembly)
                 self.assertIn("array", assembly.lower())
 
@@ -447,12 +437,11 @@ class NativeStringIoTests(unittest.TestCase):
                 ('string::fmt("{2}", 1)', "references argument 2"),
                 ('string::fmt("{0}", 1, 2)', "argument 1 is never used"),
                 ('string::fmt("{name}", 1)', r"supports only \{\} placeholders"),
-                ('string::fmt(template, 1)', "requires a string literal"),
+                ("string::fmt(template, 1)", "requires a string literal"),
             ):
                 with self.subTest(body=body):
                     source.write_text(
-                        'use std::string; fn main() { var template: &str = "{}"; '
-                        'var out: i8[] = ' + body + '; }',
+                        'use std::string; fn main() { var template: &str = "{}"; var out: i8[] = ' + body + "; }",
                         encoding="utf-8",
                     )
                     with self.assertRaisesRegex(ProteaError, message):
@@ -466,12 +455,11 @@ class NativeStringIoTests(unittest.TestCase):
                 ('io::printf("{2}", 1)', "references argument 2"),
                 ('io::printf("{0}", 1, 2)', "argument 1 is never used"),
                 ('io::printf("{name}", 1)', r"supports only \{\} placeholders"),
-                ('io::printf(template, 1)', "requires a string literal"),
+                ("io::printf(template, 1)", "requires a string literal"),
             ):
                 with self.subTest(body=body):
                     source.write_text(
-                        'use std::io; fn main() { var template: &str = "{}"; '
-                        + body + '; }',
+                        'use std::io; fn main() { var template: &str = "{}"; ' + body + "; }",
                         encoding="utf-8",
                     )
                     with self.assertRaisesRegex(ProteaError, message):
@@ -545,14 +533,17 @@ class NativeStringIoTests(unittest.TestCase):
         self.assertEqual(result.stdout, "true|false\n")
 
     def test_read_all_handles_input_larger_than_one_buffer(self):
-        result = self.compile_and_run("""
+        result = self.compile_and_run(
+            """
             use std::io;
             use std::string;
             fn main() {
                 var data: i8[] = io::read_all();
                 io::println(data.len(), "|", data[0] as i64, "|", data[9999] as i64);
             }
-        """, stdin="x" * 10000)
+        """,
+            stdin="x" * 10000,
+        )
         self.assertEqual(result.stdout, "10000|120|120\n")
 
     def test_read_file_handles_files_larger_than_one_buffer(self):
@@ -595,24 +586,30 @@ class NativeStringIoTests(unittest.TestCase):
             self.assertEqual(destination.stat().st_size, 12000)
 
     def test_read_line_preserves_following_prefetched_bytes_for_read_all(self):
-        result = self.compile_and_run("""
+        result = self.compile_and_run(
+            """
             use std::io;
             fn main() {
                 var line: i8[] = io::read_line();
                 var rest: i8[] = io::read_all();
                 io::println(line, "|", rest);
             }
-        """, stdin="first λ\nsecond line\n")
+        """,
+            stdin="first λ\nsecond line\n",
+        )
         self.assertEqual(result.stdout, "first λ|second line\n\n")
 
     def test_read_line_returns_final_partial_line_at_eof(self):
-        result = self.compile_and_run("""
+        result = self.compile_and_run(
+            """
             use std::io;
             fn main() {
                 var line: i8[] = io::input();
                 io::println(line.len(), "|", line);
             }
-        """, stdin="last line")
+        """,
+            stdin="last line",
+        )
         self.assertEqual(result.stdout, "9|last line\n")
 
     def test_write_file_bytes_accepts_a_string_builder_without_copying(self):

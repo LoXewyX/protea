@@ -15,9 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class DisplayCompileTests(unittest.TestCase):
     def test_display_example_compiles(self):
-        assembly, imports, _ir = compile_source(
-            ROOT / "examples" / "display.p", optimize_level=2
-        )
+        assembly, imports, _ir = compile_source(ROOT / "examples" / "display.p", optimize_level=2)
         names = {path.name for path in imports}
         self.assertIn("string.asm", names)
         self.assertIn("array.asm", names)
@@ -100,19 +98,7 @@ class NativeDisplayTests(unittest.TestCase):
         """)
         self.assertEqual(
             output,
-            "-42\n"
-            "18446744073709551615\n"
-            "200\n"
-            "1.5\n"
-            "1.5\n"
-            "-2.25\n"
-            "0.0001\n"
-            "1e+20\n"
-            "true\n"
-            "A\n"
-            "boom\n"
-            "Protea\n"
-            "view\n",
+            "-42\n18446744073709551615\n200\n1.5\n1.5\n-2.25\n0.0001\n1e+20\ntrue\nA\nboom\nProtea\nview\n",
         )
 
     def test_io_print_f64_covers_precision_boundaries(self):

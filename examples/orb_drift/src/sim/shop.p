@@ -122,10 +122,7 @@ pub fn buy_ware(w: &mut World, ware: i64) -> i64 {
         0 => {
             w.lives += 1;
         },
-        1 => {
-            // The light gun reloads for free, so the pack just tops it up now.
-            w.mag[0] = w.mag_size[0];
-        },
+        1 => add_ammo(w, 1, 4),
         2 => add_ammo(w, 2, 4),
         _ => {
             let card: i64 = w.shop_card[ware - 3];

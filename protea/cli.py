@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import io
@@ -12,7 +13,6 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from dataclasses import dataclass
 from functools import lru_cache
@@ -25,6 +25,7 @@ from . import __version__
 from .driver import main as compiler_main
 from .errors import ProteaError, render_error, render_json
 from .path_aliases import PathAlias, parse_path_aliases
+from .progress import set_reporter
 
 MANIFEST_NAME = "Protea.toml"
 DEFAULTS_NAME = "Protea.defaults.toml"
@@ -103,9 +104,7 @@ def _normalize_pipe_mode(value: Any) -> str:
         mode = _PIPE_MODE_ALIASES.get(value.strip().lower())
         if mode is not None:
             return mode
-    raise ProteaError(
-        "[format].use-pipes must be 'strict', 'optional', or 'none'"
-    )
+    raise ProteaError("[format].use-pipes must be 'strict', 'optional', or 'none'")
 
 
 def _normalize_pipe_direction(value: Any) -> str:
@@ -113,9 +112,7 @@ def _normalize_pipe_direction(value: Any) -> str:
         direction = _PIPE_DIRECTION_ALIASES.get(value.strip().lower())
         if direction is not None:
             return direction
-    raise ProteaError(
-        "[format].pipe-direction must be 'left', 'right', or 'optional'"
-    )
+    raise ProteaError("[format].pipe-direction must be 'left', 'right', or 'optional'")
 
 
 class PipeStyle:
@@ -271,22 +268,16 @@ class Project:
         warnings: dict[str, str] = {}
         for code, level in raw_warnings.items():
             if not isinstance(code, str) or not re.fullmatch(r"[EW]\d{4}", code):
-                raise ProteaError(
-                    f"warnings.{code} must be a diagnostic code such as W0301"
-                )
+                raise ProteaError(f"warnings.{code} must be a diagnostic code such as W0301")
             if level not in ("allow", "warn", "deny"):
-                raise ProteaError(
-                    f"warnings.{code} must be 'allow', 'warn', or 'deny'"
-                )
+                raise ProteaError(f"warnings.{code} must be 'allow', 'warn', or 'deny'")
             warnings[code] = str(level)
 
         project_format = data.get("format", {})
         if not isinstance(project_format, dict):
             raise ProteaError("[format] must be a TOML table")
         # Root defaults first, then the project overrides them key by key.
-        format_options = _format_options_from_table(
-            {**_defaults_table("format"), **project_format}
-        )
+        format_options = _format_options_from_table({**_defaults_table("format"), **project_format})
 
         project_lint = data.get("lint", {})
         if not isinstance(project_lint, dict):
@@ -367,8 +358,8 @@ def _compiler_args(
     command = [str(project.source), f"-O{optimization}", "--cpu", cpu]
     # A project without build.std-path still uses the compiler's bundled
     # library. Pass it explicitly because --project-root below changes the
-    # compiler's default from <bundled>/lib to <project>/lib.
-    std_path = project.std_path or (Path(__file__).resolve().parents[1] / "lib")
+    # compiler's default from <bundled>/stdlib to <project>/stdlib.
+    std_path = project.std_path or (Path(__file__).resolve().parents[1] / "stdlib")
     command.extend(["--std-path", str(std_path)])
     # The compiler needs the project root even without path aliases: it reads
     # Protea.toml there to resolve package-prefixed imports.
@@ -404,77 +395,80 @@ class _Ui:
     """Cargo-style terminal output for build and run.
 
     Colors are disabled automatically when stdout is not a terminal (or when
-    NO_COLOR is set) and can be forced with --color always/never. While a
-    compile runs, a small indeterminate bar keeps the user informed without
-    pretending to know the remaining work.
+    NO_COLOR is set) and can be forced with --color always/never. Long
+    compiles print one short line per compiler phase so the user can see which
+    part is running (parsing, checking, optimizing, generating code, assembling,
+    linking).
     """
-
-    BAR_WIDTH = 18
 
     def __init__(self, args: argparse.Namespace, *, verbose: bool = False) -> None:
         mode = getattr(args, "color", "auto")
         self.enabled = (
-            mode == "always"
-            if mode in ("always", "never")
-            else sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+            mode == "always" if mode in ("always", "never") else sys.stdout.isatty() and not os.environ.get("NO_COLOR")
         )
         self.verbose = verbose
+        self._phase_open = False
+        self._phase_width = 0
+        self._last_stage: str | None = None
 
     def paint(self, text: str, code: str) -> str:
         if not self.enabled:
             return text
         return f"\x1b[{code}m{text}\x1b[0m"
 
-    def status(self, label: str, message: str, code: str = "0") -> None:
-        print(f"{self.paint(label.rjust(12), code)} {message}", flush=True)
+    def status(self, label: str, message: str, code: str = "0", stream=None) -> None:
+        print(f"{self.paint(label.rjust(12), code)} {message}", file=stream or sys.stdout, flush=True)
+
+    def phase(self, stage: str, detail: str, stream=None) -> None:
+        """Show the current compiler stage on one updating line."""
+        target = stream or sys.stdout
+        if not getattr(target, "isatty", lambda: False)():
+            if stage != self._last_stage:
+                self._last_stage = stage
+                self.status(stage, detail, "36", stream=target)
+            return
+        plain = f"{stage.rjust(12)} {detail}"
+        pad = " " * max(0, self._phase_width - len(plain))
+        target.write("\r" + self.paint(stage.rjust(12), "36") + " " + detail + pad)
+        target.flush()
+        self._phase_width = len(plain)
+        self._phase_open = True
+
+    def _end_phase(self, stream) -> None:
+        if self._phase_open:
+            stream.write("\n")
+            stream.flush()
+        self._phase_open = False
+        self._phase_width = 0
+        self._last_stage = None
+
+    def progress(self, action, *, stream=None):
+        """Run action() while forwarding its phase reports to the terminal."""
+        target = stream or sys.stdout
+        self._last_stage = None
+        set_reporter(lambda stage, detail: self.phase(stage, detail, stream=target))
+        try:
+            return action()
+        finally:
+            set_reporter(None)
+            self._end_phase(target)
 
     def compile(self, project: Project, *, profile: str, optimization: int, action):
-        """Run action(), hiding its raw artifact lines behind a progress bar."""
+        """Run action(), hiding its raw artifact lines behind phase updates."""
         start = time.perf_counter()
         heading = f"{project.name} v{project.version or '0.0.0'} ({project.root})"
         self.status("Compiling", heading, "1;36")
         capture_out = io.StringIO()
         capture_err = io.StringIO()
-        stop = threading.Event()
-        animator = None
         real_stdout = sys.stdout
-        if self.enabled and real_stdout.isatty():
-            animator = threading.Thread(
-                target=self._animate,
-                args=(stop, real_stdout, heading, start),
-                daemon=True,
-            )
-            animator.start()
-        try:
-            with contextlib.redirect_stdout(capture_out), contextlib.redirect_stderr(capture_err):
-                result = action()
-        finally:
-            stop.set()
-            if animator is not None:
-                animator.join()
-                real_stdout.write("\r" + " " * 78 + "\r")
-                real_stdout.flush()
+        with contextlib.redirect_stdout(capture_out), contextlib.redirect_stderr(capture_err):
+            result = self.progress(action, stream=real_stdout)
         if self.verbose:
             text = capture_out.getvalue().rstrip()
             if text:
                 print(text, flush=True)
         self._replay_stderr(capture_err.getvalue())
         return result, time.perf_counter() - start
-
-    def _animate(self, stop, stream, heading: str, start: float) -> None:
-        width = self.BAR_WIDTH
-        position = 0
-        while not stop.is_set():
-            cells = ["░"] * width
-            for offset in range(5):
-                index = (position + offset) % width
-                cells[index] = "█"
-            elapsed = time.perf_counter() - start
-            line = f"\r{' ' * 12}  {heading} {self.paint(''.join(cells), '36')} {elapsed:5.1f}s"
-            stream.write(line)
-            stream.flush()
-            position = (position + 1) % width
-            stop.wait(0.07)
 
     def _replay_stderr(self, text: str) -> None:
         seen: set[str] = set()
@@ -506,16 +500,15 @@ class _Ui:
         self.status("Running", f"`{shown}`", "1")
 
 
-def _build_inputs(project: Project) -> list[tuple[str, int, int]]:
-    """Stat every file that can change the generated program.
+def _build_inputs(project: Project) -> list[tuple[str, str]]:
+    """Hash every file that can change the generated program.
 
-    Content hashing would be more precise, but a project with the whole std
-    library is a few hundred files and both mtime and size change on every
-    edit, so a stat stamp is enough and avoids reading everything twice.
+    Content hashes keep the cache fresh across checkouts, formatter runs and
+    timestamp-only touches; a rebuild only happens when a file really changes.
     """
     suffixes = (".p", ".asm")
-    roots = [project.root, project.std_path or (Path(__file__).resolve().parents[1] / "lib")]
-    entries: list[tuple[str, int, int]] = []
+    roots = [project.root, project.std_path or (Path(__file__).resolve().parents[1] / "stdlib")]
+    entries: list[tuple[str, str]] = []
     for root in roots:
         if not root.exists():
             continue
@@ -526,11 +519,70 @@ def _build_inputs(project: Project) -> list[tuple[str, int, int]]:
                     continue
                 path = Path(directory) / name
                 try:
-                    stat = path.stat()
+                    data = path.read_bytes()
                 except OSError:
                     continue
-                entries.append((str(path.resolve()), stat.st_mtime_ns, stat.st_size))
+                entries.append((str(path.resolve()), hashlib.sha256(data).hexdigest()))
     entries.sort()
+    return entries
+
+
+def _compiler_fingerprint(project: Project, package: Path) -> list[tuple[str, str]]:
+    """Hash the compiler's syntax trees so formatting alone keeps the cache.
+
+    The per-file result is cached with its stat stamp and raw content hash:
+    an unchanged run only stats compiler files, a timestamp-only touch reuses
+    the stored digest, and a real edit re-parses just the changed file.
+    """
+    cache_path = project.target_dir / ".protea-compiler.json"
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(cached, dict):
+            cached = {}
+    except (OSError, ValueError):
+        cached = {}
+    changed = False
+    entries: list[tuple[str, str]] = []
+    for path in sorted(package.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        key = str(path)
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        record = cached.get(key)
+        if (
+            isinstance(record, dict)
+            and record.get("mtime_ns") == stat.st_mtime_ns
+            and record.get("size") == stat.st_size
+            and isinstance(record.get("digest"), str)
+        ):
+            entries.append((key, record["digest"]))
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        raw_digest = hashlib.sha256(data).hexdigest()
+        if isinstance(record, dict) and record.get("raw") == raw_digest and isinstance(record.get("digest"), str):
+            digest = record["digest"]
+        else:
+            source = data.decode("utf-8", errors="replace")
+            try:
+                semantic = ast.dump(ast.parse(source), include_attributes=False)
+            except SyntaxError:
+                semantic = source
+            digest = hashlib.sha256(semantic.encode("utf-8")).hexdigest()
+        cached[key] = {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size, "raw": raw_digest, "digest": digest}
+        changed = True
+        entries.append((key, digest))
+    if changed:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(cached, sort_keys=True), encoding="utf-8")
+        except OSError:
+            pass
     return entries
 
 
@@ -543,11 +595,7 @@ def _build_key(
     test_filter: str,
 ) -> str:
     package = Path(__file__).resolve().parent
-    compiler_files = sorted(
-        (str(path), path.stat().st_mtime_ns, path.stat().st_size)
-        for path in package.rglob("*.py")
-        if "__pycache__" not in path.parts
-    )
+    compiler_files = _compiler_fingerprint(project, package)
     payload = {
         "files": _build_inputs(project),
         "compiler": compiler_files,
@@ -584,7 +632,9 @@ def _record_build(cache: Path, key: str) -> None:
         pass
 
 
-def _build(project: Project, args: argparse.Namespace, *, check: bool, test_mode: bool = False, test_filter: str = "") -> int:
+def _build(
+    project: Project, args: argparse.Namespace, *, check: bool, test_mode: bool = False, test_filter: str = ""
+) -> int:
     profile, optimization, _cpu = _profile_settings(project, args)
     output = None if check else project.output_path(profile)
     cache = _cache_path(project, args, check=check)
@@ -600,7 +650,7 @@ def _build(project: Project, args: argparse.Namespace, *, check: bool, test_mode
     command = _compiler_args(project, args, check=check, test_mode=test_mode, test_filter=test_filter)
     elapsed = 0.0
     if check:
-        result = compiler_main(command)
+        result = ui.progress(lambda: compiler_main(command))
     else:
         result, elapsed = ui.compile(
             project,
@@ -729,7 +779,7 @@ def _normalize_spacing(line: str) -> str:
             result.append(ch)
             i += 1
             continue
-        if ch == '/' and i + 1 < n and line[i + 1] == '/':
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
             in_comment = True
             result.append(ch)
             i += 1
@@ -772,6 +822,7 @@ def _normalize_spacing(line: str) -> str:
 
 def _normalize_generics(line: str) -> str:
     """Tighten generic type arguments such as `array::new < f64 > (`."""
+
     def _repl(match: re.Match[str]) -> str:
         return f"{match.group(1)}<{match.group(2).strip()}> (".replace(" (", "(")
 
@@ -804,7 +855,7 @@ def _count_parens(line: str) -> int:
             in_string = True
             i += 1
             continue
-        if ch == '/' and i + 1 < n and line[i + 1] == '/':
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
             break
         if ch in "([":
             depth += 1
@@ -836,11 +887,11 @@ def _count_protea_braces(line: str) -> int:
             in_string = True
             i += 1
             continue
-        if ch == '/' and i + 1 < n and line[i + 1] == '/':
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
             break
-        if ch == '{':
+        if ch == "{":
             depth += 1
-        elif ch == '}':
+        elif ch == "}":
             depth -= 1
         i += 1
     return depth
@@ -849,9 +900,7 @@ def _count_protea_braces(line: str) -> int:
 _FMT_THRESHOLD = 100
 
 _USE_QUOTED = re.compile(r'^(\s*use\s+)"([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)"(;?)(.*)$')
-_SINGLE_BRACE_IMPORT = re.compile(
-    r"(\w+(?:::\w+)*)::\{\s*([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\}"
-)
+_SINGLE_BRACE_IMPORT = re.compile(r"(\w+(?:::\w+)*)::\{\s*([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*\}")
 
 
 def _space_operators(line: str) -> str:
@@ -864,8 +913,25 @@ def _space_operators(line: str) -> str:
     in_comment = False
     no_space = {"::", "->", "=>", "..", "..=", "?."}
     space_ops = {
-        "+", "-", "*", "/", "%", "=", "==", "!=", "<=", ">=", "<", ">",
-        "&&", "||", "+=", "-=", "*=", "/=", "%=",
+        "+",
+        "-",
+        "*",
+        "/",
+        "%",
+        "=",
+        "==",
+        "!=",
+        "<=",
+        ">=",
+        "<",
+        ">",
+        "&&",
+        "||",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "%=",
     }
     while i < n:
         ch = line[i]
@@ -922,16 +988,16 @@ def _space_operators(line: str) -> str:
                     previous_word = c + previous_word
                 elif previous_word:
                     break
-            is_left_operand = bool(left_char) and (
-                left_char.isalnum() or left_char in "_)]}\"'"
-            )
-            is_unary = op in ("+", "-", "*", "&") and (
-                not is_left_operand or previous_word in ("as", "ret", "return")
-            )
+            is_left_operand = bool(left_char) and (left_char.isalnum() or left_char in "_)]}\"'")
+            is_unary = op in ("+", "-", "*", "&") and (not is_left_operand or previous_word in ("as", "ret", "return"))
             if is_unary:
-                if op in ("*", "&") and previous_word in ("as", "ret", "return"):
-                    if result and not result[-1].isspace():
-                        result.append(" ")
+                if (
+                    op in ("*", "&")
+                    and previous_word in ("as", "ret", "return")
+                    and result
+                    and not result[-1].isspace()
+                ):
+                    result.append(" ")
                 result.append(op)
                 i = right_idx
                 continue
@@ -1136,15 +1202,15 @@ def _depths(text: str) -> tuple[int, int]:
             in_string = True
             i += 1
             continue
-        if ch == '/' and i + 1 < n and text[i + 1] == '/':
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
             break
         if ch in "([{":
-            if ch == '{':
+            if ch == "{":
                 brace += 1
             else:
                 paren += 1
         elif ch in ")]}":
-            if ch == '}':
+            if ch == "}":
                 brace = max(0, brace - 1)
             else:
                 paren = max(0, paren - 1)
@@ -1158,9 +1224,7 @@ def _ends_with_continuation(text: str) -> bool:
     # when the string starts after a pipe operator (`error() <| "msg"`).
     code, _comment = _code_and_comment(text)
     code = code.rstrip()
-    return code.endswith(("&&", "||")) or bool(
-        re.search(r"(?:[+\-*/%&|^]|<<|>>)$", code)
-    )
+    return code.endswith(("&&", "||")) or bool(re.search(r"(?:[+\-*/%&|^]|<<|>>)$", code))
 
 
 def _starts_with_continuation(text: str) -> bool:
@@ -1211,11 +1275,7 @@ def _join_parenthesized_lines(text: str) -> str:
             if parts:
                 joined = " ".join(parts)
                 paren, _ = _depths(joined)
-                if (
-                    paren > 0
-                    or _ends_with_continuation(joined)
-                    or _starts_with_continuation(next_line)
-                ):
+                if paren > 0 or _ends_with_continuation(joined) or _starts_with_continuation(next_line):
                     continue
                 flush()
             if not out or out[-1] != "":
@@ -1226,10 +1286,7 @@ def _join_parenthesized_lines(text: str) -> str:
             prev_paren, _ = _depths(joined)
             if prev_paren == 0 and (
                 joined.rstrip().endswith((";", "}"))
-                or (
-                    not _ends_with_continuation(joined)
-                    and not _starts_with_continuation(stripped)
-                )
+                or (not _ends_with_continuation(joined) and not _starts_with_continuation(stripped))
             ):
                 flush()
         parts.append(stripped)
@@ -1237,10 +1294,7 @@ def _join_parenthesized_lines(text: str) -> str:
         paren, _ = _depths(joined)
         if paren == 0 and (
             joined.rstrip().endswith((";", "}"))
-            or (
-                not _ends_with_continuation(joined)
-                and not _starts_with_continuation(next_line)
-            )
+            or (not _ends_with_continuation(joined) and not _starts_with_continuation(next_line))
         ):
             flush()
     flush()
@@ -1257,12 +1311,12 @@ def _is_inline_block_open(code_before: str) -> bool:
         if re.match(r"^(?:pub\s+)?use\b", text):
             return False
         return bool(re.match(r"^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*::$", text))
-    if re.match(
-        r"^(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:pub|prot)\s+)?(?:fn|if|else|while|for|loop|unsafe)\b",
-        text,
-    ):
-        return True
-    return False
+    return bool(
+        re.match(
+            r"^(?:@\w+(?:\([^)]*\))?\s+)*(?:(?:pub|prot)\s+)?(?:fn|if|else|while|for|loop|unsafe)\b",
+            text,
+        )
+    )
 
 
 def _matching_brace_on_line(line: str, open_index: int) -> int:
@@ -1327,11 +1381,7 @@ def _expand_line_blocks(line: str) -> list[str]:
                 header = _strip_code(line[:index]).strip().lstrip("}").strip()
                 if re.match(r"^(?:if|else)\b", header):
                     inline_statements = _split_statements_text(inner)
-                    if (
-                        len(inline_statements) <= 1
-                        and "{" not in inner
-                        and "}" not in inner
-                    ):
+                    if len(inline_statements) <= 1 and "{" not in inner and "}" not in inner:
                         return [line]
                 inner_expanded = _expand_inline_blocks(inner) if "{" in inner else inner
                 body_lines: list[str] = []
@@ -1400,9 +1450,7 @@ def _split_statements(text: str) -> str:
         paren = 0
         brace = 0
         method_depth = 0
-        in_for_header = bool(
-            re.match(r"(?:@\w+(?:\([^)]*\))?\s+)*for\b", raw.lstrip())
-        )
+        in_for_header = bool(re.match(r"(?:@\w+(?:\([^)]*\))?\s+)*for\b", raw.lstrip()))
         in_string = False
         escape = False
         in_comment = False
@@ -1429,22 +1477,22 @@ def _split_statements(text: str) -> str:
                 current.append(ch)
                 i += 1
                 continue
-            if ch == '/' and i + 1 < n and raw[i + 1] == '/':
+            if ch == "/" and i + 1 < n and raw[i + 1] == "/":
                 in_comment = True
                 current.append(ch)
                 i += 1
                 continue
-            if ch == '(' or ch == '[':
+            if ch == "(" or ch == "[":
                 paren += 1
                 current.append(ch)
                 i += 1
                 continue
-            if ch == ')' or ch == ']':
+            if ch == ")" or ch == "]":
                 paren = max(0, paren - 1)
                 current.append(ch)
                 i += 1
                 continue
-            if ch == '{':
+            if ch == "{":
                 brace += 1
                 in_for_header = False
                 if method_depth > 0:
@@ -1456,14 +1504,14 @@ def _split_statements(text: str) -> str:
                 current.append(ch)
                 i += 1
                 continue
-            if ch == '}':
+            if ch == "}":
                 brace = max(0, brace - 1)
                 if method_depth > 0:
                     method_depth -= 1
                 current.append(ch)
                 i += 1
                 continue
-            if ch == ';' and paren == 0 and brace == 0 and method_depth == 0:
+            if ch == ";" and paren == 0 and brace == 0 and method_depth == 0:
                 if in_for_header:
                     current.append(ch)
                     i += 1
@@ -1483,9 +1531,7 @@ def _split_statements(text: str) -> str:
     return "\n".join(out)
 
 
-def _remove_semicolons(
-    text: str, explicit_null: bool = False, preserve_final: bool = True
-) -> str:
+def _remove_semicolons(text: str, explicit_null: bool = False, preserve_final: bool = True) -> str:
     """Remove semicolons from every statement.
 
     By default the final statement keeps its semicolon (statement form). When
@@ -1529,16 +1575,8 @@ def _remove_semicolons(
                 had_semicolon = match is not None
                 last = original_last.strip()
                 is_ret = last.startswith("ret ") or last in ("ret;", "ret")
-                is_block = last.endswith("}") or last.startswith(
-                    ("if ", "while ", "for ", "match ")
-                )
-                if (
-                    explicit_null
-                    and had_semicolon
-                    and not is_ret
-                    and last != "null"
-                    and not is_block
-                ):
+                is_block = last.endswith("}") or last.startswith(("if ", "while ", "for ", "match "))
+                if explicit_null and had_semicolon and not is_ret and last != "null" and not is_block:
                     if match:
                         out[index] = original_last[: match.start()] + match.group(1)
                     out.append("    null")
@@ -1554,10 +1592,7 @@ def _remove_semicolons(
                 depth -= 1
         if in_function and depth == 0:
             in_function = False
-    out = [
-        line if i in keep_semicolon else re.sub(r";([ \t]*(?://.*)?)$", r"\1", line)
-        for i, line in enumerate(out)
-    ]
+    out = [line if i in keep_semicolon else re.sub(r";([ \t]*(?://.*)?)$", r"\1", line) for i, line in enumerate(out)]
     return "\n".join(out)
 
 
@@ -1660,7 +1695,7 @@ def _analyze_blocks(
     turn a bare trailing expression into ``ret`` without contradicting an
     existing bare ``ret;``.
     """
-    contexts: list[dict[str, object]] = []
+    contexts: list[dict[str, Any]] = []
     opens_on: dict[int, list[str]] = {}
     closes_on: dict[int, list[str]] = {}
     context_before: dict[int, str] = {}
@@ -1685,20 +1720,17 @@ def _analyze_blocks(
         closes: list[str] = []
         for position, ch in enumerate(code):
             if ch == "{":
-                kind = _classify_brace(
-                    code[:position], [str(ctx["kind"]) for ctx in contexts], pending
-                )
+                kind = _classify_brace(code[:position], [str(ctx["kind"]) for ctx in contexts], pending)
                 contexts.append({"kind": kind, "last": -1, "start": index})
                 opens.append(kind)
                 pending = None
-            elif ch == "}":
-                if contexts:
-                    popped = contexts.pop()
-                    closes.append(str(popped["kind"]))
-                    last = int(popped["last"])
-                    if popped["kind"] == "fn" and last >= 0:
-                        final_lines.add(last)
-                        function_starts[last] = int(popped["start"])
+            elif ch == "}" and contexts:
+                popped = contexts.pop()
+                closes.append(str(popped["kind"]))
+                last = int(popped["last"])
+                if popped["kind"] == "fn" and last >= 0:
+                    final_lines.add(last)
+                    function_starts[last] = int(popped["start"])
         for ctx in contexts:
             ctx["last"] = index
         if opens:
@@ -1711,11 +1743,7 @@ def _analyze_blocks(
             pending = None
         paren = max(
             0,
-            paren
-            + code.count("(")
-            - code.count(")")
-            + code.count("[")
-            - code.count("]"),
+            paren + code.count("(") - code.count(")") + code.count("[") - code.count("]"),
         )
 
     return opens_on, closes_on, context_before, final_lines, function_starts
@@ -1754,15 +1782,14 @@ def _ensure_semicolons(text: str) -> str:
         open_kinds = opens_on.get(index, [])
         expr_after = expr_depth + open_kinds.count("expr") - close_kinds.count("expr")
         line = raw
-        if protected_depth == 0:
-            if (
+        if protected_depth == 0 and (
+            (
                 ("import" in close_kinds or "expr" in close_kinds)
                 and expr_after <= 0
                 and code.endswith("}")
                 and not code.endswith(";")
-            ):
-                line = _append_before_comment(raw, ";")
-            elif (
+            )
+            or (
                 context in ("root", "fn", "stmt")
                 and paren == 0
                 and index not in final_lines
@@ -1774,8 +1801,9 @@ def _ensure_semicolons(text: str) -> str:
                     r"(if|while|for|match|else|loop|fn|type|class|enum|iface|impl|use)\b",
                     code,
                 )
-            ):
-                line = _append_before_comment(raw, ";")
+            )
+        ):
+            line = _append_before_comment(raw, ";")
         out.append(line)
         expr_depth = max(0, expr_after)
         net_braces = _count_protea_braces(code)
@@ -1785,11 +1813,7 @@ def _ensure_semicolons(text: str) -> str:
             protected_depth = net_braces
         paren = max(
             0,
-            paren
-            + code.count("(")
-            - code.count(")")
-            + code.count("[")
-            - code.count("]"),
+            paren + code.count("(") - code.count(")") + code.count("[") - code.count("]"),
         )
     return "\n".join(out)
 
@@ -1895,10 +1919,7 @@ def _import_category(body: str, project_name: str) -> int:
     """0 standard, 1 external, 2 internal."""
     text = body.strip()
     quoted = text.startswith('"')
-    if quoted:
-        path = text[1:].split('"', 1)[0]
-    else:
-        path = text
+    path = text[1:].split('"', 1)[0] if quoted else text
     root = path.split("::", 1)[0].strip()
     if root == "std":
         return 0
@@ -2096,9 +2117,7 @@ _AUGMENT_PRECEDENCE = {
 }
 # Operators whose operands may be swapped without changing the result.
 _AUGMENT_COMMUTATIVE = {"+", "*", "&", "|", "^"}
-_PLACE_EXPRESSION = re.compile(
-    r"^(?:\*+)?[A-Za-z_]\w*(?:\.(?:[A-Za-z_]\w*)|\[[^\[\]]*\])*$"
-)
+_PLACE_EXPRESSION = re.compile(r"^(?:\*+)?[A-Za-z_]\w*(?:\.(?:[A-Za-z_]\w*)|\[[^\[\]]*\])*$")
 
 
 def _code_and_comment(line: str) -> tuple[str, str]:
@@ -2217,12 +2236,8 @@ def _top_level_binary_operators(code: str) -> list[tuple[int, str]]:
                 right = after
                 while right < n and code[right].isspace():
                     right += 1
-                has_left = left >= 0 and (
-                    code[left].isalnum() or code[left] in "_)]}\""
-                )
-                has_right = right < n and (
-                    code[right].isalnum() or code[right] in "_(\""
-                )
+                has_left = left >= 0 and (code[left].isalnum() or code[left] in '_)]}"')
+                has_right = right < n and (code[right].isalnum() or code[right] in '_("')
                 if has_left and has_right:
                     found.append((i, op))
                 i = after
@@ -2280,10 +2295,7 @@ def _augment_assignment(line: str) -> str:
     normalized_right = re.sub(r"\s+", "", right_operand)
     if normalized_left == normalized_place:
         operand = right_operand
-    elif (
-        root_operator in _AUGMENT_COMMUTATIVE
-        and normalized_right == normalized_place
-    ):
+    elif root_operator in _AUGMENT_COMMUTATIVE and normalized_right == normalized_place:
         operand = left_operand
     else:
         return line
@@ -2361,9 +2373,7 @@ def _skip_quoted_strict(text: str, index: int) -> int:
     return -1
 
 
-def _split_top_level_segments(
-    text: str, separators: str | tuple[str, ...]
-) -> list[tuple[str, str]] | None:
+def _split_top_level_segments(text: str, separators: str | tuple[str, ...]) -> list[tuple[str, str]] | None:
     """Split at top-level separators, keeping each separator.
 
     Returns ``None`` when quotes or brackets do not balance.
@@ -2611,16 +2621,14 @@ def _paren_is_redundant(
         # expression (`x as i64 | y` fails without grouping), so casts keep
         # their parentheses until that is fixed.
         return False
-    if right_kind == "postfix":
+    if right_kind == "postfix" and content.strip()[0] in "*&!~-+":
         # `(*ptr)[i]` and `(&obj).field` need the parens: dropping them would
         # re-associate the unary operator as `*ptr[i]` / `&obj.field`.
-        if content.strip()[0] in "*&!~-+":
-            return False
-    if right_kind == "operator" and right_precedence == 13:
+        return False
+    if right_kind == "operator" and right_precedence == 13 and content.strip()[0] in "*&!~-+":
         # `as` binds tighter than a unary prefix: `(&raw x) as *u8` must not
         # become `&raw x as *u8`.
-        if content.strip()[0] in "*&!~-+":
-            return False
+        return False
 
     if precedence is None:
         return True
@@ -2629,9 +2637,7 @@ def _paren_is_redundant(
     if left_kind == "operator":
         if precedence < left_precedence:
             return False
-        if precedence == left_precedence and left_operator not in (
-            "&", "|", "^", "&&", "||", "and", "or"
-        ):
+        if precedence == left_precedence and left_operator not in ("&", "|", "^", "&&", "||", "and", "or"):
             # Regrouping a right operand is only exact for associative,
             # order-independent operators. `a + (b + c)` or `a * (b / c)`
             # would change floating-point results, so they keep the parens.
@@ -2700,30 +2706,18 @@ def _remove_redundant_parentheses(line: str) -> str:
 
 
 _PIPE_CALLEE = re.compile(r"^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$")
-_PIPE_METHOD_REF = re.compile(
-    r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\]]*\])*\.[A-Za-z_]\w*$"
-)
-_PIPE_METHOD_CALL = re.compile(
-    r"^(?P<receiver>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\]]*\])*)\.(?P<method>[A-Za-z_]\w*)$"
-)
+_PIPE_METHOD_REF = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\]]*\])*\.[A-Za-z_]\w*$")
+_PIPE_METHOD_CALL = re.compile(r"^(?P<receiver>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\]]*\])*)\.(?P<method>[A-Za-z_]\w*)$")
 _PIPE_ATOM = re.compile(
     r"^(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\.[A-Za-z_]\w*)*(?:\[[^\]]+\])*|"
     r"-?\d+(?:\.\d+)?(?:[iu]\d+|f\d+)?|\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')$"
 )
-_METHOD_BLOCK_OPEN = re.compile(
-    r"^[A-Za-z_]\w*(?:\.(?:[A-Za-z_]\w*)|\[[^\]]*\])*\.\{"
-)
+_METHOD_BLOCK_OPEN = re.compile(r"^[A-Za-z_]\w*(?:\.(?:[A-Za-z_]\w*)|\[[^\]]*\])*\.\{")
 _MODULE_BLOCK_OPEN = re.compile(r"^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*::\{")
-_QUALIFIED_CALL_LINE = re.compile(
-    r"^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+\s*\(.*\)\s*;?\s*$"
-)
-_DECLARATION_BLOCK = re.compile(
-    r"^(?:(?:pub|prot)\s+)?(?:let|var|const)\s*\{"
-)
+_QUALIFIED_CALL_LINE = re.compile(r"^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+\s*\(.*\)\s*;?\s*$")
+_DECLARATION_BLOCK = re.compile(r"^(?:(?:pub|prot)\s+)?(?:let|var|const)\s*\{")
 _UNARY_PREFIX = re.compile(r"^(not\s+|!|~|-|\+)(?=\S)")
-_VALUE_KEYWORD_GUARD = re.compile(
-    r"^(?:if|match|while|for|let|var|ret|return)\b"
-)
+_VALUE_KEYWORD_GUARD = re.compile(r"^(?:if|match|while|for|let|var|ret|return)\b")
 
 
 def _split_pipe_args(text: str) -> list[str] | None:
@@ -2854,9 +2848,7 @@ def _wrapped_in_parens(text: str) -> bool:
     return _find_matching_group(text, 0, "(", ")") == len(text) - 1
 
 
-def _lowest_top_level_operator(
-    text: str, ignore_pipes: bool = False
-) -> tuple[int, str] | None:
+def _lowest_top_level_operator(text: str, ignore_pipes: bool = False) -> tuple[int, str] | None:
     """Find the root binary operator of an expression (lowest precedence)."""
     depth = 0
     quote = ""
@@ -3130,12 +3122,12 @@ def _parse_pipeline_chain(text: str) -> tuple[str, list[tuple[str, list[str]]]] 
                 if right[0] != "value":
                     return None
                 stage = _function_stage(right[1])
-                if stage is None:
+                if stage is None or node is None:
                     return None
                 node = combine_value(node, stage)
             else:
                 right = parse(precedence)
-                if right is None:
+                if right is None or node is None:
                     return None
                 node = combine_function(node, right)
             if node is None:
@@ -3183,9 +3175,7 @@ def _emit_pipeline_chain(
     if _pipe_subject_needs_parens(subject_text):
         subject_text = f"({subject_text})"
     rendered = [
-        f"{callee}({', '.join(args)})"
-        if args
-        else (callee if _pipeline_stage_is_method(callee) else f"{callee}()")
+        f"{callee}({', '.join(args)})" if args else (callee if _pipeline_stage_is_method(callee) else f"{callee}()")
         for callee, args in stages
     ]
     if (direction or style.emit_direction) == "left":
@@ -3218,10 +3208,7 @@ def _convert_chain_preserve(text: str, style: PipeStyle) -> str | None:
     operators = parts[1::2]
     subject_index = -1
     for index in range(len(terms)):
-        is_stage = (
-            (index > 0 and operators[index - 1] == "|>")
-            or (index < len(operators) and operators[index] == "<|")
-        )
+        is_stage = (index > 0 and operators[index - 1] == "|>") or (index < len(operators) and operators[index] == "<|")
         if not is_stage:
             if subject_index != -1:
                 return None
@@ -3241,9 +3228,7 @@ def _convert_chain_preserve(text: str, style: PipeStyle) -> str | None:
     return result
 
 
-def _split_group_entries_keep_separators(
-    content: str, separators: str
-) -> list[tuple[str, str]] | None:
+def _split_group_entries_keep_separators(content: str, separators: str) -> list[tuple[str, str]] | None:
     """Split content at top-level separators, keeping each separator."""
     segments = _split_top_level_segments(content, separators)
     if segments is None or len(segments) < 2:
@@ -3251,9 +3236,7 @@ def _split_group_entries_keep_separators(
     return segments
 
 
-def _convert_group_entry(
-    entry: str, style: PipeStyle
-) -> str:
+def _convert_group_entry(entry: str, style: PipeStyle) -> str:
     stripped = entry.strip()
     if not stripped:
         return entry
@@ -3311,7 +3294,7 @@ def _convert_group_entry(
         if rewritten != value.strip() and rewritten != value:
             indent = entry[: len(entry) - len(entry.lstrip())]
             leading_space = value[: len(value) - len(value.lstrip())]
-            return f"{indent}{stripped[:colon + 1]}{leading_space}{rewritten.strip()}"
+            return f"{indent}{stripped[: colon + 1]}{leading_space}{rewritten.strip()}"
         return entry
     rewritten = _convert_pipe_expr(stripped, style)
     if rewritten != stripped:
@@ -3320,9 +3303,7 @@ def _convert_group_entry(
     return entry
 
 
-def _convert_braced_content(
-    inner: str, style: PipeStyle
-) -> str:
+def _convert_braced_content(inner: str, style: PipeStyle) -> str:
     leading = inner[: len(inner) - len(inner.lstrip())]
     trailing = inner[len(inner.rstrip()) :]
     core = inner.strip()
@@ -3330,9 +3311,7 @@ def _convert_braced_content(
         return inner
     comma_entries = _split_group_entries_keep_separators(core, ",")
     match_entries = comma_entries if comma_entries is not None else [(core, "")]
-    if any(
-        _match_arm_arrow_index(entry.strip()) != -1 for entry, _sep in match_entries
-    ):
+    if any(_match_arm_arrow_index(entry.strip()) != -1 for entry, _sep in match_entries):
         rendered_arms: list[str] = []
         changed = False
         for entry, separator in match_entries:
@@ -3353,9 +3332,7 @@ def _convert_braced_content(
                 changed = True
             indent = entry[: len(entry) - len(entry.lstrip())]
             spacing = leading_rhs if leading_rhs else " "
-            rendered_arms.append(
-                f"{indent}{pattern}{spacing}{rewritten_rhs}{separator}"
-            )
+            rendered_arms.append(f"{indent}{pattern}{spacing}{rewritten_rhs}{separator}")
         if changed:
             return leading + "".join(rendered_arms) + trailing
         return inner
@@ -3395,12 +3372,7 @@ def _find_matching_group(
         if ch in "'\"":
             index = _skip_quoted(text, index)
             continue
-        if (
-            skip_comments
-            and ch == "/"
-            and index + 1 < length
-            and text[index + 1] == "/"
-        ):
+        if skip_comments and ch == "/" and index + 1 < length and text[index + 1] == "/":
             newline = text.find("\n", index)
             if newline == -1:
                 return -1
@@ -3436,9 +3408,7 @@ def _find_control_brace(text: str, start: int) -> int:
     return -1
 
 
-def _rewrite_pipe_control_conditions(
-    text: str, style: PipeStyle
-) -> str:
+def _rewrite_pipe_control_conditions(text: str, style: PipeStyle) -> str:
     """Convert pipelines in the conditions of inline/embedded control blocks."""
     result: list[str] = []
     changed = False
@@ -3474,9 +3444,7 @@ def _rewrite_pipe_control_conditions(
                     close = _find_matching_group(text, scan, "{", "}")
                     if close != -1:
                         inner = text[scan + 1 : close]
-                        converted_inner = _convert_braced_content(
-                            inner, style
-                        )
+                        converted_inner = _convert_braced_content(inner, style)
                         if converted_inner != inner:
                             changed = True
                         result.append(word)
@@ -3498,9 +3466,7 @@ def _rewrite_pipe_control_conditions(
                         core = cond.strip()
                         converted_core = _convert_pipe_expr(core, style)
                         inner = text[brace + 1 : close]
-                        converted_inner = _convert_braced_content(
-                            inner, style
-                        )
+                        converted_inner = _convert_braced_content(inner, style)
                         if converted_core != core or converted_inner != inner:
                             changed = True
                         result.append(word)
@@ -3519,9 +3485,7 @@ def _rewrite_pipe_control_conditions(
     return "".join(result) if changed else text
 
 
-def _rewrite_parenthesized_calls(
-    text: str, style: PipeStyle
-) -> str:
+def _rewrite_parenthesized_calls(text: str, style: PipeStyle) -> str:
     """Rewrite expressions inside calls and grouping parens."""
     result: list[str] = []
     index = 0
@@ -3591,16 +3555,11 @@ def _rewrite_parenthesized_calls(
                     while start > 0 and (before[start - 1].isalnum() or before[start - 1] == "_"):
                         start -= 1
                     word = before[start:end]
-                    if last.isalnum() or last == "_":
-                        is_call = word not in _PIPE_CONTROL_WORDS
-                    else:
-                        is_call = True
+                    is_call = word not in _PIPE_CONTROL_WORDS if last.isalnum() or last == "_" else True
             if is_call:
                 args = _split_pipe_args(inner)
                 if args is not None and args:
-                    new_args = [
-                        _convert_pipe_expr(arg, style) for arg in args
-                    ]
+                    new_args = [_convert_pipe_expr(arg, style) for arg in args]
                     result.append("(" + ", ".join(a.strip() for a in new_args) + ")")
                 else:
                     result.append("(" + inner + ")")
@@ -3667,10 +3626,11 @@ def _convert_pipe_expr(text: str, style: PipeStyle) -> str:
             index, operator = found
             if _PIPE_EXPR_PRECEDENCE[operator] < _PIPE_PRECEDENCE:
                 left = _convert_pipe_expr(stripped[:index], style)
-                right = _convert_pipe_expr(
-                    stripped[index + len(operator) :], style
-                )
-                if left.strip() == stripped[:index].strip() and right.strip() == stripped[index + len(operator) :].strip():
+                right = _convert_pipe_expr(stripped[index + len(operator) :], style)
+                if (
+                    left.strip() == stripped[:index].strip()
+                    and right.strip() == stripped[index + len(operator) :].strip()
+                ):
                     return text
                 return f"{left.strip()} {operator} {right.strip()}"
         chain = _parse_pipeline_chain(stripped)
@@ -3688,9 +3648,7 @@ def _convert_pipe_expr(text: str, style: PipeStyle) -> str:
                 )
                 for callee, args in stages
             ]
-            return _emit_pipeline_chain(
-                converted_subject, converted_stages, style
-            )
+            return _emit_pipeline_chain(converted_subject, converted_stages, style)
         fallback = _lowest_top_level_operator(stripped, ignore_pipes=True)
         if fallback is not None:
             index, operator = fallback
@@ -3702,9 +3660,7 @@ def _convert_pipe_expr(text: str, style: PipeStyle) -> str:
                 return f"{left.strip()} {operator} {right.strip()}"
         converted = _rewrite_pipe_control_conditions(stripped, style)
         if converted != stripped:
-            converted = _rewrite_parenthesized_calls(
-                converted, style
-            )
+            converted = _rewrite_parenthesized_calls(converted, style)
             return converted
         converted = _rewrite_parenthesized_calls(stripped, style)
         return converted if converted != stripped else text
@@ -3739,9 +3695,7 @@ def _convert_pipe_expr(text: str, style: PipeStyle) -> str:
         method_call = _parse_method_call(stripped)
         if method_call is not None:
             receiver, method, args = method_call
-            converted_args = [
-                _convert_pipe_expr(arg.strip(), style) for arg in args
-            ]
+            converted_args = [_convert_pipe_expr(arg.strip(), style) for arg in args]
             if len(args) == 1 and args[0].strip():
                 arg_text = converted_args[0].strip()
                 if style.emit_direction == "left":
@@ -3806,7 +3760,7 @@ def _split_assignment_rhs(line: str) -> tuple[str, str, str] | None:
                 if code.startswith(op, index):
                     before = code[index - 1] if index > 0 else ""
                     after = code[index + len(op)] if index + len(op) < len(code) else ""
-                    if op == "=" and before in "=!<>" :
+                    if op == "=" and before in "=!<>":
                         break
                     if op == "=" and after in "=>":
                         break
@@ -3935,11 +3889,7 @@ def _apply_pipe_style_line(line: str, style: PipeStyle) -> str:
             if brace == -1:
                 break
             is_header = rest.rstrip().endswith("{")
-            block_close = (
-                _find_matching_group(rest, brace, "{", "}")
-                if not is_header
-                else -1
-            )
+            block_close = _find_matching_group(rest, brace, "{", "}") if not is_header else -1
             if not is_header and block_close == -1:
                 break
             if not is_header and _has_top_level_pipe(rest[block_close + 1 :]):
@@ -3959,9 +3909,7 @@ def _apply_pipe_style_line(line: str, style: PipeStyle) -> str:
             if changed:
                 out_line = f"{indent}{lead}{head}{leading}{rewritten}{trailing}{tail}"
             if not is_header:
-                out_line = _rewrite_pipe_control_conditions(
-                    out_line, style
-                )
+                out_line = _rewrite_pipe_control_conditions(out_line, style)
             return out_line
     # Match arms: convert only the expression after the arrow, not the pattern.
     code, comment = _code_and_comment(line)
@@ -3978,7 +3926,7 @@ def _apply_pipe_style_line(line: str, style: PipeStyle) -> str:
             rewritten = _convert_pipe_expr(rhs, style)
             if rewritten != rhs:
                 indent = line[: len(line) - len(line.lstrip())]
-                suffix = ((" " + comment) if comment else "")
+                suffix = (" " + comment) if comment else ""
                 return f"{indent}{head} {rewritten}{trailing}{suffix}"
         return line
     split = _split_assignment_rhs(line)
@@ -3989,11 +3937,7 @@ def _apply_pipe_style_line(line: str, style: PipeStyle) -> str:
         rewritten = _convert_pipe_expr(rhs, style)
         if rewritten == rhs:
             return line
-        return (
-            f"{prefix} {rewritten}{suffix}"
-            if not prefix.endswith(" ")
-            else f"{prefix}{rewritten}{suffix}"
-        )
+        return f"{prefix} {rewritten}{suffix}" if not prefix.endswith(" ") else f"{prefix}{rewritten}{suffix}"
     code, comment = _code_and_comment(line)
     body = code.strip()
     trailing = ""
@@ -4040,7 +3984,18 @@ def _has_top_level_assignment(statement: str) -> bool:
             after = statement[index + 1] if index + 1 < len(statement) else ""
             if before not in "=!<>" and after not in "=>":
                 return True
-        if depth == 0 and statement.startswith("+=", index) or depth == 0 and statement.startswith("-=", index) or depth == 0 and statement.startswith("*=", index) or depth == 0 and statement.startswith("/=", index) or depth == 0 and statement.startswith("%=", index):
+        if (
+            depth == 0
+            and statement.startswith("+=", index)
+            or depth == 0
+            and statement.startswith("-=", index)
+            or depth == 0
+            and statement.startswith("*=", index)
+            or depth == 0
+            and statement.startswith("/=", index)
+            or depth == 0
+            and statement.startswith("%=", index)
+        ):
             return True
         index += 1
     return False
@@ -4067,9 +4022,7 @@ def _match_arm_can_unwrap(statement: str) -> str | None:
 
 
 def _find_matching_brace_text(text: str, open_index: int) -> int:
-    return _find_matching_group(
-        text, open_index, "{", "}", skip_comments=True
-    )
+    return _find_matching_group(text, open_index, "{", "}", skip_comments=True)
 
 
 def _split_statements_text(text: str) -> list[str]:
@@ -4163,16 +4116,11 @@ def _normalize_match_arm_blocks(text: str) -> str:
                             for body_index, body_line in enumerate(body_lines):
                                 current_indent = len(body_line) - len(body_line.lstrip())
                                 if current_indent < required_indent:
-                                    body_lines[body_index] = (
-                                        arm_indent + "    " + body_line.strip()
-                                    )
+                                    body_lines[body_index] = arm_indent + "    " + body_line.strip()
                             if len(body_lines) == 1 and ";" in body_lines[0]:
                                 statements = _split_statements_text(body_lines[0])
                                 if len(statements) > 1:
-                                    body_lines = [
-                                        arm_indent + "    " + statement.strip()
-                                        for statement in statements
-                                    ]
+                                    body_lines = [arm_indent + "    " + statement.strip() for statement in statements]
                             result.append("=> {")
                             result.append("\n" + "\n".join(body_lines))
                             result.append("\n" + arm_indent + "}")
@@ -4236,9 +4184,7 @@ def _split_block_body_statements(inner: str) -> list[str]:
         elif ch in ")]}":
             depth = max(0, depth - 1)
             current.append(ch)
-        elif depth == 0 and ch in ";,":
-            flush()
-        elif depth == 0 and ch == "\n":
+        elif depth == 0 and ch in ";," or depth == 0 and ch == "\n":
             flush()
         else:
             current.append(ch)
@@ -4288,9 +4234,7 @@ def _format_method_blocks(lines: list[str], remove_semicolons: bool) -> list[str
         line = lines[index]
         if import_depth > 0:
             normalized.append(line)
-            import_depth = max(
-                0, import_depth + _count_protea_braces(_strip_code(line))
-            )
+            import_depth = max(0, import_depth + _count_protea_braces(_strip_code(line)))
             index += 1
             continue
         if line.strip().startswith("use "):
@@ -4349,9 +4293,7 @@ def _format_method_blocks(lines: list[str], remove_semicolons: bool) -> list[str
         line = normalized[index]
         if import_depth > 0:
             grouped.append(line)
-            import_depth = max(
-                0, import_depth + _count_protea_braces(_strip_code(line))
-            )
+            import_depth = max(0, import_depth + _count_protea_braces(_strip_code(line)))
             index += 1
             continue
         if line.strip().startswith("use "):
@@ -4378,9 +4320,7 @@ def _format_method_blocks(lines: list[str], remove_semicolons: bool) -> list[str
                 calls.append(f"{next_match.group('method')}({next_match.group('args')})")
                 j += 1
             if len(calls) >= 2:
-                grouped.extend(
-                    _render_call_block(indent, f"{receiver}.", calls, remove_semicolons)
-                )
+                grouped.extend(_render_call_block(indent, f"{receiver}.", calls, remove_semicolons))
                 index = j
                 continue
             grouped.append(line)
@@ -4394,18 +4334,12 @@ def _format_method_blocks(lines: list[str], remove_semicolons: bool) -> list[str
             j = index
             while j < len(normalized):
                 next_match = module_call_regex.match(normalized[j])
-                if (
-                    next_match is None
-                    or next_match.group("indent") != indent
-                    or next_match.group("prefix") != prefix
-                ):
+                if next_match is None or next_match.group("indent") != indent or next_match.group("prefix") != prefix:
                     break
                 calls.append(f"{next_match.group('func')}({next_match.group('args')})")
                 j += 1
             if len(calls) >= 2:
-                grouped.extend(
-                    _render_call_block(indent, f"{prefix}::", calls, remove_semicolons)
-                )
+                grouped.extend(_render_call_block(indent, f"{prefix}::", calls, remove_semicolons))
                 index = j
                 continue
             grouped.append(line)
@@ -4418,18 +4352,14 @@ def _format_method_blocks(lines: list[str], remove_semicolons: bool) -> list[str
 
 def _is_protected_block_open(line: str) -> bool:
     stripped = line.strip()
-    return bool(
-        _METHOD_BLOCK_OPEN.match(stripped) or _MODULE_BLOCK_OPEN.match(stripped)
-    )
+    return bool(_METHOD_BLOCK_OPEN.match(stripped) or _MODULE_BLOCK_OPEN.match(stripped))
 
 
 def _is_declaration_block_open(line: str) -> bool:
     return bool(_DECLARATION_BLOCK.match(line.strip()))
 
 
-def _apply_pipe_style_lines(
-    lines: list[str], style: PipeStyle
-) -> list[str]:
+def _apply_pipe_style_lines(lines: list[str], style: PipeStyle) -> list[str]:
     if style.untouched:
         return lines
     return [_apply_pipe_style_line(line, style) for line in lines]
@@ -4525,9 +4455,7 @@ def _line_has_balanced_delimiters(text: str) -> bool:
     return not code.endswith((",", "[", "(", "{"))
 
 
-def _format_grouped_declarations(
-    lines: list[str], remove_semicolons: bool
-) -> list[str]:
+def _format_grouped_declarations(lines: list[str], remove_semicolons: bool) -> list[str]:
     decl_re = re.compile(
         r"^(?P<indent>\s*)(?P<visibility>(?:pub|prot)\s+)?(?P<keyword>let|var|const)\s+"
         r"(?P<name>[A-Za-z_]\w*)\s*(?::\s*(?P<type>.+?))?\s*=\s*(?P<init>.+?)\s*;?\s*$"
@@ -4536,9 +4464,7 @@ def _format_grouped_declarations(
         r"^(?P<indent>\s*)(?P<visibility>(?:pub|prot)\s+)?(?P<keyword>let|var|const)\s*"
         r"\{(?P<content>.*)\}\s*;?\s*$"
     )
-    grouped_open = re.compile(
-        r"^(?:(?:pub|prot)\s+)?(?:let|var|const)\s*\{"
-    )
+    grouped_open = re.compile(r"^(?:(?:pub|prot)\s+)?(?:let|var|const)\s*\{")
     out: list[str] = []
     index = 0
     while index < len(lines):
@@ -4556,14 +4482,10 @@ def _format_grouped_declarations(
             joined = " ".join(part.strip() for part in chunk)
             match = grouped_line.match(joined)
             if match is not None:
-                entries = _split_grouped_entries(match.group("content"))
-                if entries:
+                grouped_entries = _split_grouped_entries(match.group("content"))
+                if grouped_entries:
                     keyword = (match.group("visibility") or "") + match.group("keyword")
-                    out.extend(
-                        _render_grouped_declarations(
-                            indent, keyword, entries, remove_semicolons
-                        )
-                    )
+                    out.extend(_render_grouped_declarations(indent, keyword, grouped_entries, remove_semicolons))
                 else:
                     out.extend(chunk)
                 index = j
@@ -4667,9 +4589,7 @@ def _split_type_segments(text: str) -> list[str]:
         elif ch in ")]}":
             depth = max(0, depth - 1)
             current.append(ch)
-        elif depth == 0 and ch in ",;":
-            flush()
-        elif depth == 0 and ch == "\n":
+        elif depth == 0 and ch in ",;" or depth == 0 and ch == "\n":
             flush()
         else:
             current.append(ch)
@@ -4678,8 +4598,8 @@ def _split_type_segments(text: str) -> list[str]:
     return segments
 
 
-def _parse_type_body_entries(body_text: str) -> list[dict[str, object]]:
-    entries: list[dict[str, object]] = []
+def _parse_type_body_entries(body_text: str) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
     pending: list[str] = []
     for segment in _split_type_segments(body_text):
         text = segment.strip()
@@ -4720,16 +4640,14 @@ def _parse_type_body_entries(body_text: str) -> list[dict[str, object]]:
     return entries
 
 
-def _render_type_field_entries(
-    entries: list[dict[str, object]], field_indent: str
-) -> list[str]:
+def _render_type_field_entries(entries: list[dict[str, Any]], field_indent: str) -> list[str]:
     out: list[str] = []
     index = 0
     while index < len(entries):
         entry = entries[index]
         visibility = str(entry["vis"])
         if visibility in ("pub", "prot"):
-            group: list[dict[str, object]] = []
+            group: list[dict[str, Any]] = []
             while index < len(entries) and entries[index]["vis"] == visibility:
                 group.append(entries[index])
                 index += 1
@@ -4911,7 +4829,7 @@ def _if_expression_prefix(before: str, parent_value: bool = False) -> bool:
         return True
     if re.search(r"(?:\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=|>>>=)$", text):
         return True
-    if text.endswith(
+    return text.endswith(
         (
             "(",
             "[",
@@ -4937,9 +4855,7 @@ def _if_expression_prefix(before: str, parent_value: bool = False) -> bool:
             "=",
             "!",
         )
-    ):
-        return True
-    return False
+    )
 
 
 def _inline_if_values(line: str) -> dict[int, bool]:
@@ -5046,10 +4962,7 @@ def _remove_inline_if_semicolons_line(line: str) -> str:
                 continue
             inner = line[open_index + 1 : close_index]
             stripped_inner = inner.strip()
-            if (
-                not stripped_inner.endswith(";")
-                or _count_top_level_semicolons(stripped_inner) != 1
-            ):
+            if not stripped_inner.endswith(";") or _count_top_level_semicolons(stripped_inner) != 1:
                 continue
             can_drop = _if_statement_can_drop_semicolon(stripped_inner)
             if values.get(open_index, False) and not re.match(
@@ -5062,12 +4975,7 @@ def _remove_inline_if_semicolons_line(line: str) -> str:
                 if not trailing_space:
                     trailing_space = " "
                 before = inner.rstrip()[:-1].rstrip()
-                line = (
-                    line[: open_index + 1]
-                    + before
-                    + trailing_space
-                    + line[close_index:]
-                )
+                line = line[: open_index + 1] + before + trailing_space + line[close_index:]
                 changed = True
                 break
         if not changed:
@@ -5095,9 +5003,7 @@ def _remove_single_statement_if_semicolons(lines: list[str]) -> list[str]:
                         info = _scan_if_header_keyword(segment)
                         if info is not None and info[0] == "if":
                             parent_value = stack[-1].get("value", False) if stack else False
-                            value = _if_expression_prefix(
-                                segment[: info[1]], parent_value
-                            )
+                            value = _if_expression_prefix(segment[: info[1]], parent_value)
                 stack.append({"kind": kind, "line": index, "value": value})
                 last_brace_pos = position
             elif ch == "}":
@@ -5118,10 +5024,7 @@ def _remove_single_statement_if_semicolons(lines: list[str]) -> list[str]:
                 k = body_lines[0]
                 code_line, comment = _code_and_comment(out[k])
                 stripped_line = code_line.rstrip()
-                if (
-                    not stripped_line.endswith(";")
-                    or _count_top_level_semicolons(stripped_line) != 1
-                ):
+                if not stripped_line.endswith(";") or _count_top_level_semicolons(stripped_line) != 1:
                     continue
                 can_drop = _if_statement_can_drop_semicolon(stripped_line)
                 if frame.get("value", False) and not re.match(
@@ -5147,9 +5050,7 @@ def _format_protea_source(
 ) -> str:
     style = pipe_style
     if style is None:
-        style = _pipe_style_from_config(
-            {"use-pipes": use_pipes, "pipe-direction": pipe_direction}
-        )
+        style = _pipe_style_from_config({"use-pipes": use_pipes, "pipe-direction": pipe_direction})
     text = _expand_inline_blocks(text)
     text = _split_statements(text)
     text = _format_imports(text, project_name)
@@ -5177,7 +5078,7 @@ def _format_protea_source(
             continue
         leading_close = 0
         i = 0
-        while i < len(stripped) and stripped[i] == '}':
+        while i < len(stripped) and stripped[i] == "}":
             leading_close += 1
             i += 1
             while i < len(stripped) and stripped[i].isspace():
@@ -5289,9 +5190,7 @@ def _function_has_bare_ret(lines: list[str], start: int, end: int) -> bool:
     return False
 
 
-def _explicit_function_returns(
-    lines: list[str], remove_semicolons: bool = False
-) -> list[str]:
+def _explicit_function_returns(lines: list[str], remove_semicolons: bool = False) -> list[str]:
     """Rewrite a function's final statement as an explicit ``ret``.
 
     A bare trailing expression becomes ``ret <expr>`` and a void final
@@ -5419,9 +5318,7 @@ def _format_files(
 ) -> int:
     style = pipe_style
     if style is None:
-        style = _pipe_style_from_config(
-            {"use-pipes": use_pipes, "pipe-direction": pipe_direction}
-        )
+        style = _pipe_style_from_config({"use-pipes": use_pipes, "pipe-direction": pipe_direction})
     if check:
         for source in sources:
             original = source.read_text(encoding="utf-8")
@@ -5497,7 +5394,7 @@ def _lint_config(project: Project | None) -> tuple[bool, bool]:
 def _lint_file(source: Path, args: argparse.Namespace, project: Project | None) -> int:
     root = Path(__file__).resolve().parents[1]
     command = [str(source), "--check", "--color", args.color, "--diagnostics", args.diagnostics]
-    command.extend(["--std-path", str(project.std_path if project and project.std_path else root / "lib")])
+    command.extend(["--std-path", str(project.std_path if project and project.std_path else root / "stdlib")])
     if project is not None:
         command.extend(["--project-root", str(project.root)])
         for alias in project.paths:
@@ -5522,8 +5419,7 @@ def _run_fmt_or_lint(args: argparse.Namespace) -> int:
             sources = sorted(project.source.parent.rglob("*.p")) or [project.source]
         else:
             raise ProteaError(
-                "fmt: no source paths given and no Protea.toml found; "
-                "pass files or directories to format"
+                "fmt: no source paths given and no Protea.toml found; pass files or directories to format"
             )
         if project is not None:
             format_options = FormatOptions(
@@ -5554,10 +5450,7 @@ def _run_fmt_or_lint(args: argparse.Namespace) -> int:
                 result = status
         return result
     if project is None:
-        raise ProteaError(
-            "lint: no source paths given and no Protea.toml found; "
-            "pass files or directories to lint"
-        )
+        raise ProteaError("lint: no source paths given and no Protea.toml found; pass files or directories to lint")
     result = _build(project, args, check=True)
     if result == 0:
         print("lint: ok")
@@ -5640,7 +5533,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "new":
             return _create_project(args.path, name=None, init=False, library=getattr(args, "lib", False))
         if args.command == "init":
-            return _create_project(args.path, name=args.path.resolve().name, init=True, library=getattr(args, "lib", False))
+            return _create_project(
+                args.path, name=args.path.resolve().name, init=True, library=getattr(args, "lib", False)
+            )
         if args.command in ("fmt", "lint"):
             return _run_fmt_or_lint(args)
 

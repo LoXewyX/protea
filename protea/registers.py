@@ -18,9 +18,7 @@ CALLEE_SAVED_TEMP_REGS = ("r12", "r13", "r14", "r15")
 # Every integer width the backend can hold in one register. `cmov` selection
 # and operand reordering are sound for all of them: the admitted operators are
 # eager and non-trapping, so evaluating an arm early cannot be observed.
-INTEGER_SCALAR_TYPES = frozenset(
-    {"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"}
-)
+INTEGER_SCALAR_TYPES = frozenset({"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"})
 
 # Estimated instruction count of a dispatch arm body, used to choose between the
 # branchless `cmov` selection (evaluates every arm) and a jump table (evaluates
@@ -100,10 +98,7 @@ def is_pure_scalar_expression(
     if kind == "unary":
         return (
             node.get("op") in ("+", "-", "!", "~")
-            and (
-                (node.get("op") == "!" and typ == "bool")
-                or (node.get("op") != "!" and typ in INTEGER_SCALAR_TYPES)
-            )
+            and ((node.get("op") == "!" and typ == "bool") or (node.get("op") != "!" and typ in INTEGER_SCALAR_TYPES))
             and is_pure_scalar_expression(node.get("value"), excluded_names)
         )
     if kind == "binary":
@@ -285,10 +280,7 @@ def statement_pressure(
             if values is not None:
                 result = max(
                     result,
-                    max(
-                        expression_pressure(value, excluded_names) + index
-                        for index, value in enumerate(values)
-                    ),
+                    max(expression_pressure(value, excluded_names) + index for index, value in enumerate(values)),
                 )
             else:
                 value = statement.get("value")

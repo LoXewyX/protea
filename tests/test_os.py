@@ -16,9 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class OsCompileTests(unittest.TestCase):
     def test_os_example_compiles_and_links_os_native(self):
-        assembly, imports, _ir = compile_source(
-            ROOT / "examples" / "os.p", optimize_level=2
-        )
+        assembly, imports, _ir = compile_source(ROOT / "examples" / "os.p", optimize_level=2)
         names = {path.name for path in imports}
         self.assertIn("os_native.asm", names)
         self.assertIn("string.asm", names)

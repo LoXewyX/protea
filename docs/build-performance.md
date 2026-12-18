@@ -8,7 +8,7 @@ y el enlazado; los de `check` sólo el front-end. No se usó `perf stat`.
 
 `expand_protea_modules` guarda los módulos por `(ruta, namespace)`. Como cada
 importador abre un namespace distinto, un módulo compartido se compilaba varias
-veces. El caso visible era `lib/game/audio/chiptune.p`: se cargaba como
+veces. El caso visible era `stdlib/game/audio/chiptune.p`: se cargaba como
 `audio::game::chiptune` desde el motor y como `music::chiptune` desde el
 proyecto. Además de duplicar trabajo, cada copia tenía sus propios globals: el
 registro de partituras escribía en una y el hilo de audio leía otra, así que la

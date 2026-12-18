@@ -29,7 +29,7 @@ class ProteaProjectPathAliasTests(unittest.TestCase):
             )
             manifest = root / "Protea.toml"
             manifest.write_text(
-                '''[package]
+                """[package]
 name = "alias-project"
 version = "0.1.0"
 edition = "2025"
@@ -37,7 +37,7 @@ edition = "2025"
 [paths]
 "@/*" = ["src/utils/*"]
 "@" = ["src/utils/"]
-''',
+""",
                 encoding="utf-8",
             )
             with contextlib.redirect_stdout(io.StringIO()):
@@ -57,9 +57,7 @@ class ProteaProjectFormatTests(unittest.TestCase):
             )
             manifest = root / "Protea.toml"
             manifest.write_text(
-                manifest.read_text(encoding="utf-8").replace(
-                    "explicit-returns = true", "explicit-returns = false"
-                ),
+                manifest.read_text(encoding="utf-8").replace("explicit-returns = true", "explicit-returns = false"),
                 encoding="utf-8",
             )
             with contextlib.redirect_stdout(io.StringIO()):
@@ -117,9 +115,7 @@ class ProteaProjectFormatTests(unittest.TestCase):
             manifest = root / "Protea.toml"
             text = manifest.read_text(encoding="utf-8")
             text = text.replace('use-pipes = "none"', f'use-pipes = "{use_pipes}"')
-            text = text.replace(
-                'pipe-direction = "right"', f'pipe-direction = "{direction}"'
-            )
+            text = text.replace('pipe-direction = "right"', f'pipe-direction = "{direction}"')
             manifest.write_text(text, encoding="utf-8")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(main(["fmt", "--manifest-path", str(manifest)]), 0)
@@ -153,12 +149,12 @@ class ProteaProjectFormatTests(unittest.TestCase):
             source.write_text(
                 "fn title(card: i64) -> &str {\n"
                 "    if card == 0 {\n"
-                "        ret \"ZERO\";\n"
+                '        ret "ZERO";\n'
                 "    }\n"
                 "    if card == 1 {\n"
-                "        ret \"ONE\";\n"
+                '        ret "ONE";\n'
                 "    }\n"
-                "    \"FALLBACK\"\n"
+                '    "FALLBACK"\n'
                 "}\n",
                 encoding="utf-8",
             )
@@ -299,13 +295,7 @@ class ProteaProjectFormatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
             source = Path(temp) / "main.p"
             source.write_text(
-                "type Pair {\n"
-                "    pub a: i64,\n"
-                "}\n"
-                "\n"
-                "fn make() -> Pair {\n"
-                "    ret Pair { a: 1 };\n"
-                "}\n",
+                "type Pair {\n    pub a: i64,\n}\n\nfn make() -> Pair {\n    ret Pair { a: 1 };\n}\n",
                 encoding="utf-8",
             )
             with contextlib.redirect_stdout(io.StringIO()):
@@ -317,13 +307,7 @@ class ProteaProjectFormatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="protea-cli-fmt-") as temp:
             source = Path(temp) / "main.p"
             source.write_text(
-                "fn tiny() -> f64 {\n"
-                "    ret 2.2250738585072014e-308;\n"
-                "}\n"
-                "\n"
-                "fn big() -> f64 {\n"
-                "    ret 1.0e+12;\n"
-                "}\n",
+                "fn tiny() -> f64 {\n    ret 2.2250738585072014e-308;\n}\n\nfn big() -> f64 {\n    ret 1.0e+12;\n}\n",
                 encoding="utf-8",
             )
             with contextlib.redirect_stdout(io.StringIO()):
@@ -485,9 +469,7 @@ class ProteaProjectCliTests(unittest.TestCase):
             self.assertEqual(result, 0)
             executable = root / "target" / "dev" / "hello-project"
             self.assertTrue(executable.is_file())
-            completed = subprocess.run(
-                [str(executable)], capture_output=True, text=True, check=True
-            )
+            completed = subprocess.run([str(executable)], capture_output=True, text=True, check=True)
             self.assertEqual(completed.stdout, "Hello, Protea!\n")
 
 
@@ -505,4 +487,3 @@ class ProteaVersionTests(unittest.TestCase):
             compiler_main(["--version"])
         self.assertEqual(raised.exception.code, 0)
         self.assertIn(__version__, output.getvalue())
-

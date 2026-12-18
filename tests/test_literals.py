@@ -78,9 +78,7 @@ class LiteralParityTests(unittest.TestCase):
             if token.kind not in ("NUMBER", "FLOAT"):
                 continue
             expected = _outcome(literals._python_parse_number_node, token.kind, token.value)
-            self.assertEqual(
-                _outcome(literals.parse_number_node, token.kind, token.value), expected, label
-            )
+            self.assertEqual(_outcome(literals.parse_number_node, token.kind, token.value), expected, label)
             checked += 1
         self.assertGreater(checked, 100)
 
@@ -103,9 +101,7 @@ class LiteralParityTests(unittest.TestCase):
             if functions is None:
                 continue
             native, reference = functions
-            self.assertEqual(
-                _outcome(native, token.value), _outcome(reference, token.value), label
-            )
+            self.assertEqual(_outcome(native, token.value), _outcome(reference, token.value), label)
             checked += 1
         self.assertGreater(checked, 20)
 

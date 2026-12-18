@@ -19,6 +19,7 @@ from ..intrinsics import (
     ROUNDING_INTRINSICS,
     SIMD_INTRINSICS,
 )
+from ..progress import report
 from ..typesys import (
     ArrayType,
     DynamicArrayType,
@@ -74,12 +75,8 @@ class Compiler:
         # Runtime symbols are linked in as separate objects. A Protea function
         # or global with the same assembly name is a multiple-definition link
         # error, so those spellings escape too.
-        self.reserved_asm_symbols: set[str] = {
-            info.get("link_name", name) for name, info in self.externs.items()
-        } | {
-            info["link_name"]
-            for info in self.asm_globals.values()
-            if type(info) is dict and "link_name" in info
+        self.reserved_asm_symbols: set[str] = {info.get("link_name", name) for name, info in self.externs.items()} | {
+            info["link_name"] for info in self.asm_globals.values() if type(info) is dict and "link_name" in info
         }
         self.drop_methods: dict[str, str] = {
             fn["method_owner"]: fn["name"]
@@ -115,7 +112,7 @@ class Compiler:
                 yield value
                 for child in value.values():
                     yield from walk_program_nodes(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     yield from walk_program_nodes(child)
 
@@ -230,7 +227,7 @@ class Compiler:
                     continue
                 declaration = entries[0][0]
                 initializer = declaration.get("init")
-                if not type(initializer) is dict or static_integer(initializer) is None:
+                if type(initializer) is not dict or static_integer(initializer) is None:
                     continue
                 # Only integer scalar locals are propagated here. Other types
                 # have distinct representation/ownership rules.
@@ -303,7 +300,7 @@ class Compiler:
 
         def static_display_text(expr: dict[str, Any]) -> str | None:
             """Format a compile-time value without invoking the Protea runtime."""
-            if not type(expr) is dict:
+            if type(expr) is not dict:
                 return None
             kind = expr.get("kind")
             value = expr.get("value")
@@ -415,7 +412,7 @@ class Compiler:
             ) -> Any:
                 if type(value) is list:
                     return [substitute_display_bindings(child) for child in value]
-                if not type(value) is dict:
+                if type(value) is not dict:
                     return value
                 if value.get("kind") == "var" and value.get("name") in static_bindings:
                     name = str(value["name"])
@@ -553,7 +550,7 @@ class Compiler:
                     not name
                     or top_level_counts.get(name) != 1
                     or name in assigned_names
-                    or not type(initializer) is dict
+                    or type(initializer) is not dict
                 ):
                     continue
                 resolved_init = copy.deepcopy(initializer)
@@ -569,7 +566,7 @@ class Compiler:
                     rewritten_body.append(statement)
                     continue
                 iterable = statement.get("iterable", {})
-                if not type(iterable) is dict or iterable.get("kind") != "range":
+                if type(iterable) is not dict or iterable.get("kind") != "range":
                     rewritten_body.append(statement)
                     continue
                 start_expr = substitute_static_names(iterable.get("start", {}), static_env)
@@ -591,7 +588,7 @@ class Compiler:
                     continue
                 display = loop_body[0].get("value", {})
                 if (
-                    not type(display) is dict
+                    type(display) is not dict
                     or display.get("kind") != "call"
                     or display.get("_native_lowering") != "display"
                     or display.get("_native_descriptor", {}).get("stream", "stdout") != "stdout"
@@ -614,9 +611,9 @@ class Compiler:
                     format_indices = formatter.get("_format_arg_indices")
                     if (
                         not format_args
-                        or not type(format_args[0]) is dict
+                        or type(format_args[0]) is not dict
                         or format_args[0].get("kind") != "string"
-                        or not type(format_parts) is list
+                        or type(format_parts) is not list
                         or len(format_parts) != len(format_args)
                         or format_indices != list(range(len(format_args) - 1))
                         or "{}".join(format_parts) != format_args[0].get("value")
@@ -885,7 +882,7 @@ class Compiler:
                 if value.get("kind") == "call" and value.get("name") in FMA_INTRINSICS:
                     return True
                 return any(walk(child) for child in value.values())
-            if (type(value) is list or type(value) is tuple):
+            if type(value) is list or type(value) is tuple:
                 return any(walk(child) for child in value)
             return False
 
@@ -921,7 +918,7 @@ class Compiler:
                     required.add("bmi2")
                 for child in value.values():
                     walk(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     walk(child)
 
@@ -1278,7 +1275,7 @@ class Compiler:
                         return
                 for item in value.values():
                     walk(item)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for item in value:
                     walk(item)
 
@@ -1463,7 +1460,7 @@ class Compiler:
                             native_symbols.add(descriptor["newline_symbol"])
                 for child in value.values():
                     find_native_symbols(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     find_native_symbols(child)
 
@@ -1623,7 +1620,12 @@ class Compiler:
             ]
         if self.probe_cpu:
             lines.extend(self.cpu_detector_lines())
-        for fn in self.program["funcs"]:
+        functions = self.program["funcs"]
+        total_functions = len(functions)
+        progress_step = max(1, total_functions // 10)
+        for function_index, fn in enumerate(functions, 1):
+            if function_index == 1 or function_index % progress_step == 0 or function_index == total_functions:
+                report("Generating", f"code: {function_index}/{total_functions} functions")
             if self.inline_standalone_main and fn["name"] == "main":
                 continue
             # Align public function entry points as LLVM does. Frequently
@@ -1677,10 +1679,7 @@ class Compiler:
             lines.append("section .rodata")
             for label, values in self.match_value_tables:
                 lines.append("align 8")
-                lines.append(
-                    f"{label}: dq "
-                    + ", ".join(str(value & ((1 << 64) - 1)) for value in values)
-                )
+                lines.append(f"{label}: dq " + ", ".join(str(value & ((1 << 64) - 1)) for value in values))
             lines.append("")
         if self.float64_vector_constants:
             lines.append("section .rodata")
@@ -1711,6 +1710,7 @@ class Compiler:
                 "",
             ]
         lines += ["section .note.GNU-stack noalloc noexec nowrite progbits", ""]
+        report("Peephole", "pass 1")
         assembly = eliminate_redundant_xmm_parking(peephole_assembly("\n".join(lines)))
         # Manifests intentionally expose whole modules, but the generated
         # program should declare only the external symbols it really references.
@@ -1742,14 +1742,13 @@ class Compiler:
                 for symbol in names:
                     if symbol in code_tokens:
                         used_externals.add(symbol)
-                    elif _ASM_TOKEN.fullmatch(symbol) is None:
+                    elif _ASM_TOKEN.fullmatch(symbol) is None and re.search(
+                        rf"(?<![A-Za-z0-9_.$?@]){re.escape(symbol)}(?![A-Za-z0-9_.$?@])",
+                        code_text,
+                    ):
                         # A symbol with characters outside the identifier class
                         # cannot be tokenized; keep the exact boundary search.
-                        if re.search(
-                            rf"(?<![A-Za-z0-9_.$?@]){re.escape(symbol)}(?![A-Za-z0-9_.$?@])",
-                            code_text,
-                        ):
-                            used_externals.add(symbol)
+                        used_externals.add(symbol)
             assembly = (
                 "\n".join(
                     line
@@ -1763,9 +1762,11 @@ class Compiler:
         # move dead, and removing a store lets a push/pop pair collapse. Run
         # the existing rules to a fixed point so every emitted function gets
         # the second-order wins, not just the first ones a single pass sees.
-        for _ in range(8):
+        for pass_number in range(2, 10):
+            report("Peephole", f"pass {pass_number}")
             optimized = peephole_assembly(assembly)
             if optimized == assembly:
                 break
             assembly = optimized
+        report("Finalizing", "removing dead code")
         return align_function_entries(drop_unused_frames(strip_dead_assembly(assembly)))

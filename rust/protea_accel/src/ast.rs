@@ -83,7 +83,10 @@ pub fn ast_names(value: &Bound<'_, PyAny>) -> Vec<String> {
 
 fn collect_updated_names(value: &Bound<'_, PyAny>, names: &mut HashSet<String>) {
     if let Ok(dict) = value.cast::<PyDict>() {
-        if matches!(dict_kind(&dict).as_deref(), Some("postfix") | Some("prefix")) {
+        if matches!(
+            dict_kind(&dict).as_deref(),
+            Some("postfix") | Some("prefix")
+        ) {
             if let Some(target) = dict.get_item("target").ok().flatten() {
                 if let Ok(target_dict) = target.cast::<PyDict>() {
                     if dict_kind(&target_dict).as_deref() == Some("var") {
@@ -127,7 +130,7 @@ fn count_calls(value: &Bound<'_, PyAny>) -> usize {
                         .unwrap_or(false),
                     Err(_) => false,
                 },
-                None => false,
+                _ => false,
             };
             if !lowered {
                 own = 1;
@@ -246,9 +249,14 @@ fn nonintrinsic_call_count(value: &Bound<'_, PyAny>) -> usize {
         }
         count
     } else if let Ok(list) = value.cast::<PyList>() {
-        list.iter().map(|child| nonintrinsic_call_count(&child)).sum()
+        list.iter()
+            .map(|child| nonintrinsic_call_count(&child))
+            .sum()
     } else if let Ok(tuple) = value.cast::<PyTuple>() {
-        tuple.iter().map(|child| nonintrinsic_call_count(&child)).sum()
+        tuple
+            .iter()
+            .map(|child| nonintrinsic_call_count(&child))
+            .sum()
     } else {
         0
     }
@@ -294,9 +302,16 @@ fn staging_pressure(value: &Bound<'_, PyAny>) -> usize {
         }
         pressure
     } else if let Ok(list) = value.cast::<PyList>() {
-        list.iter().map(|child| staging_pressure(&child)).max().unwrap_or(0)
+        list.iter()
+            .map(|child| staging_pressure(&child))
+            .max()
+            .unwrap_or(0)
     } else if let Ok(tuple) = value.cast::<PyTuple>() {
-        tuple.iter().map(|child| staging_pressure(&child)).max().unwrap_or(0)
+        tuple
+            .iter()
+            .map(|child| staging_pressure(&child))
+            .max()
+            .unwrap_or(0)
     } else {
         0
     }
@@ -436,8 +451,21 @@ pub fn ast_find_range_call_args(value: &Bound<'_, PyAny>) -> Vec<Py<PyAny>> {
 
 fn collect_slice_literal_nodes(value: &Bound<'_, PyAny>, result: &mut Vec<Py<PyAny>>) {
     if let Ok(dict) = value.cast::<PyDict>() {
-        if dict_kind(&dict).as_deref() == Some("unary") && dict.get_item("op").ok().flatten().and_then(|v| v.extract::<String>().ok()).as_deref() == Some("&") {
-            let fixed = dict.get_item("_slice_fixed").ok().flatten().map(|v| v.is_truthy().unwrap_or(false)).unwrap_or(false);
+        if dict_kind(&dict).as_deref() == Some("unary")
+            && dict
+                .get_item("op")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract::<String>().ok())
+                .as_deref()
+                == Some("&")
+        {
+            let fixed = dict
+                .get_item("_slice_fixed")
+                .ok()
+                .flatten()
+                .map(|v| v.is_truthy().unwrap_or(false))
+                .unwrap_or(false);
             if fixed {
                 if let Some(inner) = dict.get_item("value").ok().flatten() {
                     if let Ok(inner_dict) = inner.cast::<PyDict>() {
@@ -487,7 +515,11 @@ fn collect_address_taken_blocks(
     if let Ok(dict) = value.cast::<PyDict>() {
         if dict_kind(&dict).as_deref() == Some("unary")
             && matches!(
-                dict.get_item("op").ok().flatten().and_then(|v| v.extract::<String>().ok()).as_deref(),
+                dict.get_item("op")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.extract::<String>().ok())
+                    .as_deref(),
                 Some("&") | Some("&mut") | Some("&raw")
             )
         {
@@ -554,7 +586,11 @@ fn collect_address_taken_names(value: &Bound<'_, PyAny>, names: &mut HashSet<Str
     if let Ok(dict) = value.cast::<PyDict>() {
         if dict_kind(&dict).as_deref() == Some("unary")
             && matches!(
-                dict.get_item("op").ok().flatten().and_then(|v| v.extract::<String>().ok()).as_deref(),
+                dict.get_item("op")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.extract::<String>().ok())
+                    .as_deref(),
                 Some("&") | Some("&mut") | Some("&raw")
             )
         {
@@ -611,12 +647,7 @@ pub fn ast_address_taken_names(value: &Bound<'_, PyAny>) -> Vec<String> {
     names.into_iter().collect()
 }
 
-fn fill_locations(
-    value: &Bound<'_, PyAny>,
-    line: i64,
-    col: i64,
-    path: Option<&str>,
-) {
+fn fill_locations(value: &Bound<'_, PyAny>, line: i64, col: i64, path: Option<&str>) {
     if let Ok(dict) = value.cast::<PyDict>() {
         let has_kind = dict
             .get_item("kind")
@@ -634,7 +665,10 @@ fn fill_locations(
         }
         for (key, child) in dict.iter() {
             let key_name = key.extract::<String>().ok();
-            if matches!(key_name.as_deref(), Some("_line") | Some("_col") | Some("_path")) {
+            if matches!(
+                key_name.as_deref(),
+                Some("_line") | Some("_col") | Some("_path")
+            ) {
                 continue;
             }
             fill_locations(&child, line, col, path);
@@ -651,11 +685,6 @@ fn fill_locations(
 }
 
 #[pyfunction]
-pub fn ast_fill_locations(
-    value: &Bound<'_, PyAny>,
-    line: i64,
-    col: i64,
-    path: Option<String>,
-) {
+pub fn ast_fill_locations(value: &Bound<'_, PyAny>, line: i64, col: i64, path: Option<String>) {
     fill_locations(value, line, col, path.as_deref());
 }

@@ -118,6 +118,9 @@ pub const {
 pub const {
     AUDIO_RATE: i64 = 48000,
     AUDIO_CHUNK_FRAMES: i64 = 1024,
+    AUDIO_BATCH_CHUNKS: i64 = 8,
+    AUDIO_BATCH_FRAMES: i64 = 8192,
+    AUDIO_PREFILL_BATCHES: i64 = 2,
     AUDIO_SAMPLE_PEAK: i64 = 30000,
     DEFAULT_MUSIC_VOLUME: i64 = 65,
     DEFAULT_SFX_VOLUME: i64 = 80
@@ -1040,7 +1043,9 @@ var {
     engine_stop: i64 = 0,
     engine_request: i64 = -1,
     engine_start_step: i64 = 0,
-    engine_request_seq: i64 = 0
+    engine_request_seq: i64 = 0,
+    engine_started_seq: i64 = -1,
+    engine_anchor_ns: i64 = 0
 };
 // Percentages applied by the mixer: music sits under the effects by default.
 var {music_volume: i64 = DEFAULT_MUSIC_VOLUME, sfx_volume: i64 = DEFAULT_SFX_VOLUME};
@@ -1103,6 +1108,21 @@ pub fn request_track(track: i64) {
 
 // Restart the requested track from a step, keeping the current track id so
 // the worker knows this is a fresh playback request rather than a poll.
+pub fn request_sequence() -> i64 {
+    atomic::load(&raw engine_request_seq)
+}
+
+// Sequence of the request the worker has actually started, and the wall clock
+// time (ns) when its first chunk began to play. The editor uses both to align
+// its playhead with the sound instead of guessing from the frame clock.
+pub fn started_sequence() -> i64 {
+    atomic::load(&raw engine_started_seq)
+}
+
+pub fn anchor_ns() -> i64 {
+    atomic::load(&raw engine_anchor_ns)
+}
+
 pub fn request_track_from(track: i64, step: i64) {
     var start: i64 = step;
     if start < 0 {
@@ -1198,13 +1218,16 @@ fn voice_from_note(note: i64) -> Voice {
 @unsafe
 pub fn engine_worker(argument: *u8) {
     var {
-        samples: i16[2048] = [0; 2048],
+        samples: i16[16384] = [0; 16384],
         mix: f64[1024] = [0.0; 1024],
         sfx: Voice = empty_voice(),
         sfx_active: bool = false,
         song: Music = empty_music(),
         current_track: i64 = -1,
         current_seq: i64 = 0,
+        batch_frames: i64 = 0,
+        prefill_chunks: i64 = AUDIO_PREFILL_BATCHES * AUDIO_BATCH_CHUNKS,
+        anchor_pending: bool = false,
         next_ns: i64 = 0
     };
     while true {
@@ -1225,6 +1248,20 @@ pub fn engine_worker(argument: *u8) {
                     }
                     song.step = from_step;
                     song.step_left = 0.0;
+                }
+                // Drop buffered audio from the previous position before the
+                // new step starts, so a preview begins exactly where asked.
+                if engine_fd >= 0 {
+                    io::audio_flush(engine_fd);
+                }
+                batch_frames = 0;
+                next_ns = 0;
+                prefill_chunks = AUDIO_PREFILL_BATCHES * AUDIO_BATCH_CHUNKS;
+                anchor_pending = true;
+            } else {
+                atomic::{
+                    store(&raw engine_started_seq, current_seq),
+                    store(&raw engine_anchor_ns, 0),
                 }
             }
         } else if requested != current_track {
@@ -1277,27 +1314,72 @@ pub fn engine_worker(argument: *u8) {
                 value = -1.0
             }
             let sample: i16 = (value * (AUDIO_SAMPLE_PEAK as f64)) as i16;
-            samples[index * 2] = sample;
-            samples[index * 2 + 1] = sample;
+            let out_index: i64 = (batch_frames + index) * 2;
+            samples[out_index] = sample;
+            samples[out_index + 1] = sample;
             index += 1;
         }
-        // Short writes are expected on a non-blocking ALSA device.
-        let _ = io::audio_write(engine_fd, &raw samples[0], AUDIO_CHUNK_FRAMES);
-        // Absolute pacing keeps generation from running ahead of playback.
-        var {now: i64 = 0, clock_error: error? = null};
-        now, clock_error = time::now_ns();
-        if clock_error == null {
-            if next_ns == 0 {
-                next_ns = now
+        batch_frames += AUDIO_CHUNK_FRAMES;
+        if batch_frames >= AUDIO_BATCH_FRAMES {
+            // Write at least one hardware period per call: the deep-buffer
+            // device on this class of hardware rejects writes smaller than
+            // its period and reports XRUN (EPIPE) right away.
+            var written: i64 = 0;
+            var attempts: i64 = 0;
+            while written < AUDIO_BATCH_FRAMES && attempts < 50 {
+                let accepted: i64 = io::audio_write(
+                    engine_fd,
+                    &raw samples[written * 2],
+                    AUDIO_BATCH_FRAMES - written
+                );
+                if accepted > 0 {
+                    written += accepted
+                } else if accepted < 0 {
+                    written = AUDIO_BATCH_FRAMES
+                } else {
+                    thread::sleep_ms(1);
+                }
+                attempts += 1;
             }
-            next_ns += engine_chunk_ns;
-            if now < next_ns {
-                thread::sleep_ms((next_ns - now + 999999) / 1000000);
-            } else if now > next_ns + 100000000 {
-                next_ns = now
+            batch_frames = 0;
+            if anchor_pending {
+                var {anchor_now: i64 = 0, anchor_error: error? = null};
+                anchor_now, anchor_error = time::now_ns();
+                if anchor_error == null {
+                    atomic::{
+                        store(&raw engine_started_seq, current_seq),
+                        store(&raw engine_anchor_ns, anchor_now),
+                    }
+                }
+                anchor_pending = false;
             }
-        } else {
-            thread::sleep_ms(AUDIO_FALLBACK_SLEEP_MS);
+        }
+        // Fill a couple of batches before pacing so the first delay never
+        // lets the hardware consume all queued frames and report an underrun.
+        var skip_pacing: bool = false;
+        if prefill_chunks > 0 {
+            prefill_chunks -= 1;
+            if prefill_chunks > 0 {
+                skip_pacing = true
+            }
+        }
+        if !skip_pacing {
+            // Absolute pacing keeps generation from running ahead of playback.
+            var {now: i64 = 0, clock_error: error? = null};
+            now, clock_error = time::now_ns();
+            if clock_error == null {
+                if next_ns == 0 {
+                    next_ns = now
+                }
+                next_ns += engine_chunk_ns;
+                if now < next_ns {
+                    thread::sleep_ms((next_ns - now + 999999) / 1000000);
+                } else if now > next_ns + 100000000 {
+                    next_ns = now
+                }
+            } else {
+                thread::sleep_ms(AUDIO_FALLBACK_SLEEP_MS);
+            }
         }
     }
 }

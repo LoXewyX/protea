@@ -30,8 +30,8 @@ tree and agree with `benchmarks/containers/RESULTS.md`, which records
 100/98/96/99 for the same 1 000-member `std::hashmap`; the C baseline of that
 directory still reproduces to within 2 ns today (61/43/48/63 measured against
 61/45/49/65 recorded), so the machine has not drifted. Whether the ~100 ns rows
-are a regression from the ~40 ns ones cannot be checked: both `lib/std/hashmap/`
-and `lib/std/map/` are untracked files with no history to diff against.
+are a regression from the ~40 ns ones cannot be checked: both `stdlib/std/hashmap/`
+and `stdlib/std/map/` are untracked files with no history to diff against.
 
 The 50 000 row is the largest that fits the shared 64 MB arena pool
 (`std::arena` never returns storage before the process exits), which is why the

@@ -58,11 +58,7 @@ class CallsMixin:
         if pad:
             self.emit("sub rsp, 8")
         external = self.compiler.externs.get(name)
-        target = (
-            external.get("link_name", name)
-            if external is not None
-            else self.compiler.symbol_for(name)
-        )
+        target = external.get("link_name", name) if external is not None else self.compiler.symbol_for(name)
         self.emit(f"call {target}")
         if pad:
             self.emit("add rsp, 8")
@@ -72,16 +68,14 @@ class CallsMixin:
         # its pending sync is done. One parked into the shared spill slot does
         # not, and stays pending for whatever reads the mirror next.
         for local_name, xmm in homes.items():
-            if local_name in self.pending_home_syncs and not self._xmm_home_flush_operand(
-                local_name, xmm
-            ).startswith("["):
+            if local_name in self.pending_home_syncs and not self._xmm_home_flush_operand(local_name, xmm).startswith(
+                "["
+            ):
                 self.pending_home_syncs.pop(local_name)
-
 
     @staticmethod
     def _tail_scalar_type(typ: Any) -> bool:
         return is_numeric(typ) or typ in ("bool", "char")
-
 
     def _tail_call_target(self, node: Any) -> str | None:
         """Return a direct target when a scalar ret can be tail-called safely.
@@ -91,7 +85,7 @@ class CallsMixin:
         use the same register-only ret ABI. Pointer, string, range and
         aggregate calls keep the ordinary call/ret sequence.
         """
-        if not type(node) is dict or node.get("kind") != "call":
+        if type(node) is not dict or node.get("kind") != "call":
             return None
         # A tail jump would bypass the ordinary epilogue's deterministic
         # ownership/Drop cleanup. Keep a normal call until resources have been
@@ -128,16 +122,9 @@ class CallsMixin:
             except (ProteaError, KeyError, TypeError):
                 return None
         external = self.compiler.externs.get(name)
-        return (
-            external.get("link_name", name)
-            if external is not None
-            else self.compiler.symbol_for(name)
-        )
+        return external.get("link_name", name) if external is not None else self.compiler.symbol_for(name)
 
-
-    def _tail_arg_is_deferred_param_update(
-        self, arg: dict[str, Any], param_name: str, param_type: Any
-    ) -> bool:
+    def _tail_arg_is_deferred_param_update(self, arg: dict[str, Any], param_name: str, param_type: Any) -> bool:
         """Whether a tail argument is a pure update of only its own parameter.
 
         Such an argument may be computed after the other tail arguments have
@@ -149,7 +136,7 @@ class CallsMixin:
             return False
 
         def pure(node: Any) -> bool:
-            if not type(node) is dict:
+            if type(node) is not dict:
                 return False
             kind = node.get("kind")
             if kind in ("int", "bool", "char"):
@@ -160,9 +147,23 @@ class CallsMixin:
                 return node.get("op") in ("+", "-", "!", "~") and pure(node.get("value"))
             if kind == "binary":
                 return (
-                    node.get("op") in (
-                        "+", "-", "*", "&", "|", "^", "<<", ">>", ">>>",
-                        "==", "!=", "<", "<=", ">", ">=",
+                    node.get("op")
+                    in (
+                        "+",
+                        "-",
+                        "*",
+                        "&",
+                        "|",
+                        "^",
+                        "<<",
+                        ">>",
+                        ">>>",
+                        "==",
+                        "!=",
+                        "<",
+                        "<=",
+                        ">",
+                        ">=",
                     )
                     and pure(node.get("left"))
                     and pure(node.get("right"))
@@ -172,7 +173,6 @@ class CallsMixin:
             return False
 
         return pure(arg) and param_name in self._var_occurrences([arg])
-
 
     def gen_expr_call(self, node: dict[str, Any], *, tail_call: bool = False) -> None:
         if self.defers:
@@ -197,7 +197,12 @@ class CallsMixin:
             name == "string_as_str"
             or name.endswith("__as_str")
             or name.endswith("string_as_str")
-            or (len(args) == 1 and isinstance(self.expr_type(args[0]), (ArrayType, DynamicArrayType)) and self.expr_type(args[0]).element == "i8" and (name.endswith("____as_ref") or name.endswith("____deref")))
+            or (
+                len(args) == 1
+                and isinstance(self.expr_type(args[0]), (ArrayType, DynamicArrayType))
+                and self.expr_type(args[0]).element == "i8"
+                and (name.endswith("____as_ref") or name.endswith("____deref"))
+            )
         )
         if _is_str_view_accessor and len(args) == 1:
             arg_type = self.expr_type(args[0])
@@ -216,7 +221,11 @@ class CallsMixin:
                 self.emit("xor edx, edx")
                 self.emit(f"{done_label}:")
                 return
-        if (name in ("string_str_as_ptr", "string_str_byte_len") or name.endswith("__str__as_ptr") or name.endswith("__str__byte_len")) and len(args) == 1:
+        if (
+            name in ("string_str_as_ptr", "string_str_byte_len")
+            or name.endswith("__str__as_ptr")
+            or name.endswith("__str__byte_len")
+        ) and len(args) == 1:
             arg_type = self.expr_type(args[0])
             if is_str_type(arg_type):
                 self.gen_expr(args[0])
@@ -655,11 +664,7 @@ class CallsMixin:
             last_index = len(args) - 1
             for index, arg in enumerate(args):
                 target = self_tail_dests[index]
-                later_reads = (
-                    set()
-                    if index == last_index
-                    else set(self._var_occurrences(args[index + 1:]))
-                )
+                later_reads = set() if index == last_index else set(self._var_occurrences(args[index + 1 :]))
                 dest_name = self.fn["params"][index][0]
                 if dest_name not in later_reads:
                     if target != "rax" and self.gen_scalar_expr_into_register(arg, target):
@@ -668,9 +673,7 @@ class CallsMixin:
                     if target != "rax":
                         self.emit(f"mov {target}, rax")
                     continue
-                if self._tail_arg_is_deferred_param_update(
-                    arg, dest_name, self.fn["params"][index][1]
-                ):
+                if self._tail_arg_is_deferred_param_update(arg, dest_name, self.fn["params"][index][1]):
                     deferred_tail_args.append((index, target))
                     continue
                 self.gen_expr(arg)
@@ -707,12 +710,7 @@ class CallsMixin:
 
             direct_slots = {0: "rdi", 1: "rsi", 4: "r8", 5: "r9"}
             no_division = all(self._call_argument_without_division(arg) for arg in args)
-            if (
-                no_division
-                and not channel_preloaded
-                and spsc_send_payload_reg is None
-                and all(safe)
-            ):
+            if no_division and not channel_preloaded and spsc_send_payload_reg is None and all(safe):
                 # Every argument is pure scalar arithmetic. RDI/RSI/R8/R9 are
                 # not backend scratch, and RDX stays free because no argument
                 # uses division or remainder. Stage the RCX-bound argument last
@@ -1047,7 +1045,6 @@ class CallsMixin:
             if self._call_returns_in_xmm(sig, protea_callee):
                 self.emit("movd eax, xmm0" if sig["ret"] == "f32" else "movq rax, xmm0")
 
-
     def _emit_split_abi_arguments(
         self,
         name: str,
@@ -1071,8 +1068,7 @@ class CallsMixin:
             # argument directly, so leave those to the general loop.
             lone_type = sig["params"][0][1]
             if is_str_type(lone_type) or (
-                not self._float_parameter(lone_type)
-                and not self._call_argument_fastpath_safe(args[0])
+                not self._float_parameter(lone_type) and not self._call_argument_fastpath_safe(args[0])
             ):
                 self._emit_single_argument_destination(args[0], lone_type)
                 return
@@ -1080,9 +1076,7 @@ class CallsMixin:
         staged: list[tuple[str, str]] = []  # (register, class) in push order
         gp_index = 0
         sse_index = 0
-        for index, (arg, (_param_name, param_type)) in enumerate(
-            zip(args, sig["params"], strict=False)
-        ):
+        for index, (arg, (_param_name, param_type)) in enumerate(zip(args, sig["params"], strict=False)):
             later = args[index + 1 :]
             later_params = sig["params"][index + 1 :]
             # A later floating-point argument that is a leaf or a pure tree
@@ -1094,10 +1088,7 @@ class CallsMixin:
                 self._argument_avoids_xmm(item)
                 or (
                     self._float_parameter(later_param)
-                    and (
-                        self._float_argument_is_leaf(item)
-                        or (later_param == "f64" and self._is_float64_tree(item))
-                    )
+                    and (self._float_argument_is_leaf(item) or (later_param == "f64" and self._is_float64_tree(item)))
                 )
                 for item, (_later_name, later_param) in zip(later, later_params, strict=False)
             )
@@ -1106,11 +1097,7 @@ class CallsMixin:
                 sse_index += 1
                 if param_type == "f64" and later_sse_placed and self._float_argument_is_leaf(arg):
                     self._emit_float64_tree_into_home(arg, dest)
-                elif (
-                    later_sse_placed
-                    and param_type == "f64"
-                    and self._is_float64_tree(arg)
-                ):
+                elif later_sse_placed and param_type == "f64" and self._is_float64_tree(arg):
                     # A pure f64 tree is computed in XMM registers, so writing
                     # it straight into the argument register saves the trip
                     # through RAX and back (`movq rax, xmm0` / `movq xmm0, rax`)
@@ -1167,7 +1154,6 @@ class CallsMixin:
             else:
                 self.emit(f"mov {register}, rax")
 
-
     def _emit_single_argument_destination(self, arg: dict[str, Any], param_type: Any) -> None:
         """Evaluate a lone argument straight into its ABI register.
 
@@ -1186,7 +1172,6 @@ class CallsMixin:
         else:
             self.emit("mov rdi, rax")
 
-
     @staticmethod
     def _argument_avoids_xmm(node: Any) -> bool:
         """Whether evaluating `node` leaves XMM0-XMM7 untouched.
@@ -1203,10 +1188,9 @@ class CallsMixin:
             if node.get("_coerce_to") is not None and is_float_type(node["_coerce_to"]):
                 return False
             return all(FunctionCompiler._argument_avoids_xmm(value) for value in node.values())
-        if (type(node) is list or type(node) is tuple):
+        if type(node) is list or type(node) is tuple:
             return all(FunctionCompiler._argument_avoids_xmm(item) for item in node)
         return True
-
 
     @staticmethod
     def _float_argument_is_leaf(node: dict[str, Any]) -> bool:
@@ -1223,7 +1207,6 @@ class CallsMixin:
             return FunctionCompiler._float_argument_is_leaf(node.get("value", {}))
         return kind == "var" and node.get("_type") == "f64"
 
-
     @staticmethod
     def _call_returns_in_xmm(sig: dict[str, Any], protea_callee: bool) -> bool:
         """Whether a call delivers an `f32`/`f64` result in XMM0.
@@ -1233,7 +1216,6 @@ class CallsMixin:
         """
         return sig.get("ret") in ("f32", "f64") and sig.get("abi") == "C"
 
-
     @staticmethod
     def _float_parameter(typ: Any) -> bool:
         """Whether a parameter travels in an XMM register.
@@ -1242,7 +1224,6 @@ class CallsMixin:
         than the XMM lowering, so the bit pattern is the useful value there.
         """
         return typ in ("f32", "f64")
-
 
     def _param_slots(self) -> list[tuple[str, Any, str, int]]:
         """Machine location of every declared parameter.
@@ -1274,7 +1255,6 @@ class CallsMixin:
             gp += count
         return slots
 
-
     def _struct_ret_slot(self) -> int | None:
         """Argument register carrying the hidden destination of a by-value value.
 
@@ -1294,7 +1274,6 @@ class CallsMixin:
                 f"function {self.name}: an aggregate return leaves no System V argument register for its destination pointer"
             )
         return index
-
 
     def _body_has_self_tail_call(self) -> bool:
         """Whether the body contains a call to this function.
@@ -1328,7 +1307,7 @@ class CallsMixin:
                         return
                 for child in value.values():
                     walk(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     walk(child)
 

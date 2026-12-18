@@ -1,4 +1,5 @@
 """Differential tests: results must agree across optimization levels."""
+
 from __future__ import annotations
 
 import shutil
@@ -23,18 +24,22 @@ class DifferentialOptimizationTests(unittest.TestCase):
                 for level in range(4):
                     executable = tempdir / f"{example}-O{level}"
                     subprocess.run(
-                        [str(ROOT / "proteac.py"), str(source), f"-O{level}",
-                         "-o", str(executable)],
-                        cwd=ROOT, check=True, text=True, capture_output=True,
+                        [str(ROOT / "proteac.py"), str(source), f"-O{level}", "-o", str(executable)],
+                        cwd=ROOT,
+                        check=True,
+                        text=True,
+                        capture_output=True,
                     )
                     result = subprocess.run(
-                        [str(executable)], check=True, capture_output=True, text=True,
+                        [str(executable)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
                     )
                     if expected is None:
                         expected = result.stdout
                     else:
-                        self.assertEqual(result.stdout, expected,
-                                         msg=f"{example} differs at -O{level}")
+                        self.assertEqual(result.stdout, expected, msg=f"{example} differs at -O{level}")
 
     # Programs that reach the register-allocation paths added for loops with
     # calls: the R10 expression scratch, the LICM guard that keeps cheap
@@ -115,15 +120,19 @@ fn main() {
                 for level in (0, 3):
                     executable = tempdir / f"{name}-O{level}"
                     subprocess.run(
-                        [str(ROOT / "proteac.py"), str(source), f"-O{level}",
-                         "-o", str(executable)],
-                        cwd=ROOT, check=True, text=True, capture_output=True,
+                        [str(ROOT / "proteac.py"), str(source), f"-O{level}", "-o", str(executable)],
+                        cwd=ROOT,
+                        check=True,
+                        text=True,
+                        capture_output=True,
                     )
                     result = subprocess.run(
-                        [str(executable)], check=True, capture_output=True, text=True,
+                        [str(executable)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
                     )
                     if expected is None:
                         expected = result.stdout
                     else:
-                        self.assertEqual(result.stdout, expected,
-                                         msg=f"{name} differs at -O{level}")
+                        self.assertEqual(result.stdout, expected, msg=f"{name} differs at -O{level}")

@@ -73,8 +73,6 @@ fn main() -> error? {
     if failure != null {
         ret failure
     }
-    app.scene = SCENE_MUSIC;
-    app.next_scene = SCENE_MUSIC;
     var w: World = World {
         rng: random::seed_from_time(),
         best: 0.0,
@@ -267,6 +265,7 @@ fn main() -> error? {
         editor_col: 0,
         editor_row: 60,
         editor_play_start: 0.0,
+        editor_play_token: 0,
         editor_sel_on: false,
         editor_sel_dragging: false,
         editor_sel_col0: 0,

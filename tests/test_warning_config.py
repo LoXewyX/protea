@@ -37,7 +37,7 @@ def make_project(temp: Path, warnings: str) -> Path:
 
             [build]
             source = "src/main.p"
-            std-path = "{ROOT / 'lib'}"
+            std-path = "{ROOT / "stdlib"}"
 
             {warnings}
             """
@@ -53,7 +53,7 @@ def compile_with(source_text: str, **kwargs: object) -> str:
         path = Path(temp) / "main.p"
         path.write_text(textwrap.dedent(source_text), encoding="utf-8")
         with contextlib.redirect_stderr(stderr):
-            compile_source(path, std_path=ROOT / "lib", **kwargs)
+            compile_source(path, std_path=ROOT / "stdlib", **kwargs)
     return stderr.getvalue()
 
 

@@ -65,7 +65,7 @@ why it is measured on its own:
 Subtracting that baseline from the rows above isolates the table: at 50 000
 members a lookup costs **~101 ns in Protea and ~30 ns in C and in Rust with the
 same hash**, so `std::hashmap` is about 3.4x the C table for a hit. The gap is
-inside one operation -- the FNV loop in `lib/std/hashmap/hashmap.p` runs a
+inside one operation -- the FNV loop in `stdlib/std/hashmap/hashmap.p` runs a
 per-byte `if byte < 0 { byte += 256 }` sign fixup (C casts to `unsigned char`)
 and the slot-region helpers recompute their base pointers on every probe -- but
 that is code reading, not a measurement, and it is the next thing to attack.

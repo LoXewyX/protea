@@ -33,7 +33,7 @@ from .typesys import (
 )
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_STD_ROOT = _PROJECT_ROOT / "lib" / "std"
+_STD_ROOT = _PROJECT_ROOT / "stdlib" / "std"
 _MANIFEST_SUFFIX = ".pmod.yaml"
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
@@ -48,18 +48,9 @@ _AGGREGATE_TYPES = (
 )
 
 _DEFAULT_FIELD_ERRORS = {
-    "reference": (
-        "type {owner}: field {field!r} has type {type!r}, which "
-        "@derive({derive}) cannot read back"
-    ),
-    "aggregate": (
-        "type {owner}: field {field!r} has type {type}, which "
-        "@derive({derive}) does not support"
-    ),
-    "unsupported": (
-        "type {owner}: field {field!r} has type {type!r}, which "
-        "@derive({derive}) does not support"
-    ),
+    "reference": ("type {owner}: field {field!r} has type {type!r}, which @derive({derive}) cannot read back"),
+    "aggregate": ("type {owner}: field {field!r} has type {type}, which @derive({derive}) does not support"),
+    "unsupported": ("type {owner}: field {field!r} has type {type!r}, which @derive({derive}) does not support"),
 }
 
 
@@ -85,9 +76,7 @@ def _manifest_entries(data: dict[str, Any], key: str, path: Path) -> list[dict[s
     entries: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
-            raise ProteaError(
-                f"invalid {key!r} entry in module manifest {path}: expected a name"
-            )
+            raise ProteaError(f"invalid {key!r} entry in module manifest {path}: expected a name")
         entries.append(item)
     return entries
 
@@ -96,7 +85,7 @@ def _manifest_entries(data: dict[str, Any], key: str, path: Path) -> list[dict[s
 def load_spec() -> dict[str, Any]:
     """Merge the attribute and derive declarations of every std manifest.
 
-    Scanning ``lib/std`` keeps each module self-contained: a module only has to
+    Scanning ``stdlib/std`` keeps each module self-contained: a module only has to
     declare its attributes or derives in its own directory next to its
     ``.p``/``.asm`` sources.  Every entry records the manifest it came from so relative
     template paths can be resolved without a central lookup table.
@@ -128,10 +117,7 @@ def load_spec() -> dict[str, Any]:
             item["_manifest"] = path
             previous = attributes.get(item["name"])
             if previous is not None:
-                raise ProteaError(
-                    f"attribute {item['name']!r} is declared by both "
-                    f"{previous['_manifest']} and {path}"
-                )
+                raise ProteaError(f"attribute {item['name']!r} is declared by both {previous['_manifest']} and {path}")
             attributes[item["name"]] = item
 
         for entry in _manifest_entries(data, "derives", path):
@@ -140,10 +126,7 @@ def load_spec() -> dict[str, Any]:
             item["_manifest"] = path
             previous = derives.get(item["name"])
             if previous is not None:
-                raise ProteaError(
-                    f"derive {item['name']!r} is declared by both "
-                    f"{previous['_manifest']} and {path}"
-                )
+                raise ProteaError(f"derive {item['name']!r} is declared by both {previous['_manifest']} and {path}")
             derives[item["name"]] = item
 
     return {"attributes": attributes, "derives": derives, "modules": modules}
@@ -174,7 +157,7 @@ def _split(template: str) -> list[tuple[str, str]]:
     position = 0
     for match in _TOKEN.finditer(template):
         if match.start() > position:
-            parts.append(("text", template[position:match.start()]))
+            parts.append(("text", template[position : match.start()]))
         tag = match.group(1).strip()
         if tag.startswith("#"):
             parts.append(("open", tag[1:].strip()))
@@ -239,6 +222,7 @@ def render_template(path: Path, context: dict[str, Any]) -> str:
 # Declarative derive field classification.
 # ---------------------------------------------------------------------------
 
+
 def _format_value(template: str, values: dict[str, Any]) -> str:
     try:
         return template.format(**values)
@@ -261,9 +245,7 @@ def _field_error(
             {
                 "owner": owner,
                 "field": field_name,
-                "type": type_name(field_type)
-                if kind == "aggregate"
-                else str(field_type),
+                "type": type_name(field_type) if kind == "aggregate" else str(field_type),
                 "derive": spec["name"],
             },
         )
@@ -289,9 +271,7 @@ def _match_kind(kind_spec: dict[str, Any], field_type: str) -> dict[str, Any] | 
     return merged
 
 
-def _field_contexts(
-    spec: dict[str, Any], declaration: dict[str, Any]
-) -> list[dict[str, Any]]:
+def _field_contexts(spec: dict[str, Any], declaration: dict[str, Any]) -> list[dict[str, Any]]:
     """Build the template context for every field of a named-field type."""
     kinds = spec.get("field_kinds") or []
     if not kinds:
@@ -348,39 +328,24 @@ def _field_contexts(
                 context["writer"] = _format_value(str(matched["writer"]), values)
             if matched.get("reader"):
                 context["reader"] = _format_value(str(matched["reader"]), values)
-            default_write = (
-                "self.{name}"
-                if field_type == number_type
-                else "self.{name} as {number_type}"
-            )
-            context["write_expr"] = _format_value(
-                str(matched.get("write_expr", default_write)), values
-            )
-            context["read_cast"] = _format_value(
-                str(matched.get("read_cast", "")), values
-            )
+            default_write = "self.{name}" if field_type == number_type else "self.{name} as {number_type}"
+            context["write_expr"] = _format_value(str(matched.get("write_expr", default_write)), values)
+            context["read_cast"] = _format_value(str(matched.get("read_cast", "")), values)
         fields.append(context)
     return fields
 
 
-def derive_methods(
-    parser, declaration: dict[str, Any], name: str
-) -> list[dict[str, Any]]:
+def derive_methods(parser, declaration: dict[str, Any], name: str) -> list[dict[str, Any]]:
     """Render and parse the template declared for one derive."""
     spec = load_spec()["derives"].get(name)
     if spec is None:
-        raise ProteaError(
-            f"derive {name!r} is not defined in any lib/std/**/*.pmod.yaml manifest"
-        )
+        raise ProteaError(f"derive {name!r} is not defined in any stdlib/std/**/*.pmod.yaml manifest")
     template = spec.get("template")
     if not template:
         return []
 
     path = template_path(Path(spec["_manifest"]), str(template), name)
-    comparisons = [
-        f"self.{field_name} == other.{field_name}"
-        for field_name, _field_type in declaration["fields"]
-    ]
+    comparisons = [f"self.{field_name} == other.{field_name}" for field_name, _field_type in declaration["fields"]]
     context = {
         "type": declaration["name"],
         "fields": _field_contexts(spec, declaration),
@@ -392,8 +357,4 @@ def derive_methods(
     from .parser import Parser
 
     generated = Parser(tokenize(source), path=parser.path).parse()
-    return [
-        method
-        for implementation in generated.get("impls", [])
-        for method in implementation.get("methods", [])
-    ]
+    return [method for implementation in generated.get("impls", []) for method in implementation.get("methods", [])]

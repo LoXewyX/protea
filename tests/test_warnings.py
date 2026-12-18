@@ -27,7 +27,7 @@ class WarningTests(unittest.TestCase):
                 compile_source(
                     path,
                     test_mode=False,
-                    std_path=ROOT / "lib",
+                    std_path=ROOT / "stdlib",
                     deny_warnings=deny_warnings,
                 )
         return stderr.getvalue()
@@ -97,9 +97,11 @@ class WarningTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            base = [str(ROOT / "proteac.py"), str(path), "--std-path", str(ROOT / "lib")]
+            base = [str(ROOT / "proteac.py"), str(path), "--std-path", str(ROOT / "stdlib")]
             allowed = subprocess.run(base + ["--check"], cwd=ROOT, capture_output=True, text=True, timeout=60)
-            denied = subprocess.run(base + ["--check", "--deny-warnings"], cwd=ROOT, capture_output=True, text=True, timeout=60)
+            denied = subprocess.run(
+                base + ["--check", "--deny-warnings"], cwd=ROOT, capture_output=True, text=True, timeout=60
+            )
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
         self.assertIn("warning[W0101]", allowed.stderr)
         self.assertEqual(denied.returncode, 1)
@@ -175,9 +177,7 @@ class WarningTests(unittest.TestCase):
         self.assertIn("statement after `skip` is unreachable", stderr)
 
     def test_warning_record_and_rendering(self):
-        warning = ProteaWarning(
-            "@unused is unnecessary", code="W0101", path="main.p", line=3, col=5
-        )
+        warning = ProteaWarning("@unused is unnecessary", code="W0101", path="main.p", line=3, col=5)
         self.assertEqual(warning.severity, "warning")
         self.assertIn("warning[W0101]", render_error(warning, color=False))
         record = warning.to_dict()

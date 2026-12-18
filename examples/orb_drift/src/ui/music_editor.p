@@ -65,6 +65,10 @@ use game::{
         SCORE_STEPS,
         STEPS_PER_SECTION,
     },
+    clock_seconds,
+    music_anchor_seconds,
+    music_request_token,
+    music_started_token,
     number_width,
     text_width,
     SCENE_MENU,
@@ -78,15 +82,15 @@ const {
     EDITOR_HIGH_PITCH: i64 = 60,
     EDITOR_LOW_PITCH: i64 = -48,
     EDITOR_ROWS: i64 = 109,
-    EDITOR_VISIBLE_ROWS: i64 = 37,
+    EDITOR_VISIBLE_ROWS: i64 = 50,
     EDITOR_CELL_W: i64 = 44,
-    EDITOR_CELL_H: i64 = 7,
-    EDITOR_GRID_X: i64 = 126,
-    EDITOR_GRID_Y: i64 = 204,
+    EDITOR_CELL_H: i64 = 8,
+    EDITOR_GRID_X: i64 = 100,
+    EDITOR_GRID_Y: i64 = 220,
     EDITOR_DRUM_ROWS: i64 = 3,
-    EDITOR_DRUM_H: i64 = 42,
-    EDITOR_DRUM_CELL_H: i64 = 40,
-    EDITOR_SB_X: i64 = 833,
+    EDITOR_DRUM_H: i64 = 134,
+    EDITOR_DRUM_CELL_H: i64 = 132,
+    EDITOR_SB_X: i64 = 807,
     EDITOR_SB_W: i64 = 9,
     EDITOR_REPEAT_DELAY: f64 = 0.34,
     EDITOR_REPEAT_RATE: f64 = 0.055,
@@ -142,16 +146,32 @@ fn switch_editor_track(app: &mut App, w: &mut World, track: i64) {
     w.editor_solo_channel = -1;
     clear_selection(w);
     if was_playing {
-        w.editor_play_start = app.time;
+        w.editor_play_start = 0.0;
         w.editor_section = 0;
         w.editor_col = 0;
         audio::editor_music_from(app, track, 0);
+        w.editor_play_token = music_request_token();
     } else {
-        w.editor_play_start = 0.0
+        w.editor_play_start = 0.0;
+        w.editor_play_token = 0
     }
 }
 
-fn current_play_step(app: &App, w: &World, score: &i64[]) -> i64 {
+// Seconds elapsed since step 0 of the current playback, measured from the
+// moment the audio worker really started playing. Returns -1 while the request
+// has not started yet.
+fn editor_elapsed_seconds(w: &World) -> f64 {
+    if w.editor_play_token != music_started_token() {
+        ret -1.0
+    }
+    let anchor: f64 = music_anchor_seconds();
+    if anchor <= 0.0 {
+        ret -1.0
+    }
+    clock_seconds() - anchor + w.editor_play_start
+}
+
+fn current_play_step(w: &World, score: &i64[]) -> i64 {
     if !w.editor_playing {
         ret -1
     }
@@ -163,9 +183,9 @@ fn current_play_step(app: &App, w: &World, score: &i64[]) -> i64 {
     if step_seconds <= 0.001 {
         step_seconds = 0.2
     }
-    var elapsed: f64 = app.time - w.editor_play_start;
+    var elapsed: f64 = editor_elapsed_seconds(w);
     if elapsed < 0.0 {
-        elapsed = 0.0
+        ret -1
     }
     ((elapsed / step_seconds) as i64) % steps
 }
@@ -173,11 +193,18 @@ fn current_play_step(app: &App, w: &World, score: &i64[]) -> i64 {
 // Re-request the track from the current playhead without moving it, so edits
 // like channel solo apply while playback keeps its position.
 fn resync_editor_audio(app: &mut App, w: &mut World, score: &i64[]) {
-    let current_step: i64 = current_play_step(app, w, score);
+    let current_step: i64 = current_play_step(w, score);
     if current_step < 0 {
         ret
     }
+    let step_us: i64 = (*score)[SCORE_STEP_US];
+    var step_seconds: f64 = (step_us as f64) / 1000000.0;
+    if step_seconds <= 0.001 {
+        step_seconds = 0.2
+    }
+    w.editor_play_start = current_step as f64 * step_seconds;
     audio::editor_music_from(app, w.editor_track, current_step);
+    w.editor_play_token = music_request_token();
 }
 
 // Move the playhead to the start of a section. While playing, playback jumps
@@ -209,8 +236,9 @@ fn seek_editor_section(app: &mut App, w: &mut World, score: &i64[], section: i64
         var start_step: i64 = target * STEPS_PER_SECTION;
         if start_step < 0 { start_step = 0 }
         if start_step >= steps { start_step = steps - 1 }
-        w.editor_play_start = app.time - start_step as f64 * step_seconds;
+        w.editor_play_start = start_step as f64 * step_seconds;
         audio::editor_music_from(app, w.editor_track, start_step);
+        w.editor_play_token = music_request_token();
     }
 }
 
@@ -2306,7 +2334,7 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
     // Space (re)starts playback from the cursor, or pauses it at the exact step.
     if app.just_pressed(ACTION_SPACE) {
         if w.editor_playing {
-            let pause_step: i64 = current_play_step(app, w, score);
+            let pause_step: i64 = current_play_step(w, score);
             if pause_step >= 0 {
                 w.editor_section = pause_step / STEPS_PER_SECTION;
                 w.editor_col = pause_step % STEPS_PER_SECTION;
@@ -2325,11 +2353,12 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
             var step_seconds_space: f64 = (step_us_space as f64) / 1000000.0;
             if step_seconds_space <= 0.001 { step_seconds_space = 0.2 }
             w.editor_playing = true;
-            w.editor_play_start = app.time - space_start_step as f64 * step_seconds_space;
+            w.editor_play_start = space_start_step as f64 * step_seconds_space;
             audio::{
                 editor_music_from(app, w.editor_track, space_start_step),
                 sfx(app, audio::UI_MENU_START),
-            }
+            };
+            w.editor_play_token = music_request_token();
         }
     }
     var play_step: i64 = -1;
@@ -2339,21 +2368,24 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
         if step_seconds <= 0.001 {
             step_seconds = 0.2
         }
-        var elapsed: f64 = app.time - w.editor_play_start;
-        if elapsed < 0.0 {
-            elapsed = 0.0
-        }
-        play_step = ((elapsed / step_seconds) as i64) % steps;
-        w.editor_section = play_step / STEPS_PER_SECTION;
-        if w.editor_section < 0 {
-            w.editor_section = 0
-        }
-        if w.editor_section >= section_count {
-            w.editor_section = section_count - 1
-        }
-        if w.editor_section != old_section {
-            w.editor_sel_on = false;
-            w.editor_sel_dragging = false;
+        let raw_elapsed: f64 = editor_elapsed_seconds(w);
+        if raw_elapsed >= 0.0 {
+            var elapsed: f64 = raw_elapsed;
+            if elapsed < 0.0 {
+                elapsed = 0.0
+            }
+            play_step = ((elapsed / step_seconds) as i64) % steps;
+            w.editor_section = play_step / STEPS_PER_SECTION;
+            if w.editor_section < 0 {
+                w.editor_section = 0
+            }
+            if w.editor_section >= section_count {
+                w.editor_section = section_count - 1
+            }
+            if w.editor_section != old_section {
+                w.editor_sel_on = false;
+                w.editor_sel_dragging = false;
+            }
         }
     }
     let {
@@ -2375,44 +2407,59 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
     app.{
         fill_rect(0, 0, WIDTH, HEIGHT, rgb(7, 10, 24)),
         text_size(2),
-        text(44, 18, "MUSIC EDITOR", rgb(255, 228, 236)),
+        text(44, 12, "MUSIC EDITOR", rgb(255, 228, 236)),
         text_size(1),
-        text(44, 38, "TRACKER - FOLLOWS THE PLAYHEAD - NOTES, LENGTHS, BPM, CHANNELS, INSTRUMENTS, FX", rgb(205, 140, 168)),
+        text(44, 30, "TRACKER - FOLLOWS THE PLAYHEAD - NOTES, LENGTHS, BPM, CHANNELS, INSTRUMENTS, FX", rgb(205, 140, 168)),
+    }
+
+    // Track chips (MENU / COMBAT / BOSS) above the transport bar.
+    var track_index: i64 = 0;
+    while track_index < 3 {
+        if draw_chip(app,
+            make_box(44 + track_index * 148, 42, 140, 26),
+            track_name(track_index),
+            w.editor_track == track_index,
+            track_color(track_index)) {
+            switch_editor_track(app, w, track_index);
+            audio::sfx(app, audio::UI_MOVE);
+        }
+        track_index += 1;
     }
 
     // Transport control bar (FL Studio-like).
     let bpm_now: i64 = score_bpm(score);
     app.{
         text_size(1),
-        text(44, 64, "BPM", rgb(205, 140, 168)),
+        text(44, 80, "BPM", rgb(205, 140, 168)),
     }
-    if draw_chip(app, make_box(74, 58, 28, 26), "-", false, track_color_now) {
+    if draw_chip(app, make_box(74, 74, 28, 26), "-", false, track_color_now) {
         set_bpm(score, bpm_now - 1);
         commit_edit(w, score);
         audio::sfx(app, audio::UI_MOVE);
     }
-    app.number(108, 60, bpm_now, track_color_now, 3);
-    if draw_chip(app, make_box(165, 58, 28, 26), "+", false, track_color_now) {
+    app.number(108, 76, bpm_now, track_color_now, 3);
+    if draw_chip(app, make_box(165, 74, 28, 26), "+", false, track_color_now) {
         set_bpm(score, bpm_now + 1);
         commit_edit(w, score);
         audio::sfx(app, audio::UI_MOVE);
     }
     // START: move the playhead to the beginning. It does not start playback;
     // if already playing, the song jumps back to the first step.
-    if draw_chip_icon(app, make_box(210, 58, 62, 26), ICON_START, "START", track_color_now) {
+    if draw_chip_icon(app, make_box(210, 74, 62, 26), ICON_START, "START", track_color_now) {
         w.editor_section = 0;
         w.editor_col = 0;
         w.editor_sel_on = false;
         w.editor_sel_dragging = false;
         if w.editor_playing {
-            w.editor_play_start = app.time;
+            w.editor_play_start = 0.0;
             audio::editor_music_from(app, w.editor_track, 0);
+            w.editor_play_token = music_request_token();
         }
         audio::sfx(app, audio::UI_MENU_START);
     }
     // PLAY/STOP.
     if draw_chip_icon(app,
-        make_box(280, 58, 62, 26),
+        make_box(280, 74, 62, 26),
         if w.editor_playing { ICON_STOP + 32 } else { ICON_PLAY },
         if w.editor_playing { "STOP" } else { "PLAY" },
         track_color_now) {
@@ -2435,22 +2482,23 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
             var play_step_seconds: f64 = (step_us_play as f64) / 1000000.0;
             if play_step_seconds <= 0.001 { play_step_seconds = 0.2 }
             w.editor_playing = true;
-            w.editor_play_start = app.time - play_start_step as f64 * play_step_seconds;
+            w.editor_play_start = play_start_step as f64 * play_step_seconds;
             audio::editor_music_from(app, w.editor_track, play_start_step);
+            w.editor_play_token = music_request_token();
         }
         audio::sfx(app, audio::UI_MENU_START);
     }
     // UNDO/REDO.
-    if draw_chip_icon(app, make_box(350, 58, 58, 26), ICON_UNDO, "UNDO", track_color_now) {
+    if draw_chip_icon(app, make_box(350, 74, 58, 26), ICON_UNDO, "UNDO", track_color_now) {
         if undo_history(w, score) { audio::sfx(app, audio::UI_MOVE); }
     }
-    if draw_chip_icon(app, make_box(416, 58, 58, 26), ICON_REDO, "REDO", track_color_now) {
+    if draw_chip_icon(app, make_box(416, 74, 58, 26), ICON_REDO, "REDO", track_color_now) {
         if redo_history(w, score) { audio::sfx(app, audio::UI_MOVE); }
     }
     // Mute button for selected channel.
     let channel_on: bool = channel_enabled(score, channel);
     if draw_chip_icon(app,
-        make_box(486, 58, 82, 26),
+        make_box(486, 74, 82, 26),
         if channel_on { ICON_MUTE + 32 } else { ICON_UNMUTE },
         if channel_on { "MUTE" } else { "UNMUTE" },
         channel_color_now) {
@@ -2462,7 +2510,7 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
         commit_edit(w, score);
         audio::sfx(app, audio::UI_CLICK);
     }
-    if draw_chip_icon(app, make_box(576, 58, 80, 26), ICON_CLEAR, "CLEAR", channel_color_now) {
+    if draw_chip_icon(app, make_box(576, 74, 80, 26), ICON_CLEAR, "CLEAR", channel_color_now) {
         clear_section(score, channel, w.editor_section);
         clear_selection(w);
         commit_edit(w, score);
@@ -2470,14 +2518,14 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
     }
     // Save all three scores to the binary song file.
     if draw_chip_icon(app,
-        make_box(664, 58, 84, 26),
+        make_box(664, 74, 84, 26),
         ICON_COPY,
         if app.time - w.editor_save_flash < 1.5 { "SAVED" } else { "SAVE" },
         track_color_now) {
         w.editor_save_requested = true;
         audio::sfx(app, audio::UI_CLICK);
     }
-    if draw_chip(app, make_box(756, 58, 74, 26), "HELP", false, track_color_now) {
+    if draw_chip(app, make_box(756, 74, 74, 26), "HELP", false, track_color_now) {
         w.editor_help = true;
         audio::sfx(app, audio::UI_CLICK);
     }
@@ -2485,7 +2533,7 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
     // Channel chips with a colored usage bar for each instrument.
     var channel_index: i64 = 0;
     while channel_index < EDITOR_CHANNELS {
-        let {chan_x: i64 = 44 + channel_index * 100, chan_y: i64 = 88};
+        let {chan_x: i64 = 44 + channel_index * 100, chan_y: i64 = 104};
         if draw_chip(app,
             make_box(chan_x, chan_y, 92, 26),
             channel_name(channel_index),
@@ -2537,19 +2585,18 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
         channel_index += 1;
     }
     // Section selector: previous/next chips, adaptive number chips and add/remove buttons.
-    if draw_chip(app, make_box(44, 118, 34, 26), "<", false, channel_color_now) {
+    if draw_chip(app, make_box(44, 134, 34, 26), "<", false, channel_color_now) {
         seek_editor_section(app, w, score, (w.editor_section + section_count - 1) % section_count);
         audio::sfx(app, audio::UI_MOVE);
     }
     let {
         sec_area_x: i64 = 84,
-        sec_area_end: i64 = 676,
+        sec_area_end: i64 = 700,
         sec_area_w: i64 = sec_area_end - sec_area_x,
         sec_gap: i64 = 2,
         sec_min_w: i64 = 20,
         sec_max_w: i64 = 64,
-        sec_dots_w: i64 = 20,
-        sec_sec_x: i64 = 682
+        sec_dots_w: i64 = 20
     };
     var {
         sec_chip_w: i64 = sec_min_w,
@@ -2578,11 +2625,11 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
     var sec_draw_x: i64 = sec_area_x;
     if sec_left_dots {
         draw_chip_state(app,
-            make_box(sec_draw_x, 118, sec_dots_w, 26),
+            make_box(sec_draw_x, 134, sec_dots_w, 26),
             "...",
             0,
             channel_color_now);
-        if app.input.clicked && app.hovered(sec_draw_x, 118, sec_dots_w, 26) {
+        if app.input.clicked && app.hovered(sec_draw_x, 134, sec_dots_w, 26) {
             seek_editor_section(app, w, score, sec_start - 1);
             audio::sfx(app, audio::UI_MOVE);
         }
@@ -2593,7 +2640,7 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
         let {
             sx: i64 = sec_draw_x,
             section_active: bool = w.editor_section == section_index,
-            section_hot: bool = app.hovered(sx, 118, sec_chip_w, 26)
+            section_hot: bool = app.hovered(sx, 134, sec_chip_w, 26)
         };
         var {face: u32 = rgb(14, 20, 38), edge: u32 = rgb(46, 62, 92)};
         if section_active {
@@ -2604,13 +2651,13 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
             edge = rgb(160, 210, 232);
         }
         app.{
-            fill_rect(sx, 118, sec_chip_w, 26, face),
-            rect(sx, 118, sec_chip_w, 26, edge),
+            fill_rect(sx, 134, sec_chip_w, 26, face),
+            rect(sx, 134, sec_chip_w, 26, edge),
             text_size(1),
         }
         let number_value: i64 = section_index + 1;
         app.number(sx + (sec_chip_w - number_width(number_value, 1)) / 2,
-            128,
+            144,
             number_value,
             if section_active { rgb(240, 250, 255) } else { rgb(210, 150, 175) },
             1);
@@ -2623,20 +2670,20 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
     }
     if sec_right_dots {
         draw_chip_state(app,
-            make_box(sec_draw_x, 118, sec_dots_w, 26),
+            make_box(sec_draw_x, 134, sec_dots_w, 26),
             "...",
             0,
             channel_color_now);
-        if app.input.clicked && app.hovered(sec_draw_x, 118, sec_dots_w, 26) {
+        if app.input.clicked && app.hovered(sec_draw_x, 134, sec_dots_w, 26) {
             seek_editor_section(app, w, score, sec_start + sec_visible);
             audio::sfx(app, audio::UI_MOVE);
         }
     }
-    if draw_chip(app, make_box(724, 118, 34, 26), ">", false, channel_color_now) {
+    if draw_chip(app, make_box(706, 134, 34, 26), ">", false, channel_color_now) {
         seek_editor_section(app, w, score, (w.editor_section + 1) % section_count);
         audio::sfx(app, audio::UI_MOVE);
     }
-    if draw_chip(app, make_box(762, 118, 34, 26), "+", false, channel_color_now) {
+    if draw_chip(app, make_box(746, 134, 34, 26), "+", false, channel_color_now) {
         if add_editor_section(score) {
             commit_edit(w, score);
             resync_editor_audio(app, w, score);
@@ -2649,7 +2696,7 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
             w.editor_section = section_count
         }
     }
-    if draw_chip(app, make_box(800, 118, 34, 26), "-", false, channel_color_now) {
+    if draw_chip(app, make_box(786, 134, 34, 26), "-", false, channel_color_now) {
         if remove_editor_section(score, w.editor_section) {
             commit_edit(w, score);
             seek_editor_section(app, w, score, w.editor_section);
@@ -2658,22 +2705,16 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
             audio::sfx(app, audio::UI_BACK);
         }
     }
-    app.{
-        text_size(1),
-        text(sec_sec_x, 128, "SEC", rgb(205, 140, 168)),
-    }
-    app.number(sec_sec_x + 30, 128, w.editor_section + 1, rgb(255, 240, 250), 1);
-
     // Instrument (wave) chips for the selected channel.
     app.{
         text_size(1),
-        text(44, 155, "INST", rgb(205, 140, 168)),
+        text(44, 171, "INST", rgb(205, 140, 168)),
     }
     if channel == CH_DRUMS {
         app.{
             text_size(1),
-            text(552, 155, "ROW", rgb(205, 140, 168)),
-            text(580, 155, drum_name(w.editor_row), rgb(255, 240, 250)),
+            text(552, 171, "ROW", rgb(205, 140, 168)),
+            text(580, 171, drum_name(w.editor_row), rgb(255, 240, 250)),
         }
     }
     var wave_index: i64 = 0;
@@ -2684,7 +2725,7 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
             channel_wave(score, channel) == wave_index
         };
         if draw_chip(app,
-            make_box(90 + wave_index * 74, 148, 68, 22),
+            make_box(90 + wave_index * 74, 164, 68, 22),
             wave_name(wave_index),
             wave_active,
             channel_color_now) {
@@ -2701,7 +2742,7 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
     // Channel-wide default effects.
     app.{
         text_size(1),
-        text(44, 181, "FX", rgb(205, 140, 168)),
+        text(44, 197, "FX", rgb(205, 140, 168)),
     }
     var effect_index: i64 = 0;
     while effect_index < EDITOR_EFFECTS {
@@ -2710,7 +2751,7 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
             active: bool = channel_fx(score, channel) & bit != 0
         };
         if draw_chip(app,
-            make_box(90 + effect_index * 86, 174, 80, 22),
+            make_box(90 + effect_index * 86, 190, 80, 22),
             effect_name(effect_index),
             active,
             channel_color_now) {
@@ -2721,13 +2762,13 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
         effect_index += 1;
     }
 
-    // Mouse wheel scrolls the piano roll (negative up, positive down).
+    // Mouse wheel scrolls the piano roll and its scrollbar (negative up,
+    // positive down).
     if channel != CH_DRUMS && app.input.wheel != 0 && !w.editor_scroll_drag {
-        let {
-            wheel_mx: i64 = app.input.mouse_x,
-            wheel_my: i64 = app.input.mouse_y,
-            wheel_over: bool = wheel_mx >= 40 && wheel_mx <= EDITOR_SB_X + EDITOR_SB_W + 16 && wheel_my >= EDITOR_GRID_Y && wheel_my <= EDITOR_GRID_Y + EDITOR_VISIBLE_ROWS * EDITOR_CELL_H
-        };
+        let wheel_mx: i64 = app.input.mouse_x;
+        let wheel_my: i64 = app.input.mouse_y;
+        let wheel_bottom: i64 = EDITOR_GRID_Y + EDITOR_VISIBLE_ROWS * EDITOR_CELL_H;
+        let wheel_over: bool = wheel_mx >= EDITOR_GRID_X - 80 && wheel_mx <= EDITOR_SB_X + EDITOR_SB_W + 8 && wheel_my >= EDITOR_GRID_Y && wheel_my <= wheel_bottom;
         if wheel_over {
             let wheel_max: i64 = EDITOR_ROWS - EDITOR_VISIBLE_ROWS;
             w.editor_scroll += app.input.wheel * 3;
@@ -2782,21 +2823,6 @@ fn draw_music_editor_body(app: &mut App, w: &mut World, score: &mut i64[]) {
         EDITOR_CELL_W * 16 + 2,
         grid_height + 1,
         rgb(120, 82, 110));
-
-    // Track chips (MENU / COMBAT / BOSS) below the piano roll.
-    var track_index: i64 = 0;
-    while track_index < 3 {
-        let track_y: i64 = EDITOR_GRID_Y + grid_height + 12;
-        if draw_chip(app,
-            make_box(44 + track_index * 148, track_y, 140, 26),
-            track_name(track_index),
-            w.editor_track == track_index,
-            track_color(track_index)) {
-            switch_editor_track(app, w, track_index);
-            audio::sfx(app, audio::UI_MOVE);
-        }
-        track_index += 1;
-    }
 
     let {
         readout_cursor_step: i64 = section_first + w.editor_col,

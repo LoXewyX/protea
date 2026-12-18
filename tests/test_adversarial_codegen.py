@@ -6,6 +6,7 @@ assumed dead, and parameters destroyed by the RDX/CL clobbers of the magic
 division and variable-shift lowerings. The random test compares expressions
 against a Python i64 reference at -O0 and -O3.
 """
+
 from __future__ import annotations
 
 import random
@@ -39,14 +40,15 @@ def compile_and_run(source_text: str, level: str) -> str:
         executable = Path(temp) / "case"
         source.write_text(source_text, encoding="utf-8")
         compiled = subprocess.run(
-            [str(ROOT / "proteac.py"), str(source), level, "--cpu", "baseline",
-             "-o", str(executable)],
-            cwd=ROOT, check=False, text=True, capture_output=True,
+            [str(ROOT / "proteac.py"), str(source), level, "--cpu", "baseline", "-o", str(executable)],
+            cwd=ROOT,
+            check=False,
+            text=True,
+            capture_output=True,
         )
         if compiled.returncode:
             raise AssertionError(compiled.stderr or compiled.stdout)
-        result = subprocess.run([str(executable)], check=True, text=True,
-                                capture_output=True)
+        result = subprocess.run([str(executable)], check=True, text=True, capture_output=True)
         return result.stdout
 
 
@@ -89,7 +91,8 @@ class AdversarialCodegenTests(unittest.TestCase):
     def test_loop_result_is_not_removed_as_a_dead_store(self):
         # `mov rax, <accumulator>` before RET is the function result; treating
         # RET as reading no registers deleted it and returned stale RAX.
-        self.check("""
+        self.check(
+            """
             use std::io;
             fn work(span: i64) -> i64 {
                 var total: i64 = 0;
@@ -98,7 +101,9 @@ class AdversarialCodegenTests(unittest.TestCase):
                 total
             }
             fn main() { io::println(work(5)); io::println(work(1000)); }
-        """, [55, 1503500])
+        """,
+            [55, 1503500],
+        )
 
     def test_two_operand_imul_keeps_its_source_register_live(self):
         # IMUL was classified as an implicit-RAX consumer whose only uses are
@@ -112,7 +117,8 @@ class AdversarialCodegenTests(unittest.TestCase):
                 total = s64(total + state * 2685821657736338717)
             return total
 
-        self.check("""
+        self.check(
+            """
             use std::io;
             fn workload(span: i64) -> i64 {
                 var state: i64 = 1311768467463790320;
@@ -128,12 +134,15 @@ class AdversarialCodegenTests(unittest.TestCase):
                 total
             }
             fn main() { io::println(workload(3)); io::println(workload(5)); }
-        """, [workload(3), workload(5)])
+        """,
+            [workload(3), workload(5)],
+        )
 
     def test_third_parameter_survives_magic_division_clobber(self):
         # One-operand IMUL/CQO write RDX:RAX, so a third parameter parked in
         # RDX must be spilled instead of kept frameless.
-        self.check("""
+        self.check(
+            """
             use std::io;
             noinline fn calc(a: i64, b: i64, c: i64) -> i64 {
                 ((a / 7) ^ (((7 + c) / 7) & (a >> 48)))
@@ -143,11 +152,14 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(calc(100, 10, 20));
                 io::println(calc(9223372036854775807, 2, -3));
             }
-        """, [-2, 14, 1317624576693539401 ^ 0])
+        """,
+            [-2, 14, 1317624576693539401 ^ 0],
+        )
 
     def test_fourth_parameter_survives_variable_shift_clobber(self):
         # A variable shift stages its count in CL, the fourth argument register.
-        self.check("""
+        self.check(
+            """
             use std::io;
             noinline fn shl4(a: i64, b: i64, c: i64, d: i64) -> i64 { (a << b) + c + d }
             noinline fn shr4(a: i64, b: i64, c: i64, d: i64) -> i64 { (a >> b) - c + d }
@@ -157,13 +169,16 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(shr4(1024, 3, 7, 9));
                 io::println(shr4(-1024, 4, 1, 2));
             }
-        """, [23, -61, 130, -63])
+        """,
+            [23, -61, 130, -63],
+        )
 
     def test_rep_movsb_count_is_not_removed_as_a_dead_store(self):
         # `mov rcx, N` before `rep movsb` names no operand registers, so the
         # liveness pass treated the count as dead and removed it. The copy then
         # advanced the length without writing the bytes, leaving stale data.
-        self.check("""
+        self.check(
+            """
             use std::io;
             use std::path;
             use std::map;
@@ -181,7 +196,9 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(s.as_str());
                 ret null;
             }
-        """, ["/a/c", "/a/b", "{}", "xxyy"])
+        """,
+            ["/a/c", "/a/b", "{}", "xxyy"],
+        )
 
     def test_tail_loop_after_an_unrolled_group_does_not_assume_a_zero_counter(self):
         # The periodic unroller rewrites a loop into a grouped loop plus a copy
@@ -191,7 +208,8 @@ class AdversarialCodegenTests(unittest.TestCase):
         def workload(n: int) -> int:
             return n // 2
 
-        self.check("""
+        self.check(
+            """
             use std::io;
             noinline fn h(n: i64) -> i64 {
                 var s: i64 = 0;
@@ -206,7 +224,9 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(h(5));
                 io::println(h(64));
             }
-        """, [workload(0), workload(1), workload(2), workload(5), workload(64)])
+        """,
+            [workload(0), workload(1), workload(2), workload(5), workload(64)],
+        )
 
     def test_countdown_register_survives_division_scratch_registers(self):
         # A four-way-unrolled loop with an unused counter held its countdown in
@@ -215,7 +235,8 @@ class AdversarialCodegenTests(unittest.TestCase):
         def workload(n: int) -> int:
             return -(n * n)
 
-        self.check("""
+        self.check(
+            """
             use std::io;
             noinline fn h(n: i64) -> i64 {
                 var s: i64 = 0;
@@ -229,7 +250,9 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(h(5));
                 io::println(h(7));
             }
-        """, [workload(0), workload(1), workload(5), workload(7)])
+        """,
+            [workload(0), workload(1), workload(5), workload(7)],
+        )
 
     def test_peephole_does_not_fold_a_live_read_modify_write_register(self):
         # fold_dead_copy_xor treated `sub rbx, 2` as a pure write of rbx and
@@ -243,7 +266,8 @@ class AdversarialCodegenTests(unittest.TestCase):
                 value -= 2
             return total
 
-        self.check("""
+        self.check(
+            """
             use std::io;
             noinline fn g1(n: i64, a: i64) -> i64 {
                 var s: i64 = 0;
@@ -256,14 +280,17 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(g1(10, 7));
                 io::println(g1(100, 3));
             }
-        """, [workload(2, 7), workload(10, 7), workload(100, 3)])
+        """,
+            [workload(2, 7), workload(10, 7), workload(100, 3)],
+        )
 
     def test_break_and_skip_in_constant_trip_loops_survive_unrolling(self):
         # The unrolling guards were gated on `_contains_break_or_continue`,
         # which no pass ever set. A constant-trip loop whose body leaves via
         # `break` or `skip` was unrolled into a loop without the enclosing
         # header and failed to compile with "break or continue outside loop".
-        self.check("""
+        self.check(
+            """
             use std::io;
             noinline fn stop_early() -> i64 {
                 var sum: i64 = 0;
@@ -287,14 +314,17 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(stop_early());
                 io::println(skipped());
             }
-        """, [6, 21])
+        """,
+            [6, 21],
+        )
 
     def test_user_functions_can_use_assembler_and_runtime_names(self):
         # A user function named after a NASM macro/directive (`at`, `byte`,
         # `abs`), the entry point, or a runtime symbol collided at assembly or
         # link time. Only colliding names are mangled; calls and references
         # must use the same mangled symbol.
-        self.check("""
+        self.check(
+            """
             use std::io;
             noinline fn at(value: i64) -> i64 { value + 1 }
             noinline fn byte(value: i64) -> i64 { value * 2 }
@@ -308,14 +338,17 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(_start(10));
                 io::println(io_write_str(10));
             }
-        """, [11, 20, 13, 6, 15])
+        """,
+            [11, 20, 13, 6, 15],
+        )
 
     def test_tail_recursive_parameters_reassigned_by_the_loop_lowering(self):
         # Reusing the frame for a direct self tail call turns the body into a
         # loop that assigns the parameters. Those parameters have no frame
         # slot when the function is frameless, so the assignment crashed with
         # KeyError: 'offset'. Params written by the body now keep a home.
-        self.check("""
+        self.check(
+            """
             use std::io;
             noinline fn mul_sum(n: i64, acc: i64) -> i64 {
                 if n <= 0 { ret acc; }
@@ -326,13 +359,17 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(mul_sum(5, 0));
                 io::println(mul_sum(100, 0));
             }
-        """, [-5, 45, 15150])
+        """,
+            [-5, 45, 15150],
+        )
 
     def test_float_argument_expression_uses_float_arithmetic(self):
         # The direct-to-ABI-register argument path emitted integer ADD/SUB on
         # the raw bit patterns of two f64 locals, silently corrupting every
         # float expression passed to a call (found by examples/fractal.p).
-        self.assertEqual(compile_and_run("""
+        self.assertEqual(
+            compile_and_run(
+                """
             use std::io;
             fn scale(value: f64) -> f64 { value * 10.0 }
             fn main() {
@@ -343,7 +380,11 @@ class AdversarialCodegenTests(unittest.TestCase):
                 io::println(scale(square_a + square_b));
                 io::println(scale(square_b - square_a + 1.0));
             }
-        """, "-O2"), "73.125\n38.125\n")
+        """,
+                "-O2",
+            ),
+            "73.125\n38.125\n",
+        )
 
     def test_random_expression_programs_match_i64_reference(self):
         rng = random.Random(424242)
@@ -384,13 +425,21 @@ class AdversarialCodegenTests(unittest.TestCase):
                 lambda a, b, c, f=le, g=re, h=combine: h(f(a, b, c), g(a, b, c)),
             )
 
-        inputs = [(0, 0, 0), (1, 2, 3), (-8, -9, 5), (1234567, -7654321, 999),
-                  (1 << 40, -(1 << 40), 3), ((1 << 63) - 1, 2, -3)]
+        inputs = [
+            (0, 0, 0),
+            (1, 2, 3),
+            (-8, -9, 5),
+            (1234567, -7654321, 999),
+            (1 << 40, -(1 << 40), 3),
+            ((1 << 63) - 1, 2, -3),
+        ]
         for case in range(20):
             expression, evaluate = build(3)
-            source = ["use std::io;",
-                      f"noinline fn calc(a: i64, b: i64, c: i64) -> i64 {{ {expression} }}",
-                      "fn main() {"]
+            source = [
+                "use std::io;",
+                f"noinline fn calc(a: i64, b: i64, c: i64) -> i64 {{ {expression} }}",
+                "fn main() {",
+            ]
             expected = []
             for a, b, c in inputs:
                 source.append(f"    io::println(calc({a}, {b}, {c}));")
@@ -629,6 +678,7 @@ fn main() {
     io::println(mixed(1 << 40, -2147483648, 1, 255, -128, 0.0));
 }
 """
+
         def reference(a, b, c, d, e, f):
             total = 0.0
             total = total + (a * 0.5 + 1.25)

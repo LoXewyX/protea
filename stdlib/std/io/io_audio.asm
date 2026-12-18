@@ -10,6 +10,7 @@
 ;
 ;   io_audio_open(48000) -> fd, or -1 when no device accepted the format
 ;   io_audio_write(fd, samples, frames) -> frames written, or -1
+;   io_audio_flush(fd) -> discard queued frames and prepare
 ;   io_audio_close(fd) -> drain and close
 ;
 ; A running sound server usually keeps the analog PCM busy; in that case the
@@ -17,9 +18,10 @@
 ; (an idle PulseAudio/PipeWire server suspends its stream, HDMI outputs, or a
 ; bare X11/console session) are used directly.
 ;
-; The chosen format is S16_LE, 2 channels, 48 kHz, with a short 1024-frame
-; period. Several period/buffer combinations are tried because HDMI and
-; deep-buffer devices advertise different valid ranges.
+; The chosen format is S16_LE, 2 channels, 48 kHz. The first layouts use a
+; 6000-frame period (125 ms) so writes match the 6000-frame chunks produced by
+; the game audio worker and deep-buffer analog devices accept them. Larger
+; buffers are tried as fallbacks for other devices.
 
 default rel
 
@@ -27,11 +29,9 @@ section .rodata
 audio_path_template: db "/dev/snd/pcmC0D0p", 0
 ; period frames, periods per buffer
 audio_layouts:
-    dq 1024, 4
-    dq 512, 4
-    dq 1024, 2
-    dq 2048, 2
-    dq 4096, 4
+    dq 6000, 4
+    dq 6000, 2
+    dq 1024, 64
     dq 1024, 256
     dq 0, 0
 
@@ -44,6 +44,7 @@ section .text
 global io_audio_open
 global io_audio_write
 global io_audio_close
+global io_audio_flush
 
 ; Linux syscall numbers.
 %define SYS_WRITE 1
@@ -63,7 +64,6 @@ global io_audio_close
 %define INTERVALS 260
 %define INTERVAL_SIZE 12
 %define INTERVAL_FLAGS_INTEGER 4
-%define INTERVAL_FLAGS_OPEN 3
 
 ; int64 io_audio_open(int64 rate)
 ;
@@ -80,7 +80,8 @@ io_audio_open:
     xor r14d, r14d                  ; card index
 
 .device_loop:
-    ; Device suffix: 0, 3, 4, 5, 31. Deep-buffer analog is 31 on HDA.
+    ; Prefer analog playback (0, 31) before HDMI (3, 4, 5), because HDMI
+    ; streams can open while the audible speaker is on the analog device.
     lea rax, [rel audio_device_table]
     movzx r15d, byte [rax + r13]
     cmp r15b, 0xff
@@ -199,28 +200,14 @@ io_audio_open:
     mov [rdi + INTERVALS + INTERVAL_SIZE * 10 + 4], edx
     mov dword [rdi + INTERVALS + INTERVAL_SIZE * 10 + 8], INTERVAL_FLAGS_INTEGER
 
-    ; period_time and buffer_time are open intervals: [t, t+1].
-    ; t = 1000000 * frames / rate
-    mov rax, r9
-    mov rcx, 1000000
-    imul rax, rcx
-    xor edx, edx
-    div r12
-    mov [rdi + INTERVALS + INTERVAL_SIZE * 4 + 0], eax
-    inc eax
-    mov [rdi + INTERVALS + INTERVAL_SIZE * 4 + 4], eax
-    mov dword [rdi + INTERVALS + INTERVAL_SIZE * 4 + 8], INTERVAL_FLAGS_OPEN
-
-    mov rax, r9
-    imul rax, r8
-    mov rcx, 1000000
-    imul rax, rcx
-    xor edx, edx
-    div r12
-    mov [rdi + INTERVALS + INTERVAL_SIZE * 8 + 0], eax
-    inc eax
-    mov [rdi + INTERVALS + INTERVAL_SIZE * 8 + 4], eax
-    mov dword [rdi + INTERVALS + INTERVAL_SIZE * 8 + 8], INTERVAL_FLAGS_OPEN
+    ; Leave period_time and buffer_time unrestricted so the kernel derives
+    ; them from the exact period and buffer sizes above.
+    mov dword [rdi + INTERVALS + INTERVAL_SIZE * 4 + 0], 0
+    mov dword [rdi + INTERVALS + INTERVAL_SIZE * 4 + 4], 0xffffffff
+    mov dword [rdi + INTERVALS + INTERVAL_SIZE * 4 + 8], 0
+    mov dword [rdi + INTERVALS + INTERVAL_SIZE * 8 + 0], 0
+    mov dword [rdi + INTERVALS + INTERVAL_SIZE * 8 + 4], 0xffffffff
+    mov dword [rdi + INTERVALS + INTERVAL_SIZE * 8 + 8], 0
 
     ; tick_time = 0, integer
     mov dword [rdi + INTERVALS + INTERVAL_SIZE * 11 + 0], 0
@@ -342,6 +329,28 @@ io_audio_write:
     pop rbx
     ret
 
+; void io_audio_flush(int64 fd)
+;
+; Discard frames queued in the hardware buffer and prepare the stream again,
+; so a restarted track or preview plays from the requested step at once.
+io_audio_flush:
+    test rdi, rdi
+    js .flush_ret
+    push rbx
+    mov rbx, rdi
+    mov esi, 0x4143                 ; SNDRV_PCM_IOCTL_DROP
+    xor edx, edx
+    mov eax, SYS_IOCTL
+    syscall
+    mov rdi, rbx
+    mov esi, SNDRV_PCM_IOCTL_PREPARE
+    xor edx, edx
+    mov eax, SYS_IOCTL
+    syscall
+    pop rbx
+.flush_ret:
+    ret
+
 ; void io_audio_close(int64 fd)
 io_audio_close:
     test rdi, rdi
@@ -362,4 +371,4 @@ io_audio_close:
 section .data
 align 8
 audio_layout_cursor: dq 0
-audio_device_table: db 0, 3, 4, 5, 31, 0xff
+audio_device_table: db 0, 31, 3, 4, 5, 0xff

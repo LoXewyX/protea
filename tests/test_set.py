@@ -158,9 +158,7 @@ class NativeSetTests(unittest.TestCase):
                 check=True,
                 timeout=30,
             )
-            self.assertEqual(
-                result.stdout.splitlines(), ["4000", "true", "true", "false"]
-            )
+            self.assertEqual(result.stdout.splitlines(), ["4000", "true", "true", "false"])
 
     def test_large_union_and_intersection(self):
         with tempfile.TemporaryDirectory(prefix="protea-set-bulk-") as temp:

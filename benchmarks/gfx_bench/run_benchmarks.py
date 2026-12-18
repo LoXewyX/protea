@@ -5,13 +5,12 @@ Both programs render the same Mandelbrot image, box-filter it 2x, encode a PNG
 and a PPM, and build the ANSI truecolor frame. The PNG and PPM outputs must be
 byte-identical, which the runner checks before reporting timings.
 """
+
 from __future__ import annotations
 
 import argparse
 import hashlib
-import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,8 +93,10 @@ def main() -> int:
             if left != right:
                 raise SystemExit(f"{suffix} outputs differ between Protea and Rust")
 
-        print(f"PNG {protea['protea png_bytes']} bytes, PPM {protea['protea ppm_bytes']} bytes, "
-              f"ANSI {protea['protea ansi_bytes']} bytes (byte-identical in both languages)")
+        print(
+            f"PNG {protea['protea png_bytes']} bytes, PPM {protea['protea ppm_bytes']} bytes, "
+            f"ANSI {protea['protea ansi_bytes']} bytes (byte-identical in both languages)"
+        )
         print()
         print(f"{'phase':<12}{'Protea':>12}{'Rust':>12}{'Rust/Protea':>14}")
         for phase in PHASES:

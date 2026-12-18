@@ -4,6 +4,7 @@ import math
 from copy import deepcopy
 from typing import Any
 
+from . import accel
 from .errors import ProteaError, emit_warning, suggest_name
 from .intrinsics import (
     AVX2_COMPARE_INTRINSICS,
@@ -14,7 +15,6 @@ from .intrinsics import (
     ROUNDING_INTRINSICS,
     SIMD_INTRINSICS,
 )
-from . import accel
 from .typesys import (
     FLOAT_TYPES,
     INTEGER_TYPES,
@@ -30,7 +30,6 @@ from .typesys import (
     StructType,
     TupleType,
     TupleTypeSpec,
-    make_tuple_type,
     UnionType,
     can_coerce,
     integer_bits,
@@ -47,6 +46,7 @@ from .typesys import (
     is_ref_type,
     is_signed_integer,
     is_str_type,
+    make_tuple_type,
     nullable_element,
     pointee_type,
     scalar_size,
@@ -89,9 +89,7 @@ def _unsupported_range_return_position(typ: Any) -> bool:
     return not isinstance(typ, RangeType) and _has_unsupported_range_return(typ)
 
 
-def _infer_generic_arguments(
-    param_types: list[Any], arg_types: list[Any], type_params: list[str]
-) -> dict[str, Any]:
+def _infer_generic_arguments(param_types: list[Any], arg_types: list[Any], type_params: list[str]) -> dict[str, Any]:
     """Bind type parameters from the shape of each call argument.
 
     A parameter that is exactly a type parameter binds directly; a reference,
@@ -111,7 +109,7 @@ def _infer_generic_arguments(
             for prefix in ("&mut ", "&", "*"):
                 if declared.startswith(prefix):
                     if isinstance(actual, str) and actual.startswith(prefix):
-                        match(declared[len(prefix):], actual[len(prefix):])
+                        match(declared[len(prefix) :], actual[len(prefix) :])
                     return
             if declared.endswith("[]"):
                 inner = declared[:-2]
@@ -124,12 +122,12 @@ def _infer_generic_arguments(
             if isinstance(actual, type(declared)):
                 match(declared.element, actual.element)
             return
-        if isinstance(declared, MultiReturnType) and isinstance(
-            actual, MultiReturnType
-        ) and len(declared.items) == len(actual.items):
-            for declared_item, actual_item in zip(
-                declared.items, actual.items, strict=False
-            ):
+        if (
+            isinstance(declared, MultiReturnType)
+            and isinstance(actual, MultiReturnType)
+            and len(declared.items) == len(actual.items)
+        ):
+            for declared_item, actual_item in zip(declared.items, actual.items, strict=False):
                 match(declared_item, actual_item)
 
     for declared, actual in zip(param_types, arg_types, strict=False):
@@ -161,9 +159,7 @@ class SemanticAnalyzer:
         # `--allow-unused` (lint mode): a declaration without `@unused` is not
         # an error. Items explicitly marked `@unused` that are used still warn.
         self.allow_unused = bool(program.get("_allow_unused"))
-        self.native_call_specs: dict[str, dict[str, Any]] = program.get(
-            "_native_call_specs", {}
-        )
+        self.native_call_specs: dict[str, dict[str, Any]] = program.get("_native_call_specs", {})
         self.asm_globals: dict[str, dict[str, Any]] = program.get("_asm_globals", {})
         self.struct_types: dict[str, StructType] = {
             # Compiler-provided atomic cell. Its single field is at offset 0,
@@ -171,14 +167,9 @@ class SemanticAnalyzer:
             "AtomicI64": StructType("AtomicI64", (("value", "i64", 0),), 8, 8),
         }
         self.enum_types: dict[str, EnumType] = {}
-        self.type_aliases: dict[str, Any] = {
-            item["name"]: item["target"]
-            for item in program.get("type_aliases", [])
-        }
+        self.type_aliases: dict[str, Any] = {item["name"]: item["target"] for item in program.get("type_aliases", [])}
         self._resolving_aliases: set[str] = set()
-        self.traits: dict[str, dict[str, Any]] = {
-            item["name"]: item for item in program.get("traits", [])
-        }
+        self.traits: dict[str, dict[str, Any]] = {item["name"]: item for item in program.get("traits", [])}
         if "Drop" in self.traits:
             raise ProteaError("Drop is a reserved built-in iface")
         # Drop is a language-provided trait. Its implementation is invoked by
@@ -186,9 +177,7 @@ class SemanticAnalyzer:
         # does not need a collector or a reference counter.
         self.traits["Drop"] = {
             "name": "Drop",
-            "methods": [
-                {"name": "drop", "params": [("self", "&mut Self")], "ret": "void"}
-            ],
+            "methods": [{"name": "drop", "params": [("self", "&mut Self")], "ret": "void"}],
         }
         # Generic methods are templates, not executable functions. Keep them
         # outside normal resolution until an explicit `value.method<T>()` call
@@ -210,9 +199,7 @@ class SemanticAnalyzer:
                 self.generic_funcs[key] = fn
                 continue
             if fn.get("trait_name"):
-                raise ProteaError(
-                    "generic methods in interface implementations are not supported yet"
-                )
+                raise ProteaError("generic methods in interface implementations are not supported yet")
             key = (
                 fn["method_owner"],
                 fn.get("source_name", fn["name"].split("__", 1)[-1]),
@@ -266,9 +253,7 @@ class SemanticAnalyzer:
             and isinstance(main_params[0][1], DynamicArrayType)
             and main_params[0][1].element == "&str"
         ):
-            raise ProteaError(
-                "main accepts either no parameters or one immutable `&str[]` command-line argument slice"
-            )
+            raise ProteaError("main accepts either no parameters or one immutable `&str[]` command-line argument slice")
 
     def _collect_raw_type_names(self, program: dict[str, Any]) -> None:
         """Capture type references before aliases are resolved into ABI types."""
@@ -280,7 +265,7 @@ class SemanticAnalyzer:
                 name = typ
                 for prefix in ("&mut ", "&", "*"):
                     if name.startswith(prefix):
-                        name = name[len(prefix):]
+                        name = name[len(prefix) :]
                         break
                 while name.endswith("]"):
                     start = name.rfind("[")
@@ -326,13 +311,19 @@ class SemanticAnalyzer:
                                 mark_type(field[1])
                         continue
                     walk(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     walk(child)
 
         for key in (
-            "funcs", "externs", "globals", "constants", "structs", "enums",
-            "type_aliases", "impls",
+            "funcs",
+            "externs",
+            "globals",
+            "constants",
+            "structs",
+            "enums",
+            "type_aliases",
+            "impls",
         ):
             walk(program.get(key, []))
 
@@ -354,7 +345,7 @@ class SemanticAnalyzer:
                         used.update(_explicit_lifetimes(value["type"]))
                     for child in value.values():
                         visit(child)
-                elif (type(value) is list or type(value) is tuple):
+                elif type(value) is list or type(value) is tuple:
                     for child in value:
                         visit(child)
 
@@ -369,8 +360,7 @@ class SemanticAnalyzer:
             if returned - parameter_lifetimes:
                 name = sorted(returned - parameter_lifetimes)[0]
                 raise ProteaError(
-                    f"function {fn['name']}: returned lifetime '{name} "
-                    "does not come from a reference parameter"
+                    f"function {fn['name']}: returned lifetime '{name} does not come from a reference parameter"
                 )
 
     def _resolve_type(self, typ: Any, self_type: str | None = None) -> Any:
@@ -383,9 +373,7 @@ class SemanticAnalyzer:
         if isinstance(typ, ArrayType):
             return ArrayType(self._resolve_type(typ.element, self_type), typ.count)
         if isinstance(typ, DynamicArrayType):
-            return DynamicArrayType(
-                self._resolve_type(typ.element, self_type), typ.growth
-            )
+            return DynamicArrayType(self._resolve_type(typ.element, self_type), typ.growth)
         if isinstance(typ, SliceType):
             element = self._resolve_type(typ.element, self_type)
             if not isinstance(element, str) or not (
@@ -443,9 +431,7 @@ class SemanticAnalyzer:
                 # it can name a type that is still being built. This is what
                 # makes self-referential (recursive) structures expressible;
                 # by-value recursive fields still fail in _build_user_types.
-                if prefix != "" and any(
-                    item["name"] == inner for item in self.program.get("structs", [])
-                ):
+                if prefix != "" and any(item["name"] == inner for item in self.program.get("structs", [])):
                     return prefix + inner
                 resolved = self._resolve_type(inner, self_type)
                 return prefix + type_name(resolved)
@@ -497,14 +483,10 @@ class SemanticAnalyzer:
             "&str",
         ):
             return typ
-        candidates = (
-            set(self.struct_types) | set(self.enum_types) | set(self.type_aliases)
-        )
+        candidates = set(self.struct_types) | set(self.enum_types) | set(self.type_aliases)
         raise ProteaError(f"unknown type {typ!r}", hint=suggest_name(typ, candidates))
 
-    def _substitute_generic_type(
-        self, typ: Any, substitutions: dict[str, Any]
-    ) -> Any:
+    def _substitute_generic_type(self, typ: Any, substitutions: dict[str, Any]) -> Any:
         """Replace generic type parameters with concrete resolved types."""
         if isinstance(typ, str):
             if typ in substitutions:
@@ -514,9 +496,7 @@ class SemanticAnalyzer:
             # both wrappers, not only when the whole spelling is the parameter.
             for prefix in ("&mut ", "&", "*"):
                 if typ.startswith(prefix):
-                    inner = self._substitute_generic_type(
-                        typ[len(prefix):], substitutions
-                    )
+                    inner = self._substitute_generic_type(typ[len(prefix) :], substitutions)
                     inner_name = inner if isinstance(inner, str) else type_name(inner)
                     return prefix + inner_name
             if typ.endswith("[]"):
@@ -525,9 +505,7 @@ class SemanticAnalyzer:
                 return inner_name + "[]"
             return typ
         if isinstance(typ, ArrayType):
-            return ArrayType(
-                self._substitute_generic_type(typ.element, substitutions), typ.count
-            )
+            return ArrayType(self._substitute_generic_type(typ.element, substitutions), typ.count)
         if isinstance(typ, DynamicArrayType):
             return DynamicArrayType(
                 self._substitute_generic_type(typ.element, substitutions),
@@ -540,30 +518,18 @@ class SemanticAnalyzer:
                 typ.step,
             )
         if isinstance(typ, RangeType):
-            return RangeType(
-                self._substitute_generic_type(typ.element, substitutions)
-            )
+            return RangeType(self._substitute_generic_type(typ.element, substitutions))
         if isinstance(typ, MultiReturnType):
-            return MultiReturnType(
-                tuple(
-                    self._substitute_generic_type(item, substitutions)
-                    for item in typ.items
-                )
-            )
+            return MultiReturnType(tuple(self._substitute_generic_type(item, substitutions) for item in typ.items))
         if isinstance(typ, FunctionType):
             return FunctionType(
-                tuple(
-                    self._substitute_generic_type(item, substitutions)
-                    for item in typ.params
-                ),
+                tuple(self._substitute_generic_type(item, substitutions) for item in typ.params),
                 self._substitute_generic_type(typ.ret, substitutions),
                 typ.thread_entry,
             )
         return typ
 
-    def _substitute_generic_ast(
-        self, value: Any, substitutions: dict[str, Any]
-    ) -> None:
+    def _substitute_generic_ast(self, value: Any, substitutions: dict[str, Any]) -> None:
         if type(value) is dict:
             for key, child in list(value.items()):
                 if key == "_type":
@@ -571,11 +537,8 @@ class SemanticAnalyzer:
                 if key == "type":
                     value[key] = self._substitute_generic_type(child, substitutions)
                 elif key == "type_args":
-                    value[key] = [
-                        self._substitute_generic_type(item, substitutions)
-                        for item in child
-                    ]
-                elif key == "target" and not type(child) is dict:
+                    value[key] = [self._substitute_generic_type(item, substitutions) for item in child]
+                elif key == "target" and type(child) is not dict:
                     value[key] = self._substitute_generic_type(child, substitutions)
                 else:
                     self._substitute_generic_ast(child, substitutions)
@@ -583,15 +546,12 @@ class SemanticAnalyzer:
             for child in value:
                 self._substitute_generic_ast(child, substitutions)
 
-    def _specialize_generic_method(
-        self, template: dict[str, Any], type_args: list[Any]
-    ) -> dict[str, Any]:
+    def _specialize_generic_method(self, template: dict[str, Any], type_args: list[Any]) -> dict[str, Any]:
         params = template.get("type_params") or []
         method_name = template.get("source_name", template["name"])
         if len(type_args) != len(params):
             raise ProteaError(
-                f"generic method {method_name!r} expects {len(params)} type argument(s), "
-                f"received {len(type_args)}"
+                f"generic method {method_name!r} expects {len(params)} type argument(s), received {len(type_args)}"
             )
         resolved_args = [self._resolve_type(arg) for arg in type_args]
         key = (template["name"], tuple(type_name(arg) for arg in resolved_args))
@@ -600,9 +560,7 @@ class SemanticAnalyzer:
             return existing
         if template["ret"] == "infer":
             if template.get("explicit_ret"):
-                raise ProteaError(
-                    f"generic method {method_name!r} must declare an explicit return type"
-                )
+                raise ProteaError(f"generic method {method_name!r} must declare an explicit return type")
             # No `->` at all means the function returns nothing; without an
             # explicit return type there is nothing to substitute, so the
             # specialization is void rather than a rejected inferred type.
@@ -614,49 +572,36 @@ class SemanticAnalyzer:
         fn["name"] = f"__protea_generic_{self._generic_counter}"
         fn["type_params"] = []
         fn["_generic_specialization"] = key
-        fn["params"] = [
-            (name, self._substitute_generic_type(typ, substitutions))
-            for name, typ in fn["params"]
-        ]
+        fn["params"] = [(name, self._substitute_generic_type(typ, substitutions)) for name, typ in fn["params"]]
         fn["ret"] = self._substitute_generic_type(fn["ret"], substitutions)
         self._substitute_generic_ast(fn.get("body", []), substitutions)
         owner = fn.get("method_owner")
-        fn["params"] = [
-            (name, self._resolve_type(typ, owner)) for name, typ in fn["params"]
-        ]
+        fn["params"] = [(name, self._resolve_type(typ, owner)) for name, typ in fn["params"]]
         fn["ret"] = self._resolve_type(fn["ret"], owner)
         if any(typ == "str" for _name, typ in fn["params"]) or fn["ret"] == "str":
             raise ProteaError(
                 f"generic method {method_name!r}: unsized str cannot be passed or returned by value; use &str"
             )
-        if any(
-            isinstance(typ, StructType) and self.type_needs_drop(typ)
-            for _name, typ in fn["params"]
-        ) or (
+        if any(isinstance(typ, StructType) and self.type_needs_drop(typ) for _name, typ in fn["params"]) or (
             isinstance(fn["ret"], StructType) and self.type_needs_drop(fn["ret"])
         ):
             raise ProteaError(
                 f"generic method {method_name!r}: Drop-managed named-field types cannot be passed or returned by value; pass them by reference"
             )
         if _unsupported_range_return_position(fn["ret"]):
-            raise ProteaError(
-                f"generic method {method_name!r}: ret type cannot contain a Range<T> value yet"
-            )
+            raise ProteaError(f"generic method {method_name!r}: ret type cannot contain a Range<T> value yet")
         self._resolve_statement_types(fn.get("body", []), owner)
         self._generic_specializations[key] = fn
         self.functions[fn["name"]] = fn
         self.program["funcs"].append(fn)
         return fn
 
-    def _specialize_generic_func(
-        self, template: dict[str, Any], type_args: list[Any]
-    ) -> dict[str, Any]:
+    def _specialize_generic_func(self, template: dict[str, Any], type_args: list[Any]) -> dict[str, Any]:
         params = template.get("type_params") or []
         func_name = template.get("source_name", template["name"])
         if len(type_args) != len(params):
             raise ProteaError(
-                f"generic function {func_name!r} expects {len(params)} type argument(s), "
-                f"received {len(type_args)}"
+                f"generic function {func_name!r} expects {len(params)} type argument(s), received {len(type_args)}"
             )
         resolved_args = [self._resolve_type(arg) for arg in type_args]
         key = (template["name"], tuple(type_name(arg) for arg in resolved_args))
@@ -665,9 +610,7 @@ class SemanticAnalyzer:
             return existing
         if template["ret"] == "infer":
             if template.get("explicit_ret"):
-                raise ProteaError(
-                    f"generic function {func_name!r} must declare an explicit return type"
-                )
+                raise ProteaError(f"generic function {func_name!r} must declare an explicit return type")
             # A generic function with no `->` returns nothing. Its body is not
             # inferred before specialization, so treat the missing annotation
             # as `void` instead of rejecting every void generic helper.
@@ -679,34 +622,24 @@ class SemanticAnalyzer:
         fn["name"] = f"__protea_generic_{self._generic_counter}"
         fn["type_params"] = []
         fn["_generic_specialization"] = key
-        fn["params"] = [
-            (name, self._substitute_generic_type(typ, substitutions))
-            for name, typ in fn["params"]
-        ]
+        fn["params"] = [(name, self._substitute_generic_type(typ, substitutions)) for name, typ in fn["params"]]
         fn["ret"] = self._substitute_generic_type(fn["ret"], substitutions)
         self._substitute_generic_ast(fn.get("body", []), substitutions)
         owner = None
-        fn["params"] = [
-            (name, self._resolve_type(typ, owner)) for name, typ in fn["params"]
-        ]
+        fn["params"] = [(name, self._resolve_type(typ, owner)) for name, typ in fn["params"]]
         fn["ret"] = self._resolve_type(fn["ret"], owner)
         if any(typ == "str" for _name, typ in fn["params"]) or fn["ret"] == "str":
             raise ProteaError(
                 f"generic function {func_name!r}: unsized str cannot be passed or returned by value; use &str"
             )
-        if any(
-            isinstance(typ, StructType) and self.type_needs_drop(typ)
-            for _name, typ in fn["params"]
-        ) or (
+        if any(isinstance(typ, StructType) and self.type_needs_drop(typ) for _name, typ in fn["params"]) or (
             isinstance(fn["ret"], StructType) and self.type_needs_drop(fn["ret"])
         ):
             raise ProteaError(
                 f"generic function {func_name!r}: Drop-managed named-field types cannot be passed or returned by value; pass them by reference"
             )
         if _unsupported_range_return_position(fn["ret"]):
-            raise ProteaError(
-                f"generic function {func_name!r}: ret type cannot contain a Range<T> value yet"
-            )
+            raise ProteaError(f"generic function {func_name!r}: ret type cannot contain a Range<T> value yet")
         self._resolve_statement_types(fn.get("body", []), owner)
         self._generic_specializations[key] = fn
         self.functions[fn["name"]] = fn
@@ -716,9 +649,7 @@ class SemanticAnalyzer:
     def _build_user_types(self) -> None:
         for declaration in self.program.get("enums", []):
             name = declaration["name"]
-            if name in self.enum_types or any(
-                s["name"] == name for s in self.program.get("structs", [])
-            ):
+            if name in self.enum_types or any(s["name"] == name for s in self.program.get("structs", [])):
                 raise ProteaError(f"duplicate type declaration {name}")
             self.enum_types[name] = EnumType(name, tuple(declaration["variants"]))
         self.field_visibilities: dict[str, dict[str, str]] = {}
@@ -735,30 +666,18 @@ class SemanticAnalyzer:
             if existing is not None:
                 return existing
             if name in building:
-                raise ProteaError(
-                    f"type {name}: recursive by-value fields are not allowed; use a pointer or reference"
-                )
+                raise ProteaError(f"type {name}: recursive by-value fields are not allowed; use a pointer or reference")
             declaration = raw_structs.get(name)
             if declaration is None:
-                candidates = (
-                    set(raw_structs)
-                    | set(self.enum_types)
-                    | set(self.struct_types)
-                    | set(self.type_aliases)
-                )
-                raise ProteaError(
-                    f"unknown type {name!r}", hint=suggest_name(name, candidates)
-                )
+                candidates = set(raw_structs) | set(self.enum_types) | set(self.struct_types) | set(self.type_aliases)
+                raise ProteaError(f"unknown type {name!r}", hint=suggest_name(name, candidates))
             building.add(name)
             self.type_paths[name] = declaration.get("path")
             declared_visibilities = declaration.get("field_visibilities")
             self.field_visibilities[name] = (
                 dict(declared_visibilities)
                 if declared_visibilities is not None
-                else {
-                    field_name: "pub"
-                    for field_name, _raw_type in declaration["fields"]
-                }
+                else {field_name: "pub" for field_name, _raw_type in declaration["fields"]}
             )
             fields: list[tuple[str, Any, int]] = []
             cursor = 0
@@ -770,37 +689,46 @@ class SemanticAnalyzer:
                 seen.add(field_name)
                 field_type = self._resolve_type(raw_type)
                 if field_type == "str":
-                    raise ProteaError(
-                        f"type {name}: unsized str cannot be stored by value; use a reference"
-                    )
+                    raise ProteaError(f"type {name}: unsized str cannot be stored by value; use a reference")
                 if isinstance(field_type, str) and field_type in raw_structs:
                     field_type = build(field_type)
                 if isinstance(field_type, RangeType):
-                    raise ProteaError(
-                        f"type {name}: Range<T> fields are not supported yet"
-                    )
+                    raise ProteaError(f"type {name}: Range<T> fields are not supported yet")
                 alignment = min(type_align(field_type), 8)
                 size = type_size(field_type)
                 if declaration.get("repr_c"):
                     c_field_ok = (
-                        field_type in (
-                            "bool", "i8", "u8", "i16", "u16", "i32", "u32",
-                            "i64", "u64", "f16", "f32", "f64", "char",
+                        field_type
+                        in (
+                            "bool",
+                            "i8",
+                            "u8",
+                            "i16",
+                            "u16",
+                            "i32",
+                            "u32",
+                            "i64",
+                            "u64",
+                            "f16",
+                            "f32",
+                            "f64",
+                            "char",
                         )
                         or (isinstance(field_type, StructType) and field_type.repr_c)
                         or (isinstance(field_type, str) and field_type.startswith("*"))
                     )
                     if not c_field_ok:
-                        raise ProteaError(
-                            f"type {name}: field {field_name!r} has no supported C representation"
-                        )
+                        raise ProteaError(f"type {name}: field {field_name!r} has no supported C representation")
                 cursor = (cursor + alignment - 1) // alignment * alignment
                 fields.append((field_name, field_type, cursor))
                 cursor += size
                 max_align = max(max_align, alignment)
             cursor = (cursor + max_align - 1) // max_align * max_align
             result = StructType(
-                name, tuple(fields), cursor, max_align,
+                name,
+                tuple(fields),
+                cursor,
+                max_align,
                 repr_c=bool(declaration.get("repr_c", False)),
             )
             self.struct_types[name] = result
@@ -813,33 +741,22 @@ class SemanticAnalyzer:
     def _resolve_program_types(self) -> None:
         for fn in self.program["funcs"]:
             owner = fn.get("method_owner")
-            fn["params"] = [
-                (name, self._resolve_type(typ, owner)) for name, typ in fn["params"]
-            ]
+            fn["params"] = [(name, self._resolve_type(typ, owner)) for name, typ in fn["params"]]
             fn["ret"] = self._resolve_type(fn["ret"], owner)
             if any(typ == "str" for _name, typ in fn["params"]) or fn["ret"] == "str":
-                raise ProteaError(
-                    f"function {fn['name']}: unsized str cannot be passed or returned by value; use &str"
-                )
-            if any(
-                isinstance(typ, StructType) and self.type_needs_drop(typ)
-                for _name, typ in fn["params"]
-            ) or (
+                raise ProteaError(f"function {fn['name']}: unsized str cannot be passed or returned by value; use &str")
+            if any(isinstance(typ, StructType) and self.type_needs_drop(typ) for _name, typ in fn["params"]) or (
                 isinstance(fn["ret"], StructType) and self.type_needs_drop(fn["ret"])
             ):
                 raise ProteaError(
                     f"function {fn['name']}: Drop-managed named-field types cannot be passed or returned by value; pass them by reference"
                 )
             if _unsupported_range_return_position(fn["ret"]):
-                raise ProteaError(
-                    f"function {fn['name']}: ret type cannot contain a Range<T> value yet"
-                )
+                raise ProteaError(f"function {fn['name']}: ret type cannot contain a Range<T> value yet")
             self._resolve_statement_types(fn.get("body", []), owner)
         for fn in self.program["externs"]:
             owner = fn.get("method_owner")
-            fn["params"] = [
-                (name, self._resolve_type(typ, owner)) for name, typ in fn["params"]
-            ]
+            fn["params"] = [(name, self._resolve_type(typ, owner)) for name, typ in fn["params"]]
             fn["ret"] = self._resolve_type(fn["ret"], owner)
             fn["_c_pointer_structs"] = {
                 name: self.struct_types[pointee]
@@ -861,9 +778,7 @@ class SemanticAnalyzer:
                     f"extern function {fn['name']}: named-field types cannot be passed or returned by value through the C ABI; use a pointer"
                 )
             if _has_unsupported_range_return(fn["ret"]):
-                raise ProteaError(
-                    f"extern function {fn['name']}: ret type cannot contain a Range<T> value"
-                )
+                raise ProteaError(f"extern function {fn['name']}: ret type cannot contain a Range<T> value")
         for implementation in self.program.get("impls", []):
             target = implementation["target"]
             resolved_target = self._resolve_type(target)
@@ -878,20 +793,14 @@ class SemanticAnalyzer:
                     f"class target {type_name(resolved_target)!r} must be a declared type, supported dynamic array, built-in scalar, or built-in string slice"
                 )
             implementation["_target_type"] = resolved_target
-            if (
-                implementation.get("trait")
-                and implementation["trait"] not in self.traits
-            ):
+            if implementation.get("trait") and implementation["trait"] not in self.traits:
                 raise ProteaError(f"unknown iface {implementation['trait']!r}")
-            if implementation.get("trait") == "Drop" and not isinstance(
-                resolved_target, StructType
-            ):
+            if implementation.get("trait") == "Drop" and not isinstance(resolved_target, StructType):
                 raise ProteaError("Drop can only be implemented for declared types")
         self.drop_struct_names = {
             implementation["_target_type"].name
             for implementation in self.program.get("impls", [])
-            if implementation.get("trait") == "Drop"
-            and isinstance(implementation.get("_target_type"), StructType)
+            if implementation.get("trait") == "Drop" and isinstance(implementation.get("_target_type"), StructType)
         }
 
     def type_needs_drop(self, typ: Any) -> bool:
@@ -899,15 +808,10 @@ class SemanticAnalyzer:
             return not is_str_type(typ.element)
         return isinstance(typ, StructType) and (
             typ.name in getattr(self, "drop_struct_names", set())
-            or any(
-                self.type_needs_drop(field_type)
-                for _field_name, field_type, _offset in typ.fields
-            )
+            or any(self.type_needs_drop(field_type) for _field_name, field_type, _offset in typ.fields)
         )
 
-    def _resolve_statement_types(
-        self, statements: list[dict[str, Any]], self_type: str | None
-    ) -> None:
+    def _resolve_statement_types(self, statements: list[dict[str, Any]], self_type: str | None) -> None:
         for st in statements:
             if st.get("kind") == "var" and st.get("type") not in (None, "infer"):
                 st["type"] = self._resolve_type(st["type"], self_type)
@@ -920,9 +824,7 @@ class SemanticAnalyzer:
                 elif type(value) is dict and "kind" in value:
                     self._resolve_expression_types(value, self_type)
 
-    def _resolve_expression_types(
-        self, node: dict[str, Any], self_type: str | None
-    ) -> None:
+    def _resolve_expression_types(self, node: dict[str, Any], self_type: str | None) -> None:
         for key, value in list(node.items()):
             if key in ("type", "_type", "_element_type"):
                 continue
@@ -950,22 +852,17 @@ class SemanticAnalyzer:
                 for method in implementation.get("methods", [])
             }
             methods = {
-                method_name: self.method_signatures.get((target_name, method_name))
-                for method_name in impl_method_names
+                method_name: self.method_signatures.get((target_name, method_name)) for method_name in impl_method_names
             }
             for required in trait["methods"]:
                 method_name = required["name"]
                 actual = methods.get(method_name)
                 if actual is None:
-                    raise ProteaError(
-                        f"trait {target_name}: {trait_name} is missing method {method_name!r}"
-                    )
+                    raise ProteaError(f"trait {target_name}: {trait_name} is missing method {method_name!r}")
                 trait_associated = trait.get("associated_types", [])
                 impl_associated = implementation.get("associated_types", {})
-                if not type(trait_associated) is list or not type(impl_associated) is dict:
-                    raise ProteaError(
-                        f"trait {target_name}: {trait_name}: invalid associated type declarations"
-                    )
+                if type(trait_associated) is not list or type(impl_associated) is not dict:
+                    raise ProteaError(f"trait {target_name}: {trait_name}: invalid associated type declarations")
                 missing_associated = set(trait_associated) - set(impl_associated)
                 extra_associated = set(impl_associated) - set(trait_associated)
                 if missing_associated:
@@ -990,27 +887,21 @@ class SemanticAnalyzer:
                         else:
                             for prefix in ("&mut ", "&", "*"):
                                 if raw_type.startswith(prefix):
-                                    associated_name = raw_type[len(prefix):]
+                                    associated_name = raw_type[len(prefix) :]
                                     if associated_name in impl_associated:
                                         raw_type = prefix + impl_associated[associated_name]
                                     break
                     elif isinstance(raw_type, MultiReturnType):
                         raw_type = MultiReturnType(
                             tuple(
-                                impl_associated.get(item, item)
-                                if isinstance(item, str)
-                                else item
+                                impl_associated.get(item, item) if isinstance(item, str) else item
                                 for item in raw_type.items
                             )
                         )
                     return self._resolve_type(raw_type, target_type)
 
-                expected_params = [
-                    (name, resolve_trait_type(typ)) for name, typ in required["params"]
-                ]
-                if [typ for _name, typ in expected_params] != [
-                    typ for _name, typ in actual["params"]
-                ]:
+                expected_params = [(name, resolve_trait_type(typ)) for name, typ in required["params"]]
+                if [typ for _name, typ in expected_params] != [typ for _name, typ in actual["params"]]:
                     raise ProteaError(
                         f"trait {target_name}: {trait_name}: method {method_name} has an incompatible parameter signature"
                     )
@@ -1020,12 +911,9 @@ class SemanticAnalyzer:
                         f"trait {target_name}: {trait_name}: method {method_name} has an incompatible ret type"
                     )
                 if trait_name == "Drop" and (
-                    expected_params != [("self", "&mut " + target_name)]
-                    or expected_ret != "void"
+                    expected_params != [("self", "&mut " + target_name)] or expected_ret != "void"
                 ):
-                    raise ProteaError(
-                        f"trait {target_name}: Drop: drop must have signature fn drop(self: &mut Self)"
-                    )
+                    raise ProteaError(f"trait {target_name}: Drop: drop must have signature fn drop(self: &mut Self)")
             extra = set(methods) - {item["name"] for item in trait["methods"]}
             if extra:
                 raise ProteaError(
@@ -1039,9 +927,7 @@ class SemanticAnalyzer:
             try:
                 FunctionSemantics(self, fn).run()
             except ProteaError as exc:
-                exc.add_location(
-                    path=fn.get("path"), line=fn.get("line"), col=fn.get("col")
-                )
+                exc.add_location(path=fn.get("path"), line=fn.get("line"), col=fn.get("col"))
                 raise
         self._check_unused_functions()
         self._check_unused_declarations()
@@ -1069,7 +955,7 @@ class SemanticAnalyzer:
                 name = typ
                 for prefix in ("&mut ", "&", "*"):
                     if name.startswith(prefix):
-                        name = name[len(prefix):]
+                        name = name[len(prefix) :]
                         break
                 while name.endswith("]"):
                     start = name.rfind("[")
@@ -1115,13 +1001,19 @@ class SemanticAnalyzer:
                                 mark_type(field[1])
                         continue
                     walk(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     walk(child)
 
         for key in (
-            "funcs", "externs", "globals", "constants", "structs", "enums",
-            "type_aliases", "impls",
+            "funcs",
+            "externs",
+            "globals",
+            "constants",
+            "structs",
+            "enums",
+            "type_aliases",
+            "impls",
         ):
             walk(self.program.get(key, []))
         declared_types = {
@@ -1217,7 +1109,7 @@ class SemanticAnalyzer:
                         referenced.add(target)
                 for child in value.values():
                     walk(child, owner)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     walk(child, owner)
 
@@ -1240,8 +1132,7 @@ class SemanticAnalyzer:
             if name in referenced:
                 if "unused" in attributes:
                     emit_warning(
-                        f"function {name}: @unused is unnecessary; the function "
-                        "is used",
+                        f"function {name}: @unused is unnecessary; the function is used",
                         path=fn.get("path"),
                         line=fn.get("line"),
                         col=fn.get("col"),
@@ -1251,8 +1142,7 @@ class SemanticAnalyzer:
             if "unused" in attributes or self.allow_unused:
                 continue
             raise ProteaError(
-                f"function {name}: is never used; mark it @unused to keep an "
-                "unused function",
+                f"function {name}: is never used; mark it @unused to keep an unused function",
                 path=fn.get("path"),
                 line=fn.get("line"),
                 col=fn.get("col"),
@@ -1276,26 +1166,17 @@ class SemanticAnalyzer:
                 continue
             name = fn.get("source_name", fn["name"])
             if fn.get("method_owner"):
-                raise ProteaError(
-                    f"@thread_entry function {name}: thread entry points must be free functions"
-                )
+                raise ProteaError(f"@thread_entry function {name}: thread entry points must be free functions")
             params = fn.get("params") or []
             if len(params) != 1:
-                raise ProteaError(
-                    f"@thread_entry function {name}: must take exactly one i64 or *u8 parameter"
-                )
+                raise ProteaError(f"@thread_entry function {name}: must take exactly one i64 or *u8 parameter")
             param_type = params[0][1]
             if isinstance(param_type, str):
                 is_u8_pointer = param_type == "*u8"
             else:
-                is_u8_pointer = (
-                    is_raw_pointer_type(param_type)
-                    and getattr(param_type, "element", None) == "u8"
-                )
+                is_u8_pointer = is_raw_pointer_type(param_type) and getattr(param_type, "element", None) == "u8"
             if param_type != "i64" and not is_u8_pointer:
-                raise ProteaError(
-                    f"@thread_entry function {name}: parameter must be i64 or *u8"
-                )
+                raise ProteaError(f"@thread_entry function {name}: parameter must be i64 or *u8")
             if fn.get("ret") != "void":
                 raise ProteaError(
                     f"@thread_entry function {name}: must not ret a value; declare `-> void` or omit the ret type"
@@ -1323,9 +1204,7 @@ class SemanticAnalyzer:
                         raise ProteaError(
                             f"function {fn['name']}: functions with multiple ret values must declare an explicit `(T, U)` ret signature"
                         )
-                    candidate = _rough_expr_type(
-                        tail["value"], self.functions, self.externs
-                    )
+                    candidate = _rough_expr_type(tail["value"], self.functions, self.externs)
                 else:
                     returns = _find_returns(fn["body"])
                     if any(item.get("values") is not None for item in returns):
@@ -1340,9 +1219,7 @@ class SemanticAnalyzer:
                     if value_types:
                         candidate = value_types[0]
                         if any(typ != candidate for typ in value_types):
-                            raise ProteaError(
-                                f"function {fn['name']}: ret statements have inconsistent types"
-                            )
+                            raise ProteaError(f"function {fn['name']}: ret statements have inconsistent types")
                     elif not value_types:
                         candidate = "void"
                 if candidate is not None and fn["ret"] != candidate:
@@ -1373,9 +1250,7 @@ class FunctionSemantics:
         self._collect_symbols(fn["body"])
         for name, typ in fn["params"]:
             if name in self.symbols:
-                raise ProteaError(
-                    f"function {self.name}: duplicate parameter/local {name}"
-                )
+                raise ProteaError(f"function {self.name}: duplicate parameter/local {name}")
             self.symbols[name] = {"type": typ, "mutable": False, "reassignable": False, "param": True}
         self.match_binding_types: dict[str, Any] = {}
         self.active_loop_headers: set[str] = set()
@@ -1526,9 +1401,7 @@ class FunctionSemantics:
 
         scan_expressions(statements)
 
-    def _lower_destructuring(
-        self, statements: list[dict[str, Any]], unsafe_depth: int = 0
-    ) -> None:
+    def _lower_destructuring(self, statements: list[dict[str, Any]], unsafe_depth: int = 0) -> None:
         """Rewrite `let (a, b) = f();` into declarations plus the existing
         multi-assignment form, so every later pass keeps one statement shape
         for two-result initialization."""
@@ -1545,11 +1418,8 @@ class FunctionSemantics:
                         st["init"].get("kind") == "tuple_lit"
                         or (
                             st["init"].get("kind") == "var"
-                            and self.symbols.get(st["init"].get("name"), {}).get("type")
-                            is not None
-                            and isinstance(
-                                self.symbols[st["init"]["name"]]["type"], TupleType
-                            )
+                            and self.symbols.get(st["init"].get("name"), {}).get("type") is not None
+                            and isinstance(self.symbols[st["init"]["name"]]["type"], TupleType)
                         )
                     )
                 ):
@@ -1562,11 +1432,7 @@ class FunctionSemantics:
                         base = deepcopy(st["init"])
                     else:
                         temp_name = st["_temp"]
-                        temp_location = {
-                            key: st[key]
-                            for key in ("_line", "_col", "_path")
-                            if key in st
-                        }
+                        temp_location = {key: st[key] for key in ("_line", "_col", "_path") if key in st}
                         lowered.append(
                             {
                                 "kind": "var",
@@ -1578,11 +1444,7 @@ class FunctionSemantics:
                             }
                         )
                         base = {"kind": "var", "name": temp_name}
-                    location = {
-                        key: st[key]
-                        for key in ("_line", "_col", "_path")
-                        if key in st
-                    }
+                    location = {key: st[key] for key in ("_line", "_col", "_path") if key in st}
                     metadata_attached = False
                     if st["pattern_kind"] == "struct":
                         bound_fields = [field for field, _binding in st["fields"]]
@@ -1657,7 +1519,7 @@ class FunctionSemantics:
                         if ".." in pattern:
                             rest_index = pattern.index("..")
                             prefix = pattern[:rest_index]
-                            suffix = pattern[rest_index + 1:]
+                            suffix = pattern[rest_index + 1 :]
                             if len(prefix) + len(suffix) > len(value_type.fields):
                                 raise ProteaError(
                                     f"function {self.name}: tuple pattern binds {len(prefix) + len(suffix)} values but the tuple has {len(value_type.fields)}"
@@ -1673,11 +1535,7 @@ class FunctionSemantics:
                             raise ProteaError(
                                 f"function {self.name}: declaration annotates {len(declared)} type(s) for {len(names)} names"
                             )
-                        location = {
-                            key: st[key]
-                            for key in ("_line", "_col", "_path")
-                            if key in st
-                        }
+                        location = {key: st[key] for key in ("_line", "_col", "_path") if key in st}
                         if st["init"].get("kind") == "var":
                             base = deepcopy(st["init"])
                         else:
@@ -1739,7 +1597,7 @@ class FunctionSemantics:
                     if ".." in pattern:
                         rest_index = pattern.index("..")
                         prefix = pattern[:rest_index]
-                        suffix = pattern[rest_index + 1:]
+                        suffix = pattern[rest_index + 1 :]
                         if len(prefix) + len(suffix) > len(value_type.items):
                             raise ProteaError(
                                 f"function {self.name}: destructuring pattern binds {len(prefix) + len(suffix)} values but the call returns {len(value_type.items)}"
@@ -1755,9 +1613,7 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: declaration annotates {len(declared)} type(s) for {len(names)} names"
                         )
-                    for index, (name, typ) in enumerate(
-                        zip(names, value_type.items, strict=False)
-                    ):
+                    for index, (name, typ) in enumerate(zip(names, value_type.items, strict=False)):
                         if declared is not None:
                             wanted = self.owner._resolve_type(declared[index])
                             if type_name(wanted) != type_name(typ):
@@ -1793,9 +1649,7 @@ class FunctionSemantics:
                     lowered.append(
                         {
                             "kind": "assign_multi",
-                            "targets": [
-                                {"kind": "var", "name": name} for name in names
-                            ],
+                            "targets": [{"kind": "var", "name": name} for name in names],
                             "value": st["init"],
                             "_destructure_init": True,
                         }
@@ -1813,9 +1667,7 @@ class FunctionSemantics:
                 elif st["kind"] == "for_in":
                     self._lower_destructuring(st["body"], unsafe_depth)
                 elif st["kind"] == "block":
-                    self._lower_destructuring(
-                        st["body"], unsafe_depth + (1 if st.get("unsafe") else 0)
-                    )
+                    self._lower_destructuring(st["body"], unsafe_depth + (1 if st.get("unsafe") else 0))
                 lowered.append(st)
         finally:
             self._unsafe_depth = previous_unsafe_depth
@@ -1834,28 +1686,24 @@ class FunctionSemantics:
         def reject_control(value: Any) -> None:
             if type(value) is dict:
                 if value.get("defer"):
-                    raise ProteaError(
-                        f"function {self.name}: nested defer is not supported"
-                    )
+                    raise ProteaError(f"function {self.name}: nested defer is not supported")
                 if value.get("kind") in ("ret", "break", "skip", "tail"):
                     raise ProteaError(
                         f"function {self.name}: a deferred block cannot contain ret, break, skip, or a tail value"
                     )
                 for child in value.values():
                     reject_control(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     reject_control(child)
 
         def reject_nested_defer(value: Any) -> None:
             if type(value) is dict:
                 if value.get("defer"):
-                    raise ProteaError(
-                        f"function {self.name}: defer must appear directly in the function body"
-                    )
+                    raise ProteaError(f"function {self.name}: defer must appear directly in the function body")
                 for child in value.values():
                     reject_nested_defer(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     reject_nested_defer(child)
 
@@ -1903,14 +1751,14 @@ class FunctionSemantics:
         # a valid `null` return (the long-standing `error?` convention).
         if isinstance(ret, NullableType):
             return
-        if isinstance(ret, MultiReturnType):
-            if not ret.items or all(isinstance(item, NullableType) for item in ret.items):
-                return
+        if isinstance(ret, MultiReturnType) and (
+            not ret.items or all(isinstance(item, NullableType) for item in ret.items)
+        ):
+            return
         if _statements_terminate(self.fn["body"]):
             return
         raise ProteaError(
-            f"function {self.name}: control can reach the end without returning "
-            f"a `{type_name(ret)}` value",
+            f"function {self.name}: control can reach the end without returning a `{type_name(ret)}` value",
             hint="end the function with a tail expression (no `;`) or a `ret` on every path",
         )
 
@@ -1931,7 +1779,7 @@ class FunctionSemantics:
         raise ProteaError(
             f"function {self.name}: a `{type_name(ret)}` return needs an error value on "
             "every path; declare `error?` to allow returning `null`",
-            hint="or end the function with `ret error(\"...\");`",
+            hint='or end the function with `ret error("...");`',
         )
 
     def _check_unused_bindings(self) -> None:
@@ -1975,7 +1823,7 @@ class FunctionSemantics:
             if type(value) is dict:
                 for child in value.values():
                     collect_expr(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     collect_expr(child)
 
@@ -2003,7 +1851,7 @@ class FunctionSemantics:
                         used.add(base)
                 for child in value.values():
                     walk(child)
-            elif (type(value) is list or type(value) is tuple):
+            elif type(value) is list or type(value) is tuple:
                 for child in value:
                     walk(child)
 
@@ -2015,16 +1863,14 @@ class FunctionSemantics:
             if name in used:
                 if marked:
                     emit_warning(
-                        f"function {self.name}: @unused on local variable {name!r} "
-                        "is unnecessary; the binding is used",
+                        f"function {self.name}: @unused on local variable {name!r} is unnecessary; the binding is used",
                         code="W0101",
                     )
                 continue
             if marked or self.owner.allow_unused:
                 continue
             raise ProteaError(
-                f"function {self.name}: local variable {name!r} is never used; "
-                "mark its declaration @unused"
+                f"function {self.name}: local variable {name!r} is never used; mark its declaration @unused"
             )
 
     def _check_unreachable(self) -> None:
@@ -2041,8 +1887,7 @@ class FunctionSemantics:
                 if st.get("kind") in terminal and index + 1 < len(items):
                     following = items[index + 1]
                     emit_warning(
-                        f"function {self.name}: statement after `{st['kind']}` "
-                        "is unreachable",
+                        f"function {self.name}: statement after `{st['kind']}` is unreachable",
                         path=following.get("path"),
                         line=following.get("line"),
                         col=following.get("col"),
@@ -2109,22 +1954,17 @@ class FunctionSemantics:
                 "mark the function @experimental_f16 to opt in"
             )
 
-    def _check_unsafe_signature(
-        self, signature: dict[str, Any], verb: str = "call to"
-    ) -> None:
+    def _check_unsafe_signature(self, signature: dict[str, Any], verb: str = "call to") -> None:
         if not signature.get("unsafe"):
             return
         if self._in_unsafe_context():
             return
         source_name = signature.get("source_name", signature["name"])
         raise ProteaError(
-            f"function {self.name}: {verb} unsafe function "
-            f"{source_name!r} requires the caller to be marked @unsafe"
+            f"function {self.name}: {verb} unsafe function {source_name!r} requires the caller to be marked @unsafe"
         )
 
-    def _parse_braced_format(
-        self, template: str, label: str
-    ) -> tuple[list[str], list[int], bool]:
+    def _parse_braced_format(self, template: str, label: str) -> tuple[list[str], list[int], bool]:
         """Split a `{}`/`{N}` template into literal parts and argument indices."""
         parts: list[str] = []
         arg_indices: list[int] = []
@@ -2146,7 +1986,7 @@ class FunctionSemantics:
                     raise ProteaError(
                         f"function {self.name}: {label} supports only {{}} placeholders and positional {{N}} references, plus escaped {{{{ or }}}}"
                     )
-                placeholder = template[index + 1:end]
+                placeholder = template[index + 1 : end]
                 if placeholder == "":
                     arg_index = implicit_index
                     implicit_index += 1
@@ -2171,20 +2011,14 @@ class FunctionSemantics:
         parts.append("".join(current))
         return parts, arg_indices, saw_explicit_index
 
-    def _expand_braced_printf_args(
-        self, node: dict[str, Any], descriptor: dict[str, Any]
-    ) -> list[dict[str, Any]]:
+    def _expand_braced_printf_args(self, node: dict[str, Any], descriptor: dict[str, Any]) -> list[dict[str, Any]]:
         """Lower `printf("a={} b={}", x, y)` into display arguments."""
         args = node["args"]
         label = f"{descriptor.get('module', 'display')}::printf"
         if not args or args[0].get("kind") != "string":
-            raise ProteaError(
-                f"function {self.name}: {label} requires a string literal as its first argument"
-            )
+            raise ProteaError(f"function {self.name}: {label} requires a string literal as its first argument")
         self.expr_type(args[0])
-        parts, arg_indices, saw_explicit_index = self._parse_braced_format(
-            args[0]["value"], label
-        )
+        parts, arg_indices, saw_explicit_index = self._parse_braced_format(args[0]["value"], label)
         format_args = args[1:]
         if not saw_explicit_index and len(format_args) != len(parts) - 1:
             raise ProteaError(
@@ -2197,13 +2031,8 @@ class FunctionSemantics:
                 )
         used_indices = set(arg_indices)
         if len(used_indices) != len(format_args):
-            unused = next(
-                index for index in range(len(format_args))
-                if index not in used_indices
-            )
-            raise ProteaError(
-                f"function {self.name}: {label} argument {unused} is never used"
-            )
+            unused = next(index for index in range(len(format_args)) if index not in used_indices)
+            raise ProteaError(f"function {self.name}: {label} argument {unused} is never used")
         expanded: list[dict[str, Any]] = []
         for index, part in enumerate(parts):
             if part:
@@ -2212,10 +2041,24 @@ class FunctionSemantics:
                 expanded.append(format_args[arg_indices[index]])
         return expanded
 
-    _ARRAY_NEW_SCALAR_SUFFIXES = frozenset({
-        "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64",
-        "f16", "f32", "f64", "bool", "char", "error",
-    })
+    _ARRAY_NEW_SCALAR_SUFFIXES = frozenset(
+        {
+            "i8",
+            "u8",
+            "i16",
+            "u16",
+            "i32",
+            "u32",
+            "i64",
+            "u64",
+            "f16",
+            "f32",
+            "f64",
+            "bool",
+            "char",
+            "error",
+        }
+    )
 
     def _is_array_new_name(self, name: str) -> bool:
         if name in ("array::new", "std::array::new") or name.endswith("::array::new"):
@@ -2233,11 +2076,11 @@ class FunctionSemantics:
         type_args = node.get("type_args") or []
         if len(type_args) != 1:
             raise ProteaError(
-                f"function {self.name}: array::new requires exactly one type "
-                f"argument, e.g. array::new<i64>(capacity)"
+                f"function {self.name}: array::new requires exactly one type argument, e.g. array::new<i64>(capacity)"
             )
         elem = self.owner._resolve_type(type_args[0])
         from .typesys import type_name as _type_name
+
         suffix = _type_name(elem)
         if isinstance(elem, NullableType) and elem.element == "error":
             # The runtime constructor is shared with `error[]`; nullability is
@@ -2250,10 +2093,7 @@ class FunctionSemantics:
                 f"a struct field instead"
             )
         if suffix not in self._ARRAY_NEW_SCALAR_SUFFIXES:
-            raise ProteaError(
-                f"function {self.name}: array::new does not support element "
-                f"type {suffix}"
-            )
+            raise ProteaError(f"function {self.name}: array::new does not support element type {suffix}")
         node["name"] = f"{node['name']}_{suffix}"
         node["type_args"] = None
 
@@ -2281,22 +2121,16 @@ class FunctionSemantics:
         type_args = node.get("type_args") or []
         if len(type_args) != 1:
             raise ProteaError(
-                f"function {self.name}: map::get requires exactly one type "
-                f"argument, e.g. map::get<i64>(&map, key)"
+                f"function {self.name}: map::get requires exactly one type argument, e.g. map::get<i64>(&map, key)"
             )
         raw = type_args[0]
         suffix = self._MAP_GET_SUFFIXES.get(raw) if isinstance(raw, str) else None
         if suffix is None:
-            raise ProteaError(
-                f"function {self.name}: map::get supports i64, f64, bool and "
-                f"String, not {raw}"
-            )
+            raise ProteaError(f"function {self.name}: map::get supports i64, f64, bool and String, not {raw}")
         node["name"] = f"{node['name']}_{suffix}"
         node["type_args"] = None
 
-    def _pool_method_signature(
-        self, array_type: DynamicArrayType, method: str
-    ) -> dict[str, Any]:
+    def _pool_method_signature(self, array_type: DynamicArrayType, method: str) -> dict[str, Any]:
         """Type a method on a named-field pool array.
 
         Pools are layout-aware and their push/copy sequence is emitted inline
@@ -2350,9 +2184,7 @@ class FunctionSemantics:
             "push_uninit_indexed, len, clear, and as_ptr"
         )
 
-    def _check_member_access(
-        self, declaration: dict[str, Any], description: str
-    ) -> None:
+    def _check_member_access(self, declaration: dict[str, Any], description: str) -> None:
         """Enforce source-module visibility for a method or field.
 
         Unannotated members are priv to their defining source module,
@@ -2364,18 +2196,14 @@ class FunctionSemantics:
         rank = {"priv": 0, "prot": 1, "pub": 2}
         member_visibility = declaration.get("visibility", "pub")
         class_visibility = declaration.get("class_visibility", "pub")
-        visibility = min(
-            member_visibility, class_visibility, key=lambda value: rank.get(value, 2)
-        )
+        visibility = min(member_visibility, class_visibility, key=lambda value: rank.get(value, 2))
         if visibility in ("pub", "prot"):
             return
         if declaration.get("path") is None or self.fn.get("path") is None:
             return
         if declaration.get("path") == self.fn.get("path"):
             return
-        if declaration.get("method_owner") and declaration.get(
-            "method_owner"
-        ) == self.fn.get("method_owner"):
+        if declaration.get("method_owner") and declaration.get("method_owner") == self.fn.get("method_owner"):
             return
         if class_visibility == "priv":
             raise ProteaError(
@@ -2383,15 +2211,10 @@ class FunctionSemantics:
                 "`class` block is priv; mark the class `pub` or `prot` and "
                 "the method `pub` or `prot`"
             )
-        raise ProteaError(
-            f"function {self.name}: {description} is priv to its module; "
-            "mark it `pub` or `prot`"
-        )
+        raise ProteaError(f"function {self.name}: {description} is priv to its module; mark it `pub` or `prot`")
 
     def _check_field_access(self, type_name: str, field_name: str) -> None:
-        visibility = self.owner.field_visibilities.get(type_name, {}).get(
-            field_name, "pub"
-        )
+        visibility = self.owner.field_visibilities.get(type_name, {}).get(field_name, "pub")
         if visibility in ("pub", "prot"):
             return
         type_path = self.owner.type_paths.get(type_name)
@@ -2402,8 +2225,7 @@ class FunctionSemantics:
         if self.fn.get("method_owner") == type_name:
             return
         raise ProteaError(
-            f"function {self.name}: field {type_name}.{field_name} is priv "
-            "to its module; mark it `pub` or `prot`"
+            f"function {self.name}: field {type_name}.{field_name} is priv to its module; mark it `pub` or `prot`"
         )
 
     def expr_type(self, node: dict[str, Any]) -> Any:
@@ -2438,9 +2260,7 @@ class FunctionSemantics:
             supplied: dict[str, dict[str, Any]] = {}
             for field_name, value in node["fields"]:
                 if field_name in supplied:
-                    raise ProteaError(
-                        f"function {self.name}: duplicate initializer for {node['name']}.{field_name}"
-                    )
+                    raise ProteaError(f"function {self.name}: duplicate initializer for {node['name']}.{field_name}")
                 field_info = struct_type.field(field_name)
                 if field_info is None:
                     raise ProteaError(
@@ -2460,19 +2280,14 @@ class FunctionSemantics:
                 )
                 supplied[field_name] = value
             missing = [
-                field_name
-                for field_name, _field_type, _offset in struct_type.fields
-                if field_name not in supplied
+                field_name for field_name, _field_type, _offset in struct_type.fields if field_name not in supplied
             ]
             if missing:
                 raise ProteaError(
                     f"function {self.name}: missing fields for type {node['name']}: {', '.join(missing)}",
                     hint="add the missing field(s): " + ", ".join(missing),
                 )
-            node["_field_values"] = [
-                supplied[field_name]
-                for field_name, _field_type, _offset in struct_type.fields
-            ]
+            node["_field_values"] = [supplied[field_name] for field_name, _field_type, _offset in struct_type.fields]
             typ = struct_type
         elif kind == "member":
             base_type = self.expr_type(node["base"])
@@ -2485,11 +2300,7 @@ class FunctionSemantics:
                 )
             field = base_type.field(node["name"])
             if field is None:
-                owner_name = (
-                    "Range"
-                    if isinstance(base_type, RangeType)
-                    else f"type {base_type.name}"
-                )
+                owner_name = "Range" if isinstance(base_type, RangeType) else f"type {base_type.name}"
                 raise ProteaError(
                     f"function {self.name}: {owner_name} has no field {node['name']!r}",
                     hint=suggest_name(
@@ -2512,13 +2323,16 @@ class FunctionSemantics:
             if isinstance(array_receiver_type, DynamicArrayType):
                 method = node.get("method")
                 if array_receiver_type.growth == "grow" and method in (
-                    "pop", "remove", "clear",
+                    "pop",
+                    "remove",
+                    "clear",
                 ):
                     raise ProteaError(
                         f"function {self.name}: {method} is not allowed on a grow-only dynamic array {type_name(array_receiver_type)}"
                     )
                 if array_receiver_type.growth == "shrink" and method in (
-                    "push", "insert",
+                    "push",
+                    "insert",
                 ):
                     raise ProteaError(
                         f"function {self.name}: {method} is not allowed on a shrink-only dynamic array {type_name(array_receiver_type)}"
@@ -2531,34 +2345,26 @@ class FunctionSemantics:
                 receiver_name = type_name(receiver_type)
             type_args = node.get("type_args") or []
             if type_args:
-                template = self.owner.generic_methods.get(
-                    (receiver_name, node["method"])
-                )
+                template = self.owner.generic_methods.get((receiver_name, node["method"]))
                 if template is None:
                     if (receiver_name, node["method"]) in self.owner.method_signatures:
                         raise ProteaError(
                             f"function {self.name}: method {node['method']!r} does not accept type arguments"
                         )
-                    raise ProteaError(
-                        f"function {self.name}: no generic method {node['method']!r} for {receiver_name}"
-                    )
+                    raise ProteaError(f"function {self.name}: no generic method {node['method']!r} for {receiver_name}")
                 signature = self.owner._specialize_generic_method(template, type_args)
             else:
                 if (receiver_name, node["method"]) in self.owner.generic_methods:
                     raise ProteaError(
                         f"function {self.name}: generic method {node['method']!r} requires explicit type arguments"
                     )
-                signature = self.owner.method_signatures.get(
-                    (receiver_name, node["method"])
-                )
+                signature = self.owner.method_signatures.get((receiver_name, node["method"]))
                 if (
                     signature is None
                     and isinstance(receiver_type, DynamicArrayType)
                     and isinstance(receiver_type.element, StructType)
                 ):
-                    signature = self._pool_method_signature(
-                        receiver_type, node["method"]
-                    )
+                    signature = self._pool_method_signature(receiver_type, node["method"])
             # Resolve methods through a bounded Deref chain. Each successful
             # step wraps the receiver in the implementation's deref call,
             # preserving the actual conversion for code generation.
@@ -2566,17 +2372,13 @@ class FunctionSemantics:
             for _ in range(32):
                 if signature is not None:
                     break
-                deref_signature = self.owner.method_signatures.get(
-                    (receiver_name, "deref")
-                )
+                deref_signature = self.owner.method_signatures.get((receiver_name, "deref"))
                 deref_impl = next(
                     (
                         implementation
                         for implementation in self.owner.program.get("impls", [])
                         if implementation.get("trait") == "Deref"
-                        and type_name(
-                            implementation.get("_target_type", implementation.get("target"))
-                        ) == receiver_name
+                        and type_name(implementation.get("_target_type", implementation.get("target"))) == receiver_name
                     ),
                     None,
                 )
@@ -2597,11 +2399,7 @@ class FunctionSemantics:
                     "_deref_coercion": True,
                 }
                 receiver_type = self.expr_type(receiver)
-                receiver_name = (
-                    pointee_type(receiver_type)
-                    if is_ref_type(receiver_type)
-                    else type_name(receiver_type)
-                )
+                receiver_name = pointee_type(receiver_type) if is_ref_type(receiver_type) else type_name(receiver_type)
                 deref_seen.add(target_name)
                 # Deref<Target = T> returns &T, so method implementations
                 # may be registered against either T or its borrowed form.
@@ -2617,8 +2415,7 @@ class FunctionSemantics:
                     (
                         self.owner.method_signatures.get((candidate, node["method"]))
                         for candidate in candidate_names
-                        if self.owner.method_signatures.get((candidate, node["method"]))
-                        is not None
+                        if self.owner.method_signatures.get((candidate, node["method"])) is not None
                     ),
                     None,
                 )
@@ -2634,9 +2431,7 @@ class FunctionSemantics:
                     )
                 }
                 if not methods:
-                    methods = {
-                        method for _owner, method in self.owner.method_signatures
-                    }
+                    methods = {method for _owner, method in self.owner.method_signatures}
                 raise ProteaError(
                     f"function {self.name}: no method {node['method']!r} for {receiver_name}",
                     hint=suggest_name(node["method"], methods),
@@ -2657,8 +2452,7 @@ class FunctionSemantics:
             elif (
                 is_ref_type(receiver_type)
                 and not is_ref_type(expected_receiver)
-                and type_name(self.owner._resolve_type(pointee_type(receiver_type)))
-                == type_name(expected_receiver)
+                and type_name(self.owner._resolve_type(pointee_type(receiver_type))) == type_name(expected_receiver)
             ):
                 # Method calls on borrowed values may use an implementation
                 # whose receiver is the value type (rather than &Value).
@@ -2676,9 +2470,7 @@ class FunctionSemantics:
                     "_method_name": method_name,
                 }
             )
-            native_method_spec = self.owner.native_call_specs.get(
-                signature["name"], {}
-            )
+            native_method_spec = self.owner.native_call_specs.get(signature["name"], {})
             if native_method_spec.get("lowering") == "string_append":
                 node["_native_lowering"] = "string_append"
             typ = self.expr_type(node)
@@ -2691,8 +2483,10 @@ class FunctionSemantics:
             if isinstance(target_type, ArrayType) and node["value"].get("kind") == "arraylit":
                 value = node["value"]
                 self.check_expected(
-                    target_type, target_type,
-                    "typed array literal construction", value,
+                    target_type,
+                    target_type,
+                    "typed array literal construction",
+                    value,
                 )
                 node.clear()
                 node.update(value)
@@ -2729,9 +2523,7 @@ class FunctionSemantics:
                             )
                         stop = end + (1 if value.get("inclusive") else 0)
                         if stop < start:
-                            raise ProteaError(
-                                f"function {self.name}: descending ranges cannot initialize fixed arrays"
-                            )
+                            raise ProteaError(f"function {self.name}: descending ranges cannot initialize fixed arrays")
                         count = stop - start
                         if count != target_type.count:
                             raise ProteaError(
@@ -2741,8 +2533,10 @@ class FunctionSemantics:
                         for item_value in range(start, stop):
                             item = {"kind": "int", "value": item_value, "_coerce_to": target_type.element}
                             self.check_expected(
-                                "i64", target_type.element,
-                                "range-to-fixed-array element", item,
+                                "i64",
+                                target_type.element,
+                                "range-to-fixed-array element",
+                                item,
                             )
                             self.expr_type(item)
                             items.append(item)
@@ -2771,12 +2565,16 @@ class FunctionSemantics:
                     node["_source_type"] = source_type
                     node["_pointer_cast"] = True
                     typ = target_type
-                elif is_raw_pointer_type(source_type) and is_integer_type(target_type) and scalar_size(target_type) == 8:
+                elif (
+                    is_raw_pointer_type(source_type) and is_integer_type(target_type) and scalar_size(target_type) == 8
+                ):
                     # Pointer -> integer (usize): reinterpret the address as i64/u64.
                     node["_source_type"] = source_type
                     node["_pointer_cast"] = True
                     typ = target_type
-                elif is_integer_type(source_type) and scalar_size(source_type) == 8 and is_raw_pointer_type(target_type):
+                elif (
+                    is_integer_type(source_type) and scalar_size(source_type) == 8 and is_raw_pointer_type(target_type)
+                ):
                     # Integer -> pointer (usize): reinterpret the integer as an address.
                     node["_source_type"] = source_type
                     node["_pointer_cast"] = True
@@ -2807,9 +2605,7 @@ class FunctionSemantics:
             inner = self.expr_type(node["value"])
             if isinstance(inner, MultiReturnType):
                 if len(inner.items) != 2:
-                    raise ProteaError(
-                        f"function {self.name}: `?` requires exactly two values, got {type_name(inner)}"
-                    )
+                    raise ProteaError(f"function {self.name}: `?` requires exactly two values, got {type_name(inner)}")
                 result_type = inner.items[0]
                 second = inner.items[1]
                 second_is_error = second == "error" or (
@@ -2832,16 +2628,21 @@ class FunctionSemantics:
                     )
                 declared = self.fn["ret"]
                 if second_is_error:
-                    declared_ok = declared == "error" or (
-                        isinstance(declared, NullableType) and declared.element == "error"
-                    ) or (
-                        isinstance(declared, MultiReturnType)
-                        and len(declared.items) == 2
-                        and (
-                            declared.items[1] == "error"
-                            or (is_nullable_type(declared.items[1]) and nullable_element(declared.items[1]) == "error")
+                    declared_ok = (
+                        declared == "error"
+                        or (isinstance(declared, NullableType) and declared.element == "error")
+                        or (
+                            isinstance(declared, MultiReturnType)
+                            and len(declared.items) == 2
+                            and (
+                                declared.items[1] == "error"
+                                or (
+                                    is_nullable_type(declared.items[1])
+                                    and nullable_element(declared.items[1]) == "error"
+                                )
+                            )
+                            and can_coerce(result_type, declared.items[0], None)
                         )
-                        and can_coerce(result_type, declared.items[0], None)
                     )
                     if not declared_ok:
                         raise ProteaError(
@@ -2876,10 +2677,7 @@ class FunctionSemantics:
                 # Rust's `?` on Option<T>: a null value leaves the enclosing
                 # function early with null, otherwise the payload is yielded.
                 declared = self.fn["ret"]
-                if not (
-                    isinstance(declared, NullableType)
-                    and declared.element == inner.element
-                ):
+                if not (isinstance(declared, NullableType) and declared.element == inner.element):
                     raise ProteaError(
                         f"function {self.name}: `?` on a {type_name(inner)} value requires "
                         f"the enclosing function to return {type_name(inner)}"
@@ -2905,24 +2703,16 @@ class FunctionSemantics:
             start_type = self.expr_type(node["start"])
             end_type = self.expr_type(node["end"])
             if not is_integer_type(start_type) or not is_integer_type(end_type):
-                raise ProteaError(
-                    f"function {self.name}: range endpoints must be integer or char values"
-                )
+                raise ProteaError(f"function {self.name}: range endpoints must be integer or char values")
             if start_type != end_type:
-                if start_type == "i64" and can_coerce(
-                    start_type, end_type, node["start"]
-                ):
+                if start_type == "i64" and can_coerce(start_type, end_type, node["start"]):
                     node["start"]["_coerce_to"] = end_type
                     start_type = end_type
-                elif end_type == "i64" and can_coerce(
-                    end_type, start_type, node["end"]
-                ):
+                elif end_type == "i64" and can_coerce(end_type, start_type, node["end"]):
                     node["end"]["_coerce_to"] = start_type
                     end_type = start_type
                 else:
-                    raise ProteaError(
-                        f"function {self.name}: range endpoints must have the same integer type"
-                    )
+                    raise ProteaError(f"function {self.name}: range endpoints must have the same integer type")
             contextual_element = node.get("_coerce_element")
             if contextual_element is not None:
                 self.check_expected(
@@ -2931,9 +2721,7 @@ class FunctionSemantics:
                     "range start endpoint",
                     node["start"],
                 )
-                self.check_expected(
-                    end_type, contextual_element, "range end endpoint", node["end"]
-                )
+                self.check_expected(end_type, contextual_element, "range end endpoint", node["end"])
                 start_type = contextual_element
             node["_element_type"] = start_type
             typ = RangeType(start_type)
@@ -2981,9 +2769,7 @@ class FunctionSemantics:
                     type_args = node.get("type_args")
                     if type_args and node["name"] in self.owner.generic_funcs:
                         template = self.owner.generic_funcs[node["name"]]
-                        specialized = self.owner._specialize_generic_func(
-                            template, type_args
-                        )
+                        specialized = self.owner._specialize_generic_func(template, type_args)
                         node["name"] = specialized["name"]
                         node["type_args"] = None
                     signature = self.owner.signature(node["name"])
@@ -2995,18 +2781,12 @@ class FunctionSemantics:
                     self._check_unsafe_signature(signature, "reference to")
                     node["kind"] = "fn_ref"
                     typ = FunctionType(
-                        tuple(
-                            param_type
-                            for _param_name, param_type in signature["params"]
-                        ),
+                        tuple(param_type for _param_name, param_type in signature["params"]),
                         signature["ret"],
                         thread_entry="thread_entry" in (signature.get("attributes") or []),
                     )
                 else:
-                    if (
-                        info.get("loop_header")
-                        and node["name"] not in self.active_loop_headers
-                    ):
+                    if info.get("loop_header") and node["name"] not in self.active_loop_headers:
                         raise ProteaError(
                             f"function {self.name}: loop initializer variable {node['name']!r} is only available inside its for-loop"
                         )
@@ -3019,9 +2799,7 @@ class FunctionSemantics:
             else:
                 items = node.get("items", [])
                 if len(items) < 2:
-                    raise ProteaError(
-                        f"function {self.name}: a tuple literal needs at least two elements"
-                    )
+                    raise ProteaError(f"function {self.name}: a tuple literal needs at least two elements")
                 item_types = tuple(self.expr_type(item) for item in items)
                 typ = make_tuple_type(item_types)
                 node["_type"] = typ
@@ -3034,18 +2812,12 @@ class FunctionSemantics:
                 if repeat is not None:
                     count_type = self.expr_type(repeat)
                     count = _const_int(repeat)
-                    if (
-                        count is None
-                        or count < 0
-                        or not is_integer_type(count_type)
-                    ):
+                    if count is None or count < 0 or not is_integer_type(count_type):
                         raise ProteaError(
                             f"function {self.name}: array repeat count must be a nonnegative compile-time integer"
                         )
                     if len(items) != 1:
-                        raise ProteaError(
-                            f"function {self.name}: an array repeat literal requires exactly one element"
-                        )
+                        raise ProteaError(f"function {self.name}: an array repeat literal requires exactly one element")
                     element_type = self.expr_type(items[0])
                     if isinstance(element_type, ArrayType):
                         raise ProteaError(
@@ -3079,19 +2851,13 @@ class FunctionSemantics:
                 if node.get("step") is not None:
                     step_type = self.expr_type(node["step"])
                     if step_type != "i64":
-                        raise ProteaError(
-                            f"function {self.name}: slice step must be i64, got {type_name(step_type)}"
-                        )
+                        raise ProteaError(f"function {self.name}: slice step must be i64, got {type_name(step_type)}")
                     constant_step = _const_int(node["step"])
                     if constant_step is None:
-                        raise ProteaError(
-                            f"function {self.name}: slice step must be a compile-time integer"
-                        )
+                        raise ProteaError(f"function {self.name}: slice step must be a compile-time integer")
                     step = constant_step
                 if step != 1:
-                    raise ProteaError(
-                        f"function {self.name}: string slices support only a step of 1"
-                    )
+                    raise ProteaError(f"function {self.name}: string slices support only a step of 1")
                 for part in ("start", "stop"):
                     if node.get(part) is not None:
                         part_type = self.expr_type(node[part])
@@ -3102,22 +2868,14 @@ class FunctionSemantics:
                 base = node["base"]
                 start_node = node.get("start")
                 stop_node = node.get("stop")
-                literal = (
-                    base["value"] if base.get("kind") == "string" else None
-                )
-                start_constant = (
-                    0 if start_node is None else _const_int(start_node)
-                )
+                literal = base["value"] if base.get("kind") == "string" else None
+                start_constant = 0 if start_node is None else _const_int(start_node)
                 stop_constant = (
                     len(literal)
                     if literal is not None and stop_node is None
                     else (None if stop_node is None else _const_int(stop_node))
                 )
-                if (
-                    literal is not None
-                    and start_constant is not None
-                    and stop_constant is not None
-                ):
+                if literal is not None and start_constant is not None and stop_constant is not None:
                     # `"text"[1:3]` and `""[:]` are compile-time text: no call,
                     # no allocation and no UTF-8 scan at run time.
                     node.clear()
@@ -3151,11 +2909,7 @@ class FunctionSemantics:
                 # A folded literal is `&str`; a runtime slice is an owned
                 # String. Keeping String here would make codegen treat the
                 # literal's bytes as an array handle and crash.
-                typ = (
-                    "&str"
-                    if node.get("kind") == "string"
-                    else DynamicArrayType("i8")
-                )
+                typ = "&str" if node.get("kind") == "string" else DynamicArrayType("i8")
             else:
                 base_type = self.expr_type(node["base"])
                 if not isinstance(base_type, (ArrayType, DynamicArrayType, SliceType)):
@@ -3180,14 +2934,10 @@ class FunctionSemantics:
                 if node.get("step") is not None:
                     step_type = self.expr_type(node["step"])
                     if step_type != "i64":
-                        raise ProteaError(
-                            f"function {self.name}: slice step must be i64, got {type_name(step_type)}"
-                        )
+                        raise ProteaError(f"function {self.name}: slice step must be i64, got {type_name(step_type)}")
                     constant_step = _const_int(node["step"])
                     if constant_step is None:
-                        raise ProteaError(
-                            f"function {self.name}: slice step must be a compile-time integer"
-                        )
+                        raise ProteaError(f"function {self.name}: slice step must be a compile-time integer")
                     step = constant_step
                 if step == 0:
                     raise ProteaError(f"function {self.name}: slice step cannot be zero")
@@ -3210,16 +2960,10 @@ class FunctionSemantics:
                 # Python-style text index: `text[i]` is a `char`, negative
                 # indexes count from the end, and out-of-range yields '\0'.
                 if idx_type != "i64":
-                    raise ProteaError(
-                        f"function {self.name}: text index must be i64, got {type_name(idx_type)}"
-                    )
+                    raise ProteaError(f"function {self.name}: text index must be i64, got {type_name(idx_type)}")
                 base_node = node["base"]
                 index_node = node["index"]
-                literal = (
-                    base_node["value"]
-                    if base_node.get("kind") == "string"
-                    else None
-                )
+                literal = base_node["value"] if base_node.get("kind") == "string" else None
                 constant_index = _const_int(index_node)
                 if literal is not None and constant_index is not None:
                     # A literal subscript is a compile-time char. This also
@@ -3235,9 +2979,7 @@ class FunctionSemantics:
                     node.update({"kind": "char", "value": code})
                 else:
                     self._require_string_helper("char_at")
-                    self.check_expected(
-                        base_type, "&str", "text index", base_node
-                    )
+                    self.check_expected(base_type, "&str", "text index", base_node)
                     node.clear()
                     node.update(
                         {
@@ -3257,8 +2999,7 @@ class FunctionSemantics:
             elif is_raw_pointer_type(base_type):
                 if not self._in_unsafe_context():
                     raise ProteaError(
-                        f"function {self.name}: raw-pointer indexing is unsafe; "
-                        "mark the function @unsafe"
+                        f"function {self.name}: raw-pointer indexing is unsafe; mark the function @unsafe"
                     )
                 # Raw pointers keep their pointee as a spelling; resolve it so
                 # indexing a *NamedField pointer yields the declared type and
@@ -3271,15 +3012,10 @@ class FunctionSemantics:
             if json_call is not None:
                 pass
             elif idx_type != "i64":
-                raise ProteaError(
-                    f"function {self.name}: array index must be i64, got {type_name(idx_type)}"
-                )
+                raise ProteaError(f"function {self.name}: array index must be i64, got {type_name(idx_type)}")
             if json_call is None and isinstance(base_type, ArrayType):
                 constant_index = _const_int(node["index"])
-                if (
-                    constant_index is not None
-                    and not -base_type.count <= constant_index < base_type.count
-                ):
+                if constant_index is not None and not -base_type.count <= constant_index < base_type.count:
                     raise ProteaError(
                         f"function {self.name}: constant array index {constant_index} is outside -{base_type.count}..{base_type.count - 1}"
                     )
@@ -3300,20 +3036,10 @@ class FunctionSemantics:
                 # reference is valid for the enclosing expression. This is
                 # what lets `/pattern/` be passed directly to a `&Regex`
                 # parameter instead of requiring a named local.
-                aggregate_call_place = (
-                    op == "&"
-                    and place.get("kind") == "call"
-                    and isinstance(inner, StructType)
-                )
-                array_literal_slice = (
-                    op == "&"
-                    and place.get("kind") == "arraylit"
-                    and isinstance(inner, ArrayType)
-                )
+                aggregate_call_place = op == "&" and place.get("kind") == "call" and isinstance(inner, StructType)
+                array_literal_slice = op == "&" and place.get("kind") == "arraylit" and isinstance(inner, ArrayType)
                 if not self.is_lvalue(place) and not aggregate_call_place and not array_literal_slice:
-                    raise ProteaError(
-                        f"function {self.name}: {op} requires an assignable variable or array element"
-                    )
+                    raise ProteaError(f"function {self.name}: {op} requires an assignable variable or array element")
                 # A raw pointer dereference/index is not a trustworthy source
                 # for a safe reference: non-null does not imply live, aligned,
                 # in-bounds, or uniquely borrowed. Keep that operation raw.
@@ -3321,10 +3047,7 @@ class FunctionSemantics:
                     place.get("kind") == "unary"
                     and place.get("op") == "*"
                     and is_raw_pointer_type(self.expr_type(place["value"]))
-                ) or (
-                    place.get("kind") == "index"
-                    and is_raw_pointer_type(self.expr_type(place["base"]))
-                )
+                ) or (place.get("kind") == "index" and is_raw_pointer_type(self.expr_type(place["base"])))
                 if op in ("&", "&mut") and raw_pointer_place:
                     raise ProteaError(
                         f"function {self.name}: cannot create a safe reference from a raw-pointer dereference; "
@@ -3332,9 +3055,7 @@ class FunctionSemantics:
                     )
                 if isinstance(inner, ArrayType):
                     if op == "&raw":
-                        raise ProteaError(
-                            f"function {self.name}: use a slice view for a fixed-size array"
-                        )
+                        raise ProteaError(f"function {self.name}: use a slice view for a fixed-size array")
                     element = inner.element
                     if not isinstance(element, str) or not (
                         is_numeric(element) or element in ("bool", "char", "error", "&str")
@@ -3346,9 +3067,7 @@ class FunctionSemantics:
                     node["_slice_count"] = inner.count
                     typ = SliceType(element, op == "&mut")
                 elif inner == "void" or inner == "&str":
-                    raise ProteaError(
-                        f"function {self.name}: cannot take a reference to {type_name(inner)}"
-                    )
+                    raise ProteaError(f"function {self.name}: cannot take a reference to {type_name(inner)}")
                 elif op == "&":
                     typ = "&" + type_name(inner)
                 elif op == "&mut":
@@ -3357,40 +3076,27 @@ class FunctionSemantics:
                     typ = "*" + type_name(inner)
             elif op == "*":
                 if not is_address_type(inner):
-                    raise ProteaError(
-                        f"function {self.name}: cannot dereference non-pointer type {type_name(inner)}"
-                    )
+                    raise ProteaError(f"function {self.name}: cannot dereference non-pointer type {type_name(inner)}")
                 if is_raw_pointer_type(inner) and not self._in_unsafe_context():
                     raise ProteaError(
-                        f"function {self.name}: raw-pointer dereference is unsafe; "
-                        "mark the function @unsafe"
+                        f"function {self.name}: raw-pointer dereference is unsafe; mark the function @unsafe"
                     )
-                typ = self.owner._resolve_type(
-                    pointee_type(inner), self.fn.get("method_owner")
-                )
+                typ = self.owner._resolve_type(pointee_type(inner), self.fn.get("method_owner"))
             elif op == "!":
                 if inner != "bool":
-                    raise ProteaError(
-                        f"function {self.name}: logical ! requires bool, got {type_name(inner)}"
-                    )
+                    raise ProteaError(f"function {self.name}: logical ! requires bool, got {type_name(inner)}")
                 typ = "bool"
             elif op == "~":
                 if not is_integer_type(inner):
-                    raise ProteaError(
-                        f"function {self.name}: bitwise ~ requires an integer, got {type_name(inner)}"
-                    )
+                    raise ProteaError(f"function {self.name}: bitwise ~ requires an integer, got {type_name(inner)}")
                 typ = inner
             elif op == "+":
                 if not is_numeric(inner):
-                    raise ProteaError(
-                        f"function {self.name}: unary + requires a numeric value, got {type_name(inner)}"
-                    )
+                    raise ProteaError(f"function {self.name}: unary + requires a numeric value, got {type_name(inner)}")
                 typ = inner
             else:
                 if not is_numeric(inner):
-                    raise ProteaError(
-                        f"function {self.name}: unary - requires a numeric value, got {type_name(inner)}"
-                    )
+                    raise ProteaError(f"function {self.name}: unary - requires a numeric value, got {type_name(inner)}")
                 if _is_unsigned_type := (inner.startswith("u") or inner == "char"):
                     raise ProteaError(
                         f"function {self.name}: unary - is not defined for unsigned type {type_name(inner)}"
@@ -3407,24 +3113,14 @@ class FunctionSemantics:
                 "__protea_pool_ptr",
             ):
                 if not node["args"]:
-                    raise ProteaError(
-                        f"function {self.name}: pool method call lost its receiver"
-                    )
+                    raise ProteaError(f"function {self.name}: pool method call lost its receiver")
                 receiver_type = self.expr_type(node["args"][0])
-                if not (
-                    isinstance(receiver_type, DynamicArrayType)
-                    and isinstance(receiver_type.element, StructType)
-                ):
-                    raise ProteaError(
-                        f"function {self.name}: pool methods require a named-field "
-                        "pool array receiver"
-                    )
+                if not (isinstance(receiver_type, DynamicArrayType) and isinstance(receiver_type.element, StructType)):
+                    raise ProteaError(f"function {self.name}: pool methods require a named-field pool array receiver")
                 element = receiver_type.element
                 if node["name"] == "__protea_pool_push":
                     if len(node["args"]) != 2:
-                        raise ProteaError(
-                            f"function {self.name}: pool push expects exactly one value"
-                        )
+                        raise ProteaError(f"function {self.name}: pool push expects exactly one value")
                     self.check_expected(
                         self.expr_type(node["args"][1]),
                         element,
@@ -3436,23 +3132,17 @@ class FunctionSemantics:
                     typ = ReferenceType("&mut " + element.name)
                 elif node["name"] == "__protea_pool_len":
                     if len(node["args"]) != 1:
-                        raise ProteaError(
-                            f"function {self.name}: pool len expects no arguments"
-                        )
+                        raise ProteaError(f"function {self.name}: pool len expects no arguments")
                     node["_pool_op"] = "len"
                     typ = "i64"
                 elif node["name"] == "__protea_pool_ptr":
                     if len(node["args"]) != 1:
-                        raise ProteaError(
-                            f"function {self.name}: pool as_ptr expects no arguments"
-                        )
+                        raise ProteaError(f"function {self.name}: pool as_ptr expects no arguments")
                     node["_pool_op"] = "ptr"
                     typ = "*" + element.name
                 elif node["name"] == "__protea_pool_uninit":
                     if len(node["args"]) != 1:
-                        raise ProteaError(
-                            f"function {self.name}: pool push_uninit expects no arguments"
-                        )
+                        raise ProteaError(f"function {self.name}: pool push_uninit expects no arguments")
                     if not self._in_unsafe_context():
                         raise ProteaError(
                             f"function {self.name}: pool push_uninit leaves the element "
@@ -3463,9 +3153,7 @@ class FunctionSemantics:
                     typ = ReferenceType("&mut " + element.name)
                 elif node["name"] == "__protea_pool_uninit_indexed":
                     if len(node["args"]) != 1:
-                        raise ProteaError(
-                            f"function {self.name}: pool push_uninit_indexed expects no arguments"
-                        )
+                        raise ProteaError(f"function {self.name}: pool push_uninit_indexed expects no arguments")
                     if not self._in_unsafe_context():
                         raise ProteaError(
                             f"function {self.name}: pool push_uninit_indexed leaves the element "
@@ -3476,30 +3164,19 @@ class FunctionSemantics:
                     typ = MultiReturnType(("i64", "*" + element.name))
                 else:
                     if len(node["args"]) != 1:
-                        raise ProteaError(
-                            f"function {self.name}: pool clear expects no arguments"
-                        )
+                        raise ProteaError(f"function {self.name}: pool clear expects no arguments")
                     node["_pool_op"] = "clear"
                     typ = "void"
-            elif indirect_info is not None and isinstance(
-                indirect_info.get("type"), FunctionType
-            ):
+            elif indirect_info is not None and isinstance(indirect_info.get("type"), FunctionType):
                 function_type = indirect_info["type"]
                 if len(node["args"]) != len(function_type.params):
-                    params = ", ".join(
-                        type_name(param) for param in function_type.params
-                    )
+                    params = ", ".join(type_name(param) for param in function_type.params)
                     raise ProteaError(
                         f"function {self.name}: function value expects {len(function_type.params)} arguments, got {len(node['args'])}",
-                        hint=(
-                            f"signature: fn({params}) -> "
-                            f"{type_name(function_type.ret)}"
-                        ),
+                        hint=(f"signature: fn({params}) -> {type_name(function_type.ret)}"),
                     )
                 for arg, param_type in zip(node["args"], function_type.params, strict=False):
-                    self.check_expected(
-                        self.expr_type(arg), param_type, "function value argument", arg
-                    )
+                    self.check_expected(self.expr_type(arg), param_type, "function value argument", arg)
                 node["_indirect"] = True
                 node["_function_type"] = function_type
                 typ = function_type.ret
@@ -3510,12 +3187,8 @@ class FunctionSemantics:
                     )
                 message = node["args"][0]["value"]
                 if "\x00" in message:
-                    raise ProteaError(
-                        f"function {self.name}: error message cannot contain a NUL byte"
-                    )
-                self.expr_type(
-                    node["args"][0]
-                )  # Annotate the nested literal for typed IR.
+                    raise ProteaError(f"function {self.name}: error message cannot contain a NUL byte")
+                self.expr_type(node["args"][0])  # Annotate the nested literal for typed IR.
                 node["_error_literal"] = True
                 typ = "error"
             elif node.get("_native_lowering") == "format":
@@ -3525,9 +3198,7 @@ class FunctionSemantics:
                     )
                 self.expr_type(node["args"][0])
                 template = node["args"][0]["value"]
-                parts, arg_indices, saw_explicit_index = self._parse_braced_format(
-                    template, "string::fmt"
-                )
+                parts, arg_indices, saw_explicit_index = self._parse_braced_format(template, "string::fmt")
                 format_args = node["args"][1:]
                 if not saw_explicit_index and len(format_args) != len(parts) - 1:
                     raise ProteaError(
@@ -3540,13 +3211,8 @@ class FunctionSemantics:
                         )
                 used_indices = set(arg_indices)
                 if len(used_indices) != len(format_args):
-                    unused = next(
-                        index for index in range(len(format_args))
-                        if index not in used_indices
-                    )
-                    raise ProteaError(
-                        f"function {self.name}: string::fmt argument {unused} is never used"
-                    )
+                    unused = next(index for index in range(len(format_args)) if index not in used_indices)
+                    raise ProteaError(f"function {self.name}: string::fmt argument {unused} is never used")
                 arg_types = []
                 for arg in format_args:
                     arg_type = self.expr_type(arg)
@@ -3580,9 +3246,7 @@ class FunctionSemantics:
                         # leaf through the ordinary scalar formatter.
                         supported = type_name(leaf_type) in descriptor.get("formatters", {})
                     elif isinstance(arg_type, DynamicArrayType):
-                        supported = str(arg_type.element) in descriptor.get(
-                            "array_formatters", {}
-                        )
+                        supported = str(arg_type.element) in descriptor.get("array_formatters", {})
                     elif isinstance(arg_type, RangeType):
                         # Ranges are displayed as their source-level bounds
                         # (`start..end` or `start..=end`) using the endpoint's
@@ -3607,26 +3271,20 @@ class FunctionSemantics:
                     )
                     arg_types.append(arg_type)
                 if descriptor.get("error_only") and len(arg_types) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: this formatter expects exactly one error value"
-                    )
+                    raise ProteaError(f"function {self.name}: this formatter expects exactly one error value")
                 node["_format_types"] = arg_types
                 node["_format_newline"] = bool(descriptor.get("newline", False))
                 node["_format_stream"] = descriptor.get("stream", "stdout")
                 typ = "void"
             elif node["name"] == "type":
                 if len(node["args"]) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: {node['name']} expects exactly one argument"
-                    )
+                    raise ProteaError(f"function {self.name}: {node['name']} expects exactly one argument")
                 arg_type = self.expr_type(node["args"][0])
                 node["_type_display"] = type_name(arg_type)
                 typ = "&str"
             elif node["name"] == "len":
                 if len(node["args"]) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: len expects exactly one array argument"
-                    )
+                    raise ProteaError(f"function {self.name}: len expects exactly one array argument")
                 array_type = self.expr_type(node["args"][0])
                 if not isinstance(array_type, (ArrayType, DynamicArrayType, SliceType)):
                     raise ProteaError(
@@ -3648,9 +3306,7 @@ class FunctionSemantics:
                 typ = SliceType("u8", node["name"] == "as_mut_slice")
             elif node["name"] == "assert":
                 if len(node["args"]) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: assert expects exactly one bool argument"
-                    )
+                    raise ProteaError(f"function {self.name}: assert expects exactly one bool argument")
                 if self.expr_type(node["args"][0]) != "bool":
                     raise ProteaError(
                         f"function {self.name}: assert expects bool, got {type_name(self.expr_type(node['args'][0]))}"
@@ -3659,16 +3315,16 @@ class FunctionSemantics:
                 typ = "void"
             elif node["name"] == "panic":
                 if len(node["args"]) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: panic expects exactly one &str argument"
-                    )
+                    raise ProteaError(f"function {self.name}: panic expects exactly one &str argument")
                 if self.expr_type(node["args"][0]) != "&str":
                     raise ProteaError(
                         f"function {self.name}: panic expects &str, got {type_name(self.expr_type(node['args'][0]))}"
                     )
                 arg = node["args"][0]
                 if type(arg) is dict and arg.get("kind") == "string":
-                    location = f"{self.owner.program.get('_source_path', '')}:{self.fn.get('line', node.get('line', 0))}"
+                    location = (
+                        f"{self.owner.program.get('_source_path', '')}:{self.fn.get('line', node.get('line', 0))}"
+                    )
                     arg = dict(arg)
                     arg["value"] = f"{location}: {arg.get('value', '')}"
                     node["args"][0] = arg
@@ -3676,9 +3332,7 @@ class FunctionSemantics:
                 typ = "void"
             elif node["name"] in ROUNDING_INTRINSICS:
                 if len(node["args"]) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: intrinsic {node['name']} expects exactly one argument"
-                    )
+                    raise ProteaError(f"function {self.name}: intrinsic {node['name']} expects exactly one argument")
                 self.check_expected(
                     self.expr_type(node["args"][0]),
                     "f64",
@@ -3690,8 +3344,7 @@ class FunctionSemantics:
                 param_types, ret_type = FMA_INTRINSICS[node["name"]]
                 if len(node["args"]) != len(param_types):
                     raise ProteaError(
-                        f"function {self.name}: intrinsic {node['name']} expects exactly "
-                        f"{len(param_types)} arguments"
+                        f"function {self.name}: intrinsic {node['name']} expects exactly {len(param_types)} arguments"
                     )
                 for index, (arg, param_type) in enumerate(zip(node["args"], param_types, strict=True)):
                     self.check_expected(
@@ -3704,9 +3357,7 @@ class FunctionSemantics:
             elif node["name"] in FLOAT_INTRINSICS:
                 param_type, ret_type = FLOAT_INTRINSICS[node["name"]]
                 if len(node["args"]) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: intrinsic {node['name']} expects exactly one argument"
-                    )
+                    raise ProteaError(f"function {self.name}: intrinsic {node['name']} expects exactly one argument")
                 self.check_expected(
                     self.expr_type(node["args"][0]),
                     param_type,
@@ -3716,21 +3367,13 @@ class FunctionSemantics:
                 typ = ret_type
             elif node["name"] in ("size_of", "align_of"):
                 if len(node["args"]) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: {node['name']} expects exactly one value argument"
-                    )
+                    raise ProteaError(f"function {self.name}: {node['name']} expects exactly one value argument")
                 layout_type = self.expr_type(node["args"][0])
-                node["_layout_value"] = (
-                    type_size(layout_type)
-                    if node["name"] == "size_of"
-                    else type_align(layout_type)
-                )
+                node["_layout_value"] = type_size(layout_type) if node["name"] == "size_of" else type_align(layout_type)
                 typ = "i64"
             elif node["name"] == "union_tag":
                 if len(node["args"]) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: union_tag expects exactly one argument"
-                    )
+                    raise ProteaError(f"function {self.name}: union_tag expects exactly one argument")
                 arg_type = self.expr_type(node["args"][0])
                 if not isinstance(arg_type, UnionType):
                     raise ProteaError(
@@ -3739,9 +3382,7 @@ class FunctionSemantics:
                 typ = "i64"
             elif node["name"] == "offset_of":
                 if len(node["args"]) != 2:
-                    raise ProteaError(
-                        f"function {self.name}: offset_of expects a value and a field-name string"
-                    )
+                    raise ProteaError(f"function {self.name}: offset_of expects a value and a field-name string")
                 layout_type = self.expr_type(node["args"][0])
                 if not isinstance(layout_type, (StructType, RangeType)):
                     raise ProteaError(
@@ -3749,9 +3390,7 @@ class FunctionSemantics:
                     )
                 field_node = node["args"][1]
                 if field_node.get("kind") != "string":
-                    raise ProteaError(
-                        f"function {self.name}: offset_of field name must be a string literal"
-                    )
+                    raise ProteaError(f"function {self.name}: offset_of field name must be a string literal")
                 self.expr_type(field_node)
                 field_info = layout_type.field(field_node["value"])
                 if field_info is None:
@@ -3766,9 +3405,7 @@ class FunctionSemantics:
                 typ = "i64"
             elif node["name"] == "unreachable":
                 if node["args"]:
-                    raise ProteaError(
-                        f"function {self.name}: unreachable expects no arguments"
-                    )
+                    raise ProteaError(f"function {self.name}: unreachable expects no arguments")
                 node["_unreachable"] = True
                 typ = "void"
             elif node["name"] in INTRINSICS:
@@ -3776,8 +3413,7 @@ class FunctionSemantics:
                 if len(node["args"]) != len(param_types):
                     raise ProteaError(
                         f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}",
-                        hint="expected parameter types: "
-                        + ", ".join(type_name(param) for param in param_types),
+                        hint="expected parameter types: " + ", ".join(type_name(param) for param in param_types),
                     )
                 for arg, param_type in zip(node["args"], param_types, strict=False):
                     self.check_expected(
@@ -3792,8 +3428,7 @@ class FunctionSemantics:
                 if len(node["args"]) != len(param_types):
                     raise ProteaError(
                         f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}",
-                        hint="expected parameter types: "
-                        + ", ".join(type_name(param) for param in param_types),
+                        hint="expected parameter types: " + ", ".join(type_name(param) for param in param_types),
                     )
                 for arg, param_type in zip(node["args"], param_types, strict=False):
                     self.check_expected(
@@ -3812,8 +3447,7 @@ class FunctionSemantics:
                 if len(node["args"]) != len(param_types):
                     raise ProteaError(
                         f"function {self.name}: intrinsic {node['name']} expects {len(param_types)} arguments, got {len(node['args'])}",
-                        hint="expected parameter types: "
-                        + ", ".join(type_name(param) for param in param_types),
+                        hint="expected parameter types: " + ", ".join(type_name(param) for param in param_types),
                     )
                 for arg, param_type in zip(node["args"], param_types, strict=False):
                     self.check_expected(
@@ -3842,9 +3476,7 @@ class FunctionSemantics:
                         if len(inferred) == len(type_params) and type_params:
                             type_args = [inferred[tp] for tp in type_params]
                     if type_args:
-                        specialized = self.owner._specialize_generic_func(
-                            template, type_args
-                        )
+                        specialized = self.owner._specialize_generic_func(template, type_args)
                         node["name"] = specialized["name"]
                         # The call now names a concrete function; keep later
                         # type-resolution passes from specializing it again.
@@ -3858,9 +3490,7 @@ class FunctionSemantics:
                 elif type_args and self._is_map_get_name(node["name"]):
                     self._rewrite_map_get(node)
                 elif type_args:
-                    raise ProteaError(
-                        f"function {self.name}: {node['name']!r} is not a generic function"
-                    )
+                    raise ProteaError(f"function {self.name}: {node['name']!r} is not a generic function")
                 sig = self.owner.signature(node["name"])
                 if sig is None:
                     if self._is_array_new_name(node["name"]):
@@ -3894,29 +3524,18 @@ class FunctionSemantics:
                         hint=hint,
                     )
                 if node.get("_ufcs_trait"):
-                    declared = (
-                        self.owner.functions.get(node["name"])
-                        or self.owner.externs.get(node["name"])
-                    )
-                    if (
-                        declared is None
-                        or declared.get("trait_name") != node["_ufcs_trait"]
-                    ):
+                    declared = self.owner.functions.get(node["name"]) or self.owner.externs.get(node["name"])
+                    if declared is None or declared.get("trait_name") != node["_ufcs_trait"]:
                         raise ProteaError(
-                            f"function {self.name}: {node['name']} does not implement iface "
-                            f"{node['_ufcs_trait']}"
+                            f"function {self.name}: {node['name']} does not implement iface {node['_ufcs_trait']}"
                         )
                 if len(node["args"]) != len(sig["params"]):
                     params = ", ".join(
-                        f"{param_name}: {type_name(param_type)}"
-                        for param_name, param_type in sig["params"]
+                        f"{param_name}: {type_name(param_type)}" for param_name, param_type in sig["params"]
                     )
                     raise ProteaError(
                         f"function {self.name}: {node['name']} expects {len(sig['params'])} arguments, got {len(node['args'])}",
-                        hint=(
-                            f"signature: fn {node['name']}({params}) -> "
-                            f"{type_name(sig['ret'])}"
-                        ),
+                        hint=(f"signature: fn {node['name']}({params}) -> {type_name(sig['ret'])}"),
                     )
                 for index, (arg, (_param_name, param_type)) in enumerate(
                     zip(node["args"], sig["params"], strict=False)
@@ -3935,9 +3554,7 @@ class FunctionSemantics:
                         arg = {"kind": "unary", "op": "&", "value": arg}
                         node["args"][index] = arg
                         got = self.expr_type(arg)
-                    self.check_expected(
-                        got, param_type, f"argument to {node['name']}", arg
-                    )
+                    self.check_expected(got, param_type, f"argument to {node['name']}", arg)
                 self._check_unsafe_signature(sig)
                 native_spec = self.owner.native_call_specs.get(node["name"], {})
                 external_sig = self.owner.externs.get(node["name"], {})
@@ -3948,10 +3565,7 @@ class FunctionSemantics:
                     target = node["args"][0] if node["args"] else None
                     if type(target) is dict and target.get("kind") == "var":
                         target_info = self.lookup(target["name"])
-                        if (
-                            not isinstance(target_info["type"], DynamicArrayType)
-                            or not target_info["mutable"]
-                        ):
+                        if not isinstance(target_info["type"], DynamicArrayType) or not target_info["mutable"]:
                             raise ProteaError(
                                 f"function {self.name}: {node['name']} requires a mutable dynamic array declared with var or an exclusive reference"
                             )
@@ -3963,9 +3577,7 @@ class FunctionSemantics:
                     ):
                         reference_info = self.lookup(target["value"]["name"])
                         reference_type = reference_info["type"]
-                        if not is_mut_ref_type(
-                            reference_type
-                        ) or self.owner._resolve_type(
+                        if not is_mut_ref_type(reference_type) or self.owner._resolve_type(
                             pointee_type(reference_type), self.fn.get("method_owner")
                         ) != self.expr_type(target):
                             raise ProteaError(
@@ -4025,9 +3637,7 @@ class FunctionSemantics:
                     )
             else:
                 first_type = (
-                    "f64"
-                    if any(is_float_type(value_type) for value_type in operand_types)
-                    else operand_types[0]
+                    "f64" if any(is_float_type(value_type) for value_type in operand_types) else operand_types[0]
                 )
             if not is_numeric(first_type) and first_type != "char":
                 raise ProteaError(
@@ -4039,9 +3649,7 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: chained comparisons require operands of one numeric/character type"
                         )
-                    self.check_expected(
-                        value_type, first_type, "chained comparison", item
-                    )
+                    self.check_expected(value_type, first_type, "chained comparison", item)
             typ = "bool"
         elif kind == "binary":
             op = node["op"]
@@ -4049,9 +3657,7 @@ class FunctionSemantics:
             right = self.expr_type(node["right"])
             if op in ("&&", "||", "and", "or"):
                 if left != "bool" or right != "bool":
-                    raise ProteaError(
-                        f"function {self.name}: {op} requires bool operands"
-                    )
+                    raise ProteaError(f"function {self.name}: {op} requires bool operands")
                 typ = "bool"
             elif op == "in":
                 if isinstance(right, RangeType):
@@ -4059,9 +3665,7 @@ class FunctionSemantics:
                         raise ProteaError(
                             f"function {self.name}: 'in' with a range currently requires a named Range value"
                         )
-                    self.check_expected(
-                        left, right.element, "left operand of 'in'", node["left"]
-                    )
+                    self.check_expected(left, right.element, "left operand of 'in'", node["left"])
                     typ = "bool"
                     node["_range_in"] = True
                 elif not isinstance(right, (ArrayType, DynamicArrayType)):
@@ -4070,16 +3674,12 @@ class FunctionSemantics:
                     )
                 else:
                     if node["right"].get("kind") != "var":
-                        raise ProteaError(
-                            f"function {self.name}: 'in' currently requires a named array"
-                        )
+                        raise ProteaError(f"function {self.name}: 'in' currently requires a named array")
                     if is_str_type(right.element):
                         raise ProteaError(
                             f"function {self.name}: string-slice array membership is not supported; use a for-in loop"
                         )
-                    self.check_expected(
-                        left, right.element, "left operand of 'in'", node["left"]
-                    )
+                    self.check_expected(left, right.element, "left operand of 'in'", node["left"])
                     typ = "bool"
                     node["_array_type"] = right
             elif op in (
@@ -4099,62 +3699,31 @@ class FunctionSemantics:
                 # Unsuffixed numeric literals may adopt the type of the other
                 # operand. All non-literal operands remain strictly typed.
                 if left != right:
-                    if is_numeric_literal_expression(node["right"]) and can_coerce(
-                        right, left, node["right"]
-                    ):
-                        self.check_expected(
-                            right, left, f"right operand of {op}", node["right"]
-                        )
+                    if is_numeric_literal_expression(node["right"]) and can_coerce(right, left, node["right"]):
+                        self.check_expected(right, left, f"right operand of {op}", node["right"])
                         right = left
-                    elif is_numeric_literal_expression(node["left"]) and can_coerce(
-                        left, right, node["left"]
-                    ):
-                        self.check_expected(
-                            left, right, f"left operand of {op}", node["left"]
-                        )
+                    elif is_numeric_literal_expression(node["left"]) and can_coerce(left, right, node["left"]):
+                        self.check_expected(left, right, f"left operand of {op}", node["left"])
                         left = right
                 if left != right or not is_numeric(left):
-                    raise ProteaError(
-                        f"function {self.name}: operator {op} requires operands of the same numeric type"
-                    )
-                if op in ("&", "|", "^", "<<", ">>", ">>>") and not is_integer_type(
-                    left
-                ):
-                    raise ProteaError(
-                        f"function {self.name}: operator {op} requires integer operands"
-                    )
+                    raise ProteaError(f"function {self.name}: operator {op} requires operands of the same numeric type")
+                if op in ("&", "|", "^", "<<", ">>", ">>>") and not is_integer_type(left):
+                    raise ProteaError(f"function {self.name}: operator {op} requires integer operands")
                 if op == "%" and not is_integer_type(left):
-                    raise ProteaError(
-                        f"function {self.name}: remainder requires integer operands"
-                    )
+                    raise ProteaError(f"function {self.name}: remainder requires integer operands")
                 if op == "**" and left != "i64":
-                    raise ProteaError(
-                        f"function {self.name}: exponentiation currently requires i64 operands"
-                    )
+                    raise ProteaError(f"function {self.name}: exponentiation currently requires i64 operands")
                 if op == "**":
                     exponent = _const_int(node["right"])
                     if exponent is not None and exponent < 0:
-                        raise ProteaError(
-                            f"function {self.name}: integer exponent cannot be negative"
-                        )
+                        raise ProteaError(f"function {self.name}: integer exponent cannot be negative")
                 if op in ("/", "%") and _const_int(node["right"]) == 0:
-                    raise ProteaError(
-                        f"function {self.name}: division or remainder by zero is a compile-time error"
-                    )
+                    raise ProteaError(f"function {self.name}: division or remainder by zero is a compile-time error")
                 if is_signed_integer(left) and op in ("/", "%"):
                     bits = integer_bits(left)
-                    if (
-                        _const_int(node["left"]) == -(1 << (bits - 1))
-                        and _const_int(node["right"]) == -1
-                    ):
-                        message = (
-                            "INT64_MIN divided by -1"
-                            if left == "i64"
-                            else f"minimum {left} divided by -1"
-                        )
-                        raise ProteaError(
-                            f"function {self.name}: {message} overflows {left}"
-                        )
+                    if _const_int(node["left"]) == -(1 << (bits - 1)) and _const_int(node["right"]) == -1:
+                        message = "INT64_MIN divided by -1" if left == "i64" else f"minimum {left} divided by -1"
+                        raise ProteaError(f"function {self.name}: {message} overflows {left}")
                 typ = left
             else:
                 pointer_comparison = op in ("==", "!=") and (
@@ -4163,11 +3732,7 @@ class FunctionSemantics:
                     or (is_raw_pointer_type(left) and left == right)
                     or (isinstance(left, DynamicArrayType) and right == "null")
                     or (left == "null" and isinstance(right, DynamicArrayType))
-                    or (
-                        isinstance(left, DynamicArrayType)
-                        and left == right
-                        and left != DynamicArrayType("i8")
-                    )
+                    or (isinstance(left, DynamicArrayType) and left == right and left != DynamicArrayType("i8"))
                     or (is_error_type(left) and is_error_type(right) and left == right)
                     or (
                         is_nullable_type(left)
@@ -4197,76 +3762,37 @@ class FunctionSemantics:
                         and is_nullable_type(right)
                         and (left == "null" or left == nullable_element(right))
                     )
-                    or (
-                        op in ("==", "!=")
-                        and is_nullable_type(left)
-                        and is_nullable_type(right)
-                        and left == right
-                    )
+                    or (op in ("==", "!=") and is_nullable_type(left) and is_nullable_type(right) and left == right)
                 )
-                if (
-                    left == DynamicArrayType("i8")
-                    and right == DynamicArrayType("i8")
-                    and op in ("==", "!=")
-                ):
-                    self.check_expected(
-                        left, "&str", "left string comparison operand", node["left"]
-                    )
-                    self.check_expected(
-                        right, "&str", "right string comparison operand", node["right"]
-                    )
+                if left == DynamicArrayType("i8") and right == DynamicArrayType("i8") and op in ("==", "!="):
+                    self.check_expected(left, "&str", "left string comparison operand", node["left"])
+                    self.check_expected(right, "&str", "right string comparison operand", node["right"])
                     left = right = "&str"
                 if not pointer_comparison and left != right:
-                    if (
-                        left == DynamicArrayType("i8")
-                        and is_str_type(right)
-                        and op in ("==", "!=")
-                    ):
-                        self.check_expected(
-                            left, right, "left string comparison operand", node["left"]
-                        )
+                    if left == DynamicArrayType("i8") and is_str_type(right) and op in ("==", "!="):
+                        self.check_expected(left, right, "left string comparison operand", node["left"])
                         left = right
-                    elif (
-                        right == DynamicArrayType("i8")
-                        and is_str_type(left)
-                        and op in ("==", "!=")
-                    ):
-                        self.check_expected(
-                            right, left, "right string comparison operand", node["right"]
-                        )
+                    elif right == DynamicArrayType("i8") and is_str_type(left) and op in ("==", "!="):
+                        self.check_expected(right, left, "right string comparison operand", node["right"])
                         right = left
-                    elif is_numeric_literal_expression(node["right"]) and can_coerce(
-                        right, left, node["right"]
-                    ):
-                        self.check_expected(
-                            right, left, "right comparison operand", node["right"]
-                        )
+                    elif is_numeric_literal_expression(node["right"]) and can_coerce(right, left, node["right"]):
+                        self.check_expected(right, left, "right comparison operand", node["right"])
                         right = left
-                    elif is_numeric_literal_expression(node["left"]) and can_coerce(
-                        left, right, node["left"]
-                    ):
-                        self.check_expected(
-                            left, right, "left comparison operand", node["left"]
-                        )
+                    elif is_numeric_literal_expression(node["left"]) and can_coerce(left, right, node["left"]):
+                        self.check_expected(left, right, "left comparison operand", node["left"])
                         left = right
-                enum_comparison = (
-                    isinstance(left, EnumType) and left == right and op in ("==", "!=")
-                )
+                enum_comparison = isinstance(left, EnumType) and left == right and op in ("==", "!=")
                 if (
                     not pointer_comparison
                     and not enum_comparison
                     and (
                         left != right
                         or not (
-                            is_numeric(left)
-                            or left in ("char", "bool")
-                            or (is_str_type(left) and op in ("==", "!="))
+                            is_numeric(left) or left in ("char", "bool") or (is_str_type(left) and op in ("==", "!="))
                         )
                     )
                 ):
-                    raise ProteaError(
-                        f"function {self.name}: cannot compare {type_name(left)} with {type_name(right)}"
-                    )
+                    raise ProteaError(f"function {self.name}: cannot compare {type_name(left)} with {type_name(right)}")
                 if op not in ("==", "!=") and not (is_numeric(left) or left == "char"):
                     raise ProteaError(
                         f"function {self.name}: ordered comparisons are not defined for {type_name(left)}"
@@ -4276,14 +3802,10 @@ class FunctionSemantics:
             target = node["target"]
             typ = self.expr_type(target)
             if target.get("kind") != "var" or not is_integer_type(typ):
-                raise ProteaError(
-                    f"function {self.name}: {node['op']} requires an integer variable"
-                )
+                raise ProteaError(f"function {self.name}: {node['op']} requires an integer variable")
             info = self.lookup(target["name"])
             if not info["mutable"]:
-                raise ProteaError(
-                    f"function {self.name}: cannot modify immutable binding {target['name']!r}"
-                )
+                raise ProteaError(f"function {self.name}: cannot modify immutable binding {target['name']!r}")
         elif kind == "match":
             value_type = self.expr_type(node["value"])
             # Type patterns dispatch on the union tag, so any union whose
@@ -4297,39 +3819,25 @@ class FunctionSemantics:
                 is_integer_type(value_type)
                 or is_integer_union(value_type)
                 or value_type == "bool"
-                or isinstance(value_type, NullableType)
-                or isinstance(value_type, EnumType)
+                or isinstance(value_type, (NullableType, EnumType))
                 or (
                     isinstance(value_type, UnionType)
                     and (
                         all_type_patterns
-                        or all(
-                            is_integer_type(m)
-                            or m == "bool"
-                            or isinstance(m, EnumType)
-                            for m in value_type.members
-                        )
+                        or all(is_integer_type(m) or m == "bool" or isinstance(m, EnumType) for m in value_type.members)
                     )
                 )
             ):
-                raise ProteaError(
-                    f"function {self.name}: match does not support {type_name(value_type)}"
-                )
+                raise ProteaError(f"function {self.name}: match does not support {type_name(value_type)}")
             wildcard = False
             bool_values: set[bool] = set()
             seen_literals: set[tuple[str, int | bool]] = set()
             arm_types: list[Any] = []
             for arm in node["arms"]:
                 patterns = arm["patterns"]
-                binding_patterns = [
-                    p for p in patterns if p["pattern_kind"] == "binding"
-                ]
-                if binding_patterns and (
-                    len(patterns) != 1 or len(binding_patterns) != 1
-                ):
-                    raise ProteaError(
-                        f"function {self.name}: a match binding must be the only pattern in its arm"
-                    )
+                binding_patterns = [p for p in patterns if p["pattern_kind"] == "binding"]
+                if binding_patterns and (len(patterns) != 1 or len(binding_patterns) != 1):
+                    raise ProteaError(f"function {self.name}: a match binding must be the only pattern in its arm")
                 binding_name = None
                 if binding_patterns:
                     binding_name = binding_patterns[0]["name"]
@@ -4339,11 +3847,7 @@ class FunctionSemantics:
                         )
                     # A binding on a nullable value names the unwrapped payload;
                     # the `null` arm is what catches absence.
-                    binding_type = (
-                        nullable_element(value_type)
-                        if isinstance(value_type, NullableType)
-                        else value_type
-                    )
+                    binding_type = nullable_element(value_type) if isinstance(value_type, NullableType) else value_type
                     previous_type = self.match_binding_types.get(binding_name)
                     if previous_type is not None and previous_type != binding_type:
                         raise ProteaError(
@@ -4369,9 +3873,7 @@ class FunctionSemantics:
                         if pk in ("wildcard", "binding"):
                             if arm.get("guard") is None:
                                 if wildcard:
-                                    raise ProteaError(
-                                        f"function {self.name}: duplicate wildcard/binding match arm"
-                                    )
+                                    raise ProteaError(f"function {self.name}: duplicate wildcard/binding match arm")
                                 wildcard = True
                         elif pk == "null":
                             if not isinstance(value_type, NullableType):
@@ -4381,9 +3883,7 @@ class FunctionSemantics:
                             key = ("null", 0)
                             if arm.get("guard") is None:
                                 if key in seen_literals:
-                                    raise ProteaError(
-                                        f"function {self.name}: duplicate null match pattern"
-                                    )
+                                    raise ProteaError(f"function {self.name}: duplicate null match pattern")
                                 seen_literals.add(key)
                         elif pk == "type":
                             if not isinstance(value_type, UnionType):
@@ -4416,18 +3916,12 @@ class FunctionSemantics:
                                     f"function {self.name}: enum variant pattern used with non-enum value"
                                 )
                             enum_name, variant_name = pattern["name"].split("::", 1)
-                            if (
-                                enum_name != value_type.name
-                                or variant_name not in value_type.variants
-                            ):
+                            if enum_name != value_type.name or variant_name not in value_type.variants:
                                 raise ProteaError(
                                     f"function {self.name}: enum pattern {pattern['name']!r} does not match {type_name(value_type)}",
                                     hint=suggest_name(
                                         pattern["name"],
-                                        [
-                                            f"{value_type.name}::{variant}"
-                                            for variant in value_type.variants
-                                        ],
+                                        [f"{value_type.name}::{variant}" for variant in value_type.variants],
                                     ),
                                 )
                             pattern["value"] = value_type.variants.index(variant_name)
@@ -4439,17 +3933,12 @@ class FunctionSemantics:
                                     )
                                 seen_literals.add(key)
                         elif pk == "range":
-                            if not (
-                                is_integer_type(pattern_type)
-                                or is_integer_union(pattern_type)
-                            ):
+                            if not (is_integer_type(pattern_type) or is_integer_union(pattern_type)):
                                 raise ProteaError(
                                     f"function {self.name}: ranges are supported only for integer and char matches"
                                 )
                             if pattern["end"] < pattern["start"]:
-                                raise ProteaError(
-                                    f"function {self.name}: match range end precedes its start"
-                                )
+                                raise ProteaError(f"function {self.name}: match range end precedes its start")
                             if pattern_type == "char" and (
                                 pattern["start"] < 0
                                 or pattern["end"] > 0x10FFFF
@@ -4466,16 +3955,8 @@ class FunctionSemantics:
                                 else pattern_type
                             )
                             bits = integer_bits(_match_int_type)
-                            low = (
-                                -(1 << (bits - 1))
-                                if is_signed_integer(_match_int_type)
-                                else 0
-                            )
-                            high = (
-                                (1 << (bits - 1)) - 1
-                                if is_signed_integer(_match_int_type)
-                                else (1 << bits) - 1
-                            )
+                            low = -(1 << (bits - 1)) if is_signed_integer(_match_int_type) else 0
+                            high = (1 << (bits - 1)) - 1 if is_signed_integer(_match_int_type) else (1 << bits) - 1
                             if not low <= pattern["value"] <= high:
                                 raise ProteaError(
                                     f"function {self.name}: {type_name(pattern_type)} match pattern is out of range"
@@ -4495,19 +3976,10 @@ class FunctionSemantics:
                                 seen_literals.add(key)
                                 if pk == "bool":
                                     bool_values.add(bool(pattern["value"]))
-                    if (
-                        arm.get("guard") is not None
-                        and self.expr_type(arm["guard"]) != "bool"
-                    ):
-                        raise ProteaError(
-                            f"function {self.name}: match guard must have type bool"
-                        )
+                    if arm.get("guard") is not None and self.expr_type(arm["guard"]) != "bool":
+                        raise ProteaError(f"function {self.name}: match guard must have type bool")
                     if arm.get("block") is not None:
-                        arm_types.append(
-                            self._check_value_block(
-                                arm["block"], "match arm block", allow_void=True
-                            )
-                        )
+                        arm_types.append(self._check_value_block(arm["block"], "match arm block", allow_void=True))
                     else:
                         arm_types.append(self.expr_type(arm["value"]))
                 finally:
@@ -4517,8 +3989,7 @@ class FunctionSemantics:
                 missing_values = sorted({True, False} - bool_values)
                 raise ProteaError(
                     f"function {self.name}: non-exhaustive bool match; add the missing value or '_' arm",
-                    hint="add the missing arm for "
-                    + ", ".join(str(value).lower() for value in missing_values),
+                    hint="add the missing arm for " + ", ".join(str(value).lower() for value in missing_values),
                 )
             if isinstance(value_type, EnumType) and not wildcard:
                 matched = {
@@ -4530,36 +4001,21 @@ class FunctionSemantics:
                 }
                 if matched != set(range(len(value_type.variants))):
                     missing_variants = [
-                        value_type.variants[index]
-                        for index in range(len(value_type.variants))
-                        if index not in matched
+                        value_type.variants[index] for index in range(len(value_type.variants)) if index not in matched
                     ]
                     raise ProteaError(
                         f"function {self.name}: non-exhaustive {value_type.name} match; cover every variant or add '_'",
                         hint="add arms for: "
-                        + ", ".join(
-                            f"{value_type.name}::{variant}"
-                            for variant in missing_variants
-                        ),
+                        + ", ".join(f"{value_type.name}::{variant}" for variant in missing_variants),
                     )
-            if (
-                value_type != "bool"
-                and not isinstance(value_type, EnumType)
-                and not wildcard
-            ):
-                raise ProteaError(
-                    f"function {self.name}: non-exhaustive match; add a '_' arm"
-                )
+            if value_type != "bool" and not isinstance(value_type, EnumType) and not wildcard:
+                raise ProteaError(f"function {self.name}: non-exhaustive match; add a '_' arm")
             if any(t != arm_types[0] for t in arm_types[1:]):
-                raise ProteaError(
-                    f"function {self.name}: all match arms must ret the same type"
-                )
+                raise ProteaError(f"function {self.name}: all match arms must ret the same type")
             typ = arm_types[0]
         elif kind == "if_expr":
             if self.expr_type(node["cond"]) != "bool":
-                raise ProteaError(
-                    f"function {self.name}: if expression condition must be bool"
-                )
+                raise ProteaError(f"function {self.name}: if expression condition must be bool")
             yes_type = self._check_value_block(node["yes"], "if true branch")
             no_type = self._check_value_block(node["no"], "if false branch")
             if yes_type != no_type:
@@ -4572,14 +4028,10 @@ class FunctionSemantics:
         node["_type"] = typ
         return typ
 
-    def _check_value_block(
-        self, block: list[dict[str, Any]], where: str, *, allow_void: bool = False
-    ) -> Any:
+    def _check_value_block(self, block: list[dict[str, Any]], where: str, *, allow_void: bool = False) -> Any:
         if not block or block[-1]["kind"] != "tail":
             if not allow_void:
-                raise ProteaError(
-                    f"function {self.name}: {where} must end with a value expression"
-                )
+                raise ProteaError(f"function {self.name}: {where} must end with a value expression")
             for st in block:
                 self._check_stmt_types(st)
             return "void"
@@ -4587,9 +4039,7 @@ class FunctionSemantics:
             self._check_stmt_types(st)
         tail = block[-1]
         if tail.get("values") is not None:
-            return MultiReturnType(
-                tuple(self.expr_type(value) for value in tail["values"])
-            )
+            return MultiReturnType(tuple(self.expr_type(value) for value in tail["values"]))
         return self.expr_type(tail["value"])
 
     def lookup(self, name: str) -> dict[str, Any]:
@@ -4600,22 +4050,14 @@ class FunctionSemantics:
             )
         return self.symbols[name]
 
-    def check_expected(
-        self, got: Any, expected: Any, where: str, node: dict[str, Any] | None = None
-    ) -> None:
-        if (
-            node is not None
-            and node.get("kind") == "tuple_lit"
-            and isinstance(expected, TupleType)
-        ):
+    def check_expected(self, got: Any, expected: Any, where: str, node: dict[str, Any] | None = None) -> None:
+        if node is not None and node.get("kind") == "tuple_lit" and isinstance(expected, TupleType):
             items = node.get("items", [])
             if len(items) != len(expected.fields):
                 raise ProteaError(
                     f"function {self.name}: {where} expects {type_name(expected)}, got a {len(items)}-element tuple"
                 )
-            for index, (item, (_name, field_type, _offset)) in enumerate(
-                zip(items, expected.fields, strict=False)
-            ):
+            for index, (item, (_name, field_type, _offset)) in enumerate(zip(items, expected.fields, strict=False)):
                 self.check_expected(
                     self.expr_type(item),
                     field_type,
@@ -4631,11 +4073,7 @@ class FunctionSemantics:
             if repeat is not None:
                 count_type = self.expr_type(repeat)
                 count = _const_int(repeat)
-                if (
-                    count is None
-                    or count < 0
-                    or not is_integer_type(count_type)
-                ):
+                if count is None or count < 0 or not is_integer_type(count_type):
                     raise ProteaError(
                         f"function {self.name}: {where} repeat count must be a nonnegative compile-time integer"
                     )
@@ -4648,12 +4086,12 @@ class FunctionSemantics:
                         f"function {self.name}: {where} cannot repeat array elements; write the rows explicitly"
                     )
                 if len(items) != 1:
-                    raise ProteaError(
-                        f"function {self.name}: {where} has an invalid repeated literal"
-                    )
+                    raise ProteaError(f"function {self.name}: {where} has an invalid repeated literal")
                 self.check_expected(
-                    self.expr_type(items[0]), expected.element,
-                    f"repeated element of {where}", items[0],
+                    self.expr_type(items[0]),
+                    expected.element,
+                    f"repeated element of {where}",
+                    items[0],
                 )
                 node["_type"] = expected
                 node["_repeat_count"] = count
@@ -4669,21 +4107,18 @@ class FunctionSemantics:
                 # f32[2][2] without first constructing intermediate arrays.
                 item_type = (
                     expected.element
-                    if isinstance(expected.element, ArrayType)
-                    and item.get("kind") == "arraylit"
+                    if isinstance(expected.element, ArrayType) and item.get("kind") == "arraylit"
                     else self.expr_type(item)
                 )
                 self.check_expected(
-                    item_type, expected.element,
-                    f"element {index} of {where}", item,
+                    item_type,
+                    expected.element,
+                    f"element {index} of {where}",
+                    item,
                 )
             node["_type"] = expected
             return
-        if (
-            node is not None
-            and node.get("kind") == "range"
-            and isinstance(expected, RangeType)
-        ):
+        if node is not None and node.get("kind") == "range" and isinstance(expected, RangeType):
             self.check_expected(
                 self.expr_type(node["start"]),
                 expected.element,
@@ -4700,18 +4135,12 @@ class FunctionSemantics:
             node["_type"] = expected
             return
         if not can_coerce(got, expected, node):
-            raise ProteaError(
-                f"function {self.name}: {where} expects {type_name(expected)}, got {type_name(got)}"
-            )
+            raise ProteaError(f"function {self.name}: {where} expects {type_name(expected)}, got {type_name(got)}")
         if node is not None and got != expected:
             node["_coerce_to"] = expected
             if got == DynamicArrayType("i8") and expected == "&str":
                 node["_string_to_str_view"] = True
-            if (
-                is_float_type(expected)
-                and node.get("kind") == "unary"
-                and node.get("op") in ("+", "-")
-            ):
+            if is_float_type(expected) and node.get("kind") == "unary" and node.get("op") in ("+", "-"):
                 self._mark_float_literal_coercion(node["value"], expected)
 
     @staticmethod
@@ -4723,9 +4152,7 @@ class FunctionSemantics:
 
     @staticmethod
     def is_lvalue(node: dict[str, Any]) -> bool:
-        return node["kind"] in ("var", "index", "member") or (
-            node["kind"] == "unary" and node["op"] == "*"
-        )
+        return node["kind"] in ("var", "index", "member") or (node["kind"] == "unary" and node["op"] == "*")
 
     @staticmethod
     def _is_map_initializer(node: dict[str, Any]) -> bool:
@@ -4749,16 +4176,12 @@ class FunctionSemantics:
         """Keep an import that sema reached only through synthesized code."""
         unused = self.owner.program.get("_unused_imports")
         if unused:
-            self.owner.program["_unused_imports"] = [
-                item for item in unused if item.get("path") != path
-            ]
+            self.owner.program["_unused_imports"] = [item for item in unused if item.get("path") != path]
 
     def _require_map_index_helper(self, leaf: str) -> None:
         name = f"__protea_mod_std__map__{leaf}"
         if not self.owner.signature(name):
-            raise ProteaError(
-                f"function {self.name}: map indexing requires `use std::map;`"
-            )
+            raise ProteaError(f"function {self.name}: map indexing requires `use std::map;`")
         self._mark_import_used("std::map")
 
     @staticmethod
@@ -4768,21 +4191,15 @@ class FunctionSemantics:
         `String` is `i8[]` in the backend, so byte buffers spelled `i8[]` get
         the same treatment; `u8[]` remains the numeric byte buffer.
         """
-        return typ == "&str" or (
-            isinstance(typ, DynamicArrayType) and typ.element == "i8"
-        )
+        return typ == "&str" or (isinstance(typ, DynamicArrayType) and typ.element == "i8")
 
     def _require_string_helper(self, leaf: str) -> None:
         name = f"__protea_mod_std__string__{leaf}"
         if not self.owner.signature(name):
-            raise ProteaError(
-                f"function {self.name}: text indexing requires `use std::string;`"
-            )
+            raise ProteaError(f"function {self.name}: text indexing requires `use std::string;`")
         self._mark_import_used("std::string")
 
-    def _json_index_call(
-        self, node: dict[str, Any], base_type: Any, index_type: Any
-    ) -> dict[str, Any] | None:
+    def _json_index_call(self, node: dict[str, Any], base_type: Any, index_type: Any) -> dict[str, Any] | None:
         """Lower `text[key]` to a borrowed JSON view when it is a map access.
 
                 A String/`&str` indexed by a string is a JSON member lookup. An integer
@@ -4795,8 +4212,7 @@ class FunctionSemantics:
             # `Map` is its own type: an object index is the `at` method, which
             # borrows the map and returns a `&str` view into its text.
             key_is_text = index_type == "&str" or (
-                isinstance(index_type, DynamicArrayType)
-                and index_type.element == "i8"
+                isinstance(index_type, DynamicArrayType) and index_type.element == "i8"
             )
             if not key_is_text:
                 return None
@@ -4883,9 +4299,7 @@ class FunctionSemantics:
                 base_type = self.expr_type(st["_destructure_base"])
                 resolved_base = base_type
                 if is_ref_type(resolved_base) or is_raw_pointer_type(resolved_base):
-                    resolved_base = self.owner.struct_types.get(
-                        pointee_type(resolved_base), resolved_base
-                    )
+                    resolved_base = self.owner.struct_types.get(pointee_type(resolved_base), resolved_base)
                 expected = self.owner._resolve_type(st["_destructure_type"])
                 if not isinstance(expected, StructType):
                     raise ProteaError(
@@ -4910,11 +4324,7 @@ class FunctionSemantics:
                             ),
                         )
                 if not st["_destructure_rest"]:
-                    missing = [
-                        field[0]
-                        for field in resolved_base.fields
-                        if field[0] not in bound_fields
-                    ]
+                    missing = [field[0] for field in resolved_base.fields if field[0] not in bound_fields]
                     if missing:
                         raise ProteaError(
                             f"function {self.name}: struct pattern for {resolved_base.name} is missing field(s): {', '.join(missing)}",
@@ -4941,23 +4351,15 @@ class FunctionSemantics:
             typ, init = st["type"], st["init"]
             if typ == "infer":
                 if init is None:
-                    raise ProteaError(
-                        f"function {self.name}: inferred variable {st['name']} requires an initializer"
-                    )
+                    raise ProteaError(f"function {self.name}: inferred variable {st['name']} requires an initializer")
                 typ = self.expr_type(init)
                 if isinstance(typ, MultiReturnType):
                     raise ProteaError(
                         f"function {self.name}: a multi-ret call must be assigned to two explicit variables"
                     )
                 if typ in ("void", "arraylit", "null"):
-                    detail = (
-                        "null; add an explicit raw-pointer type such as *i64"
-                        if typ == "null"
-                        else type_name(typ)
-                    )
-                    raise ProteaError(
-                        f"function {self.name}: cannot infer a variable type from {detail}"
-                    )
+                    detail = "null; add an explicit raw-pointer type such as *i64" if typ == "null" else type_name(typ)
+                    raise ProteaError(f"function {self.name}: cannot infer a variable type from {detail}")
                 st["type"] = typ
                 self.symbols[st["name"]]["type"] = typ
             self._check_experimental_f16(typ, f"variable {st['name']}")
@@ -4967,9 +4369,7 @@ class FunctionSemantics:
                         f"function {self.name}: attribute @uninit is only valid on fixed-size array variables"
                     )
                 if init is not None:
-                    raise ProteaError(
-                        f"function {self.name}: attribute @uninit cannot be combined with an initializer"
-                    )
+                    raise ProteaError(f"function {self.name}: attribute @uninit cannot be combined with an initializer")
                 if not self._in_unsafe_context():
                     raise ProteaError(
                         f"function {self.name}: @uninit is unsafe because reading an "
@@ -4980,16 +4380,20 @@ class FunctionSemantics:
                 if init is not None:
                     if init.get("kind") == "arraylit":
                         self.check_expected(
-                            typ, typ,
-                            f"array initializer for {st['name']}", init,
+                            typ,
+                            typ,
+                            f"array initializer for {st['name']}",
+                            init,
                         )
                     else:
                         # Fixed arrays are value types: initializing one from
                         # another copies all elements, provided the complete
                         # nested shape and leaf type match.
                         self.check_expected(
-                            self.expr_type(init), typ,
-                            f"initializer for fixed array {st['name']}", init,
+                            self.expr_type(init),
+                            typ,
+                            f"initializer for fixed array {st['name']}",
+                            init,
                         )
                         if not isinstance(self.expr_type(init), ArrayType):
                             raise ProteaError(
@@ -5015,34 +4419,23 @@ class FunctionSemantics:
                         init["_type"] = typ
                         init["_pool_new"] = True
                     else:
-                        self.check_expected(
-                            self.expr_type(init), typ, f"initializer for {st['name']}", init
-                        )
+                        self.check_expected(self.expr_type(init), typ, f"initializer for {st['name']}", init)
             elif isinstance(typ, RangeType):
                 if init is not None:
                     if init.get("kind") not in ("range", "var", "call"):
                         raise ProteaError(
                             f"function {self.name}: Range<T> must be initialized from a range expression, another range value, or a call"
                         )
-                    self.check_expected(
-                        self.expr_type(init), typ, f"initializer for {st['name']}", init
-                    )
+                    self.check_expected(self.expr_type(init), typ, f"initializer for {st['name']}", init)
             elif init is not None:
-                self.check_expected(
-                    self.expr_type(init), typ, f"initializer for {st['name']}", init
-                )
-            if (
-                typ == "&str"
-                and init is not None
-                and init.get("kind") == "call"
-                and "_view_owner" not in init
-            ):
+                self.check_expected(self.expr_type(init), typ, f"initializer for {st['name']}", init)
+            if typ == "&str" and init is not None and init.get("kind") == "call" and "_view_owner" not in init:
                 # A `&str`-returning call borrows one of its text arguments
                 # (`s.as_str()`, `s.strip_prefix(...)`, an identity helper).
                 # Remember the owner so `_borrow_check` can reject mutating it
                 # while the view is used. Map views already carry the field.
                 def text_argument_owner(value: Any) -> str | None:
-                    if not type(value) is dict:
+                    if type(value) is not dict:
                         return None
                     kind = value.get("kind")
                     if kind == "unary" and value.get("op") in ("&", "&mut"):
@@ -5079,14 +4472,11 @@ class FunctionSemantics:
             # therefore be produced by calls and expressions, not only by a
             # direct `&place`/`&mut place`, without creating a tracked loan.
             ref_lifetime = getattr(typ, "lifetime", None)
-            if is_ref_type(typ) and ref_lifetime != "static" and (
-                init is None
-                or init["kind"] != "unary"
-                or init["op"] not in ("&", "&mut")
-            ) and not (
-                init is not None
-                and init.get("kind") == "call"
-                and init.get("_pool_op") in ("push", "uninit")
+            if (
+                is_ref_type(typ)
+                and ref_lifetime != "static"
+                and (init is None or init["kind"] != "unary" or init["op"] not in ("&", "&mut"))
+                and not (init is not None and init.get("kind") == "call" and init.get("_pool_op") in ("push", "uninit"))
             ):
                 raise ProteaError(
                     f"function {self.name}: safe reference {st['name']} must be initialized directly from &place or &mut place"
@@ -5095,20 +4485,13 @@ class FunctionSemantics:
             init = st["init"]
             got = self.expr_type(init)
             if isinstance(got, MultiReturnType):
-                raise ProteaError(
-                    f"function {self.name}: a multi-ret call must be assigned to two explicit variables"
-                )
+                raise ProteaError(f"function {self.name}: a multi-ret call must be assigned to two explicit variables")
             declared = st.get("type", "infer")
             if declared != "infer":
-                self.check_expected(
-                    got, declared, "value discarded by let _", init
-                )
+                self.check_expected(got, declared, "value discarded by let _", init)
             st["_type"] = got
         elif kind == "assign":
-            if (
-                type(st['target']) is dict
-                and st["target"].get("kind") == "index"
-            ):
+            if type(st["target"]) is dict and st["target"].get("kind") == "index":
                 # Assignment writes an element, so keep the underlying i8 byte
                 # element (a Python string is immutable and cannot be indexed
                 # for assignment, but byte buffers still can).
@@ -5132,10 +4515,7 @@ class FunctionSemantics:
                 value_type = self.expr_type(st["value"])
             if op == "=":
                 self.check_expected(value_type, target_type, "assignment", st["value"])
-                if (
-                    isinstance(target_type, DynamicArrayType)
-                    and st["target"].get("kind") != "var"
-                ):
+                if isinstance(target_type, DynamicArrayType) and st["target"].get("kind") != "var":
                     raise ProteaError(
                         f"function {self.name}: owned dynamic arrays can only be replaced through an owning variable binding"
                     )
@@ -5152,20 +4532,14 @@ class FunctionSemantics:
                 if (
                     target_type != value_type
                     or not is_numeric(target_type)
-                    or binary_op
-                    not in ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>")
-                    or (
-                        binary_op in ("&", "|", "^", "<<", ">>", ">>>", "%")
-                        and not is_integer_type(target_type)
-                    )
+                    or binary_op not in ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", ">>>")
+                    or (binary_op in ("&", "|", "^", "<<", ">>", ">>>", "%") and not is_integer_type(target_type))
                 ):
                     raise ProteaError(
                         f"function {self.name}: compound assignment {op} requires matching numeric operands"
                     )
                 if binary_op in ("/", "%") and _const_int(st["value"]) == 0:
-                    raise ProteaError(
-                        f"function {self.name}: division or remainder by zero is a compile-time error"
-                    )
+                    raise ProteaError(f"function {self.name}: division or remainder by zero is a compile-time error")
             if st["target"]["kind"] == "var":
                 info = self.lookup(st["target"]["name"])
                 if not info.get("reassignable", info.get("mutable", False)):
@@ -5173,42 +4547,21 @@ class FunctionSemantics:
                         f"function {self.name}: cannot assign to immutable binding {st['target']['name']!r}; declare it with var"
                     )
                 if is_ref_type(info["type"]):
-                    raise ProteaError(
-                        f"function {self.name}: reference bindings cannot be reassigned"
-                    )
+                    raise ProteaError(f"function {self.name}: reference bindings cannot be reassigned")
             elif st["target"]["kind"] == "unary" and st["target"]["op"] == "*":
                 ref_type = self.expr_type(st["target"]["value"])
                 if is_ref_type(ref_type) and not is_mut_ref_type(ref_type):
-                    raise ProteaError(
-                        f"function {self.name}: cannot write through an immutable reference"
-                    )
-            elif (
-                st["target"]["kind"] == "index"
-                and isinstance(self.expr_type(st["target"]["base"]), SliceType)
-            ):
+                    raise ProteaError(f"function {self.name}: cannot write through an immutable reference")
+            elif st["target"]["kind"] == "index" and isinstance(self.expr_type(st["target"]["base"]), SliceType):
                 if not self.expr_type(st["target"]["base"]).mutable:
-                    raise ProteaError(
-                        f"function {self.name}: cannot modify elements of an immutable slice"
-                    )
-            elif (
-                st["target"]["kind"] == "index"
-                and st["target"]["base"]["kind"] == "var"
-            ):
+                    raise ProteaError(f"function {self.name}: cannot modify elements of an immutable slice")
+            elif st["target"]["kind"] == "index" and st["target"]["base"]["kind"] == "var":
                 base_name = st["target"]["base"]["name"]
                 base_info = self.lookup(base_name)
-                if (
-                    isinstance(base_info["type"], (ArrayType, DynamicArrayType))
-                    and not base_info["mutable"]
-                ):
-                    raise ProteaError(
-                        f"function {self.name}: cannot modify elements of immutable array {base_name!r}"
-                    )
-                if is_ref_type(base_info["type"]) and not is_mut_ref_type(
-                    base_info["type"]
-                ):
-                    raise ProteaError(
-                        f"function {self.name}: cannot modify through an immutable reference"
-                    )
+                if isinstance(base_info["type"], (ArrayType, DynamicArrayType)) and not base_info["mutable"]:
+                    raise ProteaError(f"function {self.name}: cannot modify elements of immutable array {base_name!r}")
+                if is_ref_type(base_info["type"]) and not is_mut_ref_type(base_info["type"]):
+                    raise ProteaError(f"function {self.name}: cannot modify through an immutable reference")
             elif st["target"]["kind"] == "member":
 
                 def check_member_write(place: dict[str, Any]) -> None:
@@ -5218,9 +4571,7 @@ class FunctionSemantics:
                         info = self.lookup(place["name"])
                         if is_ref_type(info["type"]):
                             if not is_mut_ref_type(info["type"]):
-                                raise ProteaError(
-                                    f"function {self.name}: cannot modify through an immutable reference"
-                                )
+                                raise ProteaError(f"function {self.name}: cannot modify through an immutable reference")
                         elif not info["mutable"]:
                             raise ProteaError(
                                 f"function {self.name}: cannot modify a field of immutable binding {place['name']!r}"
@@ -5228,9 +4579,7 @@ class FunctionSemantics:
                     elif place.get("kind") == "unary" and place.get("op") == "*":
                         ref_type = self.expr_type(place["value"])
                         if is_ref_type(ref_type) and not is_mut_ref_type(ref_type):
-                            raise ProteaError(
-                                f"function {self.name}: cannot modify through an immutable reference"
-                            )
+                            raise ProteaError(f"function {self.name}: cannot modify through an immutable reference")
 
                 check_member_write(st["target"]["base"])
         elif kind == "assign_multi":
@@ -5255,32 +4604,21 @@ class FunctionSemantics:
                     target["_type"] = result_type
                     continue
                 if name in seen:
-                    raise ProteaError(
-                        f"function {self.name}: duplicate destination {name!r} in multiple assignment"
-                    )
+                    raise ProteaError(f"function {self.name}: duplicate destination {name!r} in multiple assignment")
                 seen.add(name)
                 info = self.lookup(name)
-                if (
-                    not st.get("_destructure_init")
-                    and not info.get("reassignable", info.get("mutable", False))
-                ):
+                if not st.get("_destructure_init") and not info.get("reassignable", info.get("mutable", False)):
                     raise ProteaError(
                         f"function {self.name}: cannot assign to immutable binding {name!r}; declare it with var"
                     )
-                self.check_expected(
-                    result_type, info["type"], f"result assigned to {name}"
-                )
+                self.check_expected(result_type, info["type"], f"result assigned to {name}")
                 target["_type"] = info["type"]
             if st["value"].get("kind") != "call":
-                raise ProteaError(
-                    f"function {self.name}: multiple assignment right-hand side must be a function call"
-                )
+                raise ProteaError(f"function {self.name}: multiple assignment right-hand side must be a function call")
         elif kind == "expr":
             result_type = self.expr_type(st["value"])
             if isinstance(result_type, MultiReturnType):
-                raise ProteaError(
-                    f"function {self.name}: cannot discard a multi-ret call; assign both results"
-                )
+                raise ProteaError(f"function {self.name}: cannot discard a multi-ret call; assign both results")
         elif kind == "tail":
             values = st.get("values")
             if values is not None:
@@ -5293,9 +4631,7 @@ class FunctionSemantics:
                     raise ProteaError(
                         f"function {self.name}: expected {len(declared.items)} return values, got {len(values)}"
                     )
-                for index, (value, expected) in enumerate(
-                    zip(values, declared.items, strict=False), 1
-                ):
+                for index, (value, expected) in enumerate(zip(values, declared.items, strict=False), 1):
                     self.check_expected(
                         self.expr_type(value),
                         expected,
@@ -5308,9 +4644,7 @@ class FunctionSemantics:
                 is_discarded_void_tail = False
                 if self.name == "main" and self.fn["ret"] == "void":
                     if isinstance(got, MultiReturnType):
-                        raise ProteaError(
-                            "function main: cannot discard a multi-ret call; assign both results"
-                        )
+                        raise ProteaError("function main: cannot discard a multi-ret call; assign both results")
                     # A final expression in a void main is evaluated for its side
                     # effects and its value is discarded.
                 elif isinstance(self.fn["ret"], MultiReturnType):
@@ -5319,7 +4653,10 @@ class FunctionSemantics:
                             f"function {self.name}: implicit ret requires {type_name(self.fn['ret'])}, got {type_name(got)}; use `ret value, err;`"
                         )
                 else:
-                    is_discarded_void_tail = type_name(got) == "void" and type_name(self.fn["ret"]) in ("void", "error?")
+                    is_discarded_void_tail = type_name(got) == "void" and type_name(self.fn["ret"]) in (
+                        "void",
+                        "error?",
+                    )
                     if not is_discarded_void_tail:
                         self.check_expected(
                             got,
@@ -5336,28 +4673,20 @@ class FunctionSemantics:
                 value = st.get("value")
                 if value is None:
                     if declared != "void":
-                        raise ProteaError(
-                            f"function {self.name}: ret value of type {type_name(declared)} is required"
-                        )
+                        raise ProteaError(f"function {self.name}: ret value of type {type_name(declared)} is required")
                 else:
                     got = self.expr_type(value)
-                    is_discarded_main_return = (
-                        self.name == "main" and declared == "void"
-                    )
+                    is_discarded_main_return = self.name == "main" and declared == "void"
                     if is_discarded_main_return:
                         if isinstance(got, MultiReturnType):
-                            raise ProteaError(
-                                "function main: cannot discard a multi-ret call; assign both results"
-                            )
+                            raise ProteaError("function main: cannot discard a multi-ret call; assign both results")
                     elif isinstance(declared, MultiReturnType):
                         if got != declared:
                             raise ProteaError(
                                 f"function {self.name}: returning one expression requires a {type_name(declared)} function call"
                             )
                     else:
-                        self.check_expected(
-                            got, declared, f"return from {self.name}", value
-                        )
+                        self.check_expected(got, declared, f"return from {self.name}", value)
                     if not is_discarded_main_return:
                         self._check_reference_escape(value)
             else:
@@ -5369,9 +4698,7 @@ class FunctionSemantics:
                     raise ProteaError(
                         f"function {self.name}: expected {len(declared.items)} return values, got {len(values)}"
                     )
-                for index, (value, expected) in enumerate(
-                    zip(values, declared.items, strict=False), 1
-                ):
+                for index, (value, expected) in enumerate(zip(values, declared.items, strict=False), 1):
                     self.check_expected(
                         self.expr_type(value),
                         expected,
@@ -5397,9 +4724,7 @@ class FunctionSemantics:
                 self.loop_depth -= 1
         elif kind == "for":
             header_names = {
-                item["name"]
-                for item in st.get("init", [])
-                if item["kind"] == "var" and item.get("loop_header")
+                item["name"] for item in st.get("init", []) if item["kind"] == "var" and item.get("loop_header")
             }
             previous_active = set(self.active_loop_headers)
             self.active_loop_headers.update(header_names)
@@ -5407,9 +4732,7 @@ class FunctionSemantics:
                 for item in st.get("init", []):
                     self._check_stmt_types(item)
                 if self.expr_type(st["cond"]) != "bool":
-                    raise ProteaError(
-                        f"function {self.name}: for-loop condition must be bool"
-                    )
+                    raise ProteaError(f"function {self.name}: for-loop condition must be bool")
                 for item in st.get("post", []):
                     self._check_stmt_types(item)
                 self.loop_depth += 1
@@ -5435,18 +4758,14 @@ class FunctionSemantics:
                     self.symbols[st["name"]]["type"] = iterable_type.element
             elif isinstance(iterable_type, (ArrayType, DynamicArrayType, SliceType)):
                 if st["iterable"].get("kind") != "var":
-                    raise ProteaError(
-                        f"function {self.name}: array/slice for-in currently requires a named value"
-                    )
+                    raise ProteaError(f"function {self.name}: array/slice for-in currently requires a named value")
                 st["_element_type"] = iterable_type.element
                 if not st.get("discard"):
                     self.symbols[st["name"]]["type"] = iterable_type.element
                 if st.get("user_index"):
                     self.symbols[st["index_name"]]["type"] = "i64"
             else:
-                raise ProteaError(
-                    f"function {self.name}: for-in requires an array, slice, or integer range"
-                )
+                raise ProteaError(f"function {self.name}: for-in requires an array, slice, or integer range")
             self.loop_depth += 1
             self.loop_labels.append(st.get("label"))
             try:
@@ -5457,14 +4776,10 @@ class FunctionSemantics:
                 self.loop_depth -= 1
         elif kind in ("break", "skip"):
             if not self.loop_labels:
-                raise ProteaError(
-                    f"function {self.name}: {kind} is only valid inside a loop"
-                )
+                raise ProteaError(f"function {self.name}: {kind} is only valid inside a loop")
             label = st.get("label")
             if label is not None and label not in self.loop_labels:
-                raise ProteaError(
-                    f"function {self.name}: unknown loop label '{label}'"
-                )
+                raise ProteaError(f"function {self.name}: unknown loop label '{label}'")
         elif kind == "block":
             was_unsafe = bool(st.get("unsafe"))
             if was_unsafe:
@@ -5485,9 +4800,7 @@ class FunctionSemantics:
             if self.symbols.get(name, {}).get("external_global"):
                 return
             if name not in initialized:
-                raise ProteaError(
-                    f"function {self.name}: variable {name!r} may be read before it is initialized"
-                )
+                raise ProteaError(f"function {self.name}: variable {name!r} may be read before it is initialized")
         elif kind in ("unary", "cast"):
             self._read_expr(node["value"], initialized)
         elif kind == "range":
@@ -5524,17 +4837,9 @@ class FunctionSemantics:
                 self._read_expr(operand, initialized)
         elif kind == "binary":
             self._read_expr(node["left"], initialized)
-            if (
-                node["op"] in ("&&", "and")
-                and node["left"].get("kind") == "bool"
-                and not node["left"]["value"]
-            ):
+            if node["op"] in ("&&", "and") and node["left"].get("kind") == "bool" and not node["left"]["value"]:
                 return
-            if (
-                node["op"] in ("||", "or")
-                and node["left"].get("kind") == "bool"
-                and node["left"]["value"]
-            ):
+            if node["op"] in ("||", "or") and node["left"].get("kind") == "bool" and node["left"]["value"]:
                 return
             self._read_expr(node["right"], initialized)
         elif kind == "call":
@@ -5585,9 +4890,7 @@ class FunctionSemantics:
         elif kind == "for_in":
             self._read_expr(st["iterable"], initialized)
 
-    def _definite_init_block(
-        self, statements: list[dict[str, Any]], initialized: set[str]
-    ) -> tuple[set[str], bool]:
+    def _definite_init_block(self, statements: list[dict[str, Any]], initialized: set[str]) -> tuple[set[str], bool]:
         state = set(initialized)
         reachable = True
         for st in statements:
@@ -5604,9 +4907,7 @@ class FunctionSemantics:
                         self._read_expr(init, state)
                     state.add(st["name"])
                 elif isinstance(st["type"], ArrayType):
-                    state.add(
-                        st["name"]
-                    )  # Arrays without an initializer are zero-filled.
+                    state.add(st["name"])  # Arrays without an initializer are zero-filled.
             elif kind == "assign":
                 target = st["target"]
                 if target["kind"] == "var":
@@ -5651,12 +4952,8 @@ class FunctionSemantics:
                     chosen = st["yes"] if known else st["no"]
                     state, reachable = self._definite_init_block(chosen, state)
                 else:
-                    yes_state, yes_reachable = self._definite_init_block(
-                        st["yes"], set(state)
-                    )
-                    no_state, no_reachable = self._definite_init_block(
-                        st["no"], set(state)
-                    )
+                    yes_state, yes_reachable = self._definite_init_block(st["yes"], set(state))
+                    no_state, no_reachable = self._definite_init_block(st["no"], set(state))
                     if yes_reachable and no_reachable:
                         state = yes_state & no_state
                     elif yes_reachable:
@@ -5698,11 +4995,7 @@ class FunctionSemantics:
         if isinstance(self.fn["ret"], SliceType):
             if value.get("kind") == "var":
                 info = self.symbols.get(value["name"])
-                if (
-                    info is not None
-                    and info.get("param")
-                    and isinstance(info["type"], SliceType)
-                ):
+                if info is not None and info.get("param") and isinstance(info["type"], SliceType):
                     return
             raise ProteaError(
                 f"function {self.name}: a returned slice must come from a slice parameter; "
@@ -5727,9 +5020,7 @@ class FunctionSemantics:
                 raise ProteaError(
                     f"function {self.name}: returning a reference to local binding {name!r} would outlive its stack storage"
                 )
-        raise ProteaError(
-            f"function {self.name}: reference ret must ret an existing reference parameter"
-        )
+        raise ProteaError(f"function {self.name}: reference ret must ret an existing reference parameter")
 
     def _ownership_check(self) -> None:
         """Check move-only ownership for arrays and Drop-bearing structs.
@@ -5740,40 +5031,27 @@ class FunctionSemantics:
         """
 
         def is_owned_type(typ: Any) -> bool:
-            return (
-                isinstance(typ, DynamicArrayType) and not is_str_type(typ.element)
-            ) or self.owner.type_needs_drop(typ)
+            return (isinstance(typ, DynamicArrayType) and not is_str_type(typ.element)) or self.owner.type_needs_drop(
+                typ
+            )
 
-        owned = {
-            name
-            for name, info in self.symbols.items()
-            if is_owned_type(info.get("type"))
-        }
+        owned = {name for name, info in self.symbols.items() if is_owned_type(info.get("type"))}
         # Even a function with no owned local handles must be checked when it
         # returns an owning array: returning `*borrowed_ref` would otherwise
         # turn a borrowed pointer into an owning handle and cause a dangling
         # reference or double free in the caller.
         has_resource_borrow = any(
             is_ref_type(info.get("type"))
-            and is_owned_type(
-                self.owner._resolve_type(
-                    pointee_type(info["type"]), self.fn.get("method_owner")
-                )
-            )
+            and is_owned_type(self.owner._resolve_type(pointee_type(info["type"]), self.fn.get("method_owner")))
             for info in self.symbols.values()
         )
-        if (
-            not owned
-            and not has_resource_borrow
-            and not is_owned_type(self.fn.get("ret"))
-        ):
+        if not owned and not has_resource_borrow and not is_owned_type(self.fn.get("ret")):
             return
 
         unavailable: set[str] = {
             name
             for name in owned
-            if not self.symbols[name].get("param")
-            and not self.symbols[name].get("external_global")
+            if not self.symbols[name].get("param") and not self.symbols[name].get("external_global")
         }
 
         def require_available(node: dict[str, Any], state: set[str]) -> str | None:
@@ -5782,25 +5060,15 @@ class FunctionSemantics:
                 return None
             if name in state:
                 typ = self.symbols[name].get("type")
-                noun = (
-                    "dynamic array"
-                    if isinstance(typ, DynamicArrayType)
-                    else "Drop-managed value"
-                )
-                raise ProteaError(
-                    f"function {self.name}: use of {noun} {name!r} after it was moved or freed"
-                )
+                noun = "dynamic array" if isinstance(typ, DynamicArrayType) else "Drop-managed value"
+                raise ProteaError(f"function {self.name}: use of {noun} {name!r} after it was moved or freed")
             return name
 
         def borrowed_pool_param(typ: Any) -> bool:
             # A grow-only pool of named-field values is shared by handle: the
             # callee may push into it, but it never takes ownership or frees
             # it. This is what lets recursive builders pass one pool around.
-            return (
-                isinstance(typ, DynamicArrayType)
-                and isinstance(typ.element, StructType)
-                and typ.growth == "grow"
-            )
+            return isinstance(typ, DynamicArrayType) and isinstance(typ.element, StructType) and typ.growth == "grow"
 
         def call_consumes(node: dict[str, Any]) -> set[int]:
             if node.get("_method"):
@@ -5827,16 +5095,14 @@ class FunctionSemantics:
                 return {
                     i
                     for i, (_param, typ) in enumerate(signature.get("params", []))
-                    if isinstance(typ, DynamicArrayType)
-                    and not borrowed_pool_param(typ)
+                    if isinstance(typ, DynamicArrayType) and not borrowed_pool_param(typ)
                 }
             signature = self.owner.externs.get(node.get("name"))
             if signature is not None:
                 dynamic_positions = {
                     i
                     for i, (_param, typ) in enumerate(signature.get("params", []))
-                    if isinstance(typ, DynamicArrayType)
-                    and not is_str_type(typ.element)
+                    if isinstance(typ, DynamicArrayType) and not is_str_type(typ.element)
                 }
                 if dynamic_positions:
                     link_name = signature.get("link_name", node.get("name", ""))
@@ -5855,7 +5121,7 @@ class FunctionSemantics:
             return set()
 
         def visit_expr(node: Any, state: set[str], *, consume: bool = False) -> None:
-            if not type(node) is dict or "kind" not in node:
+            if type(node) is not dict or "kind" not in node:
                 return
             kind = node["kind"]
             if kind == "var":
@@ -5872,9 +5138,7 @@ class FunctionSemantics:
             if kind in ("struct_lit", "tuple_lit"):
                 struct_type = self.expr_type(node)
                 if not isinstance(struct_type, StructType):
-                    raise ProteaError(
-                        f"function {self.name}: internal error: type literal has a non-record type"
-                    )
+                    raise ProteaError(f"function {self.name}: internal error: type literal has a non-record type")
                 for (_field_name, field_type, _offset), value in zip(
                     struct_type.fields, node.get("_field_values", []), strict=False
                 ):
@@ -5924,12 +5188,8 @@ class FunctionSemantics:
                 branch_states: list[set[str]] = []
                 for branch in branches:
                     if not branch or branch[-1].get("kind") != "tail":
-                        raise ProteaError(
-                            f"function {self.name}: malformed ownership-bearing if expression"
-                        )
-                    branch_state, branch_reachable = visit_block(
-                        branch[:-1], set(state)
-                    )
+                        raise ProteaError(f"function {self.name}: malformed ownership-bearing if expression")
+                    branch_state, branch_reachable = visit_block(branch[:-1], set(state))
                     if branch_reachable:
                         tail = branch[-1]
                         if tail.get("values") is not None:
@@ -5973,17 +5233,12 @@ class FunctionSemantics:
                 result |= state
             return result
 
-        def mutates_owner_in_block(
-            items: list[dict[str, Any]], owner_name: str
-        ) -> bool:
+        def mutates_owner_in_block(items: list[dict[str, Any]], owner_name: str) -> bool:
             def inspect(value: Any) -> bool:
                 if type(value) is dict:
                     if value.get("kind") == "assign":
                         target = value.get("target", {})
-                        if (
-                            target.get("kind") == "var"
-                            and target.get("name") == owner_name
-                        ):
+                        if target.get("kind") == "var" and target.get("name") == owner_name:
                             return True
                         if (
                             target.get("kind") == "index"
@@ -6001,38 +5256,23 @@ class FunctionSemantics:
                         return True
                     if value.get("kind") == "call" and value.get("args"):
                         target = value["args"][0]
-                        target_name = (
-                            target.get("name") if target.get("kind") == "var" else None
-                        )
+                        target_name = target.get("name") if target.get("kind") == "var" else None
                         external = self.owner.externs.get(value.get("name"), {})
                         link_name = external.get("link_name", value.get("name", ""))
-                        native_spec = self.owner.native_call_specs.get(
-                            value.get("name"), {}
-                        )
-                        mutating = native_spec.get(
-                            "mutates_first_arg"
-                        ) or _is_array_mutating_symbol(link_name)
+                        native_spec = self.owner.native_call_specs.get(value.get("name"), {})
+                        mutating = native_spec.get("mutates_first_arg") or _is_array_mutating_symbol(link_name)
                         if mutating and target_name == owner_name:
                             return True
-                        if (
-                            value.get("_method_name") == "free"
-                            and target_name == owner_name
-                        ):
+                        if value.get("_method_name") == "free" and target_name == owner_name:
                             return True
-                    return any(
-                        inspect(child)
-                        for key, child in value.items()
-                        if not key.startswith("_")
-                    )
-                if (type(value) is list or type(value) is tuple):
+                    return any(inspect(child) for key, child in value.items() if not key.startswith("_"))
+                if type(value) is list or type(value) is tuple:
                     return any(inspect(child) for child in value)
                 return False
 
             return inspect(items)
 
-        def visit_block(
-            items: list[dict[str, Any]], state: set[str]
-        ) -> tuple[set[str], bool]:
+        def visit_block(items: list[dict[str, Any]], state: set[str]) -> tuple[set[str], bool]:
             state = set(state)
             reachable = True
             for st in items:
@@ -6052,17 +5292,11 @@ class FunctionSemantics:
                 elif kind == "assign":
                     target = st["target"]
                     value = st["value"]
-                    target_name = (
-                        target.get("name") if target.get("kind") == "var" else None
-                    )
+                    target_name = target.get("name") if target.get("kind") == "var" else None
                     target_owned = target_name in owned
                     target_type = self.expr_type(target)
                     if is_owned_type(target_type) and not target_owned:
-                        noun = (
-                            "dynamic array"
-                            if isinstance(target_type, DynamicArrayType)
-                            else "Drop-managed type"
-                        )
+                        noun = "dynamic array" if isinstance(target_type, DynamicArrayType) else "Drop-managed type"
                         raise ProteaError(
                             f"function {self.name}: replacing an owning {noun} through a reference or indirect place is not supported yet"
                         )
@@ -6099,16 +5333,11 @@ class FunctionSemantics:
                                 visit_expr(value, state)
                         else:
                             value = st["value"]
-                            visit_expr(
-                                value, state, consume=is_owned_type(self.fn.get("ret"))
-                            )
+                            visit_expr(value, state, consume=is_owned_type(self.fn.get("ret")))
                     else:
                         values = st.get("values")
                         if values is not None:
-                            if any(
-                                isinstance(self.expr_type(value), DynamicArrayType)
-                                for value in values
-                            ):
+                            if any(isinstance(self.expr_type(value), DynamicArrayType) for value in values):
                                 raise ProteaError(
                                     f"function {self.name}: multi-ret ownership transfers are not supported; ret one owned value at a time"
                                 )
@@ -6116,9 +5345,7 @@ class FunctionSemantics:
                                 visit_expr(value, state)
                         elif st.get("value") is not None:
                             value = st["value"]
-                            visit_expr(
-                                value, state, consume=is_owned_type(self.fn.get("ret"))
-                            )
+                            visit_expr(value, state, consume=is_owned_type(self.fn.get("ret")))
                     reachable = False
                 elif kind == "if":
                     visit_expr(st["cond"], state)
@@ -6155,13 +5382,9 @@ class FunctionSemantics:
                         iteration = set(body_state)
                         if st.get("cond") is not None:
                             visit_expr(st["cond"], iteration)
-                        iteration, _body_reachable = visit_block(
-                            st["body"], iteration
-                        )
+                        iteration, _body_reachable = visit_block(st["body"], iteration)
                         if kind == "for":
-                            iteration, _ = visit_block(
-                                st.get("post", []), iteration
-                            )
+                            iteration, _ = visit_block(st.get("post", []), iteration)
                         merged = join_states(entry_state, iteration)
                         if merged == body_state:
                             break
@@ -6169,11 +5392,7 @@ class FunctionSemantics:
                     state = join_states(entry_state, body_state)
                 elif kind == "for_in":
                     visit_expr(st["iterable"], state)
-                    iterable_name = (
-                        st["iterable"].get("name")
-                        if st["iterable"].get("kind") == "var"
-                        else None
-                    )
+                    iterable_name = st["iterable"].get("name") if st["iterable"].get("kind") == "var" else None
                     entry_state = set(state)
                     body_state = set(entry_state)
                     for _ in range(max(2, len(owned) + 2)):
@@ -6210,9 +5429,9 @@ class FunctionSemantics:
         """
 
         def is_resource_type(typ: Any) -> bool:
-            return (
-                isinstance(typ, DynamicArrayType) and not is_str_type(typ.element)
-            ) or self.owner.type_needs_drop(typ)
+            return (isinstance(typ, DynamicArrayType) and not is_str_type(typ.element)) or self.owner.type_needs_drop(
+                typ
+            )
 
         def annotate_and_collect(
             items: list[dict[str, Any]],
@@ -6284,9 +5503,7 @@ class FunctionSemantics:
                 elif kind in ("while", "for", "for_in"):
                     regions.append(("loop body", statement.get("body", [])))
                     if kind == "for":
-                        init_resources, init_refs = annotate_and_collect(
-                            statement.get("init", [])
-                        )
+                        init_resources, init_refs = annotate_and_collect(statement.get("init", []))
                         body_uses = set().union(
                             *(_names_used(item) for item in statement.get("body", [])),
                             *(_names_used(item) for item in statement.get("post", [])),
@@ -6348,15 +5565,9 @@ class FunctionSemantics:
 
         flatten(self.fn["body"])
 
-        decls: dict[
-            str, tuple[int, str, bool, str | None, tuple[str, tuple[tuple[str, str], ...]]]
-        ] = {}
+        decls: dict[str, tuple[int, str, bool, str | None, tuple[str, tuple[tuple[str, str], ...]]]] = {}
         for idx, st in enumerate(flat):
-            if (
-                st["kind"] == "var"
-                and st["type"] == "&str"
-                and st.get("init") is not None
-            ):
+            if st["kind"] == "var" and st["type"] == "&str" and st.get("init") is not None:
                 # `&str` is not a general reference type, but a view is still a
                 # loan of the text it points into: mutating or freeing that
                 # owner while the view is live would leave it stale. Track it
@@ -6386,10 +5597,7 @@ class FunctionSemantics:
                         args = init.get("args", [])
                         if args:
                             argument = args[0]
-                            if (
-                                argument.get("kind") == "unary"
-                                and argument.get("op") in ("&", "&mut")
-                            ):
+                            if argument.get("kind") == "unary" and argument.get("op") in ("&", "&mut"):
                                 source_mutable = argument["op"] == "&mut"
                                 target = argument.get("value", {})
                                 if target.get("kind") == "var" and target["name"] in decls:
@@ -6462,11 +5670,7 @@ class FunctionSemantics:
                         )
                     # A reference parameter has no local loan record, but still
                     # needs a stable identity for conflict checks.
-                    owner = (
-                        decls[parent_ref][1]
-                        if parent_ref in decls
-                        else f"@reference:{parent_ref}"
-                    )
+                    owner = decls[parent_ref][1] if parent_ref in decls else f"@reference:{parent_ref}"
                 else:
                     place = self._borrow_place(init["value"])
                     owner = place[0] if place is not None else None
@@ -6477,23 +5681,11 @@ class FunctionSemantics:
                     else:
                         parent_place = (owner, ()) if owner is not None else None
                     suffix = source_place[1] if source_place is not None else ()
-                    place = (
-                        (parent_place[0], parent_place[1] + suffix)
-                        if parent_place is not None
-                        else None
-                    )
+                    place = (parent_place[0], parent_place[1] + suffix) if parent_place is not None else None
                 if owner is None:
-                    raise ProteaError(
-                        f"function {self.name}: references must borrow a local variable or array element"
-                    )
-                if (
-                    op == "&mut"
-                    and parent_ref is None
-                    and not self.lookup(owner)["mutable"]
-                ):
-                    raise ProteaError(
-                        f"function {self.name}: cannot mutably borrow immutable binding {owner!r}"
-                    )
+                    raise ProteaError(f"function {self.name}: references must borrow a local variable or array element")
+                if op == "&mut" and parent_ref is None and not self.lookup(owner)["mutable"]:
+                    raise ProteaError(f"function {self.name}: cannot mutably borrow immutable binding {owner!r}")
                 assert place is not None
                 decls[st["name"]] = (
                     idx,
@@ -6533,13 +5725,9 @@ class FunctionSemantics:
             return [st]
 
         def direct_uses(st: dict[str, Any]) -> set[str]:
-            return set().union(
-                *(_names_used(expr) for expr in direct_expressions(st))
-            ) & ref_names
+            return set().union(*(_names_used(expr) for expr in direct_expressions(st))) & ref_names
 
-        def combine_name_paths(
-            left: list[set[str]], right: list[set[str]]
-        ) -> list[set[str]]:
+        def combine_name_paths(left: list[set[str]], right: list[set[str]]) -> list[set[str]]:
             paths = [a | b for a in left for b in right]
             unique = list({frozenset(path) for path in paths})
             # Keep pathological nested conditional expressions from multiplying
@@ -6550,12 +5738,12 @@ class FunctionSemantics:
             return [set(path) for path in unique]
 
         def expression_name_paths(expr: Any) -> list[set[str]]:
-            if (type(expr) is list or type(expr) is tuple):
+            if type(expr) is list or type(expr) is tuple:
                 paths = [set()]
                 for item in expr:
                     paths = combine_name_paths(paths, expression_name_paths(item))
                 return paths
-            if not type(expr) is dict:
+            if type(expr) is not dict:
                 return [set()]
 
             kind = expr.get("kind")
@@ -6567,18 +5755,13 @@ class FunctionSemantics:
                 condition = expression_name_paths(expr.get("cond"))
                 yes_paths = expression_name_paths(expr.get("yes", []))
                 no_paths = expression_name_paths(expr.get("no", []))
-                return (
-                    combine_name_paths(condition, yes_paths)
-                    + combine_name_paths(condition, no_paths)
-                )
+                return combine_name_paths(condition, yes_paths) + combine_name_paths(condition, no_paths)
             if kind == "match":
                 value_paths = expression_name_paths(expr.get("value"))
                 paths: list[set[str]] = []
                 for arm in expr.get("arms", []):
                     arm_paths = expression_name_paths(arm.get("guard"))
-                    arm_paths = combine_name_paths(
-                        arm_paths, expression_name_paths(arm.get("value"))
-                    )
+                    arm_paths = combine_name_paths(arm_paths, expression_name_paths(arm.get("value")))
                     paths.extend(combine_name_paths(value_paths, arm_paths))
                 return paths
             if kind == "binary" and expr.get("op") in (
@@ -6595,7 +5778,7 @@ class FunctionSemantics:
             for key, child in expr.items():
                 if key in ("kind", "name", "type", "mutable", "op") or key.startswith("_"):
                     continue
-                if (type(child) is dict or type(child) is list or type(child) is tuple):
+                if type(child) is dict or type(child) is list or type(child) is tuple:
                     paths = combine_name_paths(paths, expression_name_paths(child))
             return paths
 
@@ -6622,15 +5805,13 @@ class FunctionSemantics:
         def expression_effect_paths(
             expr: Any,
         ) -> list[tuple[set[str], list[dict[str, Any]], set[str]]]:
-            empty = [ (set(), [], set()) ]
-            if (type(expr) is list or type(expr) is tuple):
+            empty = [(set(), [], set())]
+            if type(expr) is list or type(expr) is tuple:
                 paths = empty
                 for item in expr:
-                    paths = combine_effect_paths(
-                        paths, expression_effect_paths(item)
-                    )
+                    paths = combine_effect_paths(paths, expression_effect_paths(item))
                 return paths
-            if not type(expr) is dict:
+            if type(expr) is not dict:
                 return empty
 
             kind = expr.get("kind")
@@ -6641,12 +5822,8 @@ class FunctionSemantics:
                 return empty
             if kind == "if_expr":
                 condition = expression_effect_paths(expr.get("cond"))
-                yes_paths = combine_effect_paths(
-                    condition, expression_effect_paths(expr.get("yes", []))
-                )
-                no_paths = combine_effect_paths(
-                    condition, expression_effect_paths(expr.get("no", []))
-                )
+                yes_paths = combine_effect_paths(condition, expression_effect_paths(expr.get("yes", [])))
+                no_paths = combine_effect_paths(condition, expression_effect_paths(expr.get("no", [])))
                 return yes_paths + no_paths
             if kind == "match":
                 value_paths = expression_effect_paths(expr.get("value"))
@@ -6672,25 +5849,18 @@ class FunctionSemantics:
             for key, child in expr.items():
                 if key in ("kind", "name", "type", "mutable", "op") or key.startswith("_"):
                     continue
-                if (type(child) is dict or type(child) is list or type(child) is tuple):
-                    paths = combine_effect_paths(
-                        paths, expression_effect_paths(child)
-                    )
+                if type(child) is dict or type(child) is list or type(child) is tuple:
+                    paths = combine_effect_paths(paths, expression_effect_paths(child))
             if kind in ("call", "method_call"):
-                paths = [
-                    (names, calls + [expr], moves)
-                    for names, calls, moves in paths
-                ]
+                paths = [(names, calls + [expr], moves) for names, calls, moves in paths]
             return paths
 
         def statement_effect_paths(
             st: dict[str, Any],
         ) -> list[tuple[set[str], list[dict[str, Any]], set[str]]]:
-            paths = [ (set(), [], set()) ]
+            paths = [(set(), [], set())]
             for expr in direct_expressions(st):
-                paths = combine_effect_paths(
-                    paths, expression_effect_paths(expr)
-                )
+                paths = combine_effect_paths(paths, expression_effect_paths(expr))
             return paths
 
         def active_for_path(
@@ -6733,9 +5903,7 @@ class FunctionSemantics:
         ) -> int | None:
             entry = follow
             for statement in reversed(items):
-                entry = link_statement(
-                    statement, entry, break_target, continue_target
-                )
+                entry = link_statement(statement, entry, break_target, continue_target)
             return entry
 
         def link_statement(
@@ -6747,24 +5915,12 @@ class FunctionSemantics:
             node = id(statement)
             kind = statement.get("kind")
             if kind == "if":
-                yes_entry = link_sequence(
-                    statement.get("yes", []), follow, break_target, continue_target
-                )
-                no_entry = link_sequence(
-                    statement.get("no", []), follow, break_target, continue_target
-                )
-                successors[node] = {
-                    target
-                    for target in (yes_entry, no_entry, follow)
-                    if target is not None
-                }
+                yes_entry = link_sequence(statement.get("yes", []), follow, break_target, continue_target)
+                no_entry = link_sequence(statement.get("no", []), follow, break_target, continue_target)
+                successors[node] = {target for target in (yes_entry, no_entry, follow) if target is not None}
             elif kind == "block":
-                body_entry = link_sequence(
-                    statement.get("body", []), follow, break_target, continue_target
-                )
-                successors[node] = {
-                    body_entry if body_entry is not None else follow
-                } - {None}
+                body_entry = link_sequence(statement.get("body", []), follow, break_target, continue_target)
+                successors[node] = {body_entry if body_entry is not None else follow} - {None}
             elif kind == "while":
                 body_entry = link_sequence(
                     statement.get("body", []),
@@ -6772,44 +5928,26 @@ class FunctionSemantics:
                     follow,
                     node,
                 )
-                successors[node] = {
-                    target
-                    for target in (body_entry, follow)
-                    if target is not None
-                }
+                successors[node] = {target for target in (body_entry, follow) if target is not None}
             elif kind == "for":
-                post_entry = link_sequence(
-                    statement.get("post", []), node, follow, node
-                )
+                post_entry = link_sequence(statement.get("post", []), node, follow, node)
                 body_entry = link_sequence(
                     statement.get("body", []),
                     post_entry,
                     follow,
                     post_entry,
                 )
-                successors[node] = {
-                    target
-                    for target in (body_entry, follow)
-                    if target is not None
-                }
+                successors[node] = {target for target in (body_entry, follow) if target is not None}
                 init_entry = link_sequence(statement.get("init", []), node)
                 if init_entry is not None:
                     return init_entry
             elif kind == "for_in":
-                body_entry = link_sequence(
-                    statement.get("body", []), node, follow, node
-                )
-                successors[node] = {
-                    target
-                    for target in (body_entry, follow)
-                    if target is not None
-                }
+                body_entry = link_sequence(statement.get("body", []), node, follow, node)
+                successors[node] = {target for target in (body_entry, follow) if target is not None}
             elif kind == "break":
                 successors[node] = {target for target in (break_target,) if target is not None}
             elif kind == "skip":
-                successors[node] = {
-                    target for target in (continue_target,) if target is not None
-                }
+                successors[node] = {target for target in (continue_target,) if target is not None}
             elif kind in ("ret", "tail"):
                 successors[node] = set()
             else:
@@ -6824,9 +5962,9 @@ class FunctionSemantics:
             changed = False
             for st in reversed(flat):
                 node = id(st)
-                next_live = set().union(
-                    *(live_in[target] for target in successors[node])
-                ) if successors[node] else set()
+                next_live = (
+                    set().union(*(live_in[target] for target in successors[node])) if successors[node] else set()
+                )
                 incoming = direct_uses(st) | (next_live - direct_defs(st))
                 if next_live != live_out[node] or incoming != live_in[node]:
                     live_out[node] = next_live
@@ -6863,17 +6001,12 @@ class FunctionSemantics:
                 conflicts = [
                     (name, rec)
                     for name, rec in active.items()
-                    if name != parent_ref
-                    and self._borrow_places_overlap(rec[4], place)
+                    if name != parent_ref and self._borrow_places_overlap(rec[4], place)
                 ]
                 if parent_ref is not None and parent_ref in self.symbols:
                     parent_loan = active.get(parent_ref)
-                    if parent_loan is None and not self.symbols[parent_ref].get(
-                        "param"
-                    ):
-                        raise ProteaError(
-                            f"function {self.name}: cannot reborrow inactive reference {parent_ref!r}"
-                        )
+                    if parent_loan is None and not self.symbols[parent_ref].get("param"):
+                        raise ProteaError(f"function {self.name}: cannot reborrow inactive reference {parent_ref!r}")
                 if mutable and conflicts:
                     raise ProteaError(
                         f"function {self.name}: cannot create mutable borrow of {owner!r} while another borrow is active"
@@ -6885,16 +6018,12 @@ class FunctionSemantics:
             if st["kind"] == "assign":
                 target = st["target"]
                 through_ref = (
-                    target.get("kind") == "unary"
-                    and target.get("op") == "*"
-                    and target["value"].get("kind") == "var"
+                    target.get("kind") == "unary" and target.get("op") == "*" and target["value"].get("kind") == "var"
                 )
                 if through_ref:
                     ref_name = target["value"]["name"]
                     if ref_name in active and not active[ref_name][1]:
-                        raise ProteaError(
-                            f"function {self.name}: cannot mutate through shared reference {ref_name!r}"
-                        )
+                        raise ProteaError(f"function {self.name}: cannot mutate through shared reference {ref_name!r}")
                     if ref_name in active:
                         parent_ref = active[ref_name][3]
                         target_place = self._borrow_access_place(target, active)
@@ -6911,8 +6040,7 @@ class FunctionSemantics:
                 else:
                     target_place = self._borrow_access_place(target, active)
                     if target_place and any(
-                        self._borrow_places_overlap(rec[4], target_place)
-                        for rec in active.values()
+                        self._borrow_places_overlap(rec[4], target_place) for rec in active.values()
                     ):
                         raise ProteaError(
                             f"function {self.name}: cannot modify {target_place[0]!r} while it is borrowed"
@@ -6922,17 +6050,10 @@ class FunctionSemantics:
                     name = target.get("name")
                     if name and name != "_":
                         if is_ref_type(self.lookup(name)["type"]):
-                            raise ProteaError(
-                                f"function {self.name}: reference bindings cannot be reassigned"
-                            )
+                            raise ProteaError(f"function {self.name}: reference bindings cannot be reassigned")
                         target_place = (name, ())
-                        if any(
-                            self._borrow_places_overlap(rec[4], target_place)
-                            for rec in active.values()
-                        ):
-                            raise ProteaError(
-                                f"function {self.name}: cannot modify {name!r} while it is borrowed"
-                            )
+                        if any(self._borrow_places_overlap(rec[4], target_place) for rec in active.values()):
+                            raise ProteaError(f"function {self.name}: cannot modify {name!r} while it is borrowed")
 
             effect_paths = statement_effect_paths(st)
 
@@ -6942,24 +6063,16 @@ class FunctionSemantics:
                 path_active = active_for_path(st, path_names)
                 for call_node in path_calls:
                     self._check_call_borrows(call_node, path_active, decls)
-                    native_spec = self.owner.native_call_specs.get(
-                        call_node.get("name"), {}
-                    )
+                    native_spec = self.owner.native_call_specs.get(call_node.get("name"), {})
                     external = self.owner.externs.get(call_node.get("name"), {})
                     link_name = external.get("link_name", call_node.get("name", ""))
-                    mutates_first = bool(
-                        native_spec.get("mutates_first_arg")
-                    ) or _is_array_mutating_symbol(link_name)
+                    mutates_first = bool(native_spec.get("mutates_first_arg")) or _is_array_mutating_symbol(link_name)
                     if mutates_first and call_node.get("args"):
                         receiver = call_node["args"][0]
                         if receiver.get("kind") == "var":
                             owner = receiver["name"]
-                            if any(
-                                rec[0] == owner for rec in path_active.values()
-                            ):
-                                raise ProteaError(
-                                    f"function {self.name}: cannot mutate {owner!r} while it is borrowed"
-                                )
+                            if any(rec[0] == owner for rec in path_active.values()):
+                                raise ProteaError(f"function {self.name}: cannot mutate {owner!r} while it is borrowed")
                         elif (
                             receiver.get("kind") == "unary"
                             and receiver.get("op") == "*"
@@ -6967,9 +6080,7 @@ class FunctionSemantics:
                         ):
                             reference_name = receiver["value"]["name"]
                             reference_type = self.lookup(reference_name)["type"]
-                            if is_ref_type(reference_type) and not is_mut_ref_type(
-                                reference_type
-                            ):
+                            if is_ref_type(reference_type) and not is_mut_ref_type(reference_type):
                                 raise ProteaError(
                                     f"function {self.name}: cannot mutate an array through shared reference {reference_name!r}"
                                 )
@@ -6995,14 +6106,10 @@ class FunctionSemantics:
             for path_names in statement_read_paths(st):
                 reads = path_names - ignored
                 path_active = active_for_path(st, path_names)
-                for owner in {
-                    rec[0] for rec in path_active.values() if rec[1]
-                }:
+                for owner in {rec[0] for rec in path_active.values() if rec[1]}:
                     if owner in reads:
                         # Access through the borrowed reference is not a read of the owner name.
-                        raise ProteaError(
-                            f"function {self.name}: cannot read {owner!r} while it is mutably borrowed"
-                        )
+                        raise ProteaError(f"function {self.name}: cannot read {owner!r} while it is mutably borrowed")
                 for ref_name, (
                     _owner,
                     _mutable,
@@ -7013,10 +6120,11 @@ class FunctionSemantics:
                     if parent_ref is None:
                         continue
                     child = path_active.get(ref_name)
-                    if child is not None and child[1] and parent_ref in reads and not (
-                        st["kind"] == "var"
-                        and st.get("name") in decls
-                        and decls[st["name"]][3] == parent_ref
+                    if (
+                        child is not None
+                        and child[1]
+                        and parent_ref in reads
+                        and not (st["kind"] == "var" and st.get("name") in decls and decls[st["name"]][3] == parent_ref)
                     ):
                         raise ProteaError(
                             f"function {self.name}: cannot use mutable reference {parent_ref!r} while it is reborrowed"
@@ -7041,7 +6149,7 @@ class FunctionSemantics:
         if index is None or index >= len(args):
             return
         target = args[index]
-        if not type(target) is dict or target.get("kind") not in ("var", "fn_ref"):
+        if type(target) is not dict or target.get("kind") not in ("var", "fn_ref"):
             return
         target_name = target.get("name")
         target_type = self.expr_type(target)
@@ -7054,9 +6162,7 @@ class FunctionSemantics:
     def _check_call_borrows(
         self,
         call: dict[str, Any],
-        active: dict[
-            str, tuple[str, bool, int, str | None, tuple[str, tuple[tuple[str, str], ...]]]
-        ],
+        active: dict[str, tuple[str, bool, int, str | None, tuple[str, tuple[tuple[str, str], ...]]]],
         declarations: dict[
             str,
             tuple[
@@ -7068,9 +6174,7 @@ class FunctionSemantics:
             ],
         ],
     ) -> None:
-        borrow_args: list[
-            tuple[int, str, bool, tuple[str, tuple[tuple[str, str], ...]]]
-        ] = []
+        borrow_args: list[tuple[int, str, bool, tuple[str, tuple[tuple[str, str], ...]]]] = []
         for index, arg in enumerate(call["args"]):
             if arg.get("kind") == "unary" and arg.get("op") in ("&", "&mut"):
                 place = self._borrow_access_place(arg["value"], active)
@@ -7098,11 +6202,10 @@ class FunctionSemantics:
             if call.get("_indirect"):
                 function_type = call.get("_function_type")
                 params = getattr(function_type, "params", ())
-                return index < len(params) and isinstance(
-                    params[index], DynamicArrayType
-                ) and not (
-                    isinstance(params[index].element, StructType)
-                    and params[index].growth == "grow"
+                return (
+                    index < len(params)
+                    and isinstance(params[index], DynamicArrayType)
+                    and not (isinstance(params[index].element, StructType) and params[index].growth == "grow")
                 )
             signature = self.owner.functions.get(call.get("name"))
             if signature is not None:
@@ -7110,17 +6213,12 @@ class FunctionSemantics:
                 return (
                     index < len(params)
                     and isinstance(params[index][1], DynamicArrayType)
-                    and not (
-                        isinstance(params[index][1].element, StructType)
-                        and params[index][1].growth == "grow"
-                    )
+                    and not (isinstance(params[index][1].element, StructType) and params[index][1].growth == "grow")
                 )
             external = self.owner.externs.get(call.get("name"))
             if external is not None:
                 params = external.get("params", [])
-                if index >= len(params) or not isinstance(
-                    params[index][1], DynamicArrayType
-                ):
+                if index >= len(params) or not isinstance(params[index][1], DynamicArrayType):
                     return False
                 return external.get("link_name", call.get("name")) == "array_free"
             return False
@@ -7128,9 +6226,7 @@ class FunctionSemantics:
         def argument_owner(arg: dict[str, Any]) -> str | None:
             if arg.get("kind") == "var":
                 name = arg.get("name")
-                if name in self.symbols and isinstance(
-                    self.symbols[name].get("type"), DynamicArrayType
-                ):
+                if name in self.symbols and isinstance(self.symbols[name].get("type"), DynamicArrayType):
                     return name
                 if name in active:
                     return active[name][0]
@@ -7142,18 +6238,14 @@ class FunctionSemantics:
 
         for position, owner, mutable, place in borrow_args:
             for other_index, other_arg in enumerate(call["args"]):
-                if other_index == position or not consumes_dynamic_array_argument(
-                    other_index
-                ):
+                if other_index == position or not consumes_dynamic_array_argument(other_index):
                     continue
                 if argument_owner(other_arg) == owner:
                     raise ProteaError(
                         f"function {self.name}: call to {call['name']} borrows and transfers ownership of {owner!r} at the same time"
                     )
             for other_position, _other_owner, other_mutable, other_place in borrow_args:
-                if position >= other_position or not self._borrow_places_overlap(
-                    place, other_place
-                ):
+                if position >= other_position or not self._borrow_places_overlap(place, other_place):
                     continue
                 if mutable or other_mutable:
                     raise ProteaError(
@@ -7166,9 +6258,7 @@ class FunctionSemantics:
                     raise ProteaError(
                         f"function {self.name}: call to {call['name']} reads {owner!r} while passing it as a mutable borrow"
                     )
-            passed_refs = {
-                arg["name"] for arg in call["args"] if arg.get("kind") == "var"
-            }
+            passed_refs = {arg["name"] for arg in call["args"] if arg.get("kind") == "var"}
             for ref_name, (
                 borrowed_owner,
                 active_mutable,
@@ -7176,11 +6266,7 @@ class FunctionSemantics:
                 _parent_ref,
                 _place,
             ) in active.items():
-                if (
-                    borrowed_owner == owner
-                    and ref_name not in passed_refs
-                    and (mutable or active_mutable)
-                ):
+                if borrowed_owner == owner and ref_name not in passed_refs and (mutable or active_mutable):
                     raise ProteaError(
                         f"function {self.name}: call to {call['name']} creates a conflicting borrow of {owner!r} while another borrow is active"
                     )
@@ -7209,9 +6295,7 @@ class FunctionSemantics:
             return self._borrow_reference_source(node.get("base", {}))
         return None
 
-    def _borrow_place(
-        self, node: dict[str, Any]
-    ) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+    def _borrow_place(self, node: dict[str, Any]) -> tuple[str, tuple[tuple[str, str], ...]] | None:
         """Return a root plus a conservative field/index path for a place."""
         kind = node.get("kind")
         if kind == "var":
@@ -7240,9 +6324,7 @@ class FunctionSemantics:
     def _borrow_access_place(
         self,
         node: dict[str, Any],
-        active: dict[
-            str, tuple[str, bool, int, str | None, tuple[str, tuple[tuple[str, str], ...]]]
-        ],
+        active: dict[str, tuple[str, bool, int, str | None, tuple[str, tuple[tuple[str, str], ...]]]],
     ) -> tuple[str, tuple[tuple[str, str], ...]] | None:
         place = self._borrow_place(node)
         if place is None or not place[0].startswith("@reference:"):
@@ -7335,7 +6417,7 @@ def _move_out_nodes(value: Any):
             yield value
         for child in value.values():
             yield from _move_out_nodes(child)
-    elif (type(value) is list or type(value) is tuple):
+    elif type(value) is list or type(value) is tuple:
         for child in value:
             yield from _move_out_nodes(child)
 
@@ -7362,21 +6444,17 @@ def _names_used(st: dict[str, Any]) -> set[str]:
     return result
 
 
-def _check_suffixed_literal(
-    node: dict[str, Any], suffix: str, function_name: str
-) -> None:
+def _check_suffixed_literal(node: dict[str, Any], suffix: str, function_name: str) -> None:
     """Check that an explicitly typed literal fits its destination type."""
     value = node["value"]
     if suffix in FLOAT_TYPES:
         numeric = float(value)
-        if not math.isfinite(numeric) or (
-            suffix == "f16" and abs(numeric) > 65504.0
-        ) or (
-            suffix == "f32" and abs(numeric) > 3.4028234663852886e38
+        if (
+            not math.isfinite(numeric)
+            or (suffix == "f16" and abs(numeric) > 65504.0)
+            or (suffix == "f32" and abs(numeric) > 3.4028234663852886e38)
         ):
-            raise ProteaError(
-                f"function {function_name}: floating-point literal {value} does not fit in {suffix}"
-            )
+            raise ProteaError(f"function {function_name}: floating-point literal {value} does not fit in {suffix}")
         return
     bits = integer_bits(suffix)
     integer = int(value)
@@ -7385,9 +6463,7 @@ def _check_suffixed_literal(
     else:
         low, high = 0, (1 << bits) - 1
     if not low <= integer <= high:
-        raise ProteaError(
-            f"function {function_name}: integer literal {integer} does not fit in {suffix}"
-        )
+        raise ProteaError(f"function {function_name}: integer literal {integer} does not fit in {suffix}")
 
 
 def _wrap_const_i64(value: int) -> int:
@@ -7421,13 +6497,9 @@ def _const_int(node: dict[str, Any]) -> int | None:
         if op == "*":
             return _wrap_const_i64(left * right)
         if op == "/" and right != 0 and not (left == -(1 << 63) and right == -1):
-            return _wrap_const_i64(
-                abs(left) // abs(right) * (-1 if (left < 0) != (right < 0) else 1)
-            )
+            return _wrap_const_i64(abs(left) // abs(right) * (-1 if (left < 0) != (right < 0) else 1))
         if op == "%" and right != 0 and not (left == -(1 << 63) and right == -1):
-            quotient = (
-                abs(left) // abs(right) * (-1 if (left < 0) != (right < 0) else 1)
-            )
+            quotient = abs(left) // abs(right) * (-1 if (left < 0) != (right < 0) else 1)
             return _wrap_const_i64(left - quotient * right)
         if op == "&":
             return _wrap_const_i64(left & right)
@@ -7585,20 +6657,11 @@ def _rough_expr_type(
     if kind == "compare_chain":
         return "bool"
     if kind == "binary":
-        return (
-            "bool"
-            if node["op"]
-            in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "and", "or", "in")
-            else "i64"
-        )
+        return "bool" if node["op"] in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "and", "or", "in") else "i64"
     if kind == "postfix":
         return "i64"
     if kind == "if_expr":
-        return (
-            _rough_expr_type(node["yes"][-1]["value"], funcs, externs)
-            if node["yes"]
-            else "i64"
-        )
+        return _rough_expr_type(node["yes"][-1]["value"], funcs, externs) if node["yes"] else "i64"
     if kind == "match":
         first = node["arms"][0]
         if first.get("block") is not None:
@@ -7632,9 +6695,7 @@ def _statements_terminate(statements: list[dict[str, Any]]) -> bool:
     if kind == "block":
         return _statements_terminate(last["body"])
     if kind == "if" and last.get("no"):
-        return _statements_terminate(last["yes"]) and _statements_terminate(
-            last["no"]
-        )
+        return _statements_terminate(last["yes"]) and _statements_terminate(last["no"])
     if kind in ("while", "for"):
         condition = last.get("cond", {})
         if condition.get("kind") == "bool" and condition.get("value"):
@@ -7649,9 +6710,7 @@ def _statements_have_break(statements: list[dict[str, Any]]) -> bool:
             return True
         if kind in ("while", "for", "for_in"):
             continue
-        if kind == "if" and (
-            _statements_have_break(st["yes"]) or _statements_have_break(st["no"])
-        ):
+        if kind == "if" and (_statements_have_break(st["yes"]) or _statements_have_break(st["no"])):
             return True
         if kind == "block" and _statements_have_break(st["body"]):
             return True
