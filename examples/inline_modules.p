@@ -4,7 +4,7 @@ mod foo {
         fn baz() {
         }
     }
-};
+}
 
 fn main() {
     foo::bar::baz();

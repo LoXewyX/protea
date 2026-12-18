@@ -299,9 +299,9 @@ fn parse_atom(pattern: &str, i: &mut i64, builder: &mut Builder) -> (i64, bool) 
             let code: i64 = if e == 100 {
                 0
             } else if e == 119 {
-                1;
+                1
             } else {
-                2;
+                2
             };
             let class_id2: i64 = make_shorthand(builder, code);
             idx = add_state(builder, 2, class_id2, 0);
@@ -853,11 +853,9 @@ pub fn search(text: &str, pattern: &str) -> bool {
 // first evaluation compiles the automaton and later ones copy the cached
 // handle, which only carries the pointers, not the arrays. The table is module
 // state, so a program that never uses a literal pays nothing for it.
-const LITERAL_SLOTS: i64 = 8;
-const LITERAL_RECORD: i64 = 12;
+const {LITERAL_SLOTS: i64 = 8, LITERAL_RECORD: i64 = 12};
 
-var literal_store: *u8 = null;
-var literal_slots: *i64 = null;
+var {literal_store: *u8 = null, literal_slots: *i64 = null};
 
 @unsafe
 fn literal_table() -> *i64 {

@@ -1909,7 +1909,7 @@ class ProteaStandardModuleDescriptorTests(unittest.TestCase):
         )
         self.assertTrue(spec["attributes"]["unused"]["repeatable"])
         self.assertEqual(
-            set(spec["derives"]), {"PartialEq", "Eq", "Json"}
+            set(spec["derives"]), {"PartialEq", "Eq", "Json", "Bincode"}
         )
         self.assertEqual(spec["derives"]["Eq"]["requires"], ["PartialEq"])
 

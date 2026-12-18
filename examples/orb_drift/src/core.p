@@ -592,7 +592,7 @@ pub fn init_world(w: &mut World) {
     while star_index < STAR_COUNT {
         w.star_x.push(rand_float(&mut w.rng, WIDTH) as f64);
         w.star_y.push(rand_float(&mut w.rng, HEIGHT) as f64);
-        rand_float(&mut w.rng, 628) / w.star_phase.push(100.0);
+        w.star_phase.push(rand_float(&mut w.rng, 628) / 100.0);
         star_index += 1;
     }
 }

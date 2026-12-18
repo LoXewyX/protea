@@ -15,12 +15,12 @@ explicit-returns = false
 explicit-null = false
 # Pipe style: "strict" rewrites calls into pipelines, "optional" keeps calls
 # and pipelines as written, "none" rewrites every pipeline into a call.
-use-pipes = "optional"
+use-pipes = "none"
 # Direction of emitted pipelines: "right" writes `x |> f()`, "left" writes
 # `f() <| x`, "optional" keeps the operator written in each pipeline. With
 # use-pipes = "strict" and pipe-direction = "optional", right pipelines
 # (`|>`) have preference.
-pipe-direction = "optional"
+pipe-direction = "right"
 
 [lint]
 # An unused declaration without @unused fails the linter.

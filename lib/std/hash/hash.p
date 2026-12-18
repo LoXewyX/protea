@@ -255,7 +255,7 @@ pub fn sha256(text: &str) -> String {
         while round < 64 {
             let {
                 big_s1: u32 = sha256_rotr(e, 6) ^ sha256_rotr(e, 11) ^ sha256_rotr(e, 25),
-                ch: u32 = e & f ^ e ^ 0xffffffff & g,
+                ch: u32 = e & f ^ (e ^ 0xffffffff) & g,
                 temp1: u32 = h + big_s1 + ch + k[round] + w[round],
                 big_s0: u32 = sha256_rotr(a, 2) ^ sha256_rotr(a, 13) ^ sha256_rotr(a, 22),
                 maj: u32 = a & b ^ a & c ^ b & c,

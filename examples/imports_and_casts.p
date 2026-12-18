@@ -1,7 +1,7 @@
 use std::io as io;
 use std::io::{println, print as write};
 
-use "support/math.p"::double as twice;
+use "support/math.p"::{double as twice};
 
 fn main() {
     let {

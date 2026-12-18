@@ -1400,6 +1400,9 @@ def _split_statements(text: str) -> str:
         paren = 0
         brace = 0
         method_depth = 0
+        in_for_header = bool(
+            re.match(r"(?:@\w+(?:\([^)]*\))?\s+)*for\b", raw.lstrip())
+        )
         in_string = False
         escape = False
         in_comment = False
@@ -1443,6 +1446,7 @@ def _split_statements(text: str) -> str:
                 continue
             if ch == '{':
                 brace += 1
+                in_for_header = False
                 if method_depth > 0:
                     method_depth += 1
                 else:
@@ -1460,6 +1464,10 @@ def _split_statements(text: str) -> str:
                 i += 1
                 continue
             if ch == ';' and paren == 0 and brace == 0 and method_depth == 0:
+                if in_for_header:
+                    current.append(ch)
+                    i += 1
+                    continue
                 current.append(ch)
                 segment = "".join(current).strip()
                 if segment:
@@ -1828,7 +1836,8 @@ def _parse_import_tree(text: str) -> dict[str, Any]:
 def _compact_import(node: dict[str, Any]) -> str:
     if node["kind"] == "item":
         return str(node["text"])
-    if len(node["items"]) == 1:
+    quoted = str(node["prefix"]).lstrip().startswith('"')
+    if len(node["items"]) == 1 and not quoted:
         return f"{node['prefix']}{_compact_import(node['items'][0])}"
     items = ", ".join(_compact_import(item) for item in node["items"])
     return f"{node['prefix']}{{{items}}}"
@@ -2620,11 +2629,13 @@ def _paren_is_redundant(
     if left_kind == "operator":
         if precedence < left_precedence:
             return False
-        if precedence == left_precedence:
+        if precedence == left_precedence and left_operator not in (
+            "&", "|", "^", "&&", "||", "and", "or"
+        ):
             # Regrouping a right operand is only exact for associative,
             # order-independent operators. `a + (b + c)` or `a * (b / c)`
             # would change floating-point results, so they keep the parens.
-            return left_operator in ("&", "|", "^", "&&", "||", "and", "or")
+            return False
     if right_kind == "operator":
         if precedence < right_precedence:
             return False
@@ -3708,6 +3719,8 @@ def _convert_pipe_expr(text: str, style: PipeStyle) -> str:
             if left.strip() == left_text.strip() and right.strip() == right_text.strip():
                 return text
             if _PIPE_EXPR_PRECEDENCE[operator] > _PIPE_PRECEDENCE:
+                if _split_pipeline_terms(left.strip()) is not None:
+                    left = f"({left.strip()})"
                 if _split_pipeline_terms(right.strip()) is not None:
                     right = f"({right.strip()})"
             return f"{left.strip()} {operator} {right.strip()}"

@@ -1,6 +1,6 @@
 use std::io;
 
-use "modules/point.p"::Point;
+use "modules/point.p"::{Point};
 
 fn main() {
     var point: Point = Point { x: 3, y: 4 };

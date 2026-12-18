@@ -358,7 +358,7 @@ class GoStyleErrorTests(unittest.TestCase):
     def test_multi_return_error_propagation(self):
         asm, _imports, _ir = self.compile_text("""
             fn inner() -> (i64, error?) { ret 3, error("failed"); }
-            fn outer() -> (i64, error?) { ret inner(); }
+            @noinline fn outer() -> (i64, error?) { ret inner(); }
             fn main() -> i64 {
                 var result: i64;
                 var err: error?;
