@@ -244,17 +244,6 @@ pub fn fsqrt(value: f64) -> f64 {
 // four to reach 9e-23, while the cubic below is within 1.3e-2, which squared
 // eight times (three steps) already puts at 4 ulp against libm on a sweep of
 // 200k magnitudes -- the same worst case as four steps with the old seed.
-// value * 2^k for the whole double range. The single multiply is enough while
-// the exponent field can hold k; outside that the two factors are split so that
-// neither 2^k overflows (exp(709.7) is finite even though 2^1024 is not) and a
-// deep underflow still rounds once, in the last multiply.
-fn _scale_by_power_of_two(value: f64, k: i64) -> f64 {
-    if k > 1023 or k < -1022 {
-        let {half: i64 = k / 2, rest: i64 = k - half};
-        ret value * from_bits_f64(((1023 + half) as u64) << 52) * from_bits_f64(((1023 + rest) as u64) << 52);
-    }
-    value * from_bits_f64(((1023 + k) as u64) << 52)
-}
 
 pub fn cbrt(value: f64) -> f64 {
     if value != value { ret value }
@@ -363,8 +352,21 @@ pub fn exp(value: f64) -> f64 {
     odd = fma_f64(odd, squared, 0.008333333333333333);
     odd = fma_f64(odd, squared, 0.16666666666666666);
     odd = fma_f64(odd, squared, 1.0);
-    let k: i64 = (to_bits_f64(shifted) - MAGIC_BITS) as i64;
-    _scale_by_power_of_two(fma_f64(r, odd, even), k)
+    let {
+        k: i64 = (to_bits_f64(shifted) - MAGIC_BITS) as i64,
+        result: f64 = fma_f64(r, odd, even)
+    };
+    // value * 2^k for the whole double range. The single multiply is enough
+    // while the exponent field can hold k; outside that the two factors are
+    // split so that neither 2^k overflows (exp(709.7) is finite even though
+    // 2^1024 is not) and a deep underflow still rounds once, in the last
+    // multiply. Kept in the body: as a helper it was a frame, a call and three
+    // spills around one or two multiplies.
+    if k > 1023 or k < -1022 {
+        let {half: i64 = k / 2, rest: i64 = k - half};
+        ret result * from_bits_f64(((1023 + half) as u64) << 52) * from_bits_f64(((1023 + rest) as u64) << 52);
+    }
+    result * from_bits_f64(((1023 + k) as u64) << 52)
 }
 
 pub fn ln(value: f64) -> f64 {
@@ -390,22 +392,20 @@ pub fn ln(value: f64) -> f64 {
         k += 1;
     }
     let u: f64 = (x - 1.0) / (x + 1.0);
-    // ln(x) = 2*atanh(u) = 2u*(1 + u^2/3 + u^4/5 + ... + u^26/27), with
-    // |u| <= 0.1716 so the tail from u^28 is below 1e-20. The two halves of
-    // the series, even and odd powers of u^2, step by u^4 each: both Horner
-    // chains are half as long and they run side by side. The coefficients are
-    // literals, so no term needs a division; the denominators are 1/(2j+1).
+    // ln(x) = 2*atanh(u) = 2u*(1 + u^2/3 + u^4/5 + ...), with |u| <= 0.1716.
+    // The two halves of the series, even and odd powers of u^2, step by u^4
+    // each: both Horner chains are half as long and they run side by side. The
+    // coefficients are literals, so no term needs a division; the denominators
+    // are 1/(2j+1). Both chains stop at u^18: the next term is u^20/21, about
+    // 2e-17 relative, far below the 4-ulp budget (the old chains went to u^26
+    // and paid two extra fma steps per call for nothing measurable).
     let {squared: f64 = u * u, fourth: f64 = squared * squared};
-    var even: f64 = 0.04;
-    even = fma_f64(even, fourth, 0.047619047619047616);
-    even = fma_f64(even, fourth, 0.058823529411764705);
+    var even: f64 = 0.058823529411764705;
     even = fma_f64(even, fourth, 0.07692307692307693);
     even = fma_f64(even, fourth, 0.1111111111111111);
     even = fma_f64(even, fourth, 0.2);
     even = fma_f64(even, fourth, 1.0);
-    var odd: f64 = 0.037037037037037035;
-    odd = fma_f64(odd, fourth, 0.043478260869565216);
-    odd = fma_f64(odd, fourth, 0.05263157894736842);
+    var odd: f64 = 0.05263157894736842;
     odd = fma_f64(odd, fourth, 0.06666666666666667);
     odd = fma_f64(odd, fourth, 0.09090909090909091);
     odd = fma_f64(odd, fourth, 0.14285714285714285);

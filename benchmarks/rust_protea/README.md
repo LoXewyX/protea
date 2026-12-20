@@ -32,7 +32,7 @@ intended to test specific compiler paths, not to rank the languages overall.
 | `threads` | 1,024 native thread creations, joins, and no-op task bodies | `1024` |
 | `task-pool` | 1,024 no-op tasks submitted to reusable bounded worker pools | `1024` |
 | `async-spawn` | Protea's current async facade versus Rust standard threads | `1024` |
-| `async-await` | 1,024 tasks spawned and awaited through each language's async facility: Protea `std::async` (one OS thread per task), Rust `async fn` on a std-only executor, and C stackful coroutines over `ucontext` | `1024` |
+| `async-await` | 1,024 tasks spawned and awaited through each language's async facility: Protea native `async fn` state-machine task, Rust `async fn` on a std-only executor, and C stackful coroutines over `ucontext` | `1024` |
 | `channel-throughput` | 200,000 values through a bounded producer/consumer channel | `339998300000` |
 | `channel-small-throughput` | Same values through a 128-slot ring, whose derived tail publication stride is 32 | `339998300000` |
 | `channel-medium-throughput` | Same values through a 256-slot ring, whose derived tail publication stride is 64 | `339998300000` |

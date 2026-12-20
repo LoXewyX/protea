@@ -72,7 +72,8 @@ class SupportMixin:
         self.deferred_cold_blocks: list[tuple[str, str]] = []
         # Slab fast paths fall through on success; their runtime fallback is
         # emitted after the function's RET and jumps back to the inline result.
-        self.deferred_slab_blocks: list[tuple[str, str, str]] = []
+        self.deferred_slab_blocks: list[tuple[str, str, str, str | None, str | None, str | None, bool]] = []
+        self.slab_sentinel_regs: set[str] = set()
         # `if cond { ret ...; }` with no else is an early-exit guard. Emitting
         # its body out of line keeps the common path falling through instead
         # of jumping over the rare return, which is the hot shape of every
@@ -101,6 +102,7 @@ class SupportMixin:
         # counted loop's bound, so ``arr[i]`` no longer needs its own checks.
         self.loop_array_bounds: list[tuple[str, str]] = []  # (array name, index var name)
         self.loop_array_data_regs: list[tuple[str, str, str]] = []  # (array, index, data reg)
+        self.loop_slab_table_regs: list[tuple[str, str, str | None, str | None]] = []  # (table, reg, reload, free head reg)
         self.reserved_loop_regs: set[str] = set()
         self.null_fail_label = f".L_{self.name}_null_fail"
         self.null_fail_used = False
@@ -649,6 +651,21 @@ class SupportMixin:
     def pop(self, reg: str) -> None:
         self.emit(f"pop {reg}")
         self.stack_depth -= 8
+
+    def save_operand_temp(self, operand: str) -> tuple[str, str | None] | None:
+        """Park an existing operand in a temporary register.
+
+        Returns ``None`` when every temporary register is busy; the caller then
+        evaluates the value in RAX and calls :meth:`save_rax_temp` instead.
+        """
+        used_regs = {reg for kind, reg in self.active_temps if kind == "reg"}
+        for reg in self.temp_regs:
+            if reg not in used_regs and reg not in self.reserved_loop_regs:
+                self.emit(f"mov {reg}, {operand}")
+                ref: tuple[str, str | None] = ("reg", reg)
+                self.active_temps.append(ref)
+                return ref
+        return None
 
     def save_rax_temp(self, allow_r10: bool = False) -> tuple[str, str | None]:
         used_regs = {reg for kind, reg in self.active_temps if kind == "reg"}
@@ -1206,9 +1223,37 @@ class SupportMixin:
             self.emit(fail + ":")
             self.emit("pause")
             self.emit(f"jmp {start}")
-        for slow, done, link_name in self.deferred_slab_blocks:
+        for slow, done, link_name, table_reg, table_reload, free_head_reg, sentinel in self.deferred_slab_blocks:
             self.emit(slow + ":")
+            if table_reg:
+                self.emit(f"mov rdi, {table_reg}")
+                if sentinel:
+                    real_table = slow + "_table"
+                    self.emit("lea rcx, [rel protea_slab_null_probe]")
+                    self.emit("cmp rdi, rcx")
+                    self.emit(f"jne {real_table}")
+                    self.emit("xor edi, edi")
+                    self.emit(f"{real_table}:")
             self.emit(f"call {link_name}")
+            if table_reg and table_reload:
+                self.emit(f"mov {table_reg}, {table_reload}")
+                if sentinel:
+                    reload_nonnull = slow + "_reloaded"
+                    self.emit(f"test {table_reg}, {table_reg}")
+                    self.emit(f"jnz {reload_nonnull}")
+                    self.emit(f"lea {table_reg}, [rel protea_slab_null_probe]")
+                    self.emit(f"{reload_nonnull}:")
+            if table_reg and free_head_reg:
+                skip_head = slow + "_head"
+                if sentinel:
+                    self.emit("lea rcx, [rel protea_slab_null_probe]")
+                    self.emit(f"cmp {table_reg}, rcx")
+                    self.emit(f"je {skip_head}")
+                else:
+                    self.emit(f"test {table_reg}, {table_reg}")
+                    self.emit(f"jz {skip_head}")
+                self.emit(f"mov {free_head_reg}, qword [{table_reg} + 24]")
+                self.emit(f"{skip_head}:")
             self.emit(f"jmp {done}")
         if self.bounds_fail_used:
             self._emit_runtime_failure(self.bounds_fail_label, "bounds", 101)

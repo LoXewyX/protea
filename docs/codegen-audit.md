@@ -1083,3 +1083,370 @@ y sobre el `.s` resultante, con las mismas expresiones del análisis:
 - candidatos a FMA: `mulsd` seguido de `addsd`/`subsd`;
 - parqueo: rachas de `movsd [rbp - n], xmm` antes de un `call` y de
   `movsd xmm, [rbp - n]` después.
+
+## 13. `ref.field += literal` como una lectura-modificación-escritura
+
+El camino genérico de asignación compuesta preparaba la dirección del campo en
+un temporal, cargaba por él, operaba y guardaba de vuelta: seis a ocho
+instrucciones y un registro de trabajo por cada contador. Cuando la base es una
+referencia o un puntero crudo con hogar en un registro callee-saved y el lado
+derecho es un literal entero, la dirección es un modo de direccionamiento puro
+y el cuerpo entero cabe en una instrucción: `inc qword [rbx + 32]` para
+`target.used += 1`, `dec qword [rbx + 24]` para `target.count -= 1`, y un
+`add`/`sub`/`and`/`or`/`xor` sobre memoria para cualquier otro literal de 32
+bits. El plegado no toca campos `f64`, lados derechos con efectos, bases sin
+registro ni punteros crudos fuera de `@unsafe` (que siguen pagando su chequeo
+de nulo).
+
+Conteo de instrucciones de programa completo, mismo fuente y dos revisiones del
+compilador: `benchmarks/map` 551 489 314 → 543 387 007 (−1,5 %) y
+`benchmarks/hashset` 5 413 690 925 → 5 399 271 985 (−0,27 %). En tiempo de
+pared, doce pasadas alternas fijadas a un núcleo dejan todas las filas dentro
+de la dispersión de esta máquina (±2-5 %, con el signo de las diferencias
+pequeñas cambiando al invertir el orden), así que no se anuncia ninguna fila
+más rápida: se conserva por ser estrictamente menos trabajo, igual que el
+plegado de constantes de la sección 11.
+
+## 14. Una hoja con parámetro de referencia no se inlineaba
+
+El inliner de IR solo consideraba funciones cuyos parámetros y resultado eran
+escalares y cuyo cuerpo era una cadena de `let` inmutables más un `ret`. Un
+helper como `inline fn key_base(target: &Dict) -> i64 { target.capacity * 32 }`
+—una carga y una multiplicación— quedaba fuera porque su parámetro es una
+referencia, así que cada llamada seguía pagando marco propio, salto, paso de
+argumentos y recarga de la variable en la pila. Lo mismo pasaba con todos los
+getters de `std::map` (`entry_word`, `entry_member_start`, `entry_value_start`,
+`bucket_word`, …), que son lecturas de un puntero y aritmética de índices.
+
+La regla nueva acepta, solo para declaraciones `inline fn` explícitas:
+
+- parámetros escalares (`i8`-`i64`, `u8`-`u64`, `f16`/`f32`/`f64`, `bool`,
+  `char`), referencias (`&T`, `&mut T`) y `&str`, con al menos una referencia y
+  resultado escalar;
+- un cuerpo que sea exactamente una cadena de `let` inmutables escalares y un
+  `ret`, donde cada expresión es aritmética, un `cast`, una **lectura de campo**
+  o un **subíndice** (`words[i]`), sin llamadas ni escrituras.
+
+Un campo o un subíndice es una carga sin efecto: puede repetirse o moverse
+mientras ninguna escritura lo cruce, y el cuerpo inlineado es una sola
+expresión, así que las cargas quedan en el mismo enunciado que la llamada. Las
+restricciones que hacen esto seguro y acotado:
+
+- el argumento de una carga puede ser a su vez una carga
+  (`entry_member_start(map, map.live_head)`);
+- un argumento que se repite (el parámetro se lee más de una vez) debe ser un
+  nombre, un literal o la dirección de un nombre; así una carga nunca se
+  duplica;
+- una función `@unsafe` solo se inlinea en un llamador `@unsafe` o en el árbol
+  de fuentes de la biblioteca estándar de confianza, que es exactamente la
+  regla que ya permite llamarla;
+- un cuerpo que escribe (`point.x += 1`), que usa un `var` o que lee un local
+  dos veces sigue siendo una llamada;
+- el presupuesto de tamaño de la expresión expandida es de 40 nodos, porque un
+  subíndice son ocho nodos y dos instrucciones.
+
+Conteo de instrucciones de programa completo, mismo fuente y dos revisiones del
+compilador: `benchmarks/dict` 49 644 M → 48 391 M (−2,5 %) y `benchmarks/map`
+549 M → 532-541 M (−2,5 %). Tiempo de pared, cinco pasadas alternas fijadas a
+un núcleo: `std::map` en `benchmarks/map` baja `lookup` 218 → 204 ns, `update`
+380 → 360 ns y `remove` 306 → 266 ns con los mismos checksums; en
+`benchmarks/containers` el `std::map` de 5 000 miembros baja `lookup` 144 → 127
+ns y `remove` 229 → 184 ns. `std::hashmap` no cambia: sus helpers calientes
+(`find`, `key_equals`) no son declaraciones `inline fn` ni funciones Protea.
+
+## 17. Un bucle contado que hace `push` del contador usa el kernel de llenado (2026-12-19)
+
+`while i < N { if !values.push(i) { ... } i += 1 }` sobre un `i64[]` local
+guardaba longitud y capacidad en el encabezado en cada vuelta: unas 19
+instrucciones por `push`, con la cadena almacén→carga de la longitud en serie.
+Es la misma escritura que `values[i] = i`, que ya usa el kernel SSE2 de
+`_gen_while_i64_iota`, más la actualización de la longitud.
+
+`_gen_while_i64_push_iota` (en `protea/codegen/loops.py`, justo después de
+`_gen_while_i64_iota`) reconoce la forma exacta:
+
+- condición `i < N` con `N` literal (o constante de módulo), `N >= 16`;
+- cuerpo de dos sentencias: `if !values.push(i)` o `push(i + K)` sin `else`, y
+  `i += 1` (o `i = i + 1`);
+- `values` es un `i64[]` local y la llamada es el externo `array_push`.
+
+Antes del bucle emite una sola comprobación: `handle != null`, sin desbordar
+`N - i`, y `len + (N - i) <= capacity`. Si se cumple, ningún `push` puede
+fallar (no hace falta crecer), el cuerpo del `if` no se ejecuta nunca, y el
+bucle se emite como el kernel de `movdqu` de 16 elementos por viaje, con la
+longitud puesta a `len + (N - i)` y el contador a `N`. Si la comprobación falla
+—el array tiene que crecer o el puntero es nulo— se emite el bucle original sin
+cambios, con su `push` por elemento y su ruta de fallo. El reparto por `N >= 16`
+y el kernel SSE2 son los mismos que los de `a[i] = i`, así que el código
+generado no añade rutas nuevas de memoria. Queda fuera `push(i * 3)` u otra
+expresión que no sea el contador más un literal.
+
+Medido en `benchmarks/arrays` (`-O2`, núcleo 2 fijo, siete pasadas alternas,
+mediana, ps por elemento): `push` 1 741 → 191 en 1 000 miembros y 1 689 → 304 en
+10 000; el resto de las filas y todos los checksums no cambian. Con eso `push`
+queda por delante de C (427/473 ps) y de Rust `Vec` (1 155/1 316 ps) en esa
+máquina. `pop` no cambia: es la cadena simétrica y no tiene kernel todavía.
+
+## 18. El optimizador multipaso de NASM acorta los bucles calientes (2026-12-19)
+
+El driver invocaba `nasm -f elf64 -O1`. Esa opción es rápida pero no elige
+codificaciones cortas para etiquetas: cada salto condicional sale como `jcc
+rel32` de 6 bytes y `mov rbx, 0` se codifica como inmediato de 7 bytes. Con
+`-Ox` NASM hace pasadas múltiples y emite `jcc rel8` de 2 bytes y `mov ebx, 0`
+de 5 bytes; el programa es el mismo, los checksums no cambian y el tiempo de
+compilación de `examples/http_server.p` y `examples/map.p` queda dentro del 5 %.
+
+Mismo fuente y dos revisiones, ejecuciones `--ab` alternas fijadas a un núcleo,
+checksums correctos: `fib` pasa de 1,18x a 1,00x del tiempo de Rust (mínimo
+1,176x -> 0,998x, mediana emparejada 1,168x -> 1,001x), `ackermann` de 1,167x a
+1,130x, `nqueens` de 1,163x a 1,117x y `slot-table-pairs` de 1,713x a 1,604x.
+El cambio es global al ensamblado, no toca el generador de IR ni la biblioteca.
+
+## 19. `std::slab` en línea: direccionamiento y válvula de generación (2026-12-19)
+
+El camino rápido en línea de `slab::insert`, `slab::get` y `slab::remove`
+calculaba la dirección de la ranura con `mov rcx, r8; shl rcx, 4; add rcx, r9`
+y luego leía `[rcx]` / `[rcx + 8]`. x86-64 admite base + índice en un solo
+operando, así que con el índice ya desplazado se usa `[r9 + rcx]` y se elimina
+el `add`; en `get` se usa `[r9 + r8 + 8]` sin perder el índice. `insert` además
+deja la generación en `RAX` y evita el `mov rax, rdx` final; `remove` reemplaza
+`test rsi, rsi; jz` por el `jz` que ya dejan los flags de `shr rax, 32`.
+
+Mismo fuente y dos revisiones, `--ab` alterno fijado a un núcleo, checksum
+`333004398887` correcto: `slot-table-pairs` baja a 0,93x del binario anterior
+(mediana emparejada; mínimo 0,926x) y el ratio frente a Rust pasa de 1,61x a
+1,48x.
+
+Al revisar ese código apareció un error real: comprobar solo `rsi == 0` no
+rechaza un handle con generación cero apuntando a una ranura libre (la palabra
+de generación de una ranura libre es 0). `get(table, 0)` después de liberar la
+ranura 0 devolvía el siguiente índice de la lista libre sin error. Ahora `shr
+rax, 32; jz` rechaza toda generación cero tanto en el camino en línea como en
+`slab.asm` (`get`, `remove`, `set` y `contains`); el test nuevo
+`test_zero_generation_handle_never_aliases_a_free_slot` lo fija.
+
+## 20. La cláusula de guarda no se difería porque el plan XMM vacío contaba (2026-12-19)
+
+La optimización de `if cond { ret ...; }` sin `else` debía invertir el salto y
+poner el bloque frío después del epílogo, para que el camino común caiga sin
+saltar sobre el caso base. La condición comprobaba `not self.xmm_home_frames`,
+pero el plan XMM de cuerpo completo se apila siempre como marco aunque esté
+vacío (`support.py`), así que la lista nunca era falsa y la optimización no se
+ejecutaba: cada ruta caliente hacía el salto tomado por encima del bloque
+inline. Ahora la condición es `not any(self.xmm_home_frames)`.
+
+Mismo fuente y dos revisiones, ejecuciones `--ab` alternas fijadas a un núcleo,
+checksum `8189` correcto: `ackermann` queda en 0,919x del binario anterior
+(mediana emparejada 0,921x) y su ratio frente a Rust pasa de unos 1,13x a
+**1,039x** (siete pasadas). `nqueens`, `recursive-loop`, `fib` y `tak` quedan
+dentro del ruido de disposición (mediana emparejada 1,011x, 1,003x, 1,001x y
+0,983x). El test nuevo
+`test_guard_clause_cold_return_is_deferred_after_epilogue` fija que el salto de
+la guarda va al bloque frío y que el camino caliente no contiene el `ret`.
+
+## 21. `slot-table-pairs`: acumulador y tabla fuera de la cadena de memoria (2026-12-19)
+
+Al perfilado con `perf stat` el binario Protea y el de Rust ejecutaban un
+número parecido de instrucciones (821 M frente a 765 M por vuelta) pero Protea
+Tardaba 181 M de ciclos frente a 121 M. La diferencia estaba en dependencias de
+memoria dentro de los bucles:
+
+- cada `get` actualizaba `total` con `add qword [rbp - 80], rax`, una
+  lectura-modificación-escritura serializada en cada vuelta; Rust mantiene el
+  acumulador en un registro;
+- el puntero de la tabla `std::slab` se recargaba de la pila en cada
+  `insert`/`get`/`remove`;
+- un `if` sin `else` emitía siempre un `jmp` sobre el bloque `else` vacío,
+  incluso cuando el destino era la instrucción siguiente.
+
+Cambios:
+
+- `gen_stmt_if` ya no emite el `jmp` final si no hay rama `else`.
+- `_emit_counted_loop_slab_table_cache` (en `loops.py`) reconoce un bucle
+  contado cuyas llamadas `protea_slab_insert/get/remove` de primer nivel usan
+  una misma variable inmutable de tabla. Carga esa variable una vez en un
+  temporal conservado (`R14`/`R15`) y lo reserva mientras se genera el cuerpo;
+  el emisor en línea (`concurrency.py`) usa ese registro como base y el bloque
+  frío de `support.py` copia el registro a `RDI` antes de llamar al runtime.
+  Solo se aplica al bucle que contiene las llamadas directamente, no a un bucle
+  exterior con bucles anidados.
+- El asignador (`allocation.py`) permite que un escalar mutable actualizado
+  sobre sí mismo (`total += ...`, `i += ...`) dentro de un bucle que contiene
+  una llamada use un registro conservado más allá del presupuesto de
+  temporales, siempre que el plan SPSC no esté activo. Los bucles sin llamadas
+  siguen conservando sus temporales de expresión.
+
+Mismo fuente y dos revisiones, `--ab` alterno fijado a un núcleo, checksum
+`333004398887` correcto: el cambio combinado deja `slot-table-pairs` en 0,902x
+del binario de inicio de ronda (mínimo 0,905x; mediana emparejada) y el ratio
+frente a Rust pasa de 1,47x a **1,32x** (11 pasadas: Rust mínimo 69,9 ms,
+Protea mínimo 92,0 ms). Una pasada A/B sobre 18 workloads queda dentro del 1 %
+salvo `slot-table-pairs` 0,90x, `string-concat` 0,99x y `tak` 0,95x.
+`test_loop_accumulator_updated_around_a_call_stays_in_a_register` fija el
+acumulador en registro; la suite `test_compiler.py`, `test_slab.py` y
+`test_concurrency.py` pasa (768 tests, 560 subtests).
+
+## 22. Puntero de tabla `std::slab` en `R11` dentro de bucles simples (2026-12-19)
+
+En `slot-table-pairs` todos los registros conservados están ocupados por
+contadores y el acumulador, así que el bucle de `get`/`remove` no podía usar
+otro registro conservado para la tabla y seguía haciendo `mov rdi, qword [rbp -
+56]` en cada operación. `R11` es caller-saved, pero el camino lento solo se
+ejecuta en errores raros y puede recargarlo.
+
+`_emit_counted_loop_slab_table_cache` prueba ahora un barrido conservador del
+cuerpo (`_loop_body_safe_for_r11`): acepta aritmética escalar simple (sin `/` ni
+`**`; `%` solo con literal positivo y dividendo variable directo, porque ese
+resto constante usa `R10` y no `R11`), subíndices de arrays que ya tienen base
+cacheada, variables,
+literales, `if`/asignaciones simples y las propias llamadas `std::slab` con la
+misma tabla. División, casts, agregados, strings, subíndices sin caché y
+cualquier otra llamada mantienen el camino anterior. Cuando el bucle pasa el
+barrido y no hay temporal conservado libre, el preheader emite `mov r11, ...`,
+`_emit_slab_inline` usa `R11` como base del encabezado y `calls.py` omite el
+movimiento a `RDI`. El bloque frío de `support.py` copia `R11` a `RDI` antes
+de llamar al runtime y lo recarga desde el slot de la tabla después.
+
+Mismo fuente y dos revisiones, ejecuciones `--ab` alternas fijadas a un núcleo,
+checksum `333004398887` correcto: el caché de `get`/`remove` dio 0,985x del
+binario anterior y ampliarlo al bucle de `insert` dio 0,965x más (mediana
+emparejada; mínimo 0,977x), aproximadamente 0,95x del binario de inicio de
+ronda. Una pasada posterior de 11 ejecuciones dio ratio frente a Rust de
+1,300x por mínimos y 1,308x de mediana emparejada, con ~3 % de MAD en este
+host. Para un bucle contado cuyo único acceso `std::slab` es `remove`, se añadió
+además un caché de `free_head` en `R10`: el camino rápido escribe el registro en
+la ranura y lo actualiza con el índice liberado en vez de cargar y guardar
+`[tabla + 24]` en cada vuelta; el bloque frío lo recarga desde el encabezado, y
+la salida normal del bucle lo vuelve a escribir antes de la etiqueta final. El
+preheader lo inicializa con comprobación de nulo, así que un bucle de cero
+vueltas no toca el encabezado. Se restringe a bucles sin `break`/`skip`, sin
+`%` ni división y con una sola tabla. Medido con `--ab` alterno sobre
+`slot-table-pairs`, checksum `333004398887` correcto: 0,990x del binario
+anterior (mediana emparejada; mínimo 0,996x). También se probó un caché de la
+base de ranuras en `R10`, que quedó neutro y se descartó.
+`test_compiler.py`, `test_slab.py` y `test_concurrency.py`: 769 tests y 560
+subtests pasan.
+
+## 23. Centinela de tabla nula para `std::slab` en bucles (2026-12-19)
+
+El bucle con tabla cacheada en `R11` seguía haciendo `test r11, r11` y un salto
+al bloque frío en cada `insert`/`get`/`remove`; en `slot-table-pairs` son dos
+instrucciones por operación, doce por entidad. Se añadió en
+`stdlib/std/slab/slab.asm` el encabezado de solo lectura
+`protea_slab_null_probe` con `touched = 0` y `free_head = -1`: el preheader
+sustituye una tabla nula por su dirección y el camino rápido siempre cae al
+bloque frío (el límite de `get`/`remove` falla y `free_head` negativo falla en
+`insert`). El bloque frío convierte el centinela a nulo antes de llamar al
+runtime, lo restaura si la tabla recargada es nula, y el commit de `free_head`
+no escribe el centinela. El compilador declara el símbolo cuando se importa
+`std::slab`. El camino rápido de las tres operaciones ya no comprueba nulo.
+
+Mismo fuente y dos revisiones, ejecuciones `--ab` alternas fijadas a un núcleo,
+checksum `333004398887` correcto: **0,912x** del binario anterior (mediana
+emparejada; mínimo 0,913x). Pasada de 11 ejecuciones: ratio frente a Rust
+**1,183x** por mínimos y **1,187x** de mediana emparejada; `nqueens` sigue en
+1,128x por mínimos. Un bucle con tabla nula (`slab::new(-1)`) cae al runtime y
+devuelve los mismos errores que antes; se comprobó que no falla en el bucle
+largo de 512 elementos. `test_compiler.py`, `test_slab.py` y
+`test_concurrency.py`: 769 tests y 560 subtests pasan.
+
+## 24. Despacho de `match` por bandas contiguas con `cmov` (2026-12-20)
+
+`_contiguous_range_bands` ya bajaba una racha de bandas a una comparación por
+banda, pero la cadena seguía teniendo una rama por banda y, con un escrutinio
+pseudoaleatorio, 0,9 fallos de predicción por llamada: ninguna rama se predice
+cuando el valor que decide es aleatorio.
+
+`_branchless_range_arms` y `_try_gen_branchless_range_match`
+(`protea/codegen/intrinsic_ops.py`) bajan esa misma forma a una cascada de
+`cmov`. Condición: de 3 a 12 brazos de un solo rango, sin `guard` ni binding,
+bandas ordenadas y contiguas (sin huecos ni solapes, que son justo lo que el
+escrutinio dispersa), cuerpos enteros y puros según `is_pure_scalar_expression`
+(sin llamadas, memoria ni trampas) y comodín final; el escrutinio no puede
+vivir en RAX, R10, R11 ni RCX, que un cuerpo puro usa como temporal (un
+desplazamiento variable va por `cl`). Se evalúa cada valor de banda y
+`cmovge`/`cmovae` guarda el de la última cuyo inicio alcanza el escrutinio; para
+bandas contiguas es el mismo brazo que elige la cadena. Un valor por encima de
+la última banda cumple su inicio, así que el comodín se evalúa una vez más y
+una comparación final se lo devuelve.
+
+En `benchmarks/range_match` el despacho pasa de nueve ramas a ninguna y `match`
+de 17 a 7 ns por iteración (mediana de siete pasadas fijadas a un núcleo), con
+el programa completo en 1,89 G de ciclos frente a 2,09 G de `cc -O2` y 2,00 G de
+`rustc -O`. Las instrucciones suben (2,05 → 2,61 G) porque se evalúan todos los
+cuerpos; ese bucle no las satura. Las cadenas de `if` del benchmark no son un
+`match` y no cambian. Detalle en `benchmarks/range_match/RESULTS.md`; tests:
+`test_match_selects_contiguous_range_bands_with_conditional_moves`,
+`test_match_keeps_the_chain_when_a_band_body_is_not_pure`,
+`test_branchless_range_bands_pick_the_same_arm_as_the_chain`.
+
+## 25. Los contenedores: formateo y condición sin booleano (2026-12-20)
+
+Revisión de los benchmarks más desfavorables. Los peores son los contenedores:
+`std::hashmap` paga 1,2x a 1,5x lo de C en `insert`, `lookup` y `update`, y
+`hashset` y `dict` hasta 3x lo de Rust. Las cifras de
+`benchmarks/containers/RESULTS.md` estaban viejas (114 ns de `insert` a 10 000
+miembros frente a 74 ns hoy): el inliner de hojas con referencias ya las había
+mejorado.
+
+Dos arreglos, un techo medido, y una lección.
+
+**`string_append_i64` escribe dos dígitos por iteración** (`stdlib/std/string/string.asm`).
+El bucle antiguo dividía por diez con el recíproco de 64 bits una vez por
+dígito: es una cadena dependiente de ocho ciclos por dígito, y cada dígito se
+guardaba con su propio `mov byte`. Ahora toma dos dígitos por vuelta de una
+tabla de 100 pares en `.rodata`, dividiendo por cien con el recíproco de 32
+bits `0x51EB851F` y `shr edx, 5`, que es exacto para todo `u32` (el de 64 bits
+para /100 no existe: `e = 44 > 2^4`, por eso un valor a partir de 2^32 se pela
+de uno en uno con el recíproco exacto de diez y luego el bucle rápido termina).
+El constructor se queda en RDI, así que no hay `push`/`pop` de R12.
+Instrucciones del bucle aislado: 3,41 G → 2,85 G (−16 %). El formateo de
+`containers` pasa de 21-24 a 16-17 ns; `dict`, que formatea dos claves por
+vuelta, de 48 a 37 ns.
+
+**Un intento revertido, y dónde estaba la divergencia de verdad.** Quitar el
+booleano materializado de un `if` cuya comparación no se puede nombrar en una
+instrucción (por ejemplo `p[l] as i64 == needle`, donde el lado izquierdo es un
+cast de una carga) bajaba el bucle escalar de control de `hashset` de 13 a 10
+instrucciones por byte y acortaba la cadena de dependencias, pero los ciclos del
+bucle aislado no cambiaban. Se revirtió. La sospecha era que además rompía la
+paridad entre los dos ports del peephole; al comprobarlo resultó que **no**: los
+dos ports coinciden en cada trozo de `benchmarks/containers` y en los casos
+retorcidos que ahora cubre `test_both_peephole_backends_agree_on_the_tricky_shapes`
+(productos `mov`+`cmp` con mismo registro, `store`+`load` de un hueco, copias con
+`lea`, `push`/`pop` de fuera del marco, `shl`+`sar`).
+
+El texto sí difiere entre las dos configuraciones (358 líneas tras el primer
+pase), pero no por el peephole: el código generado antes del peephole es
+idéntico byte a byte. La diferencia entra en `eliminate_redundant_xmm_parking`
+(`protea/codegen/xmm.py`), que consulta `accel.ast_var_counts` y
+`accel.ast_updated_var_names`. Apagar esos ayudantes de uno en uno no reproduce
+el texto de la ruta Python, así que falta aislar cuál diverge y en qué caso.
+Las dos rutas son correctas —1429 tests con acelerador, 1426 y 5 saltados sin el
+`.so`— y el procedimiento queda en `TODO.md`.
+
+**La sonda de `hashmap_find` ya no tiene marcos.** El motivo de los cinco
+registros callee-saved era `repe cmpsb`, que necesita RDI, RSI y RCX a la vez, y
+el arranque de esa instrucción se paga en cada ranura candidata. Ahora usa sólo
+registros volátiles (RDI ranuras, RDX máscara, RSI origen, R8 longitud, R9 hash,
+R10 ranura; RAX/RCX/R11 de trabajo), compara cuatro bytes por vuelta con base
+fija y la cola byte a byte, y acota el recorrido comparando con la ranura de
+partida. `lookup` 63 → 50 ns y `remove` 62 → 50 ns a 10 000 miembros.
+
+**El salto final acepta punteros que no apunten al marco propio.** Sólo con
+tipos escalares, `hashmap::find` no podía saltar a `hashmap_find`. Ahora
+`_tail_call_target` acepta un puntero calculado desde parámetros, globales o el
+montículo (`_tail_pointer_stays_outside_the_frame`) y rechaza `&local`, más de
+seis argumentos y registros que el desmontaje restaura; `find` acaba en
+`lea rsp, [rbp-16]; pop r12; pop rbx; leave; jmp hashmap_find`. Con la sonda
+nueva, `lookup` queda en 50 ns y `remove` en 50, por delante de C.
+
+**La lección: estos bucles no están limitados por instrucciones.** Medido con
+`perf stat` sobre el bucle aislado (`taskset -c 0`), las dos versiones del
+escaneo de bytes dan los mismos ciclos (≈1,75 G en el núcleo grande) aunque la
+nueva tenga un 20 % menos de instrucciones; el formateo aislado también queda
+dentro del ruido (0,73-0,79 G frente a 0,76 G). Están limitados por latencia y
+número de saltos. Por eso el hueco frente a C se cerró con marcos de llamada y
+con la sonda, no con instrucciones. Lo que queda es el hueco de ramas: cada
+consulta pasa por `get_or` y `find` porque el inliner no acepta un cuerpo con
+bucles y tiendas.

@@ -422,6 +422,36 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn("push rbp", function)
         self.assertIn("mov rbp, rsp", function)
 
+    def test_peephole_turns_a_jump_to_a_bare_return_into_a_return(self):
+        # Every arm of a branch chain jumps to one shared return label. When
+        # the function has no epilogue to undo, that block is a bare `ret`, so
+        # each arm can return on its own and drop one branch per call.
+        from protea.codegen import peephole_assembly
+
+        optimized = peephole_assembly("""sample:
+    cmp rdi, 0
+    jl .L_sample_cold
+    mov rax, 1
+    jmp .L_sample_ret
+.L_sample_cold:
+    mov rax, 2
+    jmp .L_sample_ret
+.L_sample_ret:
+    ret
+""")
+        self.assertNotIn("jmp .L_sample_ret", optimized)
+        self.assertIn("mov rax, 1\n    ret", optimized)
+        self.assertIn("mov rax, 2\n    ret", optimized)
+        # A label that only leads into the epilogue keeps the shared jump.
+        kept = peephole_assembly("""sample:
+    jmp .L_sample_ret
+    mov rax, 3
+.L_sample_ret:
+    pop rbx
+    ret
+""")
+        self.assertIn("jmp .L_sample_ret", kept)
+
     def test_peephole_removes_next_label_jump_and_push_pop(self):
         from protea.codegen import peephole_assembly
 
@@ -639,6 +669,110 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertNotIn("lea rax, [rax]", optimized)
         self.assertNotIn("lea r9, [r9 + 0]", optimized)
         self.assertIn("lea eax, [eax]", optimized)
+
+    def test_peephole_chunk_cache_reproduces_the_fresh_result(self):
+        # The fixed-point reruns reuse each function chunk's cached result, so
+        # a warm cache must give exactly what a cold cache gives, for both an
+        # unchanged and an edited chunk.
+        from protea.codegen import assembly as assembly_module
+        from protea.codegen import peephole_assembly
+
+        base = """sample:
+    mov qword [rbp - 8], rax
+    cmp qword [rbp - 8], 0
+    je .L_done
+    mov r12, qword [rbp - 16]
+    lea r10, [r13 + r13*2]
+    xor rax, r12
+    add rax, r10
+.L_done:
+    ret
+helper:
+    mov r12, qword [rbp - 16]
+    lea r10, [r13 + r13*2]
+    xor rax, r12
+    add rax, r10
+    ret
+"""
+        edited = base.replace("add rax, r10\n.L_done", "add rax, r11\n.L_done")
+
+        def fresh(text):
+            assembly_module._FOLD_CACHE.clear()
+            assembly_module._REWRITE_CACHE.clear()
+            assembly_module._FUSE_CACHE.clear()
+            return peephole_assembly(text)
+
+        expected_base = fresh(base)
+        expected_edited = fresh(edited)
+        # The same inputs again, now served by the warm per-chunk cache.
+        self.assertEqual(peephole_assembly(base), expected_base)
+        self.assertEqual(peephole_assembly(edited), expected_edited)
+        self.assertEqual(peephole_assembly(base), expected_base)
+
+    def test_native_peephole_chunk_matches_the_python_reference(self):
+        # The Rust rewrite of a function chunk must reproduce the Python pass
+        # exactly, or builds would change shape depending on the backend.
+        from protea import accel
+        from protea.codegen import assembly as assembly_module
+
+        if not accel.available():
+            self.skipTest("the native accelerator is not built")
+        text = """section .text
+sample:
+    sub rsp, 8
+    add rsp, 8
+    xor rax, rax
+    xor rax, rax
+    mov qword [rbp - 8], rax
+    cmp qword [rbp - 8], 0
+    je .L_done
+    mov rax, rbx
+    mov rcx, rax
+    mov r12, qword [rbp - 16]
+    xor rax, r12
+    lea rax, [rbp - 16]
+    add rax, 8
+    mov rbx, qword [rax]
+    mov rax, 7
+    mov rdi, rax
+    push rax
+    pop rdi
+    mov r13, rdi
+    mov r13d, r13d
+    test r15, r15
+    js .L_neg
+    test r15, r15
+    jz .L_zero
+.L_neg:
+    jmp .L_done
+    mov r14, 1
+.L_done:
+    lea r10, [r13 + r13*2]
+    xor rax, r10
+    add rax, r10
+    ret
+    mov rbp, rbp
+    ret
+.L_table:
+    dq .L_neg
+    dq .L_zero
+helper:
+    mov rax, rbx
+    mov qword [rbp - 24], rax
+    cmp qword [rbp - 24], 0
+    ret
+"""
+        chunks = [chunk for chunk in assembly_module._split_function_chunks(text.splitlines()) if chunk]
+        slot_mentions: dict[str, int] = {}
+        for chunk in chunks:
+            for line in chunk:
+                for slot in assembly_module._RBP_SLOT_RE.findall(line):
+                    normalized = " ".join(slot.split())
+                    slot_mentions[normalized] = slot_mentions.get(normalized, 0) + 1
+        expected = [assembly_module._peephole_chunk(chunk, slot_mentions) for chunk in chunks]
+        native = accel.peephole_chunks(["\n".join(chunk) for chunk in chunks], slot_mentions)
+        self.assertIsNotNone(native)
+        self.assertEqual(native, expected)
 
     def test_peephole_drops_a_vector_copy_back_that_is_already_in_place(self):
         from protea.codegen import peephole_assembly
@@ -963,6 +1097,93 @@ class ProteaCompilerTests(unittest.TestCase):
 """)
         self.assertIn("mov rax, rbx", optimized)
         self.assertIn("shl rax, cl", optimized)
+
+    def test_store_read_back_into_a_register_is_forwarded_and_dropped(self):
+        from protea.codegen import peephole_assembly
+
+        optimized = peephole_assembly("""sample:
+    mov qword [rbp - 48], rax
+    mov rsi, qword [rbp - 48]
+    call consume
+    ret
+""")
+        # The slot has no other reader, so the store goes with the reload.
+        self.assertNotIn("[rbp - 48]", optimized)
+        self.assertIn("mov rsi, rax", optimized)
+
+    def test_both_peephole_backends_agree_on_the_tricky_shapes(self):
+        # The Python peephole and the Rust one in `protea_accel` must produce
+        # the same text, because `--emit-asm` is compared with and without the
+        # shared object. A store of a constant into a frame slot and of a
+        # register into a slot are both forwarded; the slot that a later
+        # instruction reads keeps its store. Skip when the accelerator is not
+        # built, which is the plain-Python configuration.
+        from protea import accel
+        from protea.codegen import assembly
+
+        if not accel.available():
+            self.skipTest("the native peephole is not built")
+
+        cases: list[list[str]] = [
+            ["    mov qword [rbp - 200], 0", "    mov r15, qword [rbp - 200]", "    ret"],
+            [
+                "    mov qword [rbp - 200], 0",
+                "    mov r15, qword [rbp - 200]",
+                "    mov rbx, qword [rbp - 200]",
+                "    ret",
+            ],
+            ["    mov qword [rbp - 48], rax", "    mov rsi, qword [rbp - 48]", "    ret"],
+            ["    mov rax, rbx", "    movzx eax, byte [rax]", "    ret"],
+            ["    jmp .L_done", ".L_done:", "    ret"],
+            [
+                "    mov rax, r9",
+                "    add rax, 8",
+                "    mov qword [rbp - 32], rax",
+                "    mov rsi, qword [rbp - 32]",
+                "    ret",
+            ],
+        ]
+        for lines in cases:
+            with self.subTest(lines=lines[0]):
+                mentions: dict[str, int] = {}
+                for line in lines:
+                    for match in assembly._RBP_SLOT_RE.findall(line):
+                        address = " ".join(match.split())
+                        mentions[address] = mentions.get(address, 0) + 1
+                python = assembly._peephole_chunk(list(lines), mentions)
+                native = accel.peephole_chunks(["\n".join(lines)], mentions)
+                self.assertIsNotNone(native)
+                assert native is not None
+                self.assertEqual(python.strip(), native[0].strip())
+
+    def test_store_with_a_second_reader_keeps_the_store(self):
+        from protea.codegen import peephole_assembly
+
+        optimized = peephole_assembly("""sample:
+    mov qword [rbp - 48], rax
+    mov rsi, qword [rbp - 48]
+    mov rdi, qword [rbp - 48]
+    call consume
+    ret
+""")
+        self.assertIn("mov qword [rbp - 48], rax", optimized)
+        self.assertIn("mov rsi, rax", optimized)
+
+    def test_a_value_built_only_to_hand_it_over_is_built_in_the_destination(self):
+        from protea.codegen import peephole_assembly
+
+        optimized = peephole_assembly("""sample:
+    mov r9, rbx
+    shr r9, 54
+    sub r9, 100
+    mov rdi, r9
+    call consume
+    ret
+""")
+        self.assertIn("mov rdi, rbx", optimized)
+        self.assertIn("shr rdi, 54", optimized)
+        self.assertIn("sub rdi, 100", optimized)
+        self.assertNotIn("r9", optimized)
 
     def test_peephole_does_not_fold_copy_when_call_reads_rax(self):
         from protea.codegen import peephole_assembly
@@ -2058,6 +2279,29 @@ class ProteaCompilerTests(unittest.TestCase):
         # The dynamic array pays one null and one length check, then the kernel.
         self.assertIn("cmp qword [r11], 32", asm)
         self.assertIn("movdqu [r11 + 112], xmm7", asm)
+
+    def test_counted_appends_of_the_counter_use_the_iota_kernel(self):
+        asm, _, _ = self.compile_text("""
+            use std::array;
+
+            fn main() -> i64 {
+                var values: i64[] = array::new<i64>(32);
+                var i: i64 = 0;
+                while i < 32 {
+                    if !values.push(i) {
+                        ret -1;
+                    }
+                    i += 1;
+                }
+                values.free()
+                i
+            }
+        """)
+        # One capacity check before the loop, the same store kernel as `a[i] = i`,
+        # and the ordinary loop kept for a table that has to grow.
+        self.assertIn("simd_while_append", asm)
+        self.assertIn("movdqu [r11 + 112], xmm7", asm)
+        self.assertIn("append_iota_scalar_loop", asm)
 
     def test_dynamic_literal_bound_sum_uses_a_simd_reduction(self):
         asm, _, _ = self.compile_text("""
@@ -3915,6 +4159,68 @@ class ProteaCompilerTests(unittest.TestCase):
         )
         self.assertIn("call accumulate", asm)
 
+    def test_inline_reference_leaf_helpers_are_inlined_as_one_expression(self):
+        asm, _imports, _ir = self.compile_text(
+            """
+            pub type Point {
+                pub x: i64,
+                pub y: i64,
+            }
+            pub type Words {
+                pub data: *i64,
+            }
+            inline fn sum_ref(point: &Point) -> i64 { point.x + point.y }
+            @unsafe
+            inline fn word_at(words: &Words, index: i64) -> i64 {
+                words.data[index]
+            }
+            @unsafe
+            @unused
+            fn read_word(words: &Words, index: i64) -> i64 {
+                word_at(words, index)
+            }
+            fn main() {
+                var point: Point = Point { x: 3, y: 4 };
+                @unused let total: i64 = sum_ref(&point);
+            }
+        """,
+            optimize_level=3,
+        )
+        # A reference parameter is one pointer, so reading the fields it
+        # points at is a load; the call no longer builds a frame of its own.
+        self.assertNotIn("call sum_ref", asm)
+        self.assertNotIn("call word_at", asm)
+
+    def test_reference_helpers_that_write_or_reuse_a_local_stay_calls(self):
+        asm, _imports, _ir = self.compile_text(
+            """
+            pub type Point {
+                pub x: i64,
+                pub y: i64,
+            }
+            fn plain_ref(point: &Point) -> i64 { point.x + point.y }
+            inline fn twice_ref(point: &Point) -> i64 {
+                let value: i64 = point.x;
+                value + value
+            }
+            inline fn bump(point: &mut Point) {
+                point.x += 1;
+            }
+            fn main() {
+                var point: Point = Point { x: 3, y: 4 };
+                bump(&mut point);
+                @unused let total: i64 = plain_ref(&point) + twice_ref(&point);
+            }
+        """,
+            optimize_level=3,
+        )
+        # Only `inline fn` opts in, and a store is not a value: the body of
+        # `bump` cannot become an expression. A local read twice would repeat
+        # its load, so `twice_ref` keeps its call too.
+        self.assertIn("call plain_ref", asm)
+        self.assertIn("call twice_ref", asm)
+        self.assertIn("call bump", asm)
+
     def test_forwarding_methods_call_the_free_function_directly(self):
         asm, _imports, ir = self.compile_text(
             """
@@ -4369,9 +4675,12 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertRegex(setup, r"(?:mov r8, rax|lea r8, \[)")
         self.assertIn("mov r9, rax", setup)
         self.assertIn("pop rcx", setup)
-        self.assertIn("mov rdx, r12", setup)
+        # The copy-out rule rewrites `mov rax, X / <work> / mov rdx, rax` into
+        # the work in RDX, so the division result reaches its slot directly.
+        self.assertIn("mov rdx, rax", setup)
         self.assertNotIn("pop rdx", setup)
-        self.assertLess(setup.rfind("pop rcx"), setup.rfind("mov rdx, r12"))
+        self.assertNotIn("mov rdx, r12", setup)
+        self.assertEqual(setup.count("mov rdx, "), 1)
 
     def test_scalar_tail_call_replaces_call_and_return_with_jump(self):
         asm, _, _ = self.compile_text(
@@ -4388,7 +4697,10 @@ class ProteaCompilerTests(unittest.TestCase):
         # The original caller's ret address remains on top after teardown.
         self.assertIn("jmp sink", body)
 
-    def test_pointer_argument_keeps_ordinary_call_and_live_frame(self):
+    def test_pointer_tail_call_needs_a_pointer_that_cannot_point_at_the_frame(self):
+        # A forwarded pointer parameter points at the caller's data, so the
+        # frame can go before the jump. A pointer to one of this function's own
+        # locals would dangle after the teardown, so that one keeps the call.
         asm, _, _ = self.compile_text(
             """
             @unsafe
@@ -4402,8 +4714,53 @@ class ProteaCompilerTests(unittest.TestCase):
             optimize_level=0,
         )
         body = asm.split("forward:", 1)[1].split("main:", 1)[0]
+        self.assertIn("jmp read_value", body)
+        self.assertNotIn("call read_value", body)
+
+        asm, _, _ = self.compile_text(
+            """
+            @unsafe
+            noinline fn read_value(pointer: *i64) -> i64 { *pointer }
+            @unsafe
+            fn own_local() -> i64 {
+                @unused var value: i64 = 42;
+                read_value(&raw value)
+            }
+            fn main() -> i64 {
+                own_local()
+            }
+        """,
+            optimize_level=0,
+        )
+        body = asm.split("own_local:", 1)[1].split("main:", 1)[0]
         self.assertIn("call read_value", body)
         self.assertNotIn("jmp read_value", body)
+
+    def test_guard_clause_cold_return_is_deferred_after_epilogue(self):
+        asm, _, _ = self.compile_text(
+            """
+            fn base(m: i64, n: i64) -> i64 {
+                if m == 0 { ret n + 1; }
+                ret m + n;
+            }
+            fn main() {
+                @unused let value: i64 = base(0, 3);
+            }
+        """,
+            optimize_level=3,
+            cpu_mode="baseline",
+        )
+        body = asm.split("base:", 1)[1].split("main:", 1)[0]
+        cold_at = body.index(".L_base_else_1:")
+        # The guard branches to the cold block only when it is true; the hot
+        # path falls through without jumping over the base case.
+        self.assertRegex(body[:cold_at], r"je \.L_base_else_1")
+        self.assertNotIn("lea rax", body[:cold_at])
+        self.assertIn("lea rax, [rsi + 1]", body[cold_at:])
+        # Both paths return on their own; a leaf has no epilogue to share, so
+        # the shared return label and its jump are gone.
+        self.assertIn("ret", body[cold_at:])
+        self.assertNotIn("jmp .L_base_ret", body)
 
     def test_tail_recursive_scalar_function_does_not_grow_call_stack(self):
         asm, _, _ = self.compile_text(
@@ -4528,7 +4885,7 @@ class ProteaCompilerTests(unittest.TestCase):
         body = asm.split("squares:", 1)[1].split("main:", 1)[0]
         self.assertIn("imul", body)
 
-    def test_nested_call_arguments_use_callee_saved_staging(self):
+    def test_nested_call_argument_is_staged_after_its_own_call(self):
         asm, _, _ = self.compile_text(
             """
             fn increment(value: i64) -> i64 { value + 1 }
@@ -4541,10 +4898,11 @@ class ProteaCompilerTests(unittest.TestCase):
         body = asm.split("forward:", 1)[1].split("main:", 1)[0]
         outer_call = body.index("jmp combine")
         setup = body[body.rfind("call increment", 0, outer_call) : outer_call]
-        self.assertRegex(setup, r"mov r1[2-5], rax")
+        # The result of the inner call goes straight into the outer first
+        # argument, so no callee-saved register has to carry it.
+        self.assertIn("mov rdi, rax", setup)
         self.assertNotIn("push rax", setup)
         self.assertNotIn("pop rdi", setup)
-        self.assertRegex(setup, r"mov rdi, r1[2-5]")
         self.assertRegex(setup, r"mov rsi, qword \[rbp - \d+\]")
 
     def test_void_tail_call_returns_zero_from_main(self):
@@ -4998,6 +5356,31 @@ class ProteaCompilerTests(unittest.TestCase):
         # Reserving the counter must not starve the body's expression scratch:
         # with only one temporary left the allocator spills through the stack.
         self.assertNotIn("push rax", loop)
+
+    def test_loop_accumulator_updated_around_a_call_stays_in_a_register(self):
+        asm, _, _ = self.compile_text(
+            """
+            noinline fn step(v: i64) -> i64 { v + 1 }
+            fn walk(n: i64) -> i64 {
+                var total: i64 = 0;
+                var i: i64 = 0;
+                while i < n {
+                    total += step(i);
+                    i += 1;
+                }
+                total
+            }
+            fn main() {
+                @unused let value: i64 = walk(5);
+            }
+        """,
+            optimize_level=3,
+            cpu_mode="baseline",
+        )
+        body = asm.split("walk:", 1)[1].split("\nmain:", 1)[0]
+        loop = body.split(".L_walk_while_1:", 1)[1].split(".L_walk_while_latch", 1)[0]
+        self.assertRegex(loop, r"add r(?:bx|1[2-5]), rax")
+        self.assertNotRegex(loop, r"add qword \[rbp - \d+\], rax")
 
     def test_call_free_f64_loop_keeps_scratch_homed_locals_in_xmm(self):
         asm, _, _ = self.compile_text(
@@ -6667,6 +7050,90 @@ class ProteaCompilerTests(unittest.TestCase):
         self.assertIn(".L_main_match_arm_", asm)
         self.assertIn("cmp r8, 5", asm)
 
+    def test_match_orders_contiguous_range_bands_with_one_test_each(self):
+        # `0..=9`, `10..=19` share one boundary, so only the first band needs a
+        # lower-bound test; each band then branches straight to its arm.
+        asm, _, _ = self.compile_text("""
+            noinline fn bands(x: i64) -> i64 {
+                ret match x {
+                    0..=9 => 1,
+                    10..=19 => 2,
+                    20..=29 => 3,
+                    _ => 4,
+                };
+            }
+            fn main() -> i64 { bands(0) }
+        """)
+        body = self._function_body(asm, "bands")
+        compares = [line for line in body if line.startswith("cmp ")]
+        self.assertEqual(len(compares), 4)
+        self.assertNotIn("cmp r8, 10", compares)
+        self.assertNotIn("cmp r8, 20", compares)
+        # The wildcard arm body follows the dispatch, so no arm needs an
+        # unconditional branch: every band branches straight to its arm and
+        # the wildcard is the fallthrough.
+        arm_jumps = [line for line in body if line.startswith("jmp .L_bands_match_arm_")]
+        self.assertEqual(arm_jumps, [])
+        # The wildcard body follows the last band's test as the fallthrough.
+        last_test = body.index("jle .L_bands_match_arm_3")
+        self.assertEqual(body[last_test + 1 : last_test + 3], ["mov rax, 4", "ret"])
+
+    def test_match_selects_contiguous_range_bands_with_conditional_moves(self):
+        # Every band body is a pure integer expression, so the run can be
+        # dispatched by evaluating them all and keeping the last band whose
+        # start the scrutinee reaches: no branch left to mispredict.
+        asm, _, _ = self.compile_text("""
+            noinline fn bands(x: i64, y: i64) -> i64 {
+                ret match x {
+                    0..=9 => y * 3,
+                    10..=19 => y * 5,
+                    20..=29 => y * 7,
+                    _ => y * 11,
+                };
+            }
+            fn main() -> i64 { bands(0, 1) }
+        """)
+        body = self._function_body(asm, "bands")
+        text = "\n".join(body)
+        self.assertEqual(text.count("cmovge"), 4)
+        self.assertNotIn("jle .L_bands_match_arm_", text)
+        self.assertIn("cmp r8, 10", text)
+        self.assertIn("cmp r8, 30", text)  # values above the run go to the wildcard
+
+    def test_match_keeps_the_chain_when_a_band_body_is_not_pure(self):
+        asm, _, _ = self.compile_text("""
+            noinline fn double(v: i64) -> i64 { v * 2 }
+            noinline fn bands(x: i64, y: i64) -> i64 {
+                ret match x {
+                    0..=9 => y * 3,
+                    10..=19 => double(y),
+                    20..=29 => y * 7,
+                    _ => y * 11,
+                };
+            }
+            fn main() -> i64 { bands(0, 1) }
+        """)
+        body = self._function_body(asm, "bands")
+        text = "\n".join(body)
+        self.assertNotIn("cmovge", text)
+        self.assertIn("jle .L_bands_match_arm_", text)
+
+    def test_match_keeps_both_bounds_for_gapped_range_bands(self):
+        asm, _, _ = self.compile_text("""
+            noinline fn bands(x: i64) -> i64 {
+                ret match x {
+                    0..=9 => 1,
+                    20..=29 => 2,
+                    _ => 3,
+                };
+            }
+            fn main() -> i64 { bands(0) }
+        """)
+        body = self._function_body(asm, "bands")
+        compares = [line for line in body if line.startswith("cmp ")]
+        self.assertIn("cmp r8, 0", compares)
+        self.assertIn("cmp r8, 20", compares)
+
     def test_match_uses_named_constants_as_patterns(self):
         asm, _, _ = self.compile_text("""
             const SCENE_MENU: i64 = 0;
@@ -6973,8 +7440,10 @@ class ProteaCompilerTests(unittest.TestCase):
             "fn main() -> i64 { switch 7 { 1 | 2 => 10, 3..=9 => 20, _ => 0 } }", optimize_ir=False
         )
         self.assertIn("match_arm", asm)
-        self.assertIn(".L_main_ret:", asm)
         self.assertNotIn("jmp .L_main_ret", asm)
+        # The wildcard arm is the dispatch fallthrough, so `main` ends without
+        # an arm jump and returns directly.
+        self.assertRegex(asm, r"\.L_main_match_arm_3:\n    mov rax, 0\n")
 
     def test_else_if_chain(self):
         asm, _, _ = self.compile_text(
@@ -7060,6 +7529,47 @@ class ProteaCompilerTests(unittest.TestCase):
         asm, _, _ = self.compile_text("fn scale(value: i64) -> i64 { value * 16 } fn main() -> i64 { scale(3) }")
         self.assertIn("shl rax, 4", asm)
         self.assertNotIn("imul rax", asm)
+
+    def test_multiplication_by_a_general_factor_reads_the_source_directly(self):
+        # The three-operand IMUL takes the source register as an operand, so a
+        # register-resident factor needs no copy into RAX before the multiply.
+        asm, _, _ = self.compile_text("fn mix(y: i64) -> i64 { y * 11 + 4 } fn main() -> i64 { mix(2) }")
+        body = self._function_body(asm, "mix")
+        self.assertIn("imul rax, rdi, 11", body)
+        self.assertNotIn("mov rax, rdi", body)
+
+    def test_mask_after_a_logical_shift_is_dropped_when_the_shift_clears_it(self):
+        # `(s >> 54) & 2047` keeps no bit the shift did not already keep, so the
+        # mask is dead. A mask that keeps fewer bits has to stay.
+        asm, _, _ = self.compile_text(
+            "fn hi(s: u64) -> u64 { (s >> 54) & 2047 } fn low(s: u64) -> u64 { (s >> 54) & 7 }"
+            " fn main() -> i64 { (hi(1) + low(2)) as i64 }"
+        )
+        self.assertNotIn("and rax, 2047", self._function_body(asm, "hi"))
+        self.assertIn("shr rax, 54", self._function_body(asm, "hi"))
+        self.assertIn("and rax, 7", self._function_body(asm, "low"))
+
+    def test_unsigned_64_bit_local_updates_itself_in_place(self):
+        # Both 64-bit integer widths wrap the same way and need no
+        # normalisation, so a `u64` accumulator stays in its own register
+        # instead of round-tripping through RAX.
+        asm, _, _ = self.compile_text("""
+            @unused fn spin(n: i64) -> u64 {
+                var state: u64 = 88172645463325252;
+                var i: i64 = 0;
+                while i < n {
+                    state = state * 6364136223846793005 + 1442695040888963407;
+                    i += 1;
+                }
+                state
+            }
+            fn main() -> i64 { spin(1) as i64 }
+        """)
+        body = self._function_body(asm, "spin")
+        self.assertIn("mov r12, 88172645463325252", body)
+        self.assertIn("imul r12, r14", body)
+        self.assertIn("add r12, r13", body)
+        self.assertNotIn("mov r12, rax", body)
 
     def test_dynamic_logical_shift_uses_shr(self):
         asm, _, _ = self.compile_text(
@@ -10194,6 +10704,85 @@ class OptionalAndMatchBlockRunTests(unittest.TestCase):
                 raise AssertionError(compiled.stderr)
             return subprocess.run([str(executable)], check=False, text=True, capture_output=True)
 
+    def test_contiguous_range_bands_pick_the_same_arm_for_every_probe(self):
+        result = self.run_program("""
+            use std::io;
+
+            noinline fn signed_band(x: i64) -> i64 {
+                ret match x {
+                    -10..=-1 => 1,
+                    0..10 => 2,
+                    10..=19 => 3,
+                    _ => 4,
+                };
+            }
+
+            noinline fn unsigned_band(x: u64) -> i64 {
+                ret match x {
+                    0..5 => 1,
+                    5..=9 => 2,
+                    _ => 3,
+                };
+            }
+
+            fn main() {
+                io::println(signed_band(-20), " ", signed_band(-10), " ", signed_band(-1));
+                io::println(signed_band(0), " ", signed_band(9), " ", signed_band(10), " ", signed_band(19));
+                io::println(signed_band(20));
+                io::println(unsigned_band(0), " ", unsigned_band(4), " ", unsigned_band(5), " ", unsigned_band(9), " ", unsigned_band(10));
+            }
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["4 1 1", "2 2 3 3", "4", "1 1 2 2 3"],
+        )
+
+    def test_branchless_range_bands_pick_the_same_arm_as_the_chain(self):
+        result = self.run_program("""
+            use std::io;
+
+            noinline fn band(x: i64, y: i64) -> i64 {
+                ret match x {
+                    0..=9 => y * 3,
+                    10..=19 => y * 5,
+                    20..=29 => y * 7,
+                    _ => y * 11,
+                };
+            }
+
+            noinline fn low_band(x: i64, y: i64) -> i64 {
+                ret match x {
+                    -100..=-1 => y * 2,
+                    0..=99 => y * 3,
+                    100..=199 => y * 5,
+                    _ => y * 7,
+                };
+            }
+
+            noinline fn unsigned_band(x: u64, y: i64) -> i64 {
+                ret match x {
+                    0..=9 => y * 3,
+                    10..=19 => y * 5,
+                    20..=29 => y * 7,
+                    _ => y * 11,
+                };
+            }
+
+            fn main() {
+                io::println(band(-5, 2), " ", band(0, 2), " ", band(9, 2), " ", band(10, 2));
+                io::println(band(19, 2), " ", band(20, 2), " ", band(29, 2), " ", band(30, 2));
+                io::println(low_band(-200, 1), " ", low_band(-100, 1), " ", low_band(-1, 1));
+                io::println(low_band(0, 1), " ", low_band(99, 1), " ", low_band(100, 1), " ", low_band(199, 1), " ", low_band(200, 1));
+                io::println(unsigned_band(0, 1), " ", unsigned_band(29, 1), " ", unsigned_band(30, 1));
+            }
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            result.stdout.splitlines(),
+            ["22 6 6 10", "10 14 14 22", "7 2 2", "3 3 5 5 7", "3 7 11"],
+        )
+
     def test_nullable_compare_question_mark_and_block_arms(self):
         result = self.run_program("""
             use std::io;
@@ -10237,3 +10826,65 @@ class OptionalAndMatchBlockRunTests(unittest.TestCase):
             result.stdout.splitlines(),
             ["true true false", "true", "true", "none", "10"],
         )
+
+
+class CountedAppendIotaRunTests(unittest.TestCase):
+    """A counted append loop hands over to the fill kernel, or to itself."""
+
+    def run_program(self, source_text: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="protea-append-iota-") as temp:
+            source = Path(temp) / "case.p"
+            executable = Path(temp) / "case"
+            source.write_text(source_text, encoding="utf-8")
+            compiled = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O2", "--cpu", "baseline", "-o", str(executable)],
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            if compiled.returncode:
+                raise AssertionError(compiled.stderr)
+            return subprocess.run([str(executable)], check=False, text=True, capture_output=True)
+
+    def test_append_loop_matches_a_loop_that_has_to_grow(self):
+        # The same loop twice: 64 slots already fit 32 appends (the kernel), and
+        # 4 slots force the table to grow, which must take the original loop.
+        result = self.run_program("""
+            use std::array;
+            use std::io;
+
+            fn fill(capacity: i64) -> i64 {
+                var values: i64[] = array::new<i64>(capacity);
+                var i: i64 = 0;
+                var failures: i64 = 0;
+                while i < 32 {
+                    if !values.push(i + 5) {
+                        failures += 1;
+                    }
+                    i += 1;
+                }
+                var total: i64 = 0;
+                var k: i64 = 0;
+                while k < 32 {
+                    total += values[k];
+                    k += 1;
+                }
+                io::println("len ", values.len(), " failures ", failures);
+                values.free()
+                total
+            }
+
+            fn main() {
+                io::println(fill(64));
+                io::println(fill(4));
+            }
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Both sizes hold and read the same 32 values; the length is 32 either way.
+        self.assertEqual(result.stdout.splitlines(), [
+            "len 32 failures 0",
+            "656",
+            "len 32 failures 0",
+            "656",
+        ])

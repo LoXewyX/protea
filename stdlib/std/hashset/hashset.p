@@ -20,6 +20,12 @@
 
 use std::{arena, display, json, map, set, string};
 
+use "hashset.asm" {
+    fn hashset_has(storage: *u8, capacity: i64, key_capacity: i64, source: *u8, length: i64) -> bool;
+    fn hashset_insert(storage: *u8, capacity: i64, key_capacity: i64, key_bytes: i64, source: *u8, length: i64) -> i64;
+    fn hashset_remove(storage: *u8, capacity: i64, key_capacity: i64, source: *u8, length: i64) -> i64;
+}
+
 // Layout of `storage`:
 //   slots:   capacity i64 values (0 empty, 1 tombstone, otherwise a 29-bit
 //            hash, a 3-bit length tag, and 32 bits of data)
@@ -35,6 +41,11 @@ pub type HashSet {
     key_bytes: i64,
     key_capacity: i64,
 }
+
+// Shared all-zero 32-byte table for the AVX2 empty-slot mask used by union and
+// intersection. A module-level literal array lives in static read-only data, so
+// each call passes its address instead of building four zero words on the stack.
+let ZERO_WORDS: i64[4] = [0, 0, 0, 0];
 
 fn empty_set() -> HashSet {
     ret HashSet {
@@ -149,55 +160,12 @@ pub fn slot_count(target: &HashSet) -> i64 {
     target.capacity
 }
 
-@unsafe
-inline fn hash_bytes(source: *u8, length: i64) -> i64 {
-    var {hash: i64 = -3750763034362895579, position: i64 = 0};
-    while position + 8 <= length {
-        let {word_ptr: *u8 = &raw source[position], word: i64 = (word_ptr as *i64)[0]};
-        hash = (hash ^ word) * 1099511628211;
-        position += 8;
-    }
-    while position < length {
-        hash = (hash ^ source[position] as i64) * 1099511628211;
-        position += 1;
-    }
-    hash
-}
-
-fn hash_string(value: &str) -> i64 {
-    hash_bytes(value.as_ptr() as *u8, value.byte_len())
-}
-
-@unsafe
-inline fn hash_packed(data: i64, length: i64) -> i64 {
-    var {hash: i64 = -3750763034362895579, value: i64 = data, position: i64 = 0};
-    while position < length {
-        let byte: i64 = value & 255;
-        hash = (hash ^ byte) * 1099511628211;
-        value >>= 8;
-        position += 1;
-    }
-    hash
-}
-
 // Slots store a 29-bit hash, a 3-bit length tag, and 32 bits of data.
 // Short keys (length <= 4) keep their packed bytes in the slot and use no
 // entry word. Long keys use tag 7, keep their arena offset in the slot, and
 // store their length in the entry word.
-inline fn slot_hash(hash: i64) -> i64 {
-    var value: i64 = hash & 536870911;
-    if value == 0 {
-        value = 1
-    }
-    value
-}
-
 inline fn short_slot(hash: i64, data: i64, length: i64) -> i64 {
     (hash << 32) + (length << 61) + data
-}
-
-inline fn long_slot(hash: i64, offset: i64) -> i64 {
-    (7 << 61) + (hash << 32) + offset
 }
 
 inline fn slot_length(slot_value: i64) -> i64 {
@@ -210,50 +178,6 @@ inline fn slot_hash_value(slot_value: i64) -> i64 {
 
 inline fn slot_data(slot_value: i64) -> i64 {
     slot_value & 4294967295
-}
-
-@unsafe
-inline fn key_matches_bytes(target: &HashSet, offset: i64, source: *u8, length: i64) -> bool {
-    var position: i64 = 0;
-    if length <= 4 {
-        var packed: i64 = 0;
-        if length >= 1 {
-            packed += source[0] as i64
-        }
-        if length >= 2 {
-            packed += (source[1] as i64) << 8
-        }
-        if length >= 3 {
-            packed += (source[2] as i64) << 16
-        }
-        if length >= 4 {
-            packed += (source[3] as i64) << 24
-        }
-        ret offset == packed;
-    }
-    let keys_base: i64 = target.capacity * 16;
-    while position + 8 <= length {
-        let {
-            target_ptr: *u8 = &raw target.storage[keys_base + offset + position],
-            source_ptr: *u8 = &raw source[position]
-        };
-        if ((target_ptr as *i64)[0] != (source_ptr as *i64)[0]) {
-            ret false
-        }
-        position += 8;
-    }
-    while position < length {
-        if target.storage[keys_base + offset + position] != source[position] {
-            ret false
-        }
-        position += 1;
-    }
-    true
-}
-
-@unsafe
-fn key_matches(target: &HashSet, offset: i64, length: i64, key: &str) -> bool {
-    key_matches_bytes(target, offset, key.as_ptr() as *u8, length)
 }
 
 @unsafe
@@ -387,127 +311,8 @@ pub fn reserve(target: &mut HashSet, additional: i64) -> error? {
 // Add a member. Adding an existing member is a no-op.
 @unsafe
 pub fn add(target: &mut HashSet, key: &str) -> error? {
-    let {source: *u8 = key.as_ptr() as *u8, length: i64 = key.byte_len()};
-    if length <= 4 {
-        var {data: i64 = 0, hash: i64 = -3750763034362895579};
-        if length >= 1 {
-            let byte0: i64 = source[0] as i64;
-            data += byte0;
-            hash = (hash ^ byte0) * 1099511628211;
-        }
-        if length >= 2 {
-            let byte1: i64 = source[1] as i64;
-            data += byte1 << 8;
-            hash = (hash ^ byte1) * 1099511628211;
-        }
-        if length >= 3 {
-            let byte2: i64 = source[2] as i64;
-            data += byte2 << 16;
-            hash = (hash ^ byte2) * 1099511628211;
-        }
-        if length >= 4 {
-            let byte3: i64 = source[3] as i64;
-            data += byte3 << 24;
-            hash = (hash ^ byte3) * 1099511628211;
-        }
-        let {
-            short_hash: i64 = slot_hash(hash),
-            slot_value: i64 = short_slot(short_hash, data, length)
-        };
-        if target.storage == null {
-            ret error("hashset: invalid set")
-        }
-        if target.used * 8 + 8 > target.capacity * 7 {
-            let grown: error? = grow(target, 0);
-            if grown != null {
-                ret grown
-            }
-        }
-        let {
-            slots: *i64 = target.storage as *i64,
-            capacity: i64 = target.capacity,
-            mask: i64 = capacity - 1
-        };
-        var slot: i64 = short_hash & mask;
-        let {
-            ctrl_base: i64 = capacity * 16 + target.key_capacity,
-            needle_ctrl: i64 = 128 + (short_hash & 127),
-            needle_word: i64 = needle_ctrl * 72340172838076673
-        };
-        var {
-            zero_words: i64[4] = [0, 0, 0, 0],
-            needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word]
-        };
-        let {
-            zero_ptr: *u8 = (&raw zero_words[0]) as *u8,
-            needle_ptr: *u8 = (&raw needle_words[0]) as *u8
-        };
-        var {tombstone: i64 = -1, done: bool = false};
-        while done == false {
-            if slot + 32 <= capacity {
-                let {
-                    ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot],
-                    empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr)
-                };
-                var first_empty: i64 = 32;
-                if empty_mask != 0 {
-                    first_empty = trailing_zeros(empty_mask)
-                }
-                var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
-                while candidates != 0 {
-                    let bit: i64 = trailing_zeros(candidates);
-                    candidates &= candidates - 1;
-                    if slots[slot + bit] == slot_value {
-                        ret null
-                    }
-                }
-                if tombstone < 0 {
-                    var tm: i64 = 0;
-                    while tm < first_empty {
-                        if target.storage[ctrl_base + slot + tm] as i64 == 1 {
-                            tombstone = slot + tm;
-                            break;
-                        }
-                        tm += 1;
-                    }
-                }
-                if empty_mask != 0 {
-                    if tombstone >= 0 {
-                        slot = tombstone
-                    } else {
-                        slot += first_empty;
-                        target.used += 1;
-                    }
-                    done = true;
-                } else {
-                    slot = slot + 32 & mask
-                }
-            } else {
-                var current: i64 = slots[slot];
-                if current == 0 {
-                    if tombstone >= 0 {
-                        slot = tombstone
-                    } else {
-                        target.used += 1
-                    }
-                    done = true;
-                } else if current == 1 {
-                    if tombstone < 0 {
-                        tombstone = slot
-                    }
-                    slot = slot + 1 & mask;
-                } else if current == slot_value {
-                    ret null
-                } else {
-                    slot = slot + 1 & mask
-                }
-            }
-        }
-        target.storage[target.capacity * 16 + target.key_capacity + slot] = (128 + (slot_hash_value(slot_value) & 127)) as u8;
-        slots[slot] = slot_value;
-        target.count += 1;
-        ret null;
-    }
+    let source: *u8 = key.as_ptr() as *u8;
+    let length: i64 = key.byte_len();
     add_bytes(target, source, length)
 }
 
@@ -526,289 +331,40 @@ fn add_bytes(target: &mut HashSet, source: *u8, length: i64) -> error? {
             ret grown
         }
     }
-
-    let {
-        hash: i64 = slot_hash(hash_bytes(source, length)),
-        slots: *i64 = target.storage as *i64,
-        capacity: i64 = target.capacity,
-        mask: i64 = capacity - 1,
-        ctrl_base: i64 = capacity * 16 + target.key_capacity,
-        needle_ctrl: i64 = 128 + (hash & 127),
-        needle_word: i64 = needle_ctrl * 72340172838076673
-    };
-    var {
-        zero_words: i64[4] = [0, 0, 0, 0],
-        needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word]
-    };
-    let {
-        zero_ptr: *u8 = (&raw zero_words[0]) as *u8,
-        needle_ptr: *u8 = (&raw needle_words[0]) as *u8
-    };
-    var {slot: i64 = hash & mask, tombstone: i64 = -1, done: bool = false};
-    while done == false {
-        if slot + 32 <= capacity {
-            let {
-                ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot],
-                empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr)
-            };
-            var first_empty: i64 = 32;
-            if empty_mask != 0 {
-                first_empty = trailing_zeros(empty_mask)
-            }
-            var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
-            while candidates != 0 {
-                let bit: i64 = trailing_zeros(candidates);
-                candidates &= candidates - 1;
-                let {l: i64 = slot + bit, existing: i64 = slots[l]};
-                if existing != 1 && slot_length(existing) == 7 && slot_hash_value(existing) == hash {
-                    let {
-                        stored_len: i64 = slots[capacity + l],
-                        stored_ptr: i64 = slot_data(existing)
-                    };
-                    if stored_len == length && key_matches_bytes(target,
-                        stored_ptr,
-                        source,
-                        length) {
-                        ret null;
-                    }
-                }
-            }
-            if tombstone < 0 {
-                var tm: i64 = 0;
-                while tm < first_empty {
-                    if target.storage[ctrl_base + slot + tm] as i64 == 1 {
-                        tombstone = slot + tm;
-                        break;
-                    }
-                    tm += 1;
-                }
-            }
-            if empty_mask != 0 {
-                if tombstone >= 0 {
-                    slot = tombstone
-                } else {
-                    slot += first_empty;
-                    target.used += 1;
-                }
-                done = true;
-            } else {
-                slot = slot + 32 & mask
-            }
-        } else {
-            var current: i64 = slots[slot];
-            while current != 0 {
-                if current == 1 {
-                    if tombstone < 0 {
-                        tombstone = slot
-                    }
-                } else if slot_length(current) == 7 && slot_hash_value(current) == hash {
-                    let {
-                        stored_length: i64 = slots[capacity + slot],
-                        stored_data: i64 = slot_data(current)
-                    };
-                    if stored_length == length && key_matches_bytes(target,
-                        stored_data,
-                        source,
-                        length) {
-                        ret null;
-                    }
-                }
-                slot = slot + 1 & mask;
-                current = slots[slot];
-            }
-            if tombstone >= 0 {
-                slot = tombstone
-            } else {
-                target.used += 1
-            }
-            done = true;
-        }
+    let outcome: i64 = hashset::hashset_insert(
+        target.storage,
+        target.capacity,
+        target.key_capacity,
+        target.key_bytes,
+        source,
+        length
+    );
+    if outcome < 0 {
+        ret null
     }
-
-    var {data: i64 = 0, position: i64 = 0};
-    if length <= 4 {
-        while position < length {
-            data += (source[position] as i64) << position * 8;
-            position += 1;
-        }
-        target.storage[target.capacity * 16 + target.key_capacity + slot] = (128 + (hash & 127)) as u8;
-        slots[slot] = short_slot(hash, data, length);
-    } else {
-        data = target.key_bytes;
-        let keys_base: i64 = capacity * 16;
-        while position + 8 <= length {
-            let {
-                source_word: *u8 = &raw source[position],
-                target_word: *u8 = &raw target.storage[keys_base + target.key_bytes + position]
-            };
-            (target_word as *i64)[0] = (source_word as *i64)[0];
-            position += 8;
-        }
-        while position < length {
-            target.storage[keys_base + target.key_bytes + position] = source[position];
-            position += 1;
-        }
-        target.key_bytes += length;
-        target.storage[target.capacity * 16 + target.key_capacity + slot] = (128 + (hash & 127)) as u8;
-        slots[slot] = long_slot(hash, data);
-        slots[capacity + slot] = length;
+    if outcome >> 32 & 1 == 1 {
+        target.used += 1
+    }
+    if length > 4 {
+        target.key_bytes += length
     }
     target.count += 1;
+    ret null
 }
 
 @unsafe
 pub fn has(target: &HashSet, key: &str) -> bool {
-    let {source: *u8 = key.as_ptr() as *u8, length: i64 = key.byte_len()};
-    if length <= 4 {
-        var {data: i64 = 0, hash: i64 = -3750763034362895579};
-        if length >= 1 {
-            let byte0: i64 = source[0] as i64;
-            data += byte0;
-            hash = (hash ^ byte0) * 1099511628211;
-        }
-        if length >= 2 {
-            let byte1: i64 = source[1] as i64;
-            data += byte1 << 8;
-            hash = (hash ^ byte1) * 1099511628211;
-        }
-        if length >= 3 {
-            let byte2: i64 = source[2] as i64;
-            data += byte2 << 16;
-            hash = (hash ^ byte2) * 1099511628211;
-        }
-        if length >= 4 {
-            let byte3: i64 = source[3] as i64;
-            data += byte3 << 24;
-            hash = (hash ^ byte3) * 1099511628211;
-        }
-        let {
-            short_hash: i64 = slot_hash(hash),
-            slot_value: i64 = short_slot(short_hash, data, length)
-        };
-        if target.storage == null {
-            ret false
-        }
-        let {
-            slots: *i64 = target.storage as *i64,
-            capacity: i64 = target.capacity,
-            mask: i64 = capacity - 1,
-            ctrl_base: i64 = capacity * 16 + target.key_capacity,
-            needle_ctrl: i64 = 128 + (short_hash & 127)
-        };
-        var slot: i64 = short_hash & mask;
-        let needle_word: i64 = needle_ctrl * 72340172838076673;
-        var {
-            zero_words: i64[4] = [0, 0, 0, 0],
-            needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word]
-        };
-        let {
-            zero_ptr: *u8 = (&raw zero_words[0]) as *u8,
-            needle_ptr: *u8 = (&raw needle_words[0]) as *u8
-        };
-        while true {
-            if slot + 32 <= capacity {
-                let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
-                // A packed slot equal to ours is the key itself, so a hit
-                // needs only the H2 mask; the empty mask is for stopping.
-                var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
-                while candidates != 0 {
-                    let bit: i64 = trailing_zeros(candidates);
-                    candidates &= candidates - 1;
-                    if slots[slot + bit] == slot_value {
-                        ret true
-                    }
-                }
-                let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
-                if empty_mask != 0 {
-                    ret false
-                }
-                slot = slot + 32 & mask;
-            } else {
-                var current: i64 = slots[slot];
-                while current != 0 {
-                    if current == slot_value {
-                        ret true
-                    }
-                    slot = slot + 1 & mask;
-                    current = slots[slot];
-                }
-                ret false;
-            }
-        }
-    }
-    has_bytes(target, source, length)
+    // Read the `&str` ABI pair once. Forwarding the field accesses straight
+    // into the call made the code generator stage both halves on the stack
+    // around the argument shuffle; two plain locals keep them in registers.
+    let source: *u8 = key.as_ptr() as *u8;
+    let length: i64 = key.byte_len();
+    hashset::hashset_has(target.storage, target.capacity, target.key_capacity, source, length)
 }
 
 @unsafe
 fn has_bytes(target: &HashSet, source: *u8, length: i64) -> bool {
-    if target.storage == null {
-        ret false
-    }
-    let {
-        hash: i64 = slot_hash(hash_bytes(source, length)),
-        slots: *i64 = target.storage as *i64,
-        capacity: i64 = target.capacity,
-        mask: i64 = capacity - 1,
-        ctrl_base: i64 = capacity * 16 + target.key_capacity,
-        needle_ctrl: i64 = 128 + (hash & 127),
-        needle_word: i64 = needle_ctrl * 72340172838076673
-    };
-    var {
-        zero_words: i64[4] = [0, 0, 0, 0],
-        needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word]
-    };
-    let {
-        zero_ptr: *u8 = (&raw zero_words[0]) as *u8,
-        needle_ptr: *u8 = (&raw needle_words[0]) as *u8
-    };
-    var slot: i64 = hash & mask;
-    while true {
-        if slot + 32 <= capacity {
-            let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
-            var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
-            while candidates != 0 {
-                let bit: i64 = trailing_zeros(candidates);
-                candidates &= candidates - 1;
-                let {l: i64 = slot + bit, existing: i64 = slots[l]};
-                if existing != 1 && slot_length(existing) == 7 && slot_hash_value(existing) == hash {
-                    let {
-                        stored_len: i64 = slots[capacity + l],
-                        stored_ptr: i64 = slot_data(existing)
-                    };
-                    if stored_len == length && key_matches_bytes(target,
-                        stored_ptr,
-                        source,
-                        length) {
-                        ret true;
-                    }
-                }
-            }
-            let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
-            if empty_mask != 0 {
-                ret false
-            }
-            slot = slot + 32 & mask;
-        } else {
-            var current: i64 = slots[slot];
-            while current != 0 {
-                if current != 1 && slot_length(current) == 7 && slot_hash_value(current) == hash {
-                    let {
-                        stored_length: i64 = slots[capacity + slot],
-                        stored_data: i64 = slot_data(current)
-                    };
-                    if stored_length == length && key_matches_bytes(target,
-                        stored_data,
-                        source,
-                        length) {
-                        ret true;
-                    }
-                }
-                slot = slot + 1 & mask;
-                current = slots[slot];
-            }
-            ret false;
-        }
-    }
+    hashset::hashset_has(target.storage, target.capacity, target.key_capacity, source, length)
 }
 
 @unsafe
@@ -816,172 +372,20 @@ pub fn remove(target: &mut HashSet, key: &str) -> error? {
     if target.storage == null {
         ret error("hashset: invalid set")
     }
-    let {source: *u8 = key.as_ptr() as *u8, length: i64 = key.byte_len()};
-    var {hash: i64 = 0, short_value: i64 = 0};
-    if length <= 4 {
-        var {data: i64 = 0, fnv: i64 = -3750763034362895579};
-        if length >= 1 {
-            let byte0: i64 = source[0] as i64;
-            data += byte0;
-            fnv = (fnv ^ byte0) * 1099511628211;
-        }
-        if length >= 2 {
-            let byte1: i64 = source[1] as i64;
-            data += byte1 << 8;
-            fnv = (fnv ^ byte1) * 1099511628211;
-        }
-        if length >= 3 {
-            let byte2: i64 = source[2] as i64;
-            data += byte2 << 16;
-            fnv = (fnv ^ byte2) * 1099511628211;
-        }
-        if length >= 4 {
-            let byte3: i64 = source[3] as i64;
-            data += byte3 << 24;
-            fnv = (fnv ^ byte3) * 1099511628211;
-        }
-        hash = slot_hash(fnv);
-        short_value = short_slot(hash, data, length);
-    } else {
-        hash = slot_hash(hash_bytes(source, length))
+    let source: *u8 = key.as_ptr() as *u8;
+    let length: i64 = key.byte_len();
+    let found: i64 = hashset::hashset_remove(
+        target.storage,
+        target.capacity,
+        target.key_capacity,
+        source,
+        length
+    );
+    if found == 0 {
+        ret error("hashset: missing key")
     }
-    let {
-        slots: *i64 = target.storage as *i64,
-        capacity: i64 = target.capacity,
-        mask: i64 = capacity - 1
-    };
-    var slot: i64 = hash & mask;
-    let {
-        ctrl_base: i64 = capacity * 16 + target.key_capacity,
-        needle_ctrl: i64 = 128 + (hash & 127),
-        needle_word: i64 = needle_ctrl * 72340172838076673
-    };
-    var {
-        zero_words: i64[4] = [0, 0, 0, 0],
-        needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word]
-    };
-    let {
-        zero_ptr: *u8 = (&raw zero_words[0]) as *u8,
-        needle_ptr: *u8 = (&raw needle_words[0]) as *u8
-    };
-    if length <= 4 {
-        var done: bool = false;
-        while done == false {
-            if slot + 32 <= capacity {
-                let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
-                var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
-                while candidates != 0 {
-                    let bit: i64 = trailing_zeros(candidates);
-                    candidates &= candidates - 1;
-                    let l: i64 = slot + bit;
-                    if slots[l] == short_value {
-                        target.storage[ctrl_base + l] = 1 as u8;
-                        slots[l] = 1;
-                        target.count -= 1;
-                        ret null;
-                    }
-                }
-                let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
-                if empty_mask != 0 {
-                    ret error("hashset: missing key")
-                }
-                slot = slot + 32 & mask;
-            } else {
-                var short_current: i64 = slots[slot];
-                if short_current == 0 {
-                    ret error("hashset: missing key")
-                } else if short_current == short_value {
-                    target.storage[target.capacity * 16 + target.key_capacity + slot] = 1 as u8;
-                    slots[slot] = 1;
-                    target.count -= 1;
-                    ret null;
-                }
-                slot = slot + 1 & mask;
-            }
-        }
-    } else {
-        ret remove_bytes(target, source, length)
-    }
-}
-
-@unsafe
-fn remove_bytes(target: &mut HashSet, source: *u8, length: i64) -> error? {
-    if target.storage == null {
-        ret error("hashset: invalid set")
-    }
-    let {
-        hash: i64 = slot_hash(hash_bytes(source, length)),
-        slots: *i64 = target.storage as *i64,
-        capacity: i64 = target.capacity,
-        mask: i64 = capacity - 1,
-        ctrl_base: i64 = capacity * 16 + target.key_capacity,
-        needle_ctrl: i64 = 128 + (hash & 127),
-        needle_word: i64 = needle_ctrl * 72340172838076673
-    };
-    var {
-        zero_words: i64[4] = [0, 0, 0, 0],
-        needle_words: i64[4] = [needle_word, needle_word, needle_word, needle_word]
-    };
-    let {
-        zero_ptr: *u8 = (&raw zero_words[0]) as *u8,
-        needle_ptr: *u8 = (&raw needle_words[0]) as *u8
-    };
-    var {slot: i64 = hash & mask, done: bool = false};
-    while done == false {
-        if slot + 32 <= capacity {
-            let ctrl_ptr: *u8 = &raw target.storage[ctrl_base + slot];
-            var candidates: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, needle_ptr);
-            while candidates != 0 {
-                let bit: i64 = trailing_zeros(candidates);
-                candidates &= candidates - 1;
-                let {l: i64 = slot + bit, current: i64 = slots[l]};
-                if current != 1 && slot_length(current) == 7 && slot_hash_value(current) == hash {
-                    let {
-                        stored_len: i64 = slots[capacity + l],
-                        stored_ptr: i64 = slot_data(current)
-                    };
-                    if stored_len == length && key_matches_bytes(target,
-                        stored_ptr,
-                        source,
-                        length) {
-                        target.storage[ctrl_base + l] = 1 as u8;
-                        slots[l] = 1;
-                        target.count -= 1;
-                        ret null;
-                    }
-                }
-            }
-            let empty_mask: i64 = avx2_cmpeq_mask_u8x32(ctrl_ptr, zero_ptr);
-            if empty_mask != 0 {
-                ret error("hashset: missing key")
-            }
-            slot = slot + 32 & mask;
-        } else {
-            var tail_current: i64 = slots[slot];
-            while tail_current != 0 {
-                if tail_current != 1 {
-                    if slot_length(tail_current) == 7 && slot_hash_value(tail_current) == hash {
-                        let {
-                            stored_length: i64 = slots[capacity + slot],
-                            stored_data: i64 = slot_data(tail_current)
-                        };
-                        if stored_length == length && key_matches_bytes(target,
-                            stored_data,
-                            source,
-                            length) {
-                            target.storage[target.capacity * 16 + target.key_capacity + slot] = 1 as u8;
-                            slots[slot] = 1;
-                            target.count -= 1;
-                            ret null;
-                        }
-                    }
-                }
-                slot = slot + 1 & mask;
-                tail_current = slots[slot];
-            }
-            ret error("hashset: missing key");
-        }
-    }
+    target.count -= 1;
+    ret null
 }
 
 // Members as a JSON array of strings, in table order.
@@ -1131,13 +535,12 @@ pub fn union(target: &mut HashSet, other: &HashSet) -> error? {
                     union_needle_ctrl: i64 = 128 + (union_hash & 127),
                     union_needle_word: i64 = union_needle_ctrl * 72340172838076673
                 };
-                var union_zero_words: i64[4] = [0, 0, 0, 0];
                 var union_needle_words: i64[4] = [union_needle_word,
                     union_needle_word,
                     union_needle_word,
                     union_needle_word];
                 let {
-                    union_zero_ptr: *u8 = (&raw union_zero_words[0]) as *u8,
+                    union_zero_ptr: *u8 = (&raw ZERO_WORDS[0]) as *u8,
                     union_needle_ptr: *u8 = (&raw union_needle_words[0]) as *u8
                 };
                 var {
@@ -1280,13 +683,12 @@ pub fn intersection(target: &mut HashSet, other: &HashSet) -> error? {
                     inter_needle_ctrl: i64 = 128 + (inter_hash & 127),
                     inter_needle_word: i64 = inter_needle_ctrl * 72340172838076673
                 };
-                var inter_zero_words: i64[4] = [0, 0, 0, 0];
                 var inter_needle_words: i64[4] = [inter_needle_word,
                     inter_needle_word,
                     inter_needle_word,
                     inter_needle_word];
                 let {
-                    inter_zero_ptr: *u8 = (&raw inter_zero_words[0]) as *u8,
+                    inter_zero_ptr: *u8 = (&raw ZERO_WORDS[0]) as *u8,
                     inter_needle_ptr: *u8 = (&raw inter_needle_words[0]) as *u8
                 };
                 present = false;

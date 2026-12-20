@@ -108,6 +108,29 @@ Rust with SipHash, the default hasher, is 2-3 ns per lookup slower than the same
 code with FNV, which is the size of the hash gap and nothing else: at these key
 lengths the hasher is a small part of the cost.
 
+## 2026-12-19: assembly probe hot path
+
+`std::dict` now runs the FNV hash, key comparison and lookup probe in
+`stdlib/std/dict/dict.asm`. The public operations still use the source
+`locate`/growth/value paths, but each probe avoids the `hash_string` and
+`key_equals` call frames and walks the split regions in registers.
+
+Interleaved A/B on the same host (`taskset -c 0`, `-O2`, median of three runs,
+ns per operation), old binary against the new one:
+
+| `std::dict` | N | insert | lookup | update | has | miss |
+|---|---:|---:|---:|---:|---:|---:|
+| before | 1 000 | 139 | 97 | 144 | 59 | 48 |
+| after | 1 000 | 133 | 78 | 131 | 43 | 37 |
+| before | 10 000 | 159 | 114 | 158 | 74 | 69 |
+| after | 10 000 | 149 | 94 | 149 | 55 | 57 |
+| before | 50 000 | 166 | 126 | 170 | 76 | 60 |
+| after | 50 000 | 157 | 106 | 158 | 58 | 49 |
+
+Checksums are unchanged. Lookup, `has`, and miss drop 16-27%; insert and update
+drop 5-10%. Against C at 1 000 members the probe itself is still slower because
+C inlines the whole operation into the benchmark loop.
+
 ### What is left
 
 - `dict` has no `from_json`, so loading a document is still a `std::map` job
@@ -138,3 +161,48 @@ helpers per probe, `key_equals` is `@nonnull` and compares four bytes per trip,
 Checksums are unchanged. The table still spends most of a lookup on the call
 boundaries and on touching the split hash/key-start/key-length regions; the C
 table wins on both.
+
+## 2026-12-19: `key_base`/`value_base` inlined
+
+`key_base` and `value_base` are `inline fn` helpers that take `target: &Dict`
+and read one or two fields. The inliner rejected every reference parameter, so
+each call in `store_key`, `append_value_into` and `grow` paid a frame and an
+argument shuffle. It now expands a reference-parameter helper whose body is one
+expression of pure loads (`docs/codegen-audit.md`, 14), and no `call key_base`
+or `call value_base` remains in the emitted code.
+
+Same source, two compiler revisions of the same tree, pinned to one core, five
+alternating runs (`-O2`), 50 000 members (ns per operation, median of five):
+
+| Phase | before | after |
+|---|---:|---:|
+| insert | 163 | 160 |
+| lookup | 113 | 110 |
+| update | 166 | 165 |
+| has | 63 | 63 |
+| miss | 51 | 51 |
+
+Every `checksum` line is unchanged. A whole-program
+`perf stat -e instructions:u` pair reads **49 644 M -> 48 391 M** (-2.5%), which
+is the reliable part of the measurement: the wall-clock deltas are one to three
+nanoseconds and this host scatters by that much between runs. The rest of the
+lookup cost is the assembly probe and the three split slot regions, as above.
+
+## 2026-12-19: `allocate` zeroes whole words
+
+`allocate` cleared a new table one byte at a time: a bounds load, a null check
+of the storage pointer, `mov byte [r15], al` and a counter increment, ten
+instructions per byte. The block is 8-byte aligned and every size is a multiple
+of 8, so the loop now steps `*i64` and one store clears eight bytes; the
+leftover bytes (none in practice) keep the old path, so an unusual capacity is
+still correct.
+
+Same source, two compiler revisions of the same tree, pinned to one core, seven
+alternating runs (`-O2`), median, 50 000 members, ns per operation: insert
+161 -> 160, lookup 106 -> 107, update 159 -> 158, has 58 -> 58, miss 50 -> 51.
+Every row is inside the run-to-run scatter, and every `checksum` line is
+unchanged (`29445000`, `33889000`). The reliable part is the work count: whole
+program `perf stat -e instructions:u` moves **48.40 G -> 48.27 G** (-0.26 %).
+The same change in `std::hashmap` cuts its own benchmark by 31 % of its
+instructions (`benchmarks/hashmap/RESULTS.md`), because its grow path zeroes
+much more per member.

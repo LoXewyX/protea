@@ -25,6 +25,12 @@
 
 use std::{arena, string};
 
+use "hashmap.asm" {
+    fn hashmap_hash_string(source: *u8, length: i64) -> i64;
+    fn hashmap_key_equals(slots: *i64, slot: i64, source: *u8, length: i64) -> bool;
+    fn hashmap_find(slots: *i64, mask: i64, source: *u8, length: i64) -> i64;
+}
+
 // Each slot is self-contained in 32 bytes, so a probe loads one cache line and
 // gets everything the comparison needs:
 //
@@ -72,20 +78,6 @@ inline fn slot_hash(hash: i64) -> i64 {
     hash
 }
 
-@nonnull
-fn hash_string(value: &str) -> i64 {
-    // An unsigned view makes every byte a 0..255 value on its own: the sign
-    // fixup the signed view needed added a branch (or a cmov) per byte to
-    // the innermost loop of every lookup.
-    let {source: *u8 = value.as_ptr() as *u8, length: i64 = value.byte_len()};
-    var {hash: i64 = -3750763034362895579, position: i64 = 0};
-    while position < length {
-        hash = (hash ^ source[position] as i64) * 1099511628211;
-        position += 1;
-    }
-    hash
-}
-
 @unsafe
 fn slot_region(target: &HashMap) -> *i64 {
     target.storage as *i64
@@ -119,7 +111,17 @@ fn allocate(slot_count: i64, key_capacity: i64) -> HashMap {
         arena::free(arena_pointer);
         ret empty_map();
     }
-    var position: i64 = 0;
+    // Zero full words first: the table is 8-byte aligned and every size is a
+    // multiple of 8, so one store clears eight bytes. The byte tail keeps the
+    // loop correct for an unusual key capacity.
+    let words: *i64 = storage as *i64;
+    let word_count: i64 = total / 8;
+    var word: i64 = 0;
+    while word < word_count {
+        words[word] = 0;
+        word += 1;
+    }
+    var position: i64 = word_count * 8;
     while position < total {
         storage[position] = 0;
         position += 1;
@@ -184,62 +186,6 @@ pub fn len(target: &HashMap) -> i64 {
 // Number of slots currently allocated.
 pub fn capacity(target: &HashMap) -> i64 {
     target.capacity
-}
-
-// Compare the key stored in `slot` with `key`, reading only that slot.
-@unsafe
-@nonnull
-fn key_equals(target: &HashMap, slot: i64, key: &str) -> bool {
-    let {
-        slots: *i64 = target.storage as *i64,
-        base: i64 = slot * SLOT_WORDS,
-        length: i64 = slots[base + 2]
-    };
-    if length != key.byte_len() {
-        ret false
-    }
-    let {source: *u8 = key.as_ptr() as *u8, payload: i64 = slots[base + 3]};
-    if length <= INLINE_BYTES {
-        // The key shares the slot's cache line, so the comparison needs no
-        // second load and no bounds check: the stored length bounds it. The
-        // packed word is stored little-endian, so its bytes in memory are the
-        // key bytes in order; comparing through a byte view avoids one
-        // variable shift, a mask, and a materialized boolean per byte.
-        let packed_bytes: *u8 = (slots as i64 + (base + 3) * 8) as *u8;
-        if length == INLINE_BYTES {
-            // A full word is one compare, and the load stays inside the key.
-            ret (packed_bytes as *u64)[0] == (source as *u64)[0]
-        }
-        // Four bytes at a time while they fit: an unaligned 32-bit load is one
-        // instruction on x86 and never reads past `length`, so a 5-7 byte key
-        // pays one word compare plus a short tail instead of five loop trips.
-        let {packed_words: *u32 = packed_bytes as *u32, source_words: *u32 = source as *u32};
-        var {position: i64 = 0, remaining: i64 = length, word_index: i64 = 0};
-        while remaining >= 4 {
-            if packed_words[word_index] != source_words[word_index] {
-                ret false
-            }
-            word_index += 1;
-            position += 4;
-            remaining -= 4;
-        }
-        while position < length {
-            if packed_bytes[position] != source[position] {
-                ret false
-            }
-            position += 1;
-        }
-        ret true;
-    }
-    let stored: *u8 = payload as *u8;
-    var offset: i64 = 0;
-    while offset < length {
-        if stored[offset] != source[offset] {
-            ret false
-        }
-        offset += 1;
-    }
-    true
 }
 
 // Copy `key` into `slot`: inline when it fits, otherwise into the long-key
@@ -364,25 +310,12 @@ pub fn reserve(target: &mut HashMap, additional: i64) {
 // Slot of `key`, or -1 when absent.
 @unsafe
 fn find(target: &HashMap, key: &str) -> i64 {
-    var hash: i64 = hash_string(key);
-    // 0 marks an empty slot and -1 a tombstone, so neither may be a live hash.
-    if hash == 0 || hash == -1 {
-        hash = -2
-    }
-    let {slots: *i64 = target.storage as *i64, mask: i64 = target.capacity - 1};
-    var {slot: i64 = hash & mask, probes: i64 = 0};
-    while probes <= mask {
-        let stored: i64 = slots[slot * SLOT_WORDS];
-        if stored == 0 {
-            ret -1
-        }
-        if stored == hash && key_equals(target, slot, key) {
-            ret slot
-        }
-        slot = slot + 1 & mask;
-        probes += 1;
-    }
-    -1
+    hashmap::hashmap_find(
+        target.storage as *i64,
+        target.capacity - 1,
+        key.as_ptr() as *u8,
+        key.byte_len()
+    )
 }
 
 @unsafe
@@ -397,7 +330,7 @@ pub fn set(target: &mut HashMap, key: &str, value: i64) -> error? {
         }
     }
 
-    var hash: i64 = hash_string(key);
+    var hash: i64 = hashmap::hashmap_hash_string(key.as_ptr() as *u8, key.byte_len());
     if hash == 0 || hash == -1 {
         hash = -2
     }
@@ -412,7 +345,7 @@ pub fn set(target: &mut HashMap, key: &str, value: i64) -> error? {
             if tombstone < 0 {
                 tombstone = slot
             }
-        } else if stored == hash && key_equals(target, slot, key) {
+        } else if stored == hash && hashmap::hashmap_key_equals(slots, slot, key.as_ptr() as *u8, key.byte_len()) {
             slots[slot * SLOT_WORDS + 1] = value;
             ret null;
         }

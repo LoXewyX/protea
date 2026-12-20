@@ -678,3 +678,48 @@ Only `pub const` declarations are visible to importing modules. Private constant
 
 Constants currently accept literals (including a leading numeric sign) and are substituted at compile time. They are imported by value: they do not create shared storage, cannot be assigned to, and cannot be borrowed directly. A caller that needs a reference can first copy the value into a local variable and borrow that local. Mutable module globals and reference-based shared state are not implemented; use functions to encapsulate state until global storage and synchronization semantics are added.
 
+
+## Protea source-module tables
+
+A source module may keep a fixed-size array in static storage. Give it a literal
+initializer and read it by subscript from any importing module:
+
+```protea
+// tables.p
+pub let WEIGHTS: f64[4] = [0.5, -1.25, 4.0, 0.0];
+pub let STEPS: i64[3] = [1, 2, 3];
+pub let BYTES: u8[2] = [0x7f, 0x00];
+pub var COUNTERS: i64[2] = [10, 20];
+```
+
+`let` declares a read-only table and `var` a writable one. The values are
+written into `.data` as one line of `dq`/`dd`/`dw`/`db`, and every read or write
+is one RIP-relative access (`table[i]`, `table[3]`, `&raw table[0]`), so a table
+costs no frame space and no per-call copy. Floating-point entries are emitted as
+their exact bit pattern, so the assembler cannot round them again.
+
+```protea
+use "tables.p" as tables;
+
+fn main() {
+    var index: i64 = 1;
+    io::println(tables::WEIGHTS[index]);
+    tables::COUNTERS[0] += 1;
+}
+```
+
+Rules:
+
+- the element type must be a scalar (`i8`-`i64`, `u8`-`u64`, `f16`, `f32`, `f64`,
+  `bool`, `char`); arrays of arrays and of structs are not supported yet;
+- an initializer must be a literal list of scalar values with exactly as many
+  items as the declared length; a module `const` is allowed as an item
+  (`[CHUNK, -CHUNK]`), but a computed item such as `[1, 2 * 3]` is a
+  compile-time error rather than a silently zeroed table;
+- a table declared without an initializer is zero-filled, like a scalar global;
+- `const` still means "substituted at compile time" and does not accept arrays,
+  so a table that must exist in memory is declared with `let` or `var`.
+
+One table is one symbol, so two modules that declare a table with the same name
+keep separate storage under their own namespace.
+

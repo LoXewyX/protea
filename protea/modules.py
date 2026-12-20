@@ -16,7 +16,7 @@ from .errors import ProteaError, suggest_name
 from .lexer import tokenize
 from .parser import Parser
 from .path_aliases import PathAlias, alias_target_paths, match_path_alias
-from .typesys import type_name
+from .typesys import ArrayType, type_name
 
 ASSEMBLY_SUFFIXES = frozenset({".asm", ".s", ".S"})
 YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
@@ -32,6 +32,80 @@ def _parse_manifest_yaml(source_text: str) -> Any:
     correct even when a manifest is edited without changing its timestamp.
     """
     return yaml.load(source_text, Loader=YAML_LOADER)
+
+
+def _check_global_array_initializer(
+    name: str,
+    typ: Any,
+    init: dict[str, Any] | None,
+    elements: list[Any] | None,
+) -> None:
+    """Reject an array global whose initializer is not a literal table.
+
+    A declared-but-uninitialized global array stays zero-initialized, which is
+    the same rule as a scalar global. An initializer that is present must be a
+    literal array, because anything else would be silently dropped and the
+    table would read as zeros.
+    """
+    if init is None:
+        return
+    if not isinstance(typ, ArrayType):
+        return
+    if elements is None:
+        raise ProteaError(
+            f"global {name!r}: an array initializer must be a literal list of scalar values "
+            f"(`[1, 2, 3]`), not a computed expression"
+        )
+    if len(elements) != typ.count:
+        raise ProteaError(
+            f"global {name!r}: the initializer has {len(elements)} values but the array "
+            f"holds {typ.count}"
+        )
+
+
+def global_initializer(
+    node: dict[str, Any] | None,
+    constants: dict[str, dict[str, Any]] | None = None,
+) -> tuple[Any, list[Any] | None]:
+    """Split a module-global initializer into a scalar or literal array values.
+
+    Scalars keep the old behavior: one literal value, emitted as a single data
+    word. A literal array (``[1.0, 2.0, ...]``) returns ``(None, values)`` so
+    the code generator emits the whole table; the repeat form ``[v; n]`` and
+    any non-literal item return ``(None, None)`` and stay zero-initialized.
+    """
+    if type(node) is not dict:
+        return None, None
+    kind = node.get("kind")
+    if kind == "arraylit":
+        if node.get("repeat_count") is not None:
+            return None, None
+        values: list[Any] = []
+        for item in node.get("items") or []:
+            scalar, nested = global_initializer(item, constants)
+            if scalar is None or nested is not None:
+                return None, None
+            values.append(scalar)
+        return None, values
+    if kind in ("int", "float", "bool", "char"):
+        return node.get("value"), None
+    if kind == "var" and constants:
+        # A table may name a module `const`; the parser keeps the name in the
+        # initializer, so resolve it here instead of at substitution time.
+        literal = constants.get(node.get("name", ""))
+        if literal is not None:
+            return global_initializer(literal, constants)
+    if kind == "cast":
+        # A module `const` is substituted as a cast around its literal, so a
+        # table may name one: `let EDGES: i64[2] = [CHUNK, -CHUNK]` is still a
+        # literal list, while a real computation keeps failing the check.
+        return global_initializer(node.get("value"))
+    if kind == "unary" and node.get("op") in ("-", "+"):
+        scalar, nested = global_initializer(node.get("value"), constants)
+        if nested is None and isinstance(scalar, (int, float)) and not isinstance(scalar, bool):
+            return (-scalar if node.get("op") == "-" else scalar), None
+        return None, None
+    return None, None
 
 
 def std_module_source(manifest_path: Path) -> Path | None:
@@ -1252,22 +1326,9 @@ def expand_protea_modules(
                 original = global_decl["name"]
                 internal = mangle(namespace, original)
                 typ = global_decl["type"]
-                init = global_decl.get("value")
-                initial = None
-                if init is not None:
-                    if (
-                        init.get("kind") == "int"
-                        or init.get("kind") == "float"
-                        or init.get("kind") == "bool"
-                        or init.get("kind") == "char"
-                    ):
-                        initial = init.get("value")
-                    elif init.get("kind") == "unary" and init.get("op") in ("-", "+"):
-                        operand = init.get("value", {})
-                        if operand.get("kind") in ("int", "float"):
-                            value = operand.get("value")
-                            initial = -value if init.get("op") == "-" else value
-                asm_globals[internal] = {
+                initial, elements = global_initializer(global_decl.get("value"), local_constants)
+                _check_global_array_initializer(original, typ, global_decl.get("value"), elements)
+                record = {
                     "name": internal,
                     "link_name": internal,
                     "type": typ,
@@ -1275,6 +1336,9 @@ def expand_protea_modules(
                     "protea_defined": True,
                     "initial": initial,
                 }
+                if elements is not None:
+                    record["elements"] = elements
+                asm_globals[internal] = record
                 local_globals[original] = internal
             local_asm_names: dict[str, str] = {}
             # A source module may declare arity overloads, such as
@@ -1775,22 +1839,9 @@ def expand_protea_modules(
         original = global_decl["name"]
         internal = f"__protea_global_{original}"
         typ = global_decl["type"]
-        init = global_decl.get("value")
-        initial = None
-        if init is not None:
-            if (
-                init.get("kind") == "int"
-                or init.get("kind") == "float"
-                or init.get("kind") == "bool"
-                or init.get("kind") == "char"
-            ):
-                initial = init.get("value")
-            elif init.get("kind") == "unary" and init.get("op") in ("-", "+"):
-                operand = init.get("value", {})
-                if operand.get("kind") in ("int", "float"):
-                    value = operand.get("value")
-                    initial = -value if init.get("op") == "-" else value
-        asm_globals[internal] = {
+        initial, elements = global_initializer(global_decl.get("value"))
+        _check_global_array_initializer(original, typ, global_decl.get("value"), elements)
+        record = {
             "name": internal,
             "link_name": internal,
             "type": typ,
@@ -1798,6 +1849,9 @@ def expand_protea_modules(
             "protea_defined": True,
             "initial": initial,
         }
+        if elements is not None:
+            record["elements"] = elements
+        asm_globals[internal] = record
         root_globals[original] = internal
 
     def mark_type_usage(value: Any) -> None:

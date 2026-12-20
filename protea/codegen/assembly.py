@@ -7,11 +7,12 @@ import os
 import re
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from itertools import repeat
 from multiprocessing import get_context
 from typing import (
     Any,
 )
+
+from .. import accel
 
 
 def _loop_has_break(statements: list[dict[str, Any]]) -> bool:
@@ -813,6 +814,205 @@ _IMPLICIT_RAX_CONSUMERS = {
 }
 
 
+_IMPLICIT_EFFECT_MNEMONICS = _IMPLICIT_RAX_CONSUMERS | {
+    "cwd",
+    "cdqe",
+    "cwde",
+    "cbw",
+    "popf",
+    "popfq",
+    "int",
+    "leave",
+    "loop",
+    "loope",
+    "loopne",
+    "rep",
+    "repe",
+    "repne",
+}
+
+_FRAME_SLOT_RE = re.compile(r"(?:byte|word|dword|qword) \[rbp - \d+\]")
+
+
+def _mentions_register(line: str, register: str) -> bool:
+    """True when the line names that 64-bit register as a whole token."""
+    return re.search(rf"(?<![a-z0-9]){register}(?![a-z0-9])", line) is not None
+
+
+def _names_family_only_as(line: str, family: str, name: str) -> bool:
+    """True when the line touches that register family only through ``name``.
+
+    A rename replaces whole 64-bit tokens. A line that reads or writes the same
+    family through another alias (`al`, `eax`) would keep pointing at the old
+    register, so the rename cannot cover it.
+    """
+    for token in re.findall(r"[a-z][a-z0-9]*", line):
+        if _GPR_ALIASES.get(token) == family and token != name:
+            return False
+    return True
+
+
+def _rename_register(line: str, old: str, new: str) -> str:
+    """Rename the whole-token occurrences of one register in a line."""
+    return re.sub(rf"(?<![a-z0-9]){old}(?![a-z0-9])", new, line)
+
+
+def _scratch_dead_after(source: list[str], start: int, register: str) -> bool:
+    """True when the register is overwritten before any later instruction reads it.
+
+    Unlike ``_register_dead_after``, a ``call`` kills the caller-saved
+    registers instead of reading them: a value handed to a call is dead right
+    after it, which is what lets the copy-out rule fire on a call argument.
+    """
+    family = _GPR_ALIASES.get(register.lower(), register.lower())
+    for line in source[start:]:
+        split = _split_assembly(line)
+        if split is None:
+            return False
+        mnemonic, operands = split
+        if mnemonic == "call":
+            # An indirect call through the register reads it.
+            if operands and family in _gpr_tokens(operands[0]):
+                return False
+            return family in _CALLER_SAVED_FAMILIES
+        if not operands:
+            return False
+        uses, defs = _instruction_registers(mnemonic, operands)
+        if family in uses:
+            return False
+        if family in defs and _register_write_width(operands[0], family) >= 32:
+            return True
+    return False
+
+
+def _copy_out_window(source: list[str], start: int) -> tuple[list[str], int] | None:
+    """Fold `mov R, S / <ops on R> / mov D, R` into `<ops on D>`.
+
+    Returns the renamed lines and the index just past the final copy, or None.
+    The block must be straight-line, every line between the two moves must use
+    the built register, the destination must not appear before it receives the
+    value, and the built register must be dead after the copy, so the rename
+    cannot change what a later instruction sees.
+    """
+    head = _split_assembly(source[start])
+    if head is None or head[0] != "mov" or len(head[1]) != 2:
+        return None
+    scratch, initial = head[1][0], head[1][1]
+    if scratch not in _PEEPHOLE_GPRS or scratch in ("rsp", "rbp"):
+        return None
+    if initial not in _PEEPHOLE_GPRS or initial in ("rsp", "rbp") or initial == scratch:
+        return None
+    for end in range(start + 1, min(start + 9, len(source))):
+        split = _split_assembly(source[end])
+        if split is None:
+            return None
+        mnemonic, operands = split
+        if mnemonic.startswith("j") or mnemonic in ("ret", "ud2", "call"):
+            return None
+        if mnemonic == "mov" and len(operands) == 2 and operands[1] == scratch:
+            destination = operands[0]
+            if destination not in _PEEPHOLE_GPRS or destination in ("rsp", "rbp", scratch):
+                return None
+            destination_family = _GPR_ALIASES.get(destination, destination)
+            if any(destination_family in _gpr_tokens(source[index]) for index in range(start, end)):
+                return None
+            # Lines that leave the built register alone stay as they are. One
+            # that names it must name the 64-bit spelling the rename covers,
+            # and write it through that same spelling: `movzx eax, byte [rax]`
+            # builds the value in RAX, so a rename would lose it.
+            scratch_family = _GPR_ALIASES.get(scratch, scratch)
+            for index in range(start + 1, end):
+                hole = _split_assembly(source[index])
+                if hole is None:
+                    return None
+                if scratch_family in _gpr_tokens(source[index]):
+                    if not _mentions_register(source[index], scratch):
+                        return None
+                    # An address built from the value is not a value use: moving
+                    # the address work to another register changes it.
+                    if "[" in source[index]:
+                        return None
+                    if not _names_family_only_as(source[index], scratch_family, scratch):
+                        return None
+                    _, hole_defs = _instruction_registers(hole[0], hole[1])
+                    if scratch_family in hole_defs and hole[1][0] != scratch:
+                        return None
+                    continue
+                if not hole[1] or hole[0] in _IMPLICIT_EFFECT_MNEMONICS:
+                    return None
+            if not _scratch_dead_after(source, end + 1, scratch):
+                return None
+            renamed = [_rename_register(source[index], scratch, destination) for index in range(start, end)]
+            return renamed, end + 1
+    return None
+
+
+def _forward_stored_slots(source: list[str], slot_mentions: dict[str, int]) -> list[str]:
+    """Read a just-stored frame slot from the register that filled it.
+
+    A value written to a frame slot only to be loaded into another register a
+    few instructions later pays store-forwarding latency for nothing. The copy
+    is cheaper, and when the slot has no other reader (the store and the reload
+    are its only mentions) the store goes away too. Anything that rewrites the
+    source register, names the destination or touches the slot in between
+    leaves the pair alone, as does a branch, a label or a call.
+    """
+    replacements: dict[int, list[str]] = {}
+    dropped: set[int] = set()
+    # Count by frame address, not by spelling: the same slot can be written
+    # with a different size prefix, and that reader must stop the fold.
+    chunk_mentions: dict[str, int] = {}
+    for line in source:
+        for match in _RBP_SLOT_RE.findall(line):
+            address = " ".join(match.split())
+            chunk_mentions[address] = chunk_mentions.get(address, 0) + 1
+    for start, line in enumerate(source):
+        store = _split_assembly(line)
+        if store is None or store[0] != "mov" or len(store[1]) != 2:
+            continue
+        slot, stored = store[1][0], store[1][1]
+        if not _FRAME_SLOT_RE.fullmatch(slot):
+            continue
+        if stored not in _PEEPHOLE_GPRS or stored in ("rsp", "rbp"):
+            continue
+        for end in range(start + 1, min(start + 5, len(source))):
+            split = _split_assembly(source[end])
+            if split is None:
+                break
+            mnemonic, operands = split
+            if mnemonic.startswith("j") or mnemonic in ("ret", "ud2", "call"):
+                break
+            if mnemonic != "mov" or len(operands) != 2 or operands[1] != slot:
+                continue
+            destination = operands[0]
+            if destination not in _PEEPHOLE_GPRS or destination in ("rsp", "rbp", stored):
+                break
+            destination_family = _GPR_ALIASES.get(destination, destination)
+            if any(destination_family in _gpr_tokens(source[index]) for index in range(start, end)):
+                break
+            address = " ".join(slot.split(" ", 1)[1].split())
+            if any(
+                stored in _line_registers(source[index])[1]
+                or address in {" ".join(match.split()) for match in _RBP_SLOT_RE.findall(source[index])}
+                for index in range(start + 1, end)
+            ):
+                break
+            indent = line[: len(line) - len(line.lstrip())]
+            replacements[start] = [f"{indent}mov {destination}, {stored}"]
+            if chunk_mentions.get(address, 0) > 2:
+                replacements[start].insert(0, line)
+            dropped.add(end)
+            break
+    if not replacements and not dropped:
+        return source
+    rewritten: list[str] = []
+    for index, line in enumerate(source):
+        if index in dropped:
+            continue
+        rewritten.extend(replacements.get(index, [line]))
+    return rewritten
+
+
 def _rax_dead_after(source: list[str], start: int) -> bool:
     """True when RAX is provably rewritten before any later read.
 
@@ -1195,6 +1395,7 @@ def _split_function_chunks(source: list[str]) -> list[list[str]]:
 
 def _peephole_chunk(source: list[str], slot_mentions: dict[str, int]) -> str:
     """Run the peephole loop over one independent function chunk."""
+    source = _forward_stored_slots(source, slot_mentions)
     live_after = _live_after_lines(source)
     labels: dict[str, int] = {}
     ambiguous: set[str] = set()
@@ -2108,6 +2309,35 @@ def _peephole_chunk(source: list[str], slot_mentions: dict[str, int]) -> str:
                     i += 2
                     continue
 
+        # A block that builds a value in one register and copies it to another
+        # only to hand it over costs that last copy. When the built register
+        # dies after the copy and the destination is untouched until then, do
+        # the work in the destination: `mov r9, rbx / shr r9, 54 / mov rdi, r9`
+        # becomes `mov rdi, rbx / shr rdi, 54`.
+        if stripped.lower().startswith("mov ") and i + 1 < len(source):
+            copied = _copy_out_window(source, i)
+            if copied is not None:
+                renamed, next_index = copied
+                output.extend(renamed)
+                i = next_index
+                continue
+
+        # A jump to a bare `ret` block is that `ret`. Branch-chain arms all
+        # jump to one shared return label; when the function has no epilogue to
+        # undo, each arm can return on its own and lose a branch per call.
+        if stripped.lower().startswith("jmp "):
+            landing_name = stripped[4:].strip().lower().split("+", 1)[0].strip()
+            landing = labels.get(landing_name)
+            if (
+                landing is not None
+                and landing + 1 < len(source)
+                and source[landing + 1].strip().lower() == "ret"
+            ):
+                indent = line[: len(line) - len(line.lstrip())]
+                output.append(f"{indent}ret")
+                i += 1
+                continue
+
         # A jump to the very next label is redundant. For other unconditional
         # terminators, remove fall-through instructions up to the next label.
         if stripped.lower().startswith("jmp "):
@@ -2139,6 +2369,50 @@ def _fold_chunk(source: list[str]) -> list[str]:
     return fold_dead_copy_xor("\n".join(source)).splitlines()
 
 
+# Both chunk passes are pure functions of their input, and `compiler.py` re-runs
+# the whole peephole until the text stops changing. Remembering each chunk's
+# result lets a later pass re-check only the functions the previous pass really
+# rewrote, instead of folding and rewriting all of them again.
+_PEPPHOLE_CACHE_LIMIT = 4096
+_FOLD_CACHE: dict[str, list[str]] = {}
+_REWRITE_CACHE: dict[tuple[tuple[tuple[str, int], ...], str], str] = {}
+# The merged text is large, so only the last few fused results are kept.
+_FUSE_CACHE: dict[str, str] = {}
+
+
+def _cache_store(cache: dict[Any, Any], key: Any, value: Any) -> None:
+    if len(cache) >= _PEPPHOLE_CACHE_LIMIT:
+        cache.clear()
+    cache[key] = value
+
+
+def _run_chunks(
+    job: Any, payloads: list[Any], pool: ProcessPoolExecutor | None
+) -> tuple[list[Any], ProcessPoolExecutor | None]:
+    """Run ``job`` over independent chunks, in the pool when one is available."""
+    if pool is not None and len(payloads) > 1:
+        try:
+            return list(pool.map(job, payloads, chunksize=1)), pool
+        except (BrokenProcessPool, OSError, RuntimeError):
+            _shutdown_peephole_pool()
+    return [job(payload) for payload in payloads], None
+
+
+def _rewrite_chunks(
+    chunks: list[list[str]],
+    pending: list[int],
+    slot_mentions: dict[str, int],
+    pool: ProcessPoolExecutor | None,
+) -> tuple[list[str], ProcessPoolExecutor | None]:
+    """Rewrite the given chunks, in the native backend when it is available."""
+    payloads = ["\n".join(chunks[index]) for index in pending]
+    native = accel.peephole_chunks(payloads, slot_mentions)
+    if native is not None and len(native) == len(payloads):
+        return native, pool
+    job = functools.partial(_peephole_chunk, slot_mentions=slot_mentions)
+    return _run_chunks(job, [chunks[index] for index in pending], pool)
+
+
 def peephole_assembly(text: str) -> str:
     """Apply small, semantics-preserving NASM peepholes to generated blocks."""
     chunks = _split_function_chunks(text.splitlines())
@@ -2148,30 +2422,50 @@ def peephole_assembly(text: str) -> str:
     if use_pool:
         try:
             pool = _get_peephole_pool(min(jobs, len(chunks)))
-            chunks = list(pool.map(_fold_chunk, chunks, chunksize=1))
-        except (BrokenProcessPool, OSError, RuntimeError):
-            _shutdown_peephole_pool()
+        except (OSError, RuntimeError):
             pool = None
-            chunks = [_fold_chunk(chunk) for chunk in chunks]
-    else:
-        chunks = [_fold_chunk(chunk) for chunk in chunks]
+    raw_keys = ["\n".join(chunk) for chunk in chunks]
+    folded: list[list[str] | None] = [_FOLD_CACHE.get(key) for key in raw_keys]
+    pending = [index for index, value in enumerate(folded) if value is None]
+    if pending:
+        results, pool = _run_chunks(_fold_chunk, [chunks[index] for index in pending], pool)
+        for index, value in zip(pending, results, strict=True):
+            _cache_store(_FOLD_CACHE, raw_keys[index], value)
+            folded[index] = value
+    chunks = [chunk for chunk in folded if chunk is not None]
     # How often each frame slot is mentioned in the whole function. A slot that
     # appears exactly twice is the exclusive temporary of one store and one
-    # read, which lets the store be replaced by a register test.
+    # read, which lets the store be replaced by a register test. A chunk only
+    # reads the counts of the slots it names itself, so its cache key carries
+    # just those: an edit in another function does not invalidate it.
     slot_mentions: dict[str, int] = {}
+    chunk_slots: list[list[str]] = []
     for chunk in chunks:
+        named: list[str] = []
         for candidate in chunk:
             if "[rbp" not in candidate:
                 continue
             for slot in _RBP_SLOT_RE.findall(candidate):
                 normalized = " ".join(slot.split())
                 slot_mentions[normalized] = slot_mentions.get(normalized, 0) + 1
-    if pool is not None and len(chunks) > 1:
-        try:
-            processed = list(pool.map(_peephole_chunk, chunks, repeat(slot_mentions), chunksize=1))
-        except (BrokenProcessPool, OSError, RuntimeError):
-            _shutdown_peephole_pool()
-            processed = [_peephole_chunk(chunk, slot_mentions) for chunk in chunks]
-    else:
-        processed = [_peephole_chunk(chunk, slot_mentions) for chunk in chunks]
-    return _fuse_tail_loop_backedges("\n".join(part for part in processed if part).rstrip() + "\n")
+                named.append(normalized)
+        chunk_slots.append(named)
+    keys = [
+        (tuple(sorted((slot, slot_mentions[slot]) for slot in named)), "\n".join(chunk))
+        for chunk, named in zip(chunks, chunk_slots, strict=True)
+    ]
+    processed: list[str | None] = [_REWRITE_CACHE.get(key) for key in keys]
+    pending = [index for index, value in enumerate(processed) if value is None]
+    if pending:
+        results, pool = _rewrite_chunks(chunks, pending, slot_mentions, pool)
+        for index, value in zip(pending, results, strict=True):
+            _cache_store(_REWRITE_CACHE, keys[index], value)
+            processed[index] = value
+    merged = "\n".join(part for part in processed if part).rstrip() + "\n"
+    fused = _FUSE_CACHE.get(merged)
+    if fused is None:
+        fused = _fuse_tail_loop_backedges(merged)
+        if len(_FUSE_CACHE) >= 4:
+            _FUSE_CACHE.clear()
+        _FUSE_CACHE[merged] = fused
+    return fused

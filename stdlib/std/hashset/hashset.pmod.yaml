@@ -2,4 +2,7 @@ module:
   name: std::hashset
   description: Hash-table string sets with arena storage and JSON conversion.
 
+assembly:
+- hashset.asm
+
 source: hashset.p

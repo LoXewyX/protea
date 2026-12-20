@@ -896,13 +896,19 @@ pub fn expr_names(node: &Bound<'_, PyAny>) -> Vec<String> {
 }
 
 #[pyfunction]
-pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec<String>>) -> PyResult<Py<PyAny>> {
+pub fn eliminate_dead_stores(
+    statements: &Bound<'_, PyAny>,
+    live_out: Option<Vec<String>>,
+) -> PyResult<Py<PyAny>> {
     let py = statements.py();
-    let live_out_set: std::collections::HashSet<String> = live_out.unwrap_or_default().into_iter().collect();
+    let live_out_set: std::collections::HashSet<String> =
+        live_out.unwrap_or_default().into_iter().collect();
     // convert statements list
     let stmts: Vec<Bound<'_, PyAny>> = if let Ok(list) = statements.cast::<pyo3::types::PyList>() {
         list.iter().collect()
-    } else { vec![] };
+    } else {
+        vec![]
+    };
 
     // We'll iterate up to 8 times.
     let mut current: Vec<Bound<'_, PyAny>> = stmts;
@@ -926,7 +932,11 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
             let st = original.clone();
             // mutate nested
             if let Ok(d) = st.cast::<pyo3::types::PyDict>() {
-                let kind: Option<String> = d.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+                let kind: Option<String> = d
+                    .get_item("kind")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.extract().ok());
                 if kind.as_deref() == Some("if") {
                     if let Some(yes) = d.get_item("yes").ok().flatten() {
                         let sr = suffix_reads.get(index).cloned().unwrap_or_default();
@@ -951,33 +961,58 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
 
         // backward pass
         let mut live: std::collections::HashSet<String> = live_out_set.clone();
-        let mut storage_needed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut storage_needed: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut reversed_result: Vec<Bound<'_, PyAny>> = Vec::new();
         for st in processed.iter().rev() {
             let kind: Option<String> = if let Ok(d) = st.cast::<pyo3::types::PyDict>() {
-                d.get_item("kind").ok().flatten().and_then(|v| v.extract().ok())
-            } else { None };
+                d.get_item("kind")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.extract().ok())
+            } else {
+                None
+            };
             match kind.as_deref() {
                 Some("var") => {
                     let d = st.cast::<pyo3::types::PyDict>().unwrap();
-                    let name: String = d.get_item("name").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_default();
+                    let name: String = d
+                        .get_item("name")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.extract().ok())
+                        .unwrap_or_default();
                     let init = d.get_item("init").ok().flatten();
-                    let needs_drop = d.get_item("_needs_drop").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false);
+                    let needs_drop = d
+                        .get_item("_needs_drop")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.extract::<bool>().ok())
+                        .unwrap_or(false);
                     if needs_drop {
                         if let Some(i) = &init {
                             let en = expr_names(i);
-                            for n in en { live.insert(n); }
+                            for n in en {
+                                live.insert(n);
+                            }
                         }
                         reversed_result.push(st.clone());
                         continue;
                     }
                     if !live.contains(&name) {
                         // range_to_array check
-                        let is_range_to_array = init.as_ref().and_then(|i| i.cast::<pyo3::types::PyDict>().ok()).and_then(|d| d.get_item("_range_to_array").ok().flatten()).and_then(|v| v.extract::<bool>().ok()).unwrap_or(false);
+                        let is_range_to_array = init
+                            .as_ref()
+                            .and_then(|i| i.cast::<pyo3::types::PyDict>().ok())
+                            .and_then(|d| d.get_item("_range_to_array").ok().flatten())
+                            .and_then(|v| v.extract::<bool>().ok())
+                            .unwrap_or(false);
                         if is_range_to_array {
                             if let Some(i) = &init {
                                 let en = expr_names(i);
-                                for n in en { live.insert(n); }
+                                for n in en {
+                                    live.insert(n);
+                                }
                             }
                             reversed_result.push(st.clone());
                             continue;
@@ -992,7 +1027,9 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
                                     es.set_item("value", i.clone())?;
                                     reversed_result.push(es.cast::<pyo3::PyAny>().unwrap().clone());
                                     let en = expr_names(i);
-                                    for n in en { live.insert(n); }
+                                    for n in en {
+                                        live.insert(n);
+                                    }
                                 }
                             }
                             // set init None
@@ -1005,7 +1042,9 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
                                 es.set_item("value", i.clone())?;
                                 reversed_result.push(es.cast::<pyo3::PyAny>().unwrap().clone());
                                 let en = expr_names(i);
-                                for n in en { live.insert(n); }
+                                for n in en {
+                                    live.insert(n);
+                                }
                             }
                         }
                         continue;
@@ -1014,7 +1053,9 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
                     storage_needed.remove(&name);
                     if let Some(i) = &init {
                         let en = expr_names(i);
-                        for n in en { live.insert(n); }
+                        for n in en {
+                            live.insert(n);
+                        }
                     }
                     reversed_result.push(st.clone());
                 }
@@ -1023,8 +1064,15 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
                     if let Some(targets) = d.get_item("targets").ok().flatten() {
                         if let Ok(tlist) = targets.cast::<pyo3::types::PyList>() {
                             for t in tlist.iter() {
-                                let tname: String = t.cast::<pyo3::types::PyDict>().ok().and_then(|td| td.get_item("name").ok().flatten()).and_then(|v| v.extract().ok()).unwrap_or_else(|| "_".to_string());
-                                if tname == "_" { continue; }
+                                let tname: String = t
+                                    .cast::<pyo3::types::PyDict>()
+                                    .ok()
+                                    .and_then(|td| td.get_item("name").ok().flatten())
+                                    .and_then(|v| v.extract().ok())
+                                    .unwrap_or_else(|| "_".to_string());
+                                if tname == "_" {
+                                    continue;
+                                }
                                 if live.contains(&tname) {
                                     live.remove(&tname);
                                     storage_needed.insert(tname);
@@ -1038,18 +1086,39 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
                     }
                     if let Some(v) = d.get_item("value").ok().flatten() {
                         let en = expr_names(&v);
-                        for n in en { live.insert(n); }
+                        for n in en {
+                            live.insert(n);
+                        }
                     }
                     reversed_result.push(st.clone());
                 }
                 Some("assign") => {
                     let d = st.cast::<pyo3::types::PyDict>().unwrap();
                     let target = d.get_item("target").ok().flatten();
-                    let is_var_target = target.as_ref().and_then(|t| t.cast::<pyo3::types::PyDict>().ok()).and_then(|td| td.get_item("kind").ok().flatten()).and_then(|v| v.extract::<String>().ok()) == Some("var".to_string());
+                    let is_var_target = target
+                        .as_ref()
+                        .and_then(|t| t.cast::<pyo3::types::PyDict>().ok())
+                        .and_then(|td| td.get_item("kind").ok().flatten())
+                        .and_then(|v| v.extract::<String>().ok())
+                        == Some("var".to_string());
                     if is_var_target {
-                        let td = target.as_ref().unwrap().cast::<pyo3::types::PyDict>().unwrap();
-                        let name: String = td.get_item("name").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_default();
-                        let op: String = d.get_item("op").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_else(|| "=".to_string());
+                        let td = target
+                            .as_ref()
+                            .unwrap()
+                            .cast::<pyo3::types::PyDict>()
+                            .unwrap();
+                        let name: String = td
+                            .get_item("name")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract().ok())
+                            .unwrap_or_default();
+                        let op: String = d
+                            .get_item("op")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract().ok())
+                            .unwrap_or_else(|| "=".to_string());
                         let rhs = d.get_item("value").ok().flatten();
                         if !live.contains(&name) {
                             if op == "=" {
@@ -1058,25 +1127,39 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
                                         let es = pyo3::types::PyDict::new(py);
                                         es.set_item("kind", "expr")?;
                                         es.set_item("value", r.clone())?;
-                                        reversed_result.push(es.cast::<pyo3::PyAny>().unwrap().clone());
+                                        reversed_result
+                                            .push(es.cast::<pyo3::PyAny>().unwrap().clone());
                                         let en = expr_names(r);
-                                        for n in en { live.insert(n); }
+                                        for n in en {
+                                            live.insert(n);
+                                        }
                                     }
                                 }
                             } else {
                                 let discarded = pyo3::types::PyDict::new(py);
                                 discarded.set_item("kind", "binary")?;
-                                discarded.set_item("op", &op[..op.len()-1])?;
-                                if let Some(t) = &target { discarded.set_item("left", t.clone())?; }
-                                if let Some(r) = &rhs { discarded.set_item("right", r.clone())?; }
-                                discarded.set_item("_type", td.get_item("_type").ok().flatten().unwrap_or_else(|| pyo3::types::PyString::new(py, "i64").as_any().clone()))?;
+                                discarded.set_item("op", &op[..op.len() - 1])?;
+                                if let Some(t) = &target {
+                                    discarded.set_item("left", t.clone())?;
+                                }
+                                if let Some(r) = &rhs {
+                                    discarded.set_item("right", r.clone())?;
+                                }
+                                discarded.set_item(
+                                    "_type",
+                                    td.get_item("_type").ok().flatten().unwrap_or_else(|| {
+                                        pyo3::types::PyString::new(py, "i64").as_any().clone()
+                                    }),
+                                )?;
                                 if !pure_expr(discarded.cast::<pyo3::PyAny>().unwrap()) {
                                     let es = pyo3::types::PyDict::new(py);
                                     es.set_item("kind", "expr")?;
                                     es.set_item("value", discarded.clone())?;
                                     reversed_result.push(es.cast::<pyo3::PyAny>().unwrap().clone());
                                     let en = expr_names(discarded.cast::<pyo3::PyAny>().unwrap());
-                                    for n in en { live.insert(n); }
+                                    for n in en {
+                                        live.insert(n);
+                                    }
                                 }
                             }
                             continue;
@@ -1085,32 +1168,44 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
                         storage_needed.insert(name.clone());
                         if let Some(r) = &rhs {
                             let en = expr_names(r);
-                            for n in en { live.insert(n); }
+                            for n in en {
+                                live.insert(n);
+                            }
                         }
-                        if op != "=" { live.insert(name.clone()); }
+                        if op != "=" {
+                            live.insert(name.clone());
+                        }
                         reversed_result.push(st.clone());
                     } else {
                         reversed_result.push(st.clone());
                         // live |= statement_reads
                         let sr = statement_reads_py(st);
-                        for n in sr { live.insert(n); }
+                        for n in sr {
+                            live.insert(n);
+                        }
                     }
                 }
                 Some("expr") => {
                     let d = st.cast::<pyo3::types::PyDict>().unwrap();
                     let val = d.get_item("value").ok().flatten();
                     let is_pure = val.as_ref().map(|v| pure_expr(v)).unwrap_or(true);
-                    if is_pure { continue; } // skip
+                    if is_pure {
+                        continue;
+                    } // skip
                     reversed_result.push(st.clone());
                     if let Some(v) = &val {
                         let sr = expr_names(v);
-                        for n in sr { live.insert(n); }
+                        for n in sr {
+                            live.insert(n);
+                        }
                     }
                 }
                 _ => {
                     reversed_result.push(st.clone());
                     let sr = statement_reads_py(st);
-                    for n in sr { live.insert(n); }
+                    for n in sr {
+                        live.insert(n);
+                    }
                 }
             }
         }
@@ -1128,38 +1223,78 @@ pub fn eliminate_dead_stores(statements: &Bound<'_, PyAny>, live_out: Option<Vec
     Ok(result_list.into())
 }
 
-fn union_sets(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> std::collections::HashSet<String> {
+fn union_sets(
+    a: &std::collections::HashSet<String>,
+    b: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<String> {
     let mut r = a.clone();
-    for x in b { r.insert(x.clone()); }
+    for x in b {
+        r.insert(x.clone());
+    }
     r
 }
 
 fn statement_reads_py(st: &Bound<'_, PyAny>) -> std::collections::HashSet<String> {
     let mut reads = std::collections::HashSet::new();
     if let Ok(d) = st.cast::<pyo3::types::PyDict>() {
-        let kind: Option<String> = d.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+        let kind: Option<String> = d
+            .get_item("kind")
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract().ok());
         match kind.as_deref() {
             Some("assign") => {
-                if let Some(v) = d.get_item("value").ok().flatten() { for n in expr_names(&v) { reads.insert(n); } }
+                if let Some(v) = d.get_item("value").ok().flatten() {
+                    for n in expr_names(&v) {
+                        reads.insert(n);
+                    }
+                }
                 let target = d.get_item("target").ok().flatten();
-                let op: String = d.get_item("op").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_else(|| "=".to_string());
+                let op: String = d
+                    .get_item("op")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.extract().ok())
+                    .unwrap_or_else(|| "=".to_string());
                 if op != "=" {
-                    if let Some(t) = target { for n in expr_names(&t) { reads.insert(n); } }
+                    if let Some(t) = target {
+                        for n in expr_names(&t) {
+                            reads.insert(n);
+                        }
+                    }
                 } else if let Some(t) = &target {
                     if let Ok(td) = t.cast::<pyo3::types::PyDict>() {
-                        let tk: Option<String> = td.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
-                        if tk.as_deref() != Some("var") { for n in expr_names(t) { reads.insert(n); } }
+                        let tk: Option<String> = td
+                            .get_item("kind")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract().ok());
+                        if tk.as_deref() != Some("var") {
+                            for n in expr_names(t) {
+                                reads.insert(n);
+                            }
+                        }
                     }
                 }
             }
             Some("assign_multi") => {
-                if let Some(v) = d.get_item("value").ok().flatten() { for n in expr_names(&v) { reads.insert(n); } }
+                if let Some(v) = d.get_item("value").ok().flatten() {
+                    for n in expr_names(&v) {
+                        reads.insert(n);
+                    }
+                }
             }
             Some("var") => {
-                if let Some(v) = d.get_item("init").ok().flatten() { for n in expr_names(&v) { reads.insert(n); } }
+                if let Some(v) = d.get_item("init").ok().flatten() {
+                    for n in expr_names(&v) {
+                        reads.insert(n);
+                    }
+                }
             }
             _ => {
-                for n in expr_names(st) { reads.insert(n); }
+                for n in expr_names(st) {
+                    reads.insert(n);
+                }
             }
         }
     }
@@ -1168,7 +1303,10 @@ fn statement_reads_py(st: &Bound<'_, PyAny>) -> std::collections::HashSet<String
 
 fn is_location_key(key: &Bound<'_, PyAny>) -> bool {
     let text: Option<String> = key.extract().ok();
-    matches!(text.as_deref(), Some("_line") | Some("_col") | Some("_path"))
+    matches!(
+        text.as_deref(),
+        Some("_line") | Some("_col") | Some("_path")
+    )
 }
 
 fn structural_equal_py(a: &Bound<'_, PyAny>, b: &Bound<'_, PyAny>) -> bool {
@@ -1241,7 +1379,10 @@ pub fn propagate_constants(statements: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>>
     Ok(result.into())
 }
 
-fn copy_env_pc<'py>(py: Python<'py>, env: &Bound<'py, pyo3::types::PyDict>) -> Bound<'py, pyo3::types::PyDict> {
+fn copy_env_pc<'py>(
+    py: Python<'py>,
+    env: &Bound<'py, pyo3::types::PyDict>,
+) -> Bound<'py, pyo3::types::PyDict> {
     let new_env = pyo3::types::PyDict::new(py);
     for (k, v) in env.iter() {
         let _ = new_env.set_item(k, v);
@@ -1338,7 +1479,11 @@ fn run_block_pc<'py>(
                             let combined = pyo3::types::PyDict::new(py);
                             combined.set_item("kind", "binary")?;
                             // op[:-1]
-                            let binop = if op.ends_with('=') { &op[..op.len() - 1] } else { op.as_str() };
+                            let binop = if op.ends_with('=') {
+                                &op[..op.len() - 1]
+                            } else {
+                                op.as_str()
+                            };
                             combined.set_item("op", binop)?;
                             let dc_prev = deepcopy_pc(py, &prev)?;
                             combined.set_item("left", dc_prev)?;
@@ -1407,14 +1552,26 @@ fn run_block_pc<'py>(
                         .and_then(|x| x.extract().ok());
                     if fk.as_deref() == Some("postfix") {
                         let tgt = folded
-                            .cast::<pyo3::types::PyDict>().unwrap()
-                            .get_item("target").ok().flatten();
+                            .cast::<pyo3::types::PyDict>()
+                            .unwrap()
+                            .get_item("target")
+                            .ok()
+                            .flatten();
                         if let Some(tgtv) = tgt {
                             if tgtv.is_instance_of::<pyo3::types::PyDict>() {
                                 let ttd = tgtv.cast::<pyo3::types::PyDict>().unwrap();
-                                let tk: Option<String> = ttd.get_item("kind").ok().flatten().and_then(|x| x.extract().ok());
+                                let tk: Option<String> = ttd
+                                    .get_item("kind")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|x| x.extract().ok());
                                 if tk.as_deref() == Some("var") {
-                                    let tn: String = ttd.get_item("name").ok().flatten().and_then(|x| x.extract().ok()).unwrap_or_default();
+                                    let tn: String = ttd
+                                        .get_item("name")
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|x| x.extract().ok())
+                                        .unwrap_or_default();
                                     let _ = env.del_item(&tn);
                                 }
                             }
@@ -1441,9 +1598,18 @@ fn run_block_pc<'py>(
                     for t in tlist.iter() {
                         if t.is_instance_of::<pyo3::types::PyDict>() {
                             let td = t.cast::<pyo3::types::PyDict>().unwrap();
-                            let tk: Option<String> = td.get_item("kind").ok().flatten().and_then(|x| x.extract().ok());
+                            let tk: Option<String> = td
+                                .get_item("kind")
+                                .ok()
+                                .flatten()
+                                .and_then(|x| x.extract().ok());
                             if tk.as_deref() == Some("var") {
-                                let tn: String = td.get_item("name").ok().flatten().and_then(|x| x.extract().ok()).unwrap_or_default();
+                                let tn: String = td
+                                    .get_item("name")
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|x| x.extract().ok())
+                                    .unwrap_or_default();
                                 let _ = env.del_item(&tn);
                             }
                         }
@@ -1539,10 +1705,7 @@ fn run_block_pc<'py>(
 /// ``protea.optimizer._expr_names`` returns a ``set``, so extract it by
 /// iteration. Extracting it as a sequence fails and silently yields an empty
 /// set, which would classify live loop variables as dead accumulators.
-fn call_expr_names(
-    py: Python<'_>,
-    value: &Bound<'_, PyAny>,
-) -> std::collections::HashSet<String> {
+fn call_expr_names(py: Python<'_>, value: &Bound<'_, PyAny>) -> std::collections::HashSet<String> {
     let mut names = std::collections::HashSet::new();
     let Ok(module) = py.import("protea.optimizer") else {
         return names;
@@ -1564,7 +1727,21 @@ fn call_expr_names(
 }
 
 fn is_scalar_type_pc(t: &str) -> bool {
-    matches!(t, "i8"|"i16"|"i32"|"i64"|"u8"|"u16"|"u32"|"u64"|"f16"|"f32"|"f64"|"bool"|"char")
+    matches!(
+        t,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+    )
 }
 
 #[pyfunction]
@@ -1575,7 +1752,11 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
     let list = statements.cast::<pyo3::types::PyList>()?;
     for st_any in list.iter() {
         let st = st_any.cast::<pyo3::types::PyDict>()?;
-        let kind: Option<String> = st.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+        let kind: Option<String> = st
+            .get_item("kind")
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract().ok());
         let kind = kind.unwrap_or_default();
         if kind == "if" {
             let yes = st.get_item("yes").ok().flatten();
@@ -1595,7 +1776,7 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
                 st.set_item("body", r.into_bound(py))?;
             }
         } else if kind == "for" {
-            for field in ["init","body","post"] {
+            for field in ["init", "body", "post"] {
                 let v = st.get_item(field).ok().flatten();
                 if let Some(val) = v {
                     let r = eliminate_dead_loop_accumulators(&val)?;
@@ -1616,14 +1797,32 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
     let mut declarations: Vec<String> = Vec::new();
     for st_any in processed.iter() {
         let st = st_any.cast::<pyo3::types::PyDict>().unwrap();
-        let kind: Option<String> = st.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+        let kind: Option<String> = st
+            .get_item("kind")
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract().ok());
         if kind.as_deref() == Some("var") {
-            let ty: Option<String> = st.get_item("type").ok().flatten().and_then(|v| v.extract().ok());
+            let ty: Option<String> = st
+                .get_item("type")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok());
             let ty = ty.unwrap_or_default();
             if is_scalar_type_pc(&ty) {
-                let needs_drop = st.get_item("_needs_drop").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false);
+                let needs_drop = st
+                    .get_item("_needs_drop")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.extract::<bool>().ok())
+                    .unwrap_or(false);
                 if !needs_drop {
-                    let name: String = st.get_item("name").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_default();
+                    let name: String = st
+                        .get_item("name")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.extract().ok())
+                        .unwrap_or_default();
                     if !declarations.contains(&name) {
                         declarations.push(name);
                     }
@@ -1637,7 +1836,10 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
     // We'll implement as a recursive function capturing nothing (pure function).
     // Need include_compound_targets flag.
     // Define as nested fn.
-    fn read_names(value: &Bound<'_, PyAny>, include_compound: bool) -> std::collections::HashSet<String> {
+    fn read_names(
+        value: &Bound<'_, PyAny>,
+        include_compound: bool,
+    ) -> std::collections::HashSet<String> {
         let mut names = std::collections::HashSet::new();
         if let Ok(list) = value.cast::<pyo3::types::PyList>() {
             for item in list.iter() {
@@ -1649,26 +1851,63 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
             return names;
         }
         let dict = value.cast::<pyo3::types::PyDict>().unwrap();
-        let kind: Option<String> = dict.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+        let kind: Option<String> = dict
+            .get_item("kind")
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract().ok());
         let kind = kind.unwrap_or_default();
         if kind == "var" && dict.get_item("init").ok().flatten().is_some() {
             let init = dict.get_item("init").unwrap().unwrap();
             return read_names(&init, include_compound);
         }
         if kind == "var" {
-            let name: String = dict.get_item("name").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_default();
+            let name: String = dict
+                .get_item("name")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok())
+                .unwrap_or_default();
             names.insert(name);
             return names;
         }
         if kind == "assign" {
-            let target = dict.get_item("target").ok().flatten().unwrap_or_else(|| pyo3::types::PyDict::new(value.py()).into_any().unbind().into_bound(value.py()));
-            let self_update = dict.get_item("_self_update").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false);
+            let target = dict.get_item("target").ok().flatten().unwrap_or_else(|| {
+                pyo3::types::PyDict::new(value.py())
+                    .into_any()
+                    .unbind()
+                    .into_bound(value.py())
+            });
+            let self_update = dict
+                .get_item("_self_update")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract::<bool>().ok())
+                .unwrap_or(false);
             if target.is_instance_of::<pyo3::types::PyDict>() {
                 let td = target.cast::<pyo3::types::PyDict>().unwrap();
-                let tkind: Option<String> = td.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+                let tkind: Option<String> = td
+                    .get_item("kind")
+                    .ok()
+                    .flatten()
+                    .and_then(|v| v.extract().ok());
                 if tkind.as_deref() == Some("var") {
-                    if include_compound && (dict.get_item("op").ok().flatten().and_then(|v| v.extract::<String>().ok()).unwrap_or_else(|| "=".to_string()) != "=" || self_update) {
-                        let tn: String = td.get_item("name").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_default();
+                    if include_compound
+                        && (dict
+                            .get_item("op")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract::<String>().ok())
+                            .unwrap_or_else(|| "=".to_string())
+                            != "="
+                            || self_update)
+                    {
+                        let tn: String = td
+                            .get_item("name")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract().ok())
+                            .unwrap_or_default();
                         names.insert(tn);
                     }
                 } else {
@@ -1681,7 +1920,11 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
             if let Some(ref rv) = rhs {
                 if self_update {
                     if let Ok(rd) = rv.cast::<pyo3::types::PyDict>() {
-                        let rkind: Option<String> = rd.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+                        let rkind: Option<String> = rd
+                            .get_item("kind")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract().ok());
                         if rkind.as_deref() == Some("binary") {
                             let right = rd.get_item("right").ok().flatten();
                             if let Some(rr) = right {
@@ -1724,7 +1967,8 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
 
     // helper: assignments
     fn assignments(value: &Bound<'_, PyAny>) -> std::collections::BTreeMap<String, Vec<Py<PyAny>>> {
-        let mut found: std::collections::BTreeMap<String, Vec<Py<PyAny>>> = std::collections::BTreeMap::new();
+        let mut found: std::collections::BTreeMap<String, Vec<Py<PyAny>>> =
+            std::collections::BTreeMap::new();
         let _py = value.py();
         if let Ok(list) = value.cast::<pyo3::types::PyList>() {
             for item in list.iter() {
@@ -1739,17 +1983,33 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
             return found;
         }
         let dict = value.cast::<pyo3::types::PyDict>().unwrap();
-        let kind: Option<String> = dict.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+        let kind: Option<String> = dict
+            .get_item("kind")
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract().ok());
         let kind = kind.unwrap_or_default();
         if kind == "assign" {
             let target = dict.get_item("target").ok().flatten();
             if let Some(t) = target {
                 if t.is_instance_of::<pyo3::types::PyDict>() {
                     let td = t.cast::<pyo3::types::PyDict>().unwrap();
-                    let tkind: Option<String> = td.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+                    let tkind: Option<String> = td
+                        .get_item("kind")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.extract().ok());
                     if tkind.as_deref() == Some("var") {
-                        let name: String = td.get_item("name").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_default();
-                        found.entry(name).or_default().push(dict.as_any().clone().unbind());
+                        let name: String = td
+                            .get_item("name")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract().ok())
+                            .unwrap_or_default();
+                        found
+                            .entry(name)
+                            .or_default()
+                            .push(dict.as_any().clone().unbind());
                     }
                 }
             }
@@ -1771,7 +2031,10 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
     }
 
     // helper: remove_targets
-    fn remove_targets(value: &Bound<'_, PyAny>, dead: &std::collections::HashSet<String>) -> Option<Py<PyAny>> {
+    fn remove_targets(
+        value: &Bound<'_, PyAny>,
+        dead: &std::collections::HashSet<String>,
+    ) -> Option<Py<PyAny>> {
         let py = value.py();
         if let Ok(list) = value.cast::<pyo3::types::PyList>() {
             let out = pyo3::types::PyList::empty(py);
@@ -1786,31 +2049,68 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
             return Some(value.clone().unbind());
         }
         let dict = value.cast::<pyo3::types::PyDict>().unwrap();
-        let kind: Option<String> = dict.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+        let kind: Option<String> = dict
+            .get_item("kind")
+            .ok()
+            .flatten()
+            .and_then(|v| v.extract().ok());
         let kind = kind.unwrap_or_default();
         if kind == "assign" {
             let target = dict.get_item("target").ok().flatten();
             if let Some(t) = target {
                 if t.is_instance_of::<pyo3::types::PyDict>() {
                     let td = t.cast::<pyo3::types::PyDict>().unwrap();
-                    let tkind: Option<String> = td.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
+                    let tkind: Option<String> = td
+                        .get_item("kind")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.extract().ok());
                     if tkind.as_deref() == Some("var") {
-                        let tname: String = td.get_item("name").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_default();
-                        let op: String = dict.get_item("op").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_else(|| "=".to_string());
-                        let ops = ["=","+=","-=","*=","&=","|=","^=","<<=",">>=",">>>="];
-                        let pure = dict.get_item("value").ok().flatten().map(|v| {
-                            // call Python _pure_expr
-                            let m = py.import("protea.optimizer").ok();
-                            m.and_then(|mm| mm.getattr("_pure_expr").ok()).and_then(|f| f.call1((v,)).ok()).and_then(|r| r.extract::<bool>().ok()).unwrap_or(false)
-                        }).unwrap_or(false);
-                        let self_update = dict.get_item("_self_update").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false);
+                        let tname: String = td
+                            .get_item("name")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract().ok())
+                            .unwrap_or_default();
+                        let op: String = dict
+                            .get_item("op")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract().ok())
+                            .unwrap_or_else(|| "=".to_string());
+                        let ops = [
+                            "=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>=",
+                        ];
+                        let pure = dict
+                            .get_item("value")
+                            .ok()
+                            .flatten()
+                            .map(|v| {
+                                // call Python _pure_expr
+                                let m = py.import("protea.optimizer").ok();
+                                m.and_then(|mm| mm.getattr("_pure_expr").ok())
+                                    .and_then(|f| f.call1((v,)).ok())
+                                    .and_then(|r| r.extract::<bool>().ok())
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false);
+                        let self_update = dict
+                            .get_item("_self_update")
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.extract::<bool>().ok())
+                            .unwrap_or(false);
                         let value_names = dict
                             .get_item("value")
                             .ok()
                             .flatten()
                             .map(|v| call_expr_names(py, &v))
                             .unwrap_or_default();
-                        if dead.contains(&tname) && ops.contains(&op.as_str()) && pure && (self_update || !value_names.contains(&tname)) {
+                        if dead.contains(&tname)
+                            && ops.contains(&op.as_str())
+                            && pure
+                            && (self_update || !value_names.contains(&tname))
+                        {
                             return None;
                         }
                     }
@@ -1824,7 +2124,9 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
         let new_dict = pyo3::types::PyDict::new(py);
         for (k, v) in dict.iter() {
             let _key: String = k.extract().unwrap_or_default();
-            if v.is_instance_of::<pyo3::types::PyDict>() || v.is_instance_of::<pyo3::types::PyList>() {
+            if v.is_instance_of::<pyo3::types::PyDict>()
+                || v.is_instance_of::<pyo3::types::PyList>()
+            {
                 if let Some(r) = remove_targets(&v, dead) {
                     new_dict.set_item(k, r.into_bound(py)).ok();
                 }
@@ -1835,7 +2137,7 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
         Some(new_dict.into())
     }
 
-    // helper to compare PyList equality via Python? We'll use structural_repr? 
+    // helper to compare PyList equality via Python? We'll use structural_repr?
     // Main loop
     let mut changed = true;
     while changed {
@@ -1844,68 +2146,136 @@ pub fn eliminate_dead_loop_accumulators(statements: &Bound<'_, PyAny>) -> PyResu
         let n = processed.len();
         for index in 0..n {
             let loop_item = processed.get_item(index).unwrap();
-            let loop_dict = match loop_item.cast::<pyo3::types::PyDict>() { Ok(d) => d, _ => continue };
-            let lkind: Option<String> = loop_dict.get_item("kind").ok().flatten().and_then(|v| v.extract().ok());
-            if !matches!(lkind.as_deref(), Some("while")|Some("for")|Some("for_in")) {
+            let loop_dict = match loop_item.cast::<pyo3::types::PyDict>() {
+                Ok(d) => d,
+                _ => continue,
+            };
+            let lkind: Option<String> = loop_dict
+                .get_item("kind")
+                .ok()
+                .flatten()
+                .and_then(|v| v.extract().ok());
+            if !matches!(
+                lkind.as_deref(),
+                Some("while") | Some("for") | Some("for_in")
+            ) {
                 continue;
             }
             let body = loop_dict.get_item("body").ok().flatten();
-            let body = match body { Some(b) => b, None => continue };
-            let body_list = match body.cast::<pyo3::types::PyList>() { Ok(l) => l, _ => continue };
-            if body_list.is_empty() { continue; }
+            let body = match body {
+                Some(b) => b,
+                None => continue,
+            };
+            let body_list = match body.cast::<pyo3::types::PyList>() {
+                Ok(l) => l,
+                _ => continue,
+            };
+            if body_list.is_empty() {
+                continue;
+            }
             let body_assigns = assignments(&body);
-            if body_assigns.is_empty() { continue; }
+            if body_assigns.is_empty() {
+                continue;
+            }
             // outside reads: read_names of processed except index
             let mut outside = std::collections::HashSet::new();
             // build list without index
             let others = pyo3::types::PyList::empty(py);
             for i in 0..n {
-                if i == index { continue; }
+                if i == index {
+                    continue;
+                }
                 others.append(processed.get_item(i).unwrap()).ok();
             }
             outside.extend(read_names(others.as_any(), true));
             if lkind.as_deref() == Some("while") {
                 let cond = loop_dict.get_item("cond").ok().flatten();
-                if let Some(c) = cond { outside.extend(read_names(&c, true)); }
+                if let Some(c) = cond {
+                    outside.extend(read_names(&c, true));
+                }
             } else if lkind.as_deref() == Some("for_in") {
                 let it = loop_dict.get_item("iterable").ok().flatten();
-                if let Some(i) = it { outside.extend(read_names(&i, true)); }
+                if let Some(i) = it {
+                    outside.extend(read_names(&i, true));
+                }
             } else {
                 let cond = loop_dict.get_item("cond").ok().flatten();
-                if let Some(c) = cond { outside.extend(read_names(&c, true)); }
+                if let Some(c) = cond {
+                    outside.extend(read_names(&c, true));
+                }
                 let init = loop_dict.get_item("init").ok().flatten();
-                if let Some(i) = init { outside.extend(read_names(&i, true)); }
+                if let Some(i) = init {
+                    outside.extend(read_names(&i, true));
+                }
                 let post = loop_dict.get_item("post").ok().flatten();
-                if let Some(pst) = post { outside.extend(read_names(&pst, true)); }
+                if let Some(pst) = post {
+                    outside.extend(read_names(&pst, true));
+                }
             }
             let body_reads = read_names(body.as_any(), false);
-            let mut dead_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut dead_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for (name, writes) in body_assigns.iter() {
-                if !declarations.contains(name) { continue; }
-                if blocked.contains(name) { continue; }
-                if outside.contains(name) { continue; }
-                if body_reads.contains(name) { continue; }
+                if !declarations.contains(name) {
+                    continue;
+                }
+                if blocked.contains(name) {
+                    continue;
+                }
+                if outside.contains(name) {
+                    continue;
+                }
+                if body_reads.contains(name) {
+                    continue;
+                }
                 // check writes
                 let mut ok = true;
                 for w in writes {
                     let wbound = w.bind(py);
                     let wdict = wbound.cast::<pyo3::types::PyDict>().unwrap();
-                    let op: String = wdict.get_item("op").ok().flatten().and_then(|v| v.extract().ok()).unwrap_or_else(|| "=".to_string());
-                    let ops = ["=","+=","-=","*=","&=","|=","^=","<<=",">>=",">>>="];
-                    if !ops.contains(&op.as_str()) { ok=false; break; }
+                    let op: String = wdict
+                        .get_item("op")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.extract().ok())
+                        .unwrap_or_else(|| "=".to_string());
+                    let ops = [
+                        "=", "+=", "-=", "*=", "&=", "|=", "^=", "<<=", ">>=", ">>>=",
+                    ];
+                    if !ops.contains(&op.as_str()) {
+                        ok = false;
+                        break;
+                    }
                     let val = wdict.get_item("value").ok().flatten();
-                    let pure = val.as_ref().map(|v| {
-                        let m = py.import("protea.optimizer").ok();
-                        m.and_then(|mm| mm.getattr("_pure_expr").ok()).and_then(|f| f.call1((v,)).ok()).and_then(|r| r.extract::<bool>().ok()).unwrap_or(false)
-                    }).unwrap_or(false);
-                    if !pure { ok=false; break; }
-                    let self_update = wdict.get_item("_self_update").ok().flatten().and_then(|v| v.extract::<bool>().ok()).unwrap_or(false);
+                    let pure = val
+                        .as_ref()
+                        .map(|v| {
+                            let m = py.import("protea.optimizer").ok();
+                            m.and_then(|mm| mm.getattr("_pure_expr").ok())
+                                .and_then(|f| f.call1((v,)).ok())
+                                .and_then(|r| r.extract::<bool>().ok())
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if !pure {
+                        ok = false;
+                        break;
+                    }
+                    let self_update = wdict
+                        .get_item("_self_update")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.extract::<bool>().ok())
+                        .unwrap_or(false);
                     if !self_update {
                         let vnames = val
                             .as_ref()
                             .map(|v| call_expr_names(py, v))
                             .unwrap_or_default();
-                        if vnames.contains(name) { ok=false; break; }
+                        if vnames.contains(name) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
                 if ok {
@@ -2044,13 +2414,12 @@ pub fn licm_loop_writes(value: &Bound<'_, PyAny>) -> Vec<String> {
 }
 
 #[pyfunction]
-pub fn reassigned_to_unknown_sign(value: &Bound<'_, PyAny>, non_negative: Vec<String>) -> Vec<String> {
+pub fn reassigned_to_unknown_sign(
+    value: &Bound<'_, PyAny>,
+    non_negative: Vec<String>,
+) -> Vec<String> {
     use std::collections::HashSet;
-    fn walk<'py>(
-        value: &Bound<'py, PyAny>,
-        non_negative: &Vec<String>,
-        bad: &mut HashSet<String>,
-    ) {
+    fn walk<'py>(value: &Bound<'py, PyAny>, non_negative: &Vec<String>, bad: &mut HashSet<String>) {
         if let Ok(dict) = value.cast::<pyo3::types::PyDict>() {
             let kind: Option<String> = dict
                 .get_item("kind")

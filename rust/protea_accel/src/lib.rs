@@ -4,6 +4,7 @@ mod literals;
 mod nasm;
 mod optimizer;
 mod parallel;
+mod peephole;
 mod text;
 
 use ast::*;
@@ -12,6 +13,7 @@ use literals::*;
 use nasm::*;
 use optimizer::*;
 use parallel::*;
+use peephole::*;
 use pyo3::prelude::*;
 use text::*;
 
@@ -42,6 +44,7 @@ fn protea_accel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(licm_loop_writes, m)?)?;
     m.add_function(wrap_pyfunction!(reassigned_to_unknown_sign, m)?)?;
     m.add_function(wrap_pyfunction!(pure_expr, m)?)?;
+    m.add_function(wrap_pyfunction!(peephole_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(scan_nasm_file, m)?)?;
     m.add_function(wrap_pyfunction!(scan_nasm_files, m)?)?;
     m.add_function(wrap_pyfunction!(tokenize, m)?)?;
@@ -69,4 +72,3 @@ fn protea_accel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ast_fill_locations, m)?)?;
     Ok(())
 }
-

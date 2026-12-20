@@ -773,7 +773,31 @@ class ConcurrencyMixin:
         walk(statements)
         return names
 
-    def _emit_slab_inline(self, link_name: str) -> None:
+    def _slab_table_reg_for_call(self, node: dict[str, Any]) -> tuple[str, str | None, str | None] | None:
+        if not self.loop_slab_table_regs:
+            return None
+        if self._external_link_name(node) not in {
+            "protea_slab_insert",
+            "protea_slab_get",
+            "protea_slab_remove",
+        }:
+            return None
+        args = node.get("args", [])
+        if not args or args[0].get("kind") != "var":
+            return None
+        table_name = args[0].get("name")
+        for name, reg, reload, free_head_reg in reversed(self.loop_slab_table_regs):
+            if name == table_name:
+                return reg, reload, free_head_reg
+        return None
+
+    def _emit_slab_inline(
+        self,
+        link_name: str,
+        table_reg: str | None = None,
+        table_reload: str | None = None,
+        free_head_reg: str | None = None,
+    ) -> None:
         """Inline the hot path of the generational slot-table runtime.
 
         An entity-table loop calls `insert`/`get`/`remove` once per element.
@@ -787,65 +811,70 @@ class ConcurrencyMixin:
         self.slab_inline_id += 1
         slow = f".L_{self.name}_slab_slow_{self.slab_inline_id}"
         done = f".L_{self.name}_slab_done_{self.slab_inline_id}"
+        table = table_reg or "rdi"
+        sentinel = table_reg is not None and table_reg in self.slab_sentinel_regs
         if link_name == "protea_slab_get":
-            self.emit("test rdi, rdi")
-            self.emit(f"jz {slow}")
+            if not sentinel:
+                self.emit(f"test {table}, {table}")
+                self.emit(f"jz {slow}")
             self.emit("mov rax, rsi")
             self.emit("shr rax, 32")
+            self.emit(f"jz {slow}")
             self.emit("mov r8d, esi")
-            self.emit("cmp r8, qword [rdi + 16]")
+            self.emit(f"cmp r8, qword [{table} + 16]")
             self.emit(f"jae {slow}")
-            self.emit("mov r9, qword [rdi]")
+            self.emit(f"mov r9, qword [{table}]")
             self.emit("shl r8, 4")
-            self.emit("add r8, r9")
-            self.emit("cmp qword [r8 + 8], rax")
+            self.emit("cmp qword [r9 + r8 + 8], rax")
             self.emit(f"jne {slow}")
-            self.emit("mov rax, qword [r8]")
+            self.emit("mov rax, qword [r9 + r8]")
             self.emit("xor edx, edx")
         elif link_name == "protea_slab_insert":
-            self.emit("test rdi, rdi")
-            self.emit(f"jz {slow}")
-            self.emit("mov r8, qword [rdi + 24]")
+            if not sentinel:
+                self.emit(f"test {table}, {table}")
+                self.emit(f"jz {slow}")
+            self.emit(f"mov r8, qword [{table} + 24]")
             self.emit("test r8, r8")
             self.emit(f"js {slow}")
-            self.emit("mov r9, qword [rdi]")
+            self.emit(f"mov r9, qword [{table}]")
             self.emit("mov rcx, r8")
             self.emit("shl rcx, 4")
-            self.emit("add rcx, r9")
-            self.emit("mov rax, qword [rcx]")
-            self.emit("mov qword [rdi + 24], rax")
-            self.emit("mov qword [rcx], rsi")
-            self.emit("mov rdx, qword [rdi + 40]")
-            self.emit("mov qword [rcx + 8], rdx")
-            self.emit("inc qword [rdi + 40]")
-            self.emit("shl rdx, 32")
-            self.emit("or rdx, r8")
-            self.emit("inc qword [rdi + 32]")
-            self.emit("mov rax, rdx")
+            self.emit("mov rdx, qword [r9 + rcx]")
+            self.emit(f"mov qword [{table} + 24], rdx")
+            self.emit("mov qword [r9 + rcx], rsi")
+            self.emit(f"mov rax, qword [{table} + 40]")
+            self.emit("mov qword [r9 + rcx + 8], rax")
+            self.emit(f"inc qword [{table} + 40]")
+            self.emit("shl rax, 32")
+            self.emit("or rax, r8")
+            self.emit(f"inc qword [{table} + 32]")
         else:
-            self.emit("test rdi, rdi")
-            self.emit(f"jz {slow}")
-            self.emit("test rsi, rsi")
-            self.emit(f"jz {slow}")
+            if not sentinel:
+                self.emit(f"test {table}, {table}")
+                self.emit(f"jz {slow}")
             self.emit("mov rax, rsi")
             self.emit("shr rax, 32")
+            self.emit(f"jz {slow}")
             self.emit("mov r8d, esi")
-            self.emit("cmp r8, qword [rdi + 16]")
+            self.emit(f"cmp r8, qword [{table} + 16]")
             self.emit(f"jae {slow}")
-            self.emit("mov r9, qword [rdi]")
+            self.emit(f"mov r9, qword [{table}]")
             self.emit("mov rcx, r8")
             self.emit("shl rcx, 4")
-            self.emit("add rcx, r9")
-            self.emit("cmp qword [rcx + 8], rax")
+            self.emit("cmp qword [r9 + rcx + 8], rax")
             self.emit(f"jne {slow}")
-            self.emit("mov rax, qword [rcx]")
-            self.emit("mov rdx, qword [rdi + 24]")
-            self.emit("mov qword [rcx], rdx")
-            self.emit("mov qword [rdi + 24], r8")
-            self.emit("mov qword [rcx + 8], 0")
-            self.emit("dec qword [rdi + 32]")
+            self.emit("mov rax, qword [r9 + rcx]")
+            if free_head_reg:
+                self.emit(f"mov qword [r9 + rcx], {free_head_reg}")
+                self.emit(f"mov {free_head_reg}, r8")
+            else:
+                self.emit(f"mov rdx, qword [{table} + 24]")
+                self.emit("mov qword [r9 + rcx], rdx")
+                self.emit(f"mov qword [{table} + 24], r8")
+            self.emit("mov qword [r9 + rcx + 8], 0")
+            self.emit(f"dec qword [{table} + 32]")
             self.emit("xor edx, edx")
-        self.deferred_slab_blocks.append((slow, done, link_name))
+        self.deferred_slab_blocks.append((slow, done, link_name, table_reg, table_reload, free_head_reg, sentinel))
         self.emit(f"{done}:")
 
     def _emit_spsc_send_inline(self, name: str) -> None:

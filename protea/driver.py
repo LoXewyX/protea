@@ -481,9 +481,12 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="protea-") as temp:
             tempdir = Path(temp)
             # NASM's default -O0 spends most of its time resolving label sizes
-            # for the multi-megabyte generated file; -O1 emits the same program
-            # (it only chooses shorter jump encodings) about ten times faster.
-            nasm_flags = ["-f", "elf64", "-O1"]
+            # for the multi-megabyte generated file; the multipass optimizer
+            # emits the same program in similar time while choosing short jumps
+            # and compact immediates (for example `mov ebx, 0` instead of a
+            # 7-byte zero immediate). The shorter hot loops measured faster on
+            # recursion and hash/container workloads with unchanged checksums.
+            nasm_flags = ["-f", "elf64", "-Ox"]
             cc = shutil.which("cc") or shutil.which("gcc")
             object_cache = output_path.parent / ".protea-cache" / "objects"
             object_cache.mkdir(parents=True, exist_ok=True)

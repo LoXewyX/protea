@@ -31,6 +31,12 @@
 
 use std::{arena, json, string};
 
+use "dict.asm" {
+    fn dict_hash_string(source: *u8, length: i64) -> i64;
+    fn dict_key_equals(storage: *i64, capacity: i64, slot: i64, source: *u8, length: i64) -> bool;
+    fn dict_find(storage: *i64, capacity: i64, source: *u8, length: i64) -> i64;
+}
+
 // One arena block holds six regions. Slot-indexed word regions come first, then
 // the two byte regions:
 //
@@ -73,19 +79,6 @@ inline fn slot_hash(hash: i64) -> i64 {
     // 0 marks an empty slot and -1 a tombstone; neither may be a live hash.
     if hash == 0 || hash == -1 {
         ret -2
-    }
-    hash
-}
-
-// FNV-1a, with the byte zero-extended instead of sign-corrected per byte.
-@nonnull
-fn hash_string(value: &str) -> i64 {
-    let {source: *i8 = value.as_ptr(), length: i64 = value.byte_len()};
-    var {hash: i64 = -3750763034362895579, position: i64 = 0};
-    while position < length {
-        let byte: i64 = (source[position] as u8) as i64;
-        hash = (hash ^ byte) * 1099511628211;
-        position += 1;
     }
     hash
 }
@@ -156,7 +149,17 @@ fn allocate(slot_count: i64, key_capacity: i64, value_capacity: i64) -> Dict {
         arena::free(arena_pointer);
         ret empty_dict();
     }
-    var position: i64 = 0;
+    // Zero full words first: the block is 8-byte aligned and every size is a
+    // multiple of 8, so one store clears eight bytes. The byte tail keeps the
+    // loop correct for an unusual capacity.
+    let words: *i64 = storage as *i64;
+    let word_count: i64 = total / 8;
+    var word: i64 = 0;
+    while word < word_count {
+        words[word] = 0;
+        word += 1;
+    }
+    var position: i64 = word_count * 8;
     while position < total {
         storage[position] = 0;
         position += 1;
@@ -224,72 +227,6 @@ pub fn len(target: &Dict) -> i64 {
 // Number of slots currently allocated.
 pub fn capacity(target: &Dict) -> i64 {
     target.capacity
-}
-
-@unsafe
-@nonnull
-fn key_equals(target: &Dict, slot: i64, key: &str) -> bool {
-    // Three region helpers used to be three calls per probe; the hot path
-    // reads the words straight out of the handle instead.
-    let {words: *i64 = target.storage as *i64, length: i64 = words[target.capacity * 3 + slot]};
-    if length != key.byte_len() {
-        ret false
-    }
-    let {
-        start: i64 = words[target.capacity * 2 + slot],
-        base: i64 = target.capacity * 32,
-        source: *i8 = key.as_ptr()
-    };
-    // Compare four bytes per trip while they fit: a 32-bit load at a key
-    // offset is one instruction and never reads past `length`.
-    let {
-        stored_start: *u8 = (target.storage as i64 + base + start) as *u8,
-        wanted_start: *u8 = source as *u8,
-        stored_words: *u32 = stored_start as *u32,
-        wanted_words: *u32 = wanted_start as *u32
-    };
-    var {index: i64 = 0, word_index: i64 = 0, remaining: i64 = length};
-    while remaining >= 4 {
-        if stored_words[word_index] != wanted_words[word_index] {
-            ret false
-        }
-        word_index += 1;
-        index += 4;
-        remaining -= 4;
-    }
-    while index < length {
-        if stored_start[index] != wanted_start[index] {
-            ret false
-        }
-        index += 1;
-    }
-    true
-}
-
-// Slot of `key`, or -1 when absent.
-@unsafe
-fn find(target: &Dict, key: &str) -> i64 {
-    if target.capacity == 0 {
-        ret -1
-    }
-    var hash: i64 = hash_string(key);
-    if hash == 0 || hash == -1 {
-        hash = -2
-    }
-    let {hashes: *i64 = target.storage as *i64, mask: i64 = target.capacity - 1};
-    var {slot: i64 = hash & mask, probes: i64 = 0};
-    while probes <= mask {
-        let stored: i64 = hashes[slot];
-        if stored == 0 {
-            ret -1
-        }
-        if stored == hash && key_equals(target, slot, key) {
-            ret slot
-        }
-        slot = slot + 1 & mask;
-        probes += 1;
-    }
-    -1
 }
 
 @unsafe
@@ -465,7 +402,7 @@ fn locate(target: &Dict, key: &str, hash: i64) -> (i64, bool) {
             if tombstone < 0 {
                 tombstone = slot
             }
-        } else if stored == hash && key_equals(target, slot, key) {
+        } else if stored == hash && dict::dict_key_equals(target.storage as *i64, target.capacity, slot, key.as_ptr() as *u8, key.byte_len()) {
             ret slot, true
         }
         slot = slot + 1 & mask;
@@ -489,7 +426,7 @@ pub fn set(target: &mut Dict, key: &str, value: &str) -> error? {
         }
     }
 
-    let hash: i64 = slot_hash(hash_string(key));
+    let hash: i64 = slot_hash(dict::dict_hash_string(key.as_ptr() as *u8, key.byte_len()));
     var {slot: i64 = 0, found: bool = false};
     slot, found = locate(target, key, hash);
     if found {
@@ -557,7 +494,7 @@ pub fn has(target: &Dict, key: &str) -> bool {
     if target.capacity == 0 {
         ret false
     }
-    find(target, key) >= 0
+    dict::dict_find(target.storage as *i64, target.capacity, key.as_ptr() as *u8, key.byte_len()) >= 0
 }
 
 // Copy the value of `key` into `output`, reusing its storage. This is the
@@ -567,7 +504,7 @@ pub fn has(target: &Dict, key: &str) -> bool {
 pub fn get_into(target: &Dict, key: &str, output: &mut String) -> error? {
     (*output).clear();
     if target.capacity > 0 {
-        let slot: i64 = find(target, key);
+        let slot: i64 = dict::dict_find(target.storage as *i64, target.capacity, key.as_ptr() as *u8, key.byte_len());
         if slot >= 0 {
             let {metas: *i64 = value_meta_region(target), meta: i64 = metas[slot]};
             append_value_into(target, value_offset(meta), meta_length(meta), output);
@@ -580,7 +517,7 @@ pub fn get_into(target: &Dict, key: &str, output: &mut String) -> error? {
 // Value of `key`, or `fallback` when the key is absent.
 pub fn get_or(target: &Dict, key: &str, fallback: &str) -> String {
     if target.capacity > 0 {
-        let slot: i64 = find(target, key);
+        let slot: i64 = dict::dict_find(target.storage as *i64, target.capacity, key.as_ptr() as *u8, key.byte_len());
         if slot >= 0 {
             let {metas: *i64 = value_meta_region(target), meta: i64 = metas[slot]};
             ret copy_value(target, value_offset(meta), meta_length(meta));
@@ -592,7 +529,7 @@ pub fn get_or(target: &Dict, key: &str, fallback: &str) -> String {
 @unsafe
 pub fn remove(target: &mut Dict, key: &str) -> error? {
     if target.capacity > 0 {
-        let slot: i64 = find(target, key);
+        let slot: i64 = dict::dict_find(target.storage as *i64, target.capacity, key.as_ptr() as *u8, key.byte_len());
         if slot >= 0 {
             let hashes: *i64 = hash_region(target);
             hashes[slot] = -1;

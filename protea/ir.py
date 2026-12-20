@@ -23,6 +23,7 @@ class IRFunction:
     source_name: str | None = None
     trait_name: str | None = None
     attributes: tuple[str, ...] = ()
+    trusted: bool = False
     line: int | None = None
     col: int | None = None
     path: str | None = None
@@ -49,6 +50,7 @@ class IRProgram:
                 "source_name": fn.source_name,
                 "trait_name": fn.trait_name,
                 "attributes": list(fn.attributes),
+                "trusted": fn.trusted,
                 "line": fn.line,
                 "col": fn.col,
                 "path": fn.path,
@@ -93,6 +95,7 @@ def lower_to_ir(program: dict[str, Any], *, take_ownership: bool = False) -> IRP
                 fn.get("source_name"),
                 fn.get("trait_name"),
                 tuple(fn.get("attributes", ())),
+                trusted=bool(fn.get("_trusted_uninit")),
                 line=fn.get("line"),
                 col=fn.get("col"),
                 path=fn.get("path"),

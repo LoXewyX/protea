@@ -27,8 +27,8 @@ fn dict_var_name(dict: &Bound<'_, PyDict>) -> Option<String> {
 
 fn collect_var_counts(value: &Bound<'_, PyAny>, counts: &mut HashMap<String, usize>) {
     if let Ok(dict) = value.cast::<PyDict>() {
-        if dict_kind(&dict).as_deref() == Some("var") {
-            if let Some(name) = dict_var_name(&dict) {
+        if dict_kind(dict).as_deref() == Some("var") {
+            if let Some(name) = dict_var_name(dict) {
                 *counts.entry(name).or_insert(0) += 1;
             }
         }
@@ -55,8 +55,8 @@ pub fn ast_var_counts(value: &Bound<'_, PyAny>) -> HashMap<String, usize> {
 
 fn collect_names(value: &Bound<'_, PyAny>, names: &mut HashSet<String>) {
     if let Ok(dict) = value.cast::<PyDict>() {
-        if dict_kind(&dict).as_deref() == Some("var") {
-            if let Some(name) = dict_var_name(&dict) {
+        if dict_kind(dict).as_deref() == Some("var") {
+            if let Some(name) = dict_var_name(dict) {
                 names.insert(name);
             }
         }
@@ -83,14 +83,11 @@ pub fn ast_names(value: &Bound<'_, PyAny>) -> Vec<String> {
 
 fn collect_updated_names(value: &Bound<'_, PyAny>, names: &mut HashSet<String>) {
     if let Ok(dict) = value.cast::<PyDict>() {
-        if matches!(
-            dict_kind(&dict).as_deref(),
-            Some("postfix") | Some("prefix")
-        ) {
+        if matches!(dict_kind(dict).as_deref(), Some("postfix") | Some("prefix")) {
             if let Some(target) = dict.get_item("target").ok().flatten() {
                 if let Ok(target_dict) = target.cast::<PyDict>() {
-                    if dict_kind(&target_dict).as_deref() == Some("var") {
-                        if let Some(name) = dict_var_name(&target_dict) {
+                    if dict_kind(target_dict).as_deref() == Some("var") {
+                        if let Some(name) = dict_var_name(target_dict) {
                             names.insert(name);
                         }
                     }
@@ -121,7 +118,7 @@ pub fn ast_updated_var_names(value: &Bound<'_, PyAny>) -> Vec<String> {
 fn count_calls(value: &Bound<'_, PyAny>) -> usize {
     if let Ok(dict) = value.cast::<PyDict>() {
         let mut own = 0usize;
-        if dict_kind(&dict).as_deref() == Some("call") {
+        if dict_kind(dict).as_deref() == Some("call") {
             let lowered = match dict.get_item("name").ok().flatten() {
                 Some(name) => match name.extract::<String>() {
                     Ok(text) => LOWERED_CALLS
@@ -156,7 +153,7 @@ pub fn ast_call_count(value: &Bound<'_, PyAny>) -> usize {
 
 fn contains_call(value: &Bound<'_, PyAny>) -> bool {
     if let Ok(dict) = value.cast::<PyDict>() {
-        if dict_kind(&dict).as_deref() == Some("call") {
+        if dict_kind(dict).as_deref() == Some("call") {
             return true;
         }
         for (_key, child) in dict.iter() {
@@ -219,7 +216,7 @@ pub fn set_builtin_names(names: Vec<String>) {
 fn nonintrinsic_call_count(value: &Bound<'_, PyAny>) -> usize {
     if let Ok(dict) = value.cast::<PyDict>() {
         let mut count = 0usize;
-        if dict_kind(&dict).as_deref() == Some("call") {
+        if dict_kind(dict).as_deref() == Some("call") {
             let standalone = dict
                 .get_item("_standalone_syscall")
                 .ok()
@@ -270,7 +267,7 @@ pub fn ast_nonintrinsic_call_count(value: &Bound<'_, PyAny>) -> usize {
 fn staging_pressure(value: &Bound<'_, PyAny>) -> usize {
     if let Ok(dict) = value.cast::<PyDict>() {
         let mut pressure = 0usize;
-        if dict_kind(&dict).as_deref() == Some("call") {
+        if dict_kind(dict).as_deref() == Some("call") {
             if let Some(args_obj) = dict.get_item("args").ok().flatten() {
                 if let Ok(args) = args_obj.cast::<PyList>() {
                     let len = args.len();
@@ -332,7 +329,7 @@ fn collect_call_end_positions(
         for (_key, child) in dict.iter() {
             collect_call_end_positions(&child, position, positions);
         }
-        if dict_kind(&dict).as_deref() == Some("call") {
+        if dict_kind(dict).as_deref() == Some("call") {
             positions.push(*position);
         }
     } else if let Ok(list) = value.cast::<PyList>() {
@@ -356,12 +353,12 @@ pub fn ast_call_end_positions(value: &Bound<'_, PyAny>) -> Vec<usize> {
 
 fn collect_written_names(value: &Bound<'_, PyAny>, names: &mut HashSet<String>) {
     if let Ok(dict) = value.cast::<PyDict>() {
-        let kind = dict_kind(&dict);
+        let kind = dict_kind(dict);
         if kind.as_deref() == Some("assign") {
             if let Some(target) = dict.get_item("target").ok().flatten() {
                 if let Ok(target_dict) = target.cast::<PyDict>() {
-                    if dict_kind(&target_dict).as_deref() == Some("var") {
-                        if let Some(name) = dict_var_name(&target_dict) {
+                    if dict_kind(target_dict).as_deref() == Some("var") {
+                        if let Some(name) = dict_var_name(target_dict) {
                             names.insert(name);
                         }
                     }
@@ -372,8 +369,8 @@ fn collect_written_names(value: &Bound<'_, PyAny>, names: &mut HashSet<String>) 
                 if let Ok(targets) = targets_obj.cast::<PyList>() {
                     for target in targets.iter() {
                         if let Ok(target_dict) = target.cast::<PyDict>() {
-                            if dict_kind(&target_dict).as_deref() == Some("var") {
-                                if let Some(name) = dict_var_name(&target_dict) {
+                            if dict_kind(target_dict).as_deref() == Some("var") {
+                                if let Some(name) = dict_var_name(target_dict) {
                                     names.insert(name);
                                 }
                             }
@@ -384,8 +381,8 @@ fn collect_written_names(value: &Bound<'_, PyAny>, names: &mut HashSet<String>) 
         } else if kind.as_deref() == Some("postfix") {
             if let Some(target) = dict.get_item("target").ok().flatten() {
                 if let Ok(target_dict) = target.cast::<PyDict>() {
-                    if dict_kind(&target_dict).as_deref() == Some("var") {
-                        if let Some(name) = dict_var_name(&target_dict) {
+                    if dict_kind(target_dict).as_deref() == Some("var") {
+                        if let Some(name) = dict_var_name(target_dict) {
                             names.insert(name);
                         }
                     }
@@ -415,12 +412,12 @@ pub fn ast_written_names(value: &Bound<'_, PyAny>) -> Vec<String> {
 
 fn collect_range_call_args(value: &Bound<'_, PyAny>, result: &mut Vec<Py<PyAny>>) {
     if let Ok(dict) = value.cast::<PyDict>() {
-        if dict_kind(&dict).as_deref() == Some("call") {
+        if dict_kind(dict).as_deref() == Some("call") {
             if let Some(args_obj) = dict.get_item("args").ok().flatten() {
                 if let Ok(args) = args_obj.cast::<PyList>() {
                     for argument in args.iter() {
                         if let Ok(arg_dict) = argument.cast::<PyDict>() {
-                            if dict_kind(&arg_dict).as_deref() == Some("range") {
+                            if dict_kind(arg_dict).as_deref() == Some("range") {
                                 result.push(arg_dict.as_any().clone().unbind());
                             }
                         }
@@ -451,7 +448,7 @@ pub fn ast_find_range_call_args(value: &Bound<'_, PyAny>) -> Vec<Py<PyAny>> {
 
 fn collect_slice_literal_nodes(value: &Bound<'_, PyAny>, result: &mut Vec<Py<PyAny>>) {
     if let Ok(dict) = value.cast::<PyDict>() {
-        if dict_kind(&dict).as_deref() == Some("unary")
+        if dict_kind(dict).as_deref() == Some("unary")
             && dict
                 .get_item("op")
                 .ok()
@@ -469,7 +466,7 @@ fn collect_slice_literal_nodes(value: &Bound<'_, PyAny>, result: &mut Vec<Py<PyA
             if fixed {
                 if let Some(inner) = dict.get_item("value").ok().flatten() {
                     if let Ok(inner_dict) = inner.cast::<PyDict>() {
-                        if dict_kind(&inner_dict).as_deref() == Some("arraylit") {
+                        if dict_kind(inner_dict).as_deref() == Some("arraylit") {
                             result.push(dict.as_any().clone().unbind());
                         }
                     }
@@ -513,7 +510,7 @@ fn collect_address_taken_blocks(
         return;
     }
     if let Ok(dict) = value.cast::<PyDict>() {
-        if dict_kind(&dict).as_deref() == Some("unary")
+        if dict_kind(dict).as_deref() == Some("unary")
             && matches!(
                 dict.get_item("op")
                     .ok()
@@ -528,7 +525,7 @@ fn collect_address_taken_blocks(
                     let Ok(target_dict) = target.cast::<PyDict>() else {
                         break;
                     };
-                    if dict_kind(&target_dict).as_deref() == Some("index") {
+                    if dict_kind(target_dict).as_deref() == Some("index") {
                         match target_dict.get_item("base").ok().flatten() {
                             Some(base) => target = base,
                             None => break,
@@ -538,8 +535,8 @@ fn collect_address_taken_blocks(
                     }
                 }
                 if let Ok(target_dict) = target.cast::<PyDict>() {
-                    if dict_kind(&target_dict).as_deref() == Some("var") {
-                        if let Some(name) = dict_var_name(&target_dict) {
+                    if dict_kind(target_dict).as_deref() == Some("var") {
+                        if let Some(name) = dict_var_name(target_dict) {
                             let raw_pointer = target_dict
                                 .get_item("_type")
                                 .ok()
@@ -584,7 +581,7 @@ pub fn ast_address_taken_by_block(value: &Bound<'_, PyAny>) -> HashMap<usize, Ve
 
 fn collect_address_taken_names(value: &Bound<'_, PyAny>, names: &mut HashSet<String>) {
     if let Ok(dict) = value.cast::<PyDict>() {
-        if dict_kind(&dict).as_deref() == Some("unary")
+        if dict_kind(dict).as_deref() == Some("unary")
             && matches!(
                 dict.get_item("op")
                     .ok()
@@ -599,7 +596,7 @@ fn collect_address_taken_names(value: &Bound<'_, PyAny>, names: &mut HashSet<Str
                     let Ok(target_dict) = target.cast::<PyDict>() else {
                         break;
                     };
-                    if dict_kind(&target_dict).as_deref() == Some("index") {
+                    if dict_kind(target_dict).as_deref() == Some("index") {
                         match target_dict.get_item("base").ok().flatten() {
                             Some(base) => target = base,
                             None => break,
@@ -609,8 +606,8 @@ fn collect_address_taken_names(value: &Bound<'_, PyAny>, names: &mut HashSet<Str
                     }
                 }
                 if let Ok(target_dict) = target.cast::<PyDict>() {
-                    if dict_kind(&target_dict).as_deref() == Some("var") {
-                        if let Some(name) = dict_var_name(&target_dict) {
+                    if dict_kind(target_dict).as_deref() == Some("var") {
+                        if let Some(name) = dict_var_name(target_dict) {
                             let raw_pointer = target_dict
                                 .get_item("_type")
                                 .ok()

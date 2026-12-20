@@ -219,7 +219,7 @@ WORKLOADS = {
         "checksum": 1_024,
         "pin": "0,1,2,3",
         "clock": "monotonic wall clock",
-        "description": "1,024 tasks spawned and awaited through each language's async facility: Protea std::async (OS thread per task), Rust async fn on a std-only executor, and C stackful coroutines over ucontext",
+        "description": "1,024 tasks spawned and awaited through each language's async facility: Protea native async fn state-machine task, Rust async fn on a std-only executor, and C stackful coroutines over ucontext",
     },
     "channel-mpmc-throughput": {
         "rust": HERE / "benchmark_channel.rs",

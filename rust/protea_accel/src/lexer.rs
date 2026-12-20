@@ -23,9 +23,8 @@ const FLOAT_SUFFIX: &[&str] = &["f16", "f32", "f64"];
 
 /// Multi-character operators in the order the Python regex tries them.
 const OP_ALTS: &[&str] = &[
-    "<<=", ">>>=", ">>=", "..=", "::", "->", "=>", "|>", "<|", "++", "--", "+=", "-=", "*=",
-    "**", "/=", "%=", "&=", "|=", "^=", "<<", ">>>", ">>", "..", "==", "!=", "<=", ">=", "&&",
-    "||",
+    "<<=", ">>>=", ">>=", "..=", "::", "->", "=>", "|>", "<|", "++", "--", "+=", "-=", "*=", "**",
+    "/=", "%=", "&=", "|=", "^=", "<<", ">>>", ">>", "..", "==", "!=", "<=", ">=", "&&", "||",
 ];
 
 const OP_SINGLE: &str = "{}()[],;:.+-*/%&|^~<>=!?";
@@ -99,12 +98,8 @@ impl Lexer {
             }
             self.pos = end;
         }
-        self.out.push((
-            "EOF".to_string(),
-            "<eof>".to_string(),
-            self.line,
-            self.col,
-        ));
+        self.out
+            .push(("EOF".to_string(), "<eof>".to_string(), self.line, self.col));
         Ok(())
     }
 
@@ -469,7 +464,10 @@ fn try_char(chars: &[char], start: usize) -> Option<usize> {
         match chars[i] {
             '\\' | '\'' | '"' | 'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v' | '0' => i += 1,
             'x' => {
-                if i + 2 >= len || !chars[i + 1].is_ascii_hexdigit() || !chars[i + 2].is_ascii_hexdigit() {
+                if i + 2 >= len
+                    || !chars[i + 1].is_ascii_hexdigit()
+                    || !chars[i + 2].is_ascii_hexdigit()
+                {
                     return None;
                 }
                 i += 3;

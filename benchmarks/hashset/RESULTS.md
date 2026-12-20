@@ -313,3 +313,119 @@ slot directly, so the C numbers understate C's advantage a little. Rust's
 `intersection` is the cheapest of the three (20-33 ns) because `retain` walks
 its own buckets without hashing the element again and only pays the membership
 test on the other set.
+
+## 2026-12-19: assembly probe for has, insert and remove
+
+The probe now lives in `stdlib/std/hashset/hashset.asm`, the same move already
+made for `std::hashmap` and `std::dict`. Three helpers replace the generated
+Protea bodies:
+
+- `hashset_has(storage, capacity, key_capacity, key, length)` -- FNV-1a, the
+  29-bit slot hash, then the group scan, short packed-slot compare or long key
+  compare. Returns 0/1.
+- `hashset_insert(...)` -- the same probe, tracking the first tombstone and the
+  first empty slot. On a miss it writes the control byte and the slot, copies a
+  long key into the key area and stores its entry length. It returns the slot in
+  the low 32 bits with bit 32 set when the slot was empty, so the caller updates
+  `used`, `key_bytes` and `count` without re-probing.
+- `hashset_remove(...)` -- the same probe; on a hit it writes the tombstone
+  control byte and `slots[slot] = 1` and returns 1, so the caller only
+  decrements `count`.
+
+`add`, `has`, `remove`, `add_bytes` and `has_bytes` are now thin wrappers.
+The assembly takes `storage`, `capacity` and `key_capacity` by value instead of
+the `HashSet` pointer: Protea does not allow casting `&HashSet` to `*u8`, and
+the three fields are all the probe reads.
+
+The module uses two 16-byte SSE2 compares per 32-slot group instead of the
+`avx2_cmpeq_mask_u8x32` intrinsic, so it runs on any x86-64 CPU. The group still
+costs four loads/compares plus two `pmovmskb`, and the gain comes from the
+missing per-call frame, the missing zero/needle buffer stores and the direct
+register loop, which were the "call itself" bucket measured in the previous
+section.
+
+ns per operation, median of three interleaved pinned runs, `-O2`. `has`,
+`insert`, `readd`, `union` and `intersection` come from one old/new session;
+`remove` was measured in the follow-up session after `hashset_remove` landed.
+Both binaries print the same checksums (`100000`, `500000`, `1250000`, total
+`1850000`, unions `20000/100000/200000`, full intersections
+`10000/50000/100000`, half-shared `5000/25000/50000`).
+
+| rows | N | insert | has | miss | readd | remove |
+|---|---:|---:|---:|---:|---:|---:|
+| Protea, before | 1 000 | 67 | 52 | 53 | 57 | 59 |
+| Protea, after | 1 000 | 56 | 40 | 40 | 47 | 41 |
+| Protea, before | 10 000 | 101 | 88 | 66 | 94 | 99 |
+| Protea, after | 10 000 | 76 | 56 | 44 | 59 | 49 |
+| Protea, before | 50 000 | 119 | 99 | 84 | 115 | 113 |
+| Protea, after | 50 000 | 89 | 62 | 57 | 72 | 56 |
+
+| rows | N | union | intersection | intersection, half shared |
+|---|---:|---:|---:|---:|
+| Protea, before | 1 000 | 52 | 48 | 50 |
+| Protea, after | 1 000 | 52 | 46 | 55 |
+| Protea, before | 10 000 | 112 | 99 | 85 |
+| Protea, after | 10 000 | 89 | 63 | 65 |
+| Protea, before | 50 000 | 141 | 100 | 93 |
+| Protea, after | 50 000 | 104 | 66 | 70 |
+
+- **has / miss** drop 26-44%: 52 to 40 ns at 1 000, 88 to 56 at 10 000, 99 to
+  62 at 50 000. This is the same path the previous section already optimized; a
+  hand-written leaf loop removes what the generated frame could not.
+- **insert / readd** drop 15-37% for the same reason, and here the gain is
+  larger at 10 000 (101 to 76 insert, 94 to 59 readd) where keys pass five bytes
+  and take the long branch. All `add` calls now use the asm probe, including the
+  short keys that used to stay in the generated fast path.
+- **remove** drops from 99 to 49 ns at 10 000 and 113 to 56 at 50 000. The
+  previous code re-hashed, re-probed and wrote the tombstone in Protea; the asm
+  probe does all three in one pass.
+- **union** follows `insert` (112 to 89, 141 to 104). **intersection** follows
+  `has` (99 to 63, 100 to 66); the 1 000 half-shared row is inside the session
+  noise (50 vs 55) and the 50 000 one is not (93 to 70).
+- **readd** at 1 000 has no long keys at all (all keys are `k0`-`k999`), so its
+  57 to 47 drop is the short path alone; the large rows add the long path on
+  top.
+
+`pytest tests/test_hashset.py` passes (9 tests), including the randomized
+add/remove/has comparison against a reference and the union/intersection case.
+The key formatting rows are untouched (~33-36 ns).
+
+## 2026-12-19: the `&str` pair read into locals
+
+`add`, `has` and `remove` forwarded `key.as_ptr()` and `key.byte_len()` straight
+into the assembly call. The code generator stages such a forwarded `&str`
+through the stack around the argument shuffle (`push rax` / `pop pop pop`), so
+each call paid three stack slots and one callee-saved register. Reading the pair
+into two locals first removes that staging: `has` drops the `push`/`pop` run and
+`r12`, and its frame falls from 40 to 32 bytes.
+
+Eleven interleaved pinned runs of two binaries from the same tree (`taskset -c
+2`, `-O2`), ns per operation:
+
+| rows | N | insert | has | miss | readd | remove |
+|---|---:|---:|---:|---:|---:|---:|
+| before | 1 000 | 56 | 40 | 41 | 48 | 41 |
+| after | 1 000 | 55 | 41 | 41 | 48 | 40 |
+| before | 10 000 | 78 | 58 | 45 | 61 | 51 |
+| after | 10 000 | 77 | 56 | 44 | 62 | 50 |
+| before | 50 000 | 89 | 66 | 60 | 72 | 54 |
+| after | 50 000 | 89 | 61 | 58 | 75 | 56 |
+
+The only row that moves outside the noise band is `has` at 50 000 (66 -> 61 ns);
+`readd` moves the other way. The change is kept because it is fewer
+instructions on every call, not because it is measurable in this workload. The
+field counters in `add_bytes` also compile to one `inc qword [rbx + offset]`
+now. Checksums are unchanged.
+
+## 2026-12-19: static table for the empty-slot mask
+
+`union` and `intersection` build a 32-byte zero vector on the stack on every
+call to feed `avx2_cmpeq_mask_u8x32` with the empty-slot needle. That table is a
+constant, so it is now a module-level `let ZERO_WORDS: i64[4] = [0, 0, 0, 0]`
+and each call passes its address: four stack stores and the frame space they
+occupied are gone. Checksums are unchanged (`1850000`, unions
+`20000/100000/200000`, intersections `10000/50000/100000`, half
+`5000/25000/50000`). The rows move inside the session noise this host produces
+(union 50 000 read 107 ns against 104 ns before the change, intersection
+50 000 read 65 ns against 66 ns), so this is kept as less work per call, not as
+a measured speedup.

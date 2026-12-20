@@ -166,6 +166,10 @@ three languages pay most equally.
 41-49, because Rust drops the owned `String` while `std::hashset` only writes a
 tombstone. C remains faster (20-30).
 
+The hash-set rows above predate the assembly probe (`hashset.asm`, 2026-12-19).
+That change cuts `has`, `miss`, `insert`, `readd` and `remove` by 15-45% in the
+dedicated workload; see `benchmarks/hashset/RESULTS.md` for the A/B.
+
 ## Summary
 
 * Fixed arrays: fill/write are 1.3-1.9x C and 1.0-1.4x Rust now that the
@@ -212,3 +216,40 @@ unaffected: the kernel only accepts the exact fill shape, and a loop inside an
 f64 plan is declined. The remaining array gap is `pop` (1.8-1.9 ns against
 0.21-0.24 ns in Rust), which is a header store-to-load chain across loop
 iterations rather than a per-element instruction problem.
+
+## 2026-12-19: a counted append loop uses the fill kernel
+
+The worst rows in this file were `push` and `pop` of the dynamic array: on this
+host `push` cost 1 741 ps per element against C's 427 and Rust `Vec`'s 1 155.
+Each `push` was an inline fast path of about 19 instructions that reloaded the
+length, compared it with the capacity and stored it back, so the loop carried a
+store-to-load chain on the header. C and Rust keep the length in a register
+because nothing in their loop body can move it.
+
+`while i < N { if !values.push(i) { .. } i += 1 }` over a local `i64[]` is the
+same store loop as `values[i] = i`, which the compiler already emits with 16
+elements per trip, plus one length update. `_gen_while_i64_push_iota` checks
+`len + (N - i) <= capacity` once before the loop: when it holds, no `push` can
+fail, the `if` body is unreachable, the values are stored with the SSE2 kernel
+and the length is written once. When it does not hold (the table has to grow,
+or the handle is null) the original loop is emitted unchanged, so growth and
+the failure path stay exact. `push(i + K)` is accepted too.
+
+Same source, two compiler revisions of the same tree, pinned to one core, seven
+alternating runs (`-O2`), median, ps per element:
+
+| Members | Phase | before | after | C | Rust `Vec` |
+|---|---|---:|---:|---:|---:|
+| 1 000 | push | 1 741 | 191 | 427 | 1 155 |
+| 10 000 | push | 1 689 | 304 | 473 | 1 316 |
+
+Both dynamic checksums are unchanged (`214214200`, `5357107100`), and the
+other rows (`sum`, `stride`, `write`, `pop`) stay inside the run-to-run
+scatter. `-O1` and `-O3` build and print the same checksums. The fallback is
+covered by a test that runs the same loop with 64 slots (the kernel) and with
+4 slots (the table grows): both print the same length, zero failures and the
+same sum.
+
+`pop` does not move: its loop consumes a `(value, error?)` tuple, so there is no
+equivalent kernel yet, and Rust wins that row by auto-vectorizing the reduction
+behind it.

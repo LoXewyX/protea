@@ -33,6 +33,7 @@ from ..typesys import (
     UnionType,
     is_float_type,
     is_numeric,
+    is_raw_pointer_type,
     is_str_type,
     scalar_size,
     type_name,
@@ -111,18 +112,74 @@ class CallsMixin:
             return None
         params = signature.get("params", [])
         args = node.get("args", [])
-        if len(params) != len(args):
+        if len(params) != len(args) or len(args) > len(self.ARG_REGS):
+            return None
+        # The teardown pops this frame's saved registers before the jump, so an
+        # argument that lives in one of them would be lost.
+        restored = set(self._saved_temp_regs()) | set(self._saved_local_regs()) | set(self.loop_constant_regs.values())
+        if restored & set(self.ARG_REGS[: len(args)]):
             return None
         for arg, (_param_name, param_type) in zip(args, params, strict=False):
-            if not self._tail_scalar_type(param_type):
+            pointer = is_raw_pointer_type(param_type)
+            if not (self._tail_scalar_type(param_type) or pointer):
                 return None
             try:
-                if not self._tail_scalar_type(self.expr_type(arg)):
-                    return None
+                argument_type = self.expr_type(arg)
             except (ProteaError, KeyError, TypeError):
+                return None
+            if self._tail_scalar_type(argument_type):
+                continue
+            # A pointer is fine as long as it cannot point at this frame: the
+            # transfer frees the frame before the callee reads it.
+            if not (pointer and is_raw_pointer_type(argument_type)):
+                return None
+            if not self._tail_pointer_stays_outside_the_frame(arg):
                 return None
         external = self.compiler.externs.get(name)
         return external.get("link_name", name) if external is not None else self.compiler.symbol_for(name)
+
+    def _tail_pointer_stays_outside_the_frame(self, node: Any) -> bool:
+        """Whether a pointer argument cannot point into this function's frame.
+
+        A tail transfer restores this frame before the callee runs, so an
+        argument pointing at one of this function's locals would dangle. Values
+        computed from parameters, globals and heap reads are safe; any mention
+        of a local, and any address taken of one, is not. Subscripts and
+        projections are walked to their root so that `&field[i]` of a parameter
+        stays accepted.
+        """
+        parameters = {name for name, _typ in self.fn.get("params") or []}
+
+        def rooted_in_a_parameter(target: Any) -> bool:
+            while type(target) is dict and target.get("kind") in (
+                "field",
+                "index",
+                "subscript",
+                "member",
+                "cast",
+            ):
+                inner = target.get("value")
+                if type(inner) is not dict:
+                    inner = target.get("target") if type(target.get("target")) is dict else target.get("base")
+                target = inner
+            return type(target) is dict and target.get("kind") == "var" and is_parameter_root(target)
+
+        def is_parameter_root(value: dict[str, Any]) -> bool:
+            return value.get("name") in parameters or bool(value.get("_external_global"))
+
+        def safe(value: Any) -> bool:
+            if type(value) is list:
+                return all(safe(item) for item in value)
+            if type(value) is not dict:
+                return True
+            kind = value.get("kind")
+            if kind == "var":
+                return is_parameter_root(value)
+            if kind == "unary" and value.get("op") in ("&", "&mut", "&raw"):
+                return rooted_in_a_parameter(value.get("value"))
+            return all(safe(child) for child in value.values())
+
+        return safe(node)
 
     def _tail_arg_is_deferred_param_update(self, arg: dict[str, Any], param_name: str, param_type: Any) -> bool:
         """Whether a tail argument is a pure update of only its own parameter.
@@ -616,6 +673,10 @@ class CallsMixin:
             )
         )
         link_name = self._external_link_name(node) if not indirect else ""
+        slab_table = self._slab_table_reg_for_call(node) if not indirect else None
+        slab_table_reg = slab_table[0] if slab_table is not None else None
+        slab_table_reload = slab_table[1] if slab_table is not None else None
+        slab_free_head_reg = slab_table[2] if slab_table is not None else None
         spsc_send_payload_reg = None
         if (
             int(self.compiler.program.get("_opt_level", 1)) >= 2
@@ -710,7 +771,13 @@ class CallsMixin:
 
             direct_slots = {0: "rdi", 1: "rsi", 4: "r8", 5: "r9"}
             no_division = all(self._call_argument_without_division(arg) for arg in args)
-            if no_division and not channel_preloaded and spsc_send_payload_reg is None and all(safe):
+            if (
+                no_division
+                and not channel_preloaded
+                and slab_table_reg is None
+                and spsc_send_payload_reg is None
+                and all(safe)
+            ):
                 # Every argument is pure scalar arithmetic. RDI/RSI/R8/R9 are
                 # not backend scratch, and RDX stays free because no argument
                 # uses division or remainder. Stage the RCX-bound argument last
@@ -732,6 +799,10 @@ class CallsMixin:
                     if index == 0 and channel_preloaded:
                         # R9 was initialized in the loop preheader and remains
                         # live throughout this call-free SPSC loop.
+                        continue
+                    if index == 0 and slab_table_reg is not None:
+                        # The counted loop preheader loaded the table pointer
+                        # into a preserved temporary used by the slab emitter.
                         continue
                     if index == 1 and spsc_send_payload_reg is not None:
                         # The inline SPSC emitter reads the stable source local
@@ -939,7 +1010,7 @@ class CallsMixin:
                 "protea_slab_get",
                 "protea_slab_remove",
             ):
-                self._emit_slab_inline(link_name)
+                self._emit_slab_inline(link_name, slab_table_reg, slab_table_reload, slab_free_head_reg)
             # Only optimize release/optimized builds. The inlined fast path
             # still calls the runtime for null/closed/full/empty cases, so
             # blocking and wakeup semantics remain centralized there.

@@ -3,13 +3,15 @@
 // One function per spelling, all `noinline` and fed by the same 64-bit LCG so
 // every run sees the same unpredictable sequence:
 //
-//   * match_ranges -- `0..=49`, `50..=199`, ...
+//   * match_ranges -- `0..=49`, `50..=199`, ... (range patterns)
 //   * if_lt        -- ascending `if x < bound` chain;
 //   * if_le        -- ascending `if x <= bound` chain;
 //   * if_gt        -- descending `if x > bound` chain.
 //
 // Each arm returns `y * K + band` so the optimizer cannot fold the result to
-// a constant table. Build and run:
+// a constant table. Each variant runs in its own loop function, so the mode
+// choice is not inside the timed loop and every language times the same shape.
+//
 //   ./proteac.py benchmarks/range_match/benchmark.p -O2 -o /tmp/range_match
 //   taskset -c 0 /tmp/range_match
 
@@ -116,36 +118,94 @@ noinline fn if_gt(x: i64, y: i64) -> i64 {
     ret y * 3 + 1;
 }
 
-fn run(label: &str, mode: i64) {
+// -100..1199, so the wildcard band and both edges are exercised.
+noinline fn loop_match_ranges() -> i64 {
     var state: u64 = 88172645463325252;
     var sum: i64 = 0;
-    var started: i64 = 0;
-    var finished: i64 = 0;
-    var err: error?;
     var i: i64 = 0;
-    started, err = time::now_ns();
     while i < ROUNDS {
         state = state * 6364136223846793005 + 1442695040888963407;
-        // -100..1199, so the wildcard band and both edges are exercised.
         let x: i64 = ((state >> 54) & 2047) as i64 - 100;
-        if mode == 0 {
-            sum += match_ranges(x, 3);
-        } else if mode == 1 {
-            sum += if_lt(x, 3);
-        } else if mode == 2 {
-            sum += if_le(x, 3);
-        } else {
-            sum += if_gt(x, 3);
-        }
+        let y: i64 = ((state >> 40) & 7) as i64;
+        sum += match_ranges(x, y);
         i += 1;
     }
-    finished, err = time::now_ns();
+    ret sum;
+}
+
+noinline fn loop_if_lt() -> i64 {
+    var state: u64 = 88172645463325252;
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while i < ROUNDS {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        let x: i64 = ((state >> 54) & 2047) as i64 - 100;
+        let y: i64 = ((state >> 40) & 7) as i64;
+        sum += if_lt(x, y);
+        i += 1;
+    }
+    ret sum;
+}
+
+noinline fn loop_if_le() -> i64 {
+    var state: u64 = 88172645463325252;
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while i < ROUNDS {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        let x: i64 = ((state >> 54) & 2047) as i64 - 100;
+        let y: i64 = ((state >> 40) & 7) as i64;
+        sum += if_le(x, y);
+        i += 1;
+    }
+    ret sum;
+}
+
+noinline fn loop_if_gt() -> i64 {
+    var state: u64 = 88172645463325252;
+    var sum: i64 = 0;
+    var i: i64 = 0;
+    while i < ROUNDS {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        let x: i64 = ((state >> 54) & 2047) as i64 - 100;
+        let y: i64 = ((state >> 40) & 7) as i64;
+        sum += if_gt(x, y);
+        i += 1;
+    }
+    ret sum;
+}
+
+fn report(label: &str, sum: i64, started: i64, finished: i64) {
     io::println(label, " ns/op ", (finished - started) / ROUNDS, " sum ", sum);
 }
 
 fn main() {
-    run("match_ranges", 0);
-    run("if_lt", 1);
-    run("if_le", 2);
-    run("if_gt", 3);
+    var started: i64 = 0;
+    var finished: i64 = 0;
+    var err: error?;
+    var sum: i64 = 0;
+    var label: &str = "match_ranges";
+
+    started, err = time::now_ns();
+    sum = loop_match_ranges();
+    finished, err = time::now_ns();
+    report(label, sum, started, finished);
+
+    label = "if_lt";
+    started, err = time::now_ns();
+    sum = loop_if_lt();
+    finished, err = time::now_ns();
+    report(label, sum, started, finished);
+
+    label = "if_le";
+    started, err = time::now_ns();
+    sum = loop_if_le();
+    finished, err = time::now_ns();
+    report(label, sum, started, finished);
+
+    label = "if_gt";
+    started, err = time::now_ns();
+    sum = loop_if_gt();
+    finished, err = time::now_ns();
+    report(label, sum, started, finished);
 }

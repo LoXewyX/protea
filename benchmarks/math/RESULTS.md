@@ -288,3 +288,36 @@ much smaller) loop overhead is removed.
 - `sin`/`cos` (1.1x) pay for the quadrant reduction and its branch; they were
   the rows that lost the most when the mirror sync was still per-step, and they
   are the ones that would gain from the calling convention change.
+
+## 2026-12-19: `exp` scales in place
+
+`exp` used to end with a tail call to `_scale_by_power_of_two`, which set up a
+frame and three callee-saved pushes to do one or two multiplies. The body is now
+inline at the end of `exp`, so the reduced value stays in `xmm` and `k` stays in
+a register instead of being stored and reloaded through the stack.
+
+Build with `./proteac.py benchmarks/math/benchmark.p -O3`, five interleaved
+runs of 200 000 calls each, pinned to CPU 0, best time per function and the
+2.40 ns loop overhead subtracted: `exp` 17.83 ns before, 17.18 ns after (-3.6%,
+Protea/C 2.40x to 2.31x); `ln`, which does not use the scaler, stays at 19.08
+against 19.11 in the same session. The checksum is unchanged and
+`tests/test_math.py` passes (18 tests, including the ulp budget against libm).
+
+The earlier experiment in this file failed for a different reason: `inline fn`
+on the helper still built both split factors on every call. Here the fast path
+is one multiply behind a branch and the split arm runs only for the extremes.
+
+### `ln` stops at `u^18`
+
+The atanh series for `ln` had two extra steps per call: the even and odd
+`u^4` chains ran to `u^24` and `u^26`. The next dropped term, `u^20/21`, is about
+`2e-17` relative at `|u| <= 0.1716`, so both chains can stop at `u^16`/`u^18`
+(one fewer `fma` each) with no visible accuracy change. Interleaved A/B of the
+same 200 000-call benchmark, best of seven runs: `ln` 16.69 -> 14.89 ns (-11%).
+`pow` (which calls `ln` and `exp`) 48.49 -> 45.60, `sinh` 23.30 -> 22.34,
+`cosh` 22.07 -> 21.24, `tanh` 22.84 -> 22.12.
+
+Accuracy was checked on 789 points from `2^-300` to `2^300` plus 101 points
+around 1: the worst error is 3.0 ulp at 0.985 in both the old and the new
+build (that point is dominated by the division in `u = (x-1)/(x+1)`, not the
+series), and `tests/test_math.py` passes with its 4-ulp budget.

@@ -225,7 +225,7 @@ class StatementsMixin:
                     return
                 if typ == "i64" and self.gen_register_expression_initializer(st):
                     return
-                if typ == "i64" and self.gen_scalar_expr_into_register(init, info["reg"]):
+                if typ in ("i64", "u64") and self.gen_scalar_expr_into_register(init, info["reg"]):
                     return
                 if init.get("kind") == "int":
                     value = init["value"]
@@ -475,6 +475,10 @@ class StatementsMixin:
             if register_target:
                 target_name = st["target"]["name"]
                 target_reg = self.lookup(target_name)["reg"]
+                # Both 64-bit integer widths use the same wrapping add/mul/xor
+                # semantics and need no normalization, so an unsigned local can
+                # update itself in place instead of round-tripping through RAX.
+                word_typed = target_type in ("i64", "u64")
                 affine_step = st["value"].get("_affine_state_step_expr")
                 if (
                     target_type == "i64"
@@ -482,16 +486,16 @@ class StatementsMixin:
                     and self.gen_affine_state_step_to_register(affine_step, target_reg)
                 ):
                     return
-                if target_type == "i64" and self._emit_self_xor_shift_update(target_name, target_reg, st["value"]):
+                if word_typed and self._emit_self_xor_shift_update(target_name, target_reg, st["value"]):
                     return
-                if target_type == "i64" and self._emit_register_update(target_name, target_reg, st["value"]):
+                if word_typed and self._emit_register_update(target_name, target_reg, st["value"]):
                     return
-                source_reg = self.direct_i64_source_register(st["value"]) if target_type == "i64" else None
+                source_reg = self.direct_i64_source_register(st["value"]) if word_typed else None
                 if source_reg is not None:
                     if source_reg != target_reg:
                         self.emit(f"mov {target_reg}, {source_reg}")
                     return
-                if target_type == "i64" and self.gen_scalar_expr_into_register(st["value"], target_reg):
+                if word_typed and self.gen_scalar_expr_into_register(st["value"], target_reg):
                     return
                 self.gen_expr(st["value"])
                 self.emit(f"mov {target_reg}, rax")
@@ -604,6 +608,8 @@ class StatementsMixin:
                 self.emit(f"mov {info['reg']}, rax")
                 self._normalize_register(info["reg"], target_type)
                 return
+            if self._emit_member_immediate_compound(st, op, target_type):
+                return
             self.gen_addr(st["target"])
             target_temp = self.save_rax_temp()
             target_reg = target_temp[1] if target_temp[0] == "reg" else "r10"
@@ -619,6 +625,53 @@ class StatementsMixin:
                 self._emit_typed_numeric_op(op[:-1], old_reg, target_type)
             target_reg = self.release_temp(target_temp)
             self.emit_store(target_reg, target_type)
+
+    def _emit_member_immediate_compound(self, st: dict[str, Any], op: str, target_type: Any) -> bool:
+        """Fold `ref.field op= literal` into one read-modify-write on memory.
+
+        The generic path stages the field address in a temporary, loads the
+        field, computes and stores it back through that temporary. When the
+        base is a reference held in a callee-saved register and the right-hand
+        side is a literal, the address is a pure addressing mode and the whole
+        update is one `add`/`sub`/`and`/`or`/`xor` on memory (or `inc`/`dec`).
+        """
+        if op not in ("+=", "-=", "&=", "|=", "^="):
+            return False
+        target = st.get("target") or {}
+        if type(target) is not dict or target.get("kind") != "member":
+            return False
+        if target_type not in ("i64", "u64", "i32", "u32"):
+            return False
+        value = st.get("value") or {}
+        while value.get("kind") == "cast" and type(value.get("value")) is dict:
+            value = value["value"]
+        if value.get("kind") != "int":
+            return False
+        literal = int(value["value"])
+        if not -(1 << 31) <= literal < (1 << 31):
+            return False
+        base = target.get("base") or {}
+        if type(base) is not dict or base.get("kind") != "var":
+            return False
+        base_type = self.expr_type(base)
+        if not (is_ref_type(base_type) or is_raw_pointer_type(base_type)):
+            return False
+        base_reg = self.lookup(base["name"]).get("reg")
+        if base_reg is None:
+            return False
+        if is_raw_pointer_type(base_type) and "unsafe" not in (self.fn.get("attributes") or []):
+            self.emit(f"test {base_reg}, {base_reg}")
+            self.emit(f"jz {self.null_fail_label}")
+            self.null_fail_used = True
+        offset = int(target.get("_field_offset", 0))
+        memory = f"[{base_reg}]" if not offset else f"[{base_reg} + {offset}]"
+        suffix = "dword" if target_type in ("i32", "u32") else "qword"
+        mnemonic = {"+=": "add", "-=": "sub", "&=": "and", "|=": "or", "^=": "xor"}[op]
+        if literal == 1 and mnemonic in ("add", "sub"):
+            self.emit(f"{'inc' if mnemonic == 'add' else 'dec'} {suffix} {memory}")
+        else:
+            self.emit(f"{mnemonic} {suffix} {memory}, {literal}")
+        return True
 
     def gen_stmt_expr(self, st: dict[str, Any]) -> None:
         if not self._gen_dynamic_i64_push_fastpath(st["value"]):
@@ -892,8 +945,10 @@ class StatementsMixin:
             and self.stack_depth == 0
             # The deferred block is emitted at the epilogue, after the enclosing
             # loop has already flushed its XMM homes; keep the return inline so
-            # it reads the active home instead of a stale mirror.
-            and not self.xmm_home_frames
+            # it reads the active home instead of a stale mirror. The body's
+            # whole-function plan is always pushed as a frame, so test whether
+            # any frame actually homes a value rather than the list itself.
+            and not any(self.xmm_home_frames)
         ):
             # Allocate the same two labels the generic path would, so the
             # numbering of the remaining flow labels is unchanged. The cold
@@ -945,7 +1000,8 @@ class StatementsMixin:
         else:
             self.gen_cond_jump(st["cond"], no_label, False)
             self._gen_scoped_statements(st["yes"])
-            self.emit(f"jmp {end_label}")
+            if st.get("no"):
+                self.emit(f"jmp {end_label}")
             self.emit(no_label + ":")
             self._gen_scoped_statements(st["no"])
             self.emit(end_label + ":")

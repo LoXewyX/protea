@@ -380,3 +380,35 @@ class NativeSlabTests(unittest.TestCase):
                 timeout=120,
             )
         self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_zero_generation_handle_never_aliases_a_free_slot(self):
+        lines = self.run_source(
+            """
+            use std::io;
+            use std::slab;
+
+            fn main() -> error? {
+                let table: *u8 = slab::new(4);
+                if table == null { ret error("no table"); }
+                let first: i64 = slab::insert(table, 11);
+                let second: i64 = slab::insert(table, 22);
+                let removed, remove_err = slab::remove(table, first);
+                io::println(removed);
+                io::println(remove_err == null);
+                let value, get_err = slab::get(table, 0);
+                io::println(value);
+                io::println(get_err != null);
+                let _gone, again = slab::remove(table, 0);
+                io::println(again != null);
+                let set_err: error? = slab::set(table, 0, 7);
+                io::println(set_err != null);
+                io::println(slab::contains(table, 0));
+                let live, live_err = slab::get(table, second);
+                io::println(live);
+                io::println(live_err == null);
+                slab::free(table);
+                ret null;
+            }
+            """
+        )
+        self.assertEqual(lines, ["11", "true", "0", "true", "true", "true", "false", "22", "true"])

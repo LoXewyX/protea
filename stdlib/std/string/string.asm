@@ -13,6 +13,17 @@ string_true: db "true"
 string_false: db "false"
 string_replacement: db 0xef, 0xbf, 0xbd
 
+; The two characters of every value below 100, in order: `string_append_i64`
+; turns a remainder into its two digits with one 16-bit load instead of two
+; more multiply-and-subtract steps.
+align 2
+string_digit_pairs:
+%assign string_digit 0
+%rep 100
+    db '0' + string_digit / 10, '0' + string_digit % 10
+    %assign string_digit string_digit + 1
+%endrep
+
 section .bss
 alignb 1
 ; 0 = not detected, 1 = unavailable, 2 = available. Written only with the
@@ -751,12 +762,19 @@ string_truncate:
     ret
 
 ; (builder: i8[], value: i64) -> bool. Handles INT64_MIN without overflow.
+;
+; The digits cost one chain of `mul`-then-shift each, so the loop emits two
+; digits per step and takes them from `string_digit_pairs`. A quotient by 100
+; has no exact 64-bit reciprocal, but it has one in 32 bits
+; (`0x51EB851F`, `shr edx, 5`, exact for every unsigned 32-bit input), so the
+; rare value at or above 2^32 is peeled one digit at a time with the exact
+; 64-bit reciprocal of ten and the fast loop then finishes it. The builder
+; stays in RDI throughout: the loop only borrows RAX, RCX, RDX, R9, R10 and
+; R11, so no callee-saved register needs saving.
 string_append_i64:
     push rbp
     mov rbp, rsp
-    push r12
-    sub rsp, 40
-    mov r12, rdi
+    sub rsp, 32
     mov rax, rsi
     xor r8d, r8d
     test rax, rax
@@ -764,12 +782,16 @@ string_append_i64:
     mov r8b, 1
     neg rax
 .append_i64_digits:
-    lea rsi, [rbp - 16]
+    lea rsi, [rbp - 9]
+    lea r11, [rel string_digit_pairs]
+    mov r10, rax
+    shr r10, 32
+    jz .append_i64_pairs
     ; Divide by ten with the reciprocal instead of `div`: the 64-bit divide is
     ; 20-40 cycles per digit and dominates a ten-digit number. `mul` plus the
     ; shift is the exact unsigned quotient for every 64-bit input.
     mov r9, 0xCCCCCCCCCCCCCCCD
-.append_i64_convert:
+.append_i64_wide:
     mov r10, rax
     mul r9
     shr rdx, 3
@@ -780,21 +802,47 @@ string_append_i64:
     mov byte [rsi], r10b
     dec rsi
     mov rax, rdx
-    test rax, rax
-    jnz .append_i64_convert
+    mov r10, rax
+    shr r10, 32
+    jnz .append_i64_wide
+.append_i64_pairs:
+    mov r9, 0x51EB851F
+.append_i64_pair:
+    cmp rax, 100
+    jb .append_i64_tail
+    mov r10d, eax
+    mul r9d
+    shr edx, 5
+    imul ecx, edx, 100
+    sub r10d, ecx
+    movzx ecx, word [r11 + r10 * 2]
+    mov word [rsi - 1], cx
+    sub rsi, 2
+    mov eax, edx
+    jmp .append_i64_pair
+.append_i64_tail:
+    movzx ecx, word [r11 + rax * 2]
+    cmp rax, 10
+    jb .append_i64_single
+    mov word [rsi - 1], cx
+    sub rsi, 2
+    jmp .append_i64_sign
+.append_i64_single:
+    mov cl, byte [r11 + rax * 2 + 1]
+    mov byte [rsi], cl
+    dec rsi
+.append_i64_sign:
     test r8b, r8b
     jz .append_i64_ready
     mov byte [rsi], '-'
     dec rsi
 .append_i64_ready:
     lea rsi, [rsi + 1]
-    lea rdx, [rbp - 16]
+    lea rdx, [rbp - 9]
     sub rdx, rsi
     inc rdx
-    mov rdi, r12
     call array_append_bytes
-    add rsp, 40
-    pop r12
+    add rsp, 32
     pop rbp
     ret
 

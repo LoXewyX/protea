@@ -65,6 +65,12 @@ mismo AST. Lo que quedó pendiente, por orden de rentabilidad:
    memoria ya evita el reparseo dentro de una compilación.
 4. **Codegen de `match` con rangos** (two `cmp` per range) es una ineficiencia
    de runtime, no de build; ver `benchmarks/range_match/RESULTS.md`.
+   **Hecho 2026-12-20:** las bandas contiguas y ordenadas se bajan a una
+   comparación por banda; el benchmark ya trae columnas de C y Rust. La misma
+   ronda quitó el `jmp` de cada brazo a la etiqueta de retorno compartida (un
+   `jmp` a un `ret` pelado es ese `ret`), actualiza los locales `u64` en sitio,
+   hoistea las dos constantes anchas del bucle LCG y usa `imul` de tres
+   operandos: `match` 20 → 17 ns y el bucle de llamada al nivel de C (2-3 ns).
 
 ## Limpiezas aplicadas en `orb_drift`
 
@@ -189,8 +195,91 @@ Pendiente, por orden de rentabilidad:
 
 1. Punto fijo del peephole por fragmento: hoy se llama 4 veces sobre todo el
    ensamblado; saltar los fragmentos que ya no cambian ahorraría las pasadas
-   finales (unos 2 s).
-2. Codegen por función en paralelo (requiere separar el estado compartido del
+   finales (unos 2 s). **Hecho 2026-12-19:** cada fragmento recuerda su
+   resultado por contenido (y por los conteos de slots que él mismo nombra),
+   y el pegado final de colas se memoiza; ver la actualización de abajo.
+2. Portar `_peephole_chunk` al acelerador Rust, en una llamada por lote de
+   fragmentos. **Hecho 2026-12-20:** ver la actualización de abajo.
+3. Codegen por función en paralelo (requiere separar el estado compartido del
    `Compiler`).
-3. Combinar los walks repetidos de `allocation.py` (`collect_vars`,
+4. Combinar los walks repetidos de `allocation.py` (`collect_vars`,
    `inspect_function`, `collect_struct_temps`, ...) en una sola pasada.
+
+## Actualización 2026-12-19: el peephole recuerda cada fragmento
+
+`compiler.py` repite `peephole_assembly` hasta que el texto deja de cambiar.
+En `orb_drift` hacen falta cuatro pasadas, y las pasadas 3 y 4 reescribían los
+611 fragmentos para producir casi el mismo texto: la 3 solo cambiaba 3,5 KB.
+
+Ahora `peephole_assembly` guarda, por fragmento y por contenido:
+
+- el resultado de `fold_dead_copy_xor` (clave: el texto del fragmento);
+- el resultado de `_peephole_chunk` (clave: el texto del fragmento más los
+  conteos de slots de frame que ese fragmento nombra, que es lo único que lee
+  del recuento global);
+- los últimos cuatro resultados de `_fuse_tail_loop_backedges`.
+
+Las cachés están acotadas (4096 fragmentos, 4 fusiones) y se vacían en vez de
+crecer, y el pool de procesos sigue recibiendo solo los fragmentos pendientes.
+Medido en el mismo proceso sobre el mismo ensamblado de `orb_drift` (611
+fragmentos, 3,4 MB), tres pasadas alternas de cada versión:
+
+| Punto fijo del peephole | Antes | Después |
+|---|---|---|
+| 4 pasadas | 3,55-3,96 s (mediana 3,66) | 2,71-2,85 s (mediana 2,79) |
+
+El ensamblado resultante es idéntico byte a byte. La compilación completa
+`build --force` pasó de 20,1 s a 18,7 s en ejecuciones sueltas, que está dentro
+de la dispersión de esta máquina; solo el punto fijo del peephole es una medida
+repetida. Prueba: `test_peephole_chunk_cache_reproduces_the_fresh_result`.
+
+## Actualización 2026-12-20: el peephole vive en Rust
+
+`_peephole_chunk` era la función más costosa del peephole: 940 líneas de
+patrones locales sobre un ensamblado que ya estaba partido en fragmentos
+independientes. Es una función pura del texto del fragmento (más los conteos
+de slots de frame), así que ahora está portada a Rust en
+`rust/protea_accel/src/peephole.rs`, junto con las ayudas que usa:
+`_split_assembly`, `_instruction_registers`, `_live_after_lines`,
+`_rax_dead_after`, `_register_live_after` y `_flags_replaced_before_read`.
+
+`peephole_assembly` ya no necesita el pool de procesos para reescribir: manda
+en una sola llamada todos los fragmentos pendientes a `peephole_chunks`, que
+reparte los fragmentos con rayon. Si la extensión no está disponible, la ruta
+Python (con su pool) sigue siendo el respaldo.
+
+Medido en el mismo proceso sobre el mismo ensamblado de `orb_drift` (611
+fragmentos, 3,4 MB), tres pasadas alternas de cada versión:
+
+| Punto fijo del peephole | Pool de procesos | Rust |
+|---|---|---|
+| 4 pasadas | 2,66-2,71 s (mediana 2,68) | 1,32-1,45 s (mediana 1,33) |
+
+El ensamblado resultante es idéntico byte a byte: los 611 fragmentos coinciden
+en la primera pasada, y una `build --force` completa reprodujo 1401
+reescrituras de fragmento en sus cuatro pasadas sin una sola diferencia.
+Prueba: `test_native_peephole_chunk_matches_the_python_reference`.
+
+## Actualización 2026-12-20: el peephole reenvía `store`s y termina en el destino
+
+Dos reglas nuevas en `_peephole_chunk` (y en su gemelo `peephole.rs`) alargan el
+mismo pase, así que el coste por fragmento es unas pocas comparaciones más:
+
+1. `mov <slot>, R` seguido de `mov D, <slot>` se convierte en `mov D, R`, y el
+   `store` se cae cuando ese slot no tiene otro lector en el fragmento. La
+   ventana se corta en la primera rama, etiqueta o `call`, y en cuanto una línea
+   escribe `R` o toca el slot.
+2. `mov R, S` / operaciones sobre `R` / `mov D, R` pasa a hacer las operaciones
+   sobre `D`: el registro construido tiene que morir justo después de la copia
+   (un `call` mata los volátiles del llamante), `D` no puede aparecer antes de
+   recibir el valor y ninguna mención de la familia puede usar otro alias
+   (`al`, `eax`), porque el rename sólo sustituye tokens de 64 bits.
+
+Cómo comprobar que no se desvía del motor nativo: el ensamblado de
+`benchmarks/range_match` sale idéntico por las dos rutas
+(`diff` de `--emit-asm` con y sin `protea_accel.so`). Las reglas también bajaron
+tres instrucciones del bucle caliente del benchmark (16 → 13) y el total de
+instrucciones del programa un 10 %; los ciclos, en cambio, dependen del lugar
+donde cae el bucle, y por eso `loops.py` lo alinea a 64 bytes (medido: 2,30 G a
+16, 2,37 G a 32 y 2,24 G a 64 para el mismo cuerpo). Detalle en
+`benchmarks/range_match/RESULTS.md`.

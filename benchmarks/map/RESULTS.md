@@ -225,3 +225,49 @@ taskset -c 0 /tmp/map_bench
 
 The JSON phases still run in `benchmarks/map/benchmark.p`, which now also runs
 the hashmap and btree sections; every `checksum` line must read `9990020`.
+
+## 2026-12-19: Protea `std::hashmap` after the assembly probe
+
+The hashmap row in the table above (99/94/95/91) predates the assembly probe in
+`stdlib/std/hashmap/hashmap.asm`. A fresh build of the same benchmark, three
+pinned `-O2` runs, now prints `hashmap insert 62 ns/op, lookup 61 ns/op,
+update 69 ns/op, remove 61 ns/op` with the same `checksum 9990020` (medians:
+62/62/69/62). The C and Rust rows were not measured in that session, so only the
+Protea row should be compared this way; the A/B is in
+`benchmarks/containers/RESULTS.md`.
+
+## 2026-12-19: field counters as one memory update
+
+`ref.field += 1` used to stage the address, load, add and store back through a
+temporary; the new codegen fold emits `inc qword [reg + offset]`. A whole-program
+`perf stat -e instructions:u` on the same binary pair (same source, two
+compiler revisions) reads **551 489 314 -> 543 387 007** (-1.5%). Twelve
+alternating pinned runs of each binary put every `json`, `hashmap` and `btree`
+row inside the run-to-run scatter of this host (+/- 2-5%, with the sign of the
+small deltas flipping when the run order is reversed), so no row is claimed as
+faster. `std::hashmap` reads 62/62/69/64 ns and the checksum is still `9990020`.
+
+## 2026-12-19: inlining the `inline fn` getters that take a reference
+
+`std::map` keeps its entry words behind `map: &Map`, and every access went
+through a helper such as `entry_word(map, entry, 2)`. Those helpers were
+declared `inline fn`, but the inliner only accepted scalar parameters, so each
+probe built a frame and reloaded the handle from the stack. The inliner now
+accepts a reference parameter when the body is one expression of pure loads
+(`docs/codegen-audit.md`, 14), and every `entry_*`/`bucket_word` call in this
+benchmark is gone: the getters expand to `mov`/`lea` plus the index arithmetic.
+
+Same source, two compiler revisions of the same tree, pinned to one core, five
+alternating runs (`-O2`); every `checksum` line is still `9990020`:
+
+| Phase | before | after |
+|---|---:|---:|
+| `json insert` | 1 423 | 1 410 |
+| `json lookup` | 218 | 204 |
+| `json update` | 380 | 360 |
+| `json remove` | 306 | 266 |
+
+ns per operation, median of five. A whole-program
+`perf stat -e instructions:u` pair reads **549 303 299 -> 532 054 833**
+(-2.5%). The `hashmap` and `btree` rows do not move: `std::hashmap` probes
+through assembly, and `btree` has no `inline fn` getters left to expand.

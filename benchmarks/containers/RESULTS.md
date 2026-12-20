@@ -23,9 +23,9 @@ agree before the numbers can be compared.
 
 | Implementation | N | insert | lookup | update | remove |
 |---|---:|---:|---:|---:|---:|
-| `std::hashmap` (Protea) | 1 000 | 100 | 98 | 96 | 99 |
-| `std::hashmap` (Protea) | 10 000 | 114 | 115 | 113 | 115 |
-| `std::hashmap` (Protea) | 50 000 | 127 | 131 | 128 | 129 |
+| `std::hashmap` (Protea) | 1 000 | 62 | 39 | 58 | 38 |
+| `std::hashmap` (Protea) | 10 000 | 74 | 50 | 68 | 50 |
+| `std::hashmap` (Protea) | 50 000 | 72 | 51 | 68 | 51 |
 | C open addressing + FNV-1a | 1 000 | 44 | 26 | 29 | 44 |
 | C open addressing + FNV-1a | 10 000 | 61 | 43 | 45 | 61 |
 | C open addressing + FNV-1a | 50 000 | 61 | 45 | 49 | 65 |
@@ -58,7 +58,7 @@ why it is measured on its own:
 
 | Format `k<i>` into a reused buffer | N = 1 000 | N = 10 000 | N = 50 000 |
 |---|---:|---:|---:|
-| Protea (`append_str` + `append_i64`) | 27 | 29 | 30 |
+| Protea (`append_str` + `append_i64`) | 20 | 18 | 19 |
 | C (manual digits) | 10 | 12 | 15 |
 | Rust (manual digits, `String::push`) | 10 | 15 | 18 |
 
@@ -71,6 +71,29 @@ and the slot-region helpers recompute their base pointers on every probe -- but
 that is code reading, not a measurement, and it is the next thing to attack.
 Against Rust's default hasher the table itself is slower (SipHash-1-3 costs
 ~45 ns more per lookup than FNV at 50 000 members): 101-131 ns against 50-95 ns.
+
+## 2026-12-19: assembly probe hot path
+
+`std::hashmap` now performs the hash, key comparison and open-addressing probe
+in `stdlib/std/hashmap/hashmap.asm`. The lookup helpers avoid the per-call
+`hash_string`/`key_equals` frames and keep the slot loop in registers; the
+source path, layout, growth and fallback semantics are unchanged.
+
+Interleaved A/B on the same host (`taskset -c 0`, `-O2`, median of three runs,
+ns per operation), old binary against the new one:
+
+| `std::hashmap` | N | insert | lookup | update | remove |
+|---|---:|---:|---:|---:|---:|
+| before | 1 000 | 68 | 63 | 64 | 65 |
+| after | 1 000 | 59 | 47 | 54 | 48 |
+| before | 10 000 | 82 | 78 | 79 | 79 |
+| after | 10 000 | 74 | 61 | 68 | 62 |
+| before | 50 000 | 77 | 77 | 75 | 77 |
+| after | 50 000 | 73 | 65 | 70 | 67 |
+
+Checksums are identical. The improvement is mostly in lookup/remove (about
+17-26%) and update (about 10-16%); insert still pays the growth check and key
+copy on the source path.
 
 ## JSON text maps
 
@@ -187,3 +210,99 @@ codegen bug: the base pointer was staged in R10 and the division lowering
 clobbered it. `gen_addr` now stages the base on the stack when the index
 subtree contains `/`, `%`, a shift or a call; the benchmark is the regression
 case, and `test_pointer_subscript_with_division_keeps_its_base` pins it.
+
+## 2026-12-19: reference-parameter `inline fn` helpers
+
+The note above said closing the gap needed an inliner that accepts
+reference-argument leaf helpers. It now does (`docs/codegen-audit.md`, 14): an
+explicit `inline fn` with a `&T`/`&mut T`/`&str` parameter and a scalar result
+expands to one expression of pure loads (field reads, subscripts) and
+arithmetic. `std::map` was the container that could use it, because its
+`entry_*`/`bucket_word` getters are exactly that shape.
+
+Same source, two compiler revisions of the same tree, pinned to one core, three
+alternating runs (`-O2`), `std::map` with 5 000 members, ns per operation
+(median of three); every `checksum` line is unchanged:
+
+| `std::map` | before | after |
+|---|---:|---:|
+| insert | 1 208 | 1 183 |
+| lookup | 144 | 127 |
+| update | 391 | 310 |
+| remove | 229 | 184 |
+
+`std::hashmap` does not move (74-77 / 65-67 / 69-71 / 65-67 ns): its probe is
+`find` in `.p` source, which is not declared `inline fn`, plus `key_equals` and
+`hash_string` in `hashmap.asm`. Inlining `find` would need a cost model for a
+loop body with stores, which this inliner does not have.
+
+## Actualización 2026-12-20: por qué estas filas son las peores, y qué se arregló
+
+Estas son las filas más desfavorables del proyecto: Protea paga 1,2x a 1,5x lo
+de C en `insert`, `lookup` y `update`, y hasta 1,75x lo de Rust con FNV. Se
+volvió a medir todo con el compilador de hoy (la tabla de arriba ya está
+actualizada; las cifras anteriores, 114 ns de `insert` a 10 000 miembros, eran
+de antes de que el inliner aceptara hojas con argumentos por referencia).
+
+Medido con `perf stat` y parcheando el ensamblado a mano, la diferencia se
+reparte así a 10 000 miembros:
+
+| Parte | Coste | Qué es |
+|---|---:|---|
+| formateo de la clave (`clear` + `append_str` + `append_i64`) | 17 ns | entra en **todas** las filas |
+| marco de `find` (pila y organización de argumentos) | 4 ns | `get_or` -> `find` -> `hashmap_find`: tres marcos por consulta |
+| sonda (`hashmap_find`: 5 `push`/`pop`, FNV por bytes, `repe cmpsb`) | ~20 ns | el resto de la consulta |
+
+Lo que se arregló en esta ronda:
+
+`string_append_i64` (`stdlib/std/string/string.asm`) escribe **dos dígitos por
+iteración** con una tabla de 100 pares y la magia exacta de 32 bits
+(`0x51EB851F`, `shr edx, 5`), y sólo cae al bucle de un dígito con la magia de
+64 bits cuando el valor no cabe en 32 bits (más de diez dígitos). Además no
+guarda registros callee-saved: el constructor se queda en RDI. En el bucle
+aislado baja las instrucciones un 16 % y en estas filas el formateo pasa de
+21-24 a 18-20 ns (`dict`, que formatea dos claves por vuelta, de 48 a 37 ns).
+En ciclos del bucle aislado la diferencia está dentro del ruido: ese bucle está
+limitado por latencia y saltos, no por instrucciones.
+
+Se probó también a quitar el booleano materializado de un `if` cuya
+comparación no se puede nombrar en una instrucción (un cast de una carga, por
+ejemplo): el ensamblado del bucle escalar de `hashset` pasaba de 13 a 10
+instrucciones por byte, pero los ciclos no cambiaban y además rompía la regla
+de paridad entre los dos ports del peephole (ver `docs/codegen-audit.md` §25).
+Se revirtió.
+
+Lo que quedaba y se cerró después de escribir lo anterior (medianas de tres
+pasadas del binario final, `-O2`, 10 000 miembros, ns por operación):
+
+| `std::hashmap`, 10 000 | antes | después |
+|---|---:|---:|
+| insert | 73 | 74 |
+| lookup | 63 | 50 |
+| update | 68 | 68 |
+| remove | 62 | 50 |
+
+`insert` y `update` no se mueven (su coste está en el crecimiento de la tabla y
+en la copia de la clave, no en la sonda). `lookup` y `remove` bajan un 20 %,
+y con `remove` en 50 ns la tabla supera a la de C (61-65 ns); `lookup` queda en
+1,2x C y 1,4x Rust con FNV:
+
+**La sonda no usa marcos.** `hashmap_find` guardaba cinco registros callee-saved
+(diez `push`/`pop`) sólo porque `repe cmpsb` necesita RDI, RSI y RCX a la vez, y
+el arranque de esa instrucción se paga en cada ranura candidata con claves de
+dos a cinco bytes. Ahora vive entera en registros volátiles (RDI ranuras, RDX
+máscara, RSI origen, R8 longitud, R9 hash, R10 ranura; RAX, RCX y R11 de
+trabajo), compara de cuatro en cuatro bytes con base fija e índice en RAX, hace
+la cola byte a byte, y acota la sonda comparando la ranura siguiente con la de
+partida (`and rax, rdx; cmp r10, rax`) en vez de llevar un contador.
+
+**Salto final con puntero.** `hashmap::find` era el envoltorio que quedaba:
+`get_or` -> `find` -> `hashmap_find`, tres marcos por consulta. El generador de
+código sólo hacía `ret f(...)` -> `jmp f` con argumentos escalares. Ahora acepta
+punteros si no pueden apuntar al marco que se libera (parámetros y globales, no
+`&local`), y `find` termina en `lea rsp, [rbp-16]; pop r12; pop rbx; leave; jmp
+hashmap_find`. El resto del hueco de `lookup` son los `push` y los duplicados
+del reparto de argumentos que hace `find` antes del salto.
+
+Sigue sin cerrarse la mitad del hueco de ramas: cada consulta pasa por
+`get_or` y `find` porque el inliner no acepta un cuerpo con bucles y tiendas.

@@ -467,6 +467,12 @@ class XmmMixin:
         """
         bits = scalar_size(typ) * 8
         value = 0 if right.get("kind") == "null" else int(right["value"])
+        if op == "&" and self._drop_mask_after_logical_shift(left, typ, value):
+            # `(x >> 54) & 2047` on a u64 keeps no bit the shift already
+            # dropped, so the mask is dead. Generate the shift only.
+            self.gen_expr(left)
+            self._normalize_register("rax", typ)
+            return
         self.gen_expr(left)
         if op in ("<<", ">>", ">>>"):
             count = value & (bits - 1)
@@ -481,16 +487,44 @@ class XmmMixin:
                 self.emit(f"btr rax, {bits - 1}")
                 self._normalize_register("rax", typ)
                 return
-            if not -(1 << 31) <= value < (1 << 31):
-                self.emit(f"mov r10, {value & ((1 << 64) - 1)}")
-                operand = "r10"
+            in_register = not -(1 << 31) <= value < (1 << 31)
+            if in_register:
+                # A loop literal already hoisted into a preserved register
+                # costs no per-iteration `mov` here.
+                const_reg = self.loop_constant_regs.get(value)
+                if const_reg is not None:
+                    operand = const_reg
+                else:
+                    self.emit(f"mov r10, {value & ((1 << 64) - 1)}")
+                    operand = "r10"
             else:
                 operand = str(value)
-            if op == "*" and operand != "r10":
+            if op == "*" and not in_register:
                 self.emit(f"imul rax, rax, {operand}")
             else:
                 self.emit(f"{mnemonic} rax, {operand}")
         self._normalize_register("rax", typ)
+
+    @staticmethod
+    def _drop_mask_after_logical_shift(left: dict[str, Any], typ: Any, mask: int) -> bool:
+        """Whether `(left >> k) & mask` can drop the mask.
+
+        A logical right shift of an unsigned value by `k` keeps `bits - k`
+        low bits, so any mask that covers those bits already is a no-op.
+        """
+        if is_signed_integer(typ) or left.get("kind") != "binary":
+            return False
+        if left.get("op") not in (">>", ">>>"):
+            return False
+        shift = left.get("right") or {}
+        if shift.get("kind") != "int":
+            return False
+        bits = scalar_size(typ) * 8
+        count = int(shift["value"]) & (bits - 1)
+        if count <= 0:
+            return False
+        remaining = bits - count
+        return mask >= (1 << remaining) - 1
 
     def _active_xmm_homes(self) -> dict[str, str]:
         """f64 locals that currently have an XMM home, innermost loop last."""

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +8,8 @@ from pathlib import Path
 from protea.driver import compile_source
 from protea.errors import ProteaError
 from protea.path_aliases import parse_path_aliases
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class ProteaModuleImportTests(unittest.TestCase):
@@ -2030,3 +2033,134 @@ class ProteaStandardModuleDescriptorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModuleGlobalArrayTests(unittest.TestCase):
+    """Module-level fixed arrays keep a literal table in static data."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="protea-global-array-")
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write(self, name: str, source: str) -> Path:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(source, encoding="utf-8")
+        return path
+
+    def compile(self, source: str):
+        path = self.write("main.p", source)
+        return compile_source(path, dump_ir=True, optimize_level=2)
+
+    def run_program(self, source: str) -> str:
+        path = self.write("main.p", source)
+        executable = self.root / "main"
+        compiled = subprocess.run(
+            [str(ROOT / "proteac.py"), str(path), "-O2", "--cpu", "baseline", "-o", str(executable)],
+            cwd=ROOT,
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+        if compiled.returncode:
+            raise AssertionError(compiled.stderr or compiled.stdout)
+        return subprocess.run([str(executable)], check=True, text=True, capture_output=True).stdout
+
+    def test_literal_global_array_is_emitted_as_static_data(self):
+        self.write(
+            "tables.p",
+            "pub let WEIGHTS: f64[3] = [0.5, -1.25, 4.0];",
+        )
+        asm, _imports, _ir = self.compile("""
+            use "tables.p" as tables;
+            fn main() {
+                var index: i64 = 1;
+                @unused var picked: f64 = tables::WEIGHTS[index];
+            }
+        """)
+        self.assertIn("__protea_mod_tables__WEIGHTS: dq 0x", asm)
+        self.assertIn("[rel __protea_mod_tables__WEIGHTS", asm)
+
+    def test_global_array_reads_every_element_type(self):
+        self.write(
+            "tables.p",
+            """
+            pub let F64S: f64[3] = [0.5, -1.25, 4.0];
+            pub let I64S: i64[3] = [1, -2, 1099511627776];
+            pub let BYTES: u8[3] = [72, 0, 255];
+            pub let FLAGS: bool[3] = [true, false, true];
+            pub let EMPTY: i64[2];
+            """,
+        )
+        output = self.run_program("""
+            use std::io;
+            use "tables.p" as tables;
+
+            fn main() {
+                var index: i64 = 1;
+                io::println(tables::F64S[index], " ", tables::F64S[index + 1]);
+                io::println(tables::F64S[0], " ", tables::F64S[1], " ", tables::F64S[2]);
+                io::println(tables::I64S[0], " ", tables::I64S[1], " ", tables::I64S[2]);
+                io::println(tables::BYTES[0], " ", tables::BYTES[1], " ", tables::BYTES[2]);
+                io::println(tables::FLAGS[0], " ", tables::FLAGS[1], " ", tables::FLAGS[2]);
+                io::println(tables::EMPTY[0], " ", tables::EMPTY[1]);
+            }
+        """)
+        self.assertEqual(
+            output.splitlines(),
+            ["-1.25 4", "0.5 -1.25 4", "1 -2 1099511627776", "72 0 255", "true false true", "0 0"],
+        )
+
+    def test_mutable_global_array_can_be_written(self):
+        self.write("tables.p", "pub var COUNTERS: i64[2] = [10, 20];")
+        output = self.run_program("""
+            use std::io;
+            use "tables.p" as tables;
+
+            fn main() {
+                tables::COUNTERS[1] = tables::COUNTERS[0] + 5;
+                io::println(tables::COUNTERS[0], " ", tables::COUNTERS[1]);
+            }
+        """)
+        self.assertEqual(output.split(), ["10", "15"])
+
+    def test_global_array_accepts_a_module_constant_item(self):
+        self.write(
+            "tables.p",
+            """
+            const CHUNK: i64 = 7;
+            pub let EDGES: i64[3] = [CHUNK, -CHUNK, 0];
+            """,
+        )
+        output = self.run_program("""
+            use std::io;
+            use "tables.p" as tables;
+
+            fn main() {
+                io::println(tables::EDGES[0], " ", tables::EDGES[1], " ", tables::EDGES[2]);
+            }
+        """)
+        self.assertEqual(output.split(), ["7", "-7", "0"])
+
+    def test_global_array_rejects_a_length_mismatch(self):
+        self.write("tables.p", "pub let SHORT: i64[4] = [1, 2];")
+        with self.assertRaisesRegex(ProteaError, r"the initializer has 2 values but the array holds 4"):
+            self.compile("""
+                use "tables.p" as tables;
+                fn main() {
+                    @unused var first: i64 = tables::SHORT[0];
+                }
+            """)
+
+    def test_global_array_rejects_a_computed_initializer(self):
+        self.write("tables.p", "pub let SHIFTED: i64[2] = [1, 2 * 3];")
+        with self.assertRaisesRegex(ProteaError, r"array initializer must be a literal list"):
+            self.compile("""
+                use "tables.p" as tables;
+                fn main() {
+                    @unused var first: i64 = tables::SHIFTED[0];
+                }
+            """)

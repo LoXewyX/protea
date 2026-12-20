@@ -38,6 +38,14 @@ extern array_static_realloc
 
 section .rodata
 slab_null_error:  db "slab: null table", 0
+; Read-only probe header used by inlined loops when the table pointer is null:
+; touched=0 rejects every get/remove slot and free_head=-1 rejects insert, so
+; the inline fast path always falls to the slow block, which calls the runtime
+; with the original null table. The slots pointer is never dereferenced.
+align 8
+global protea_slab_null_probe
+protea_slab_null_probe:
+    dq 0, 0, 0, -1, 0, 0, 0, 0
 slab_slot_error:  db "slab: slot out of range", 0
 slab_stale_error: db "slab: stale handle", 0
 
@@ -184,10 +192,9 @@ global protea_slab_get
 protea_slab_get:
     test rdi, rdi
     jz .get_null
-    test rsi, rsi
-    jz .get_stale
     mov rax, rsi
     shr rax, 32
+    jz .get_stale
     mov r8d, esi
     cmp r8, [rdi + 16]
     jae .get_stale
@@ -214,10 +221,9 @@ global protea_slab_remove
 protea_slab_remove:
     test rdi, rdi
     jz .remove_null
-    test rsi, rsi
-    jz .remove_stale
     mov rax, rsi
     shr rax, 32
+    jz .remove_stale
     mov r8d, esi
     cmp r8, [rdi + 16]
     jae .remove_stale
@@ -249,10 +255,9 @@ global protea_slab_set
 protea_slab_set:
     test rdi, rdi
     jz .set_null
-    test rsi, rsi
-    jz .set_stale
     mov r8, rsi
     shr r8, 32
+    jz .set_stale
     mov r9d, esi
     cmp r9, [rdi + 16]
     jae .set_stale
@@ -277,8 +282,6 @@ global protea_slab_contains
 protea_slab_contains:
     test rdi, rdi
     jz .contains_false
-    test rsi, rsi
-    jz .contains_false
     mov r8d, esi
     cmp r8, [rdi + 16]
     jae .contains_false
@@ -288,6 +291,7 @@ protea_slab_contains:
     add rcx, r9
     mov rax, rsi
     shr rax, 32
+    jz .contains_false
     cmp [rcx + 8], rax
     sete al
     movzx eax, al

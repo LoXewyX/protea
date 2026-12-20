@@ -92,3 +92,36 @@ taskset -c 0 /tmp/hashmap_bench
 Each line ends in ns per operation for that phase; `checksum` guards against
 dead-code removal. The `std::map` row comes from the same binary, so both
 containers run under the same CPU state.
+
+## 2026-12-19: `allocate` zeroes whole words
+
+`prof` on the 50 000-member binary put 21 % of cycles in the byte loop that
+zeroes a new table in `allocate`: `mov byte [r15], al` plus the bounds load,
+the null check of the storage pointer and the counter, ten instructions per
+byte. The table is 8-byte aligned and every size is a multiple of 8, so one
+`mov qword` clears eight bytes.
+
+The loop now steps `*i64` and only walks the leftover bytes (none in practice,
+the tail keeps the function correct for an unusual capacity). Same source and
+two compiler revisions of the same tree, pinned to one core, seven alternating
+runs (`-O2`), median, ns per operation:
+
+| Members | Phase | before | after |
+|---|---|---:|---:|
+| 1 000 | insert | 65 | 65 |
+| 1 000 | lookup | 53 | 50 |
+| 10 000 | insert | 84 | 78 |
+| 10 000 | lookup | 72 | 63 |
+| 10 000 | update | 79 | 70 |
+| 10 000 | remove | 71 | 62 |
+| 50 000 | insert | 86 | 81 |
+| 50 000 | lookup | 74 | 68 |
+
+Every `checksum` line is unchanged (`6504845000`). The reliable part is the
+work count: whole-program `perf stat -e instructions:u` moves **1.03 G ->
+0.71 G** (-31 %) and `cycles:u` 152 M -> 139 M (-9 %). The 1 000 and 50 000 rows
+are inside the run-to-run scatter of this host, so they are not a speedup; the
+10 000 rows read 10-12 % better but a phase that only reads the table should
+not care, which is why the instruction count and not those rows is the claim.
+`benchmarks/dict` has the same loop and the same change: 48.40 G -> 48.27 G
+(-0.26 %), wall clock flat, checksums `29445000` and `33889000` unchanged.

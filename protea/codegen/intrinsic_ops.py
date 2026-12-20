@@ -25,9 +25,15 @@ from ..typesys import (
     RangeType,
     UnionType,
     is_float_type,
+    is_integer_type,
     is_unsigned_integer,
     scalar_size,
 )
+
+
+# Registers that a pure scalar expression never borrows: it only writes RAX,
+# R10 and R11, and RCX as a variable shift count.
+_BRANCHLESS_STABLE_REGS = frozenset({"rbx", "rdx", "rsi", "rdi", "r8", "r9", "r12", "r13", "r14", "r15"})
 
 
 class IntrinsicOpsMixin:
@@ -698,6 +704,104 @@ class IntrinsicOpsMixin:
             return None
         return scrutinee_type, cases, wildcard
 
+    def _branchless_range_arms(
+        self, node: dict[str, Any]
+    ) -> tuple[str, list[tuple[int, Any]], Any, int] | None:
+        """Ordered contiguous range arms that a `cmov` cascade can select.
+
+        Every arm must be one unguarded range pattern whose band continues the
+        previous one, with a pure integer body, and the last arm a wildcard. A
+        gap or an overlap breaks the cascade (a value in the gap would take the
+        next band), so those keep the compare chain.
+        """
+        scrutinee_type = self.expr_type(node["value"])
+        if scrutinee_type not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"):
+            return None
+        if self.expr_type(node) not in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "char", "bool"):
+            return None
+        arms = node["arms"]
+        if len(arms) < 4:
+            return None
+        bands: list[tuple[int, Any]] = []
+        last_end: int | None = None
+        wildcard = None
+        for index, arm in enumerate(arms):
+            if arm.get("guard") is not None or arm.get("_binding") is not None or arm.get("value") is None:
+                return None
+            patterns = arm.get("patterns", [])
+            if len(patterns) != 1:
+                return None
+            pattern = patterns[0]
+            kind = pattern.get("pattern_kind")
+            if kind == "wildcard":
+                if index != len(arms) - 1 or not is_pure_scalar_expression(arm["value"]):
+                    return None
+                wildcard = arm["value"]
+                continue
+            if kind != "range" or not is_pure_scalar_expression(arm["value"]):
+                return None
+            start = int(pattern["start"])
+            end = int(pattern["end"]) if bool(pattern["inclusive"]) else int(pattern["end"]) - 1
+            if start > end:
+                return None
+            if last_end is not None and start != last_end + 1:
+                return None
+            bands.append((start, arm["value"]))
+            last_end = end
+        if wildcard is None or len(bands) < 3 or len(bands) > 12 or last_end is None:
+            return None
+        cost = sum(arm_value_cost(value) for _start, value in bands) + arm_value_cost(wildcard)
+        if cost > 32:
+            return None
+        return scrutinee_type, bands, wildcard, last_end
+
+    def _try_gen_branchless_range_match(
+        self, node: dict[str, Any], reg: str, scrutinee: tuple[str, str]
+    ) -> bool:
+        """Select one of a run of contiguous range bands with `cmov`.
+
+        The bands are ordered and contiguous, so a value belongs to the highest
+        band whose start it reaches: evaluating every band value and keeping the
+        last one whose start the scrutinee passes gives the same answer without
+        a chain of branches that mispredicts once per call on a random stream.
+        A final compare sends the values above the run back to the wildcard.
+        """
+        if scrutinee[0] != "reg":
+            return False
+        # The scrutinee is read after each band value is evaluated, so it must
+        # not live in a register that pure scalar code borrows (RAX, R10, R11
+        # and RCX as a shift count).
+        if reg not in _BRANCHLESS_STABLE_REGS:
+            return False
+        plan = self._branchless_range_arms(node)
+        if plan is None:
+            return False
+        scrutinee_type, bands, wildcard, last_end = plan
+        used = {name for kind, name in self.active_temps if kind == "reg"}
+        free = [name for name in self.temp_regs if name not in used and name not in self.reserved_loop_regs]
+        if not free:
+            return False
+        self.gen_expr(wildcard)
+        selection = self.save_rax_temp()
+        if selection[0] != "reg" or not selection[1]:
+            raise ProteaError("internal compiler error: branchless range match lost its register")
+        choice = selection[1]
+        condition = "cmovae" if is_unsigned_integer(scrutinee_type) else "cmovge"
+        for start, arm_value in bands:
+            self.gen_expr(arm_value)
+            self._emit_flags_compare(("reg", reg, scrutinee_type), ("imm", start, scrutinee_type))
+            self.emit(f"{condition} {choice}, rax")
+        # Values past the last band satisfy its start, so the wildcard is
+        # evaluated once more and takes the choice back.
+        if last_end < (1 << 63) - 1:
+            self.gen_expr(wildcard)
+            self._emit_flags_compare(("reg", reg, scrutinee_type), ("imm", last_end + 1, scrutinee_type))
+            self.emit(f"{condition} {choice}, rax")
+        self.emit(f"mov rax, {choice}")
+        self.release_temp(selection)
+        self.release_temp(scrutinee)
+        return True
+
     def _try_gen_value_table_match(self, node: dict[str, Any], reg: str, scrutinee: tuple[str, str]) -> bool:
         """Dispatch a dense literal integer `match` through a `.rodata` table.
 
@@ -969,14 +1073,79 @@ class IntrinsicOpsMixin:
         self._gen_scoped_statements(block)
         self.emit("xor eax, eax")
 
+    @staticmethod
+    def _contiguous_range_bands(arms: list[dict[str, Any]]) -> tuple[set[int], dict[int, int]]:
+        """Ordered, contiguous range bands that need one comparison per band.
+
+        In a `match` over `0..=49, 50..=199, ...` a later band's lower bound is
+        already implied: reaching its test means the scrutinee passed every
+        earlier upper bound, so it is at or above the band's start. Bands must
+        be a single unguarded, non-empty range pattern; anything else breaks
+        the run. Returns the arm indices whose lower bound can be dropped and,
+        for each run's first arm, the arm that below-range values fall to.
+        """
+        starts: list[int | None] = []
+        ends: list[int | None] = []
+        for arm in arms:
+            patterns = arm.get("patterns") or []
+            pattern = patterns[0] if len(patterns) == 1 else None
+            if pattern is None or pattern.get("pattern_kind") != "range" or arm.get("guard") is not None:
+                starts.append(None)
+                ends.append(None)
+                continue
+            start = int(pattern["start"])
+            end = int(pattern["end"])
+            inclusive = bool(pattern["inclusive"])
+            if start > end or (not inclusive and start == end):
+                starts.append(None)
+                ends.append(None)
+                continue
+            starts.append(start)
+            ends.append(end if inclusive else end - 1)
+        redundant: set[int] = set()
+        fallthrough: dict[int, int] = {}
+        index = 0
+        while index < len(starts):
+            if starts[index] is None:
+                index += 1
+                continue
+            run_end = index
+            while run_end + 1 < len(starts) and starts[run_end + 1] is not None:
+                if starts[run_end + 1] != ends[run_end] + 1:  # type: ignore[operator]
+                    break
+                run_end += 1
+            if run_end > index:
+                redundant.update(range(index + 1, run_end + 1))
+                fallthrough[index] = run_end + 1
+            index = run_end + 1
+        return redundant, fallthrough
+
+    def _save_match_scrutinee(self, node: dict[str, Any]) -> tuple[str, str | None] | None:
+        """Park a register-resident integer scrutinee without a copy through RAX."""
+        if node.get("kind") != "var" or "_enum_value" in node:
+            return None
+        typ = self.expr_type(node)
+        if not is_integer_type(typ) or scalar_size(typ) != 8:
+            return None
+        operand = self._direct_i64_operand(node)
+        if operand is None or operand.startswith(("qword ", "dword ", "word ", "byte ")):
+            return None
+        return self.save_operand_temp(operand)
+
     def gen_match_expr(self, node: dict[str, Any]) -> None:
-        self.gen_expr(node["value"])
         value_type = self.expr_type(node["value"])
         has_type_pattern = any(p.get("pattern_kind") == "type" for arm in node["arms"] for p in arm["patterns"])
-        if has_type_pattern and isinstance(value_type, UnionType):
-            # Dispatch on the union's tag (rdx) instead of its payload.
-            self.emit("mov rax, rdx")
-        scrutinee = self.save_rax_temp()
+        union_tag = has_type_pattern and isinstance(value_type, UnionType)
+        # An integer scrutinee that already lives in a register is parked with
+        # one `mov`; going through RAX first would add a second, dead copy in
+        # front of every dispatch.
+        scrutinee = None if union_tag else self._save_match_scrutinee(node["value"])
+        if scrutinee is None:
+            self.gen_expr(node["value"])
+            if union_tag:
+                # Dispatch on the union's tag (rdx) instead of its payload.
+                self.emit("mov rax, rdx")
+            scrutinee = self.save_rax_temp()
         reg = "r11" if scrutinee[0] == "stack" else scrutinee[1]
         unsigned = (
             is_unsigned_integer(value_type)
@@ -997,8 +1166,13 @@ class IntrinsicOpsMixin:
             return
         if self._try_gen_branchless_match(node, reg, scrutinee):
             return
+        if self._try_gen_branchless_range_match(node, reg, scrutinee):
+            return
 
         # Dispatch section. A failed arm guard jumps to the next arm's tests.
+        inline_arm = self._inline_match_arm(node)
+        redundant_lower, band_run_starts = self._contiguous_range_bands(node["arms"])
+        inverted = redundant_lower | set(band_run_starts)
         for arm_index, (arm, arm_label) in enumerate(zip(node["arms"], arm_labels, strict=False)):
             self.emit(test_labels[arm_index] + ":")
             if scrutinee[0] == "stack":
@@ -1010,7 +1184,10 @@ class IntrinsicOpsMixin:
                 skip = self.label("match_pattern_skip") if idx + 1 < len(arm["patterns"]) else next_pattern
                 pk = pattern["pattern_kind"]
                 if pk in ("wildcard", "binding"):
-                    self.emit(f"jmp {arm_label}")
+                    # The inline arm's body is emitted right here, so the
+                    # dispatch falls into it instead of jumping.
+                    if arm_index != inline_arm:
+                        self.emit(f"jmp {arm_label}")
                 elif pk in ("int", "char", "bool", "enum_variant"):
                     self.emit_cmp_imm(reg, int(pattern["value"]))
                     self.emit(f"je {arm_label}")
@@ -1021,85 +1198,136 @@ class IntrinsicOpsMixin:
                     self.emit_cmp_imm(reg, int(pattern["_type_index"]))
                     self.emit(f"je {arm_label}")
                 elif pk == "range":
-                    self.emit_cmp_imm(reg, int(pattern["start"]))
-                    self.emit(f"{'jb' if unsigned else 'jl'} {skip}")
-                    self.emit_cmp_imm(reg, int(pattern["end"]))
-                    upper_skip = (
-                        ("ja" if pattern["inclusive"] else "jae")
-                        if unsigned
-                        else ("jg" if pattern["inclusive"] else "jge")
-                    )
-                    self.emit(f"{upper_skip} {skip}")
-                    self.emit(f"jmp {arm_label}")
+                    if arm_index in inverted:
+                        # Ordered contiguous bands: test the upper bound and
+                        # branch straight to the arm, so the next band's test
+                        # follows the fallthrough without an extra `jmp`.
+                        if arm_index not in redundant_lower:
+                            below = band_run_starts[arm_index]
+                            below_label = test_labels[below] if below < len(test_labels) else no_match
+                            self.emit_cmp_imm(reg, int(pattern["start"]))
+                            self.emit(f"{'jb' if unsigned else 'jl'} {below_label}")
+                        self.emit_cmp_imm(reg, int(pattern["end"]))
+                        if unsigned:
+                            taken = "jbe" if pattern["inclusive"] else "jb"
+                        else:
+                            taken = "jle" if pattern["inclusive"] else "jl"
+                        self.emit(f"{taken} {arm_label}")
+                    else:
+                        self.emit_cmp_imm(reg, int(pattern["start"]))
+                        self.emit(f"{'jb' if unsigned else 'jl'} {skip}")
+                        self.emit_cmp_imm(reg, int(pattern["end"]))
+                        upper_skip = (
+                            ("ja" if pattern["inclusive"] else "jae")
+                            if unsigned
+                            else ("jg" if pattern["inclusive"] else "jge")
+                        )
+                        self.emit(f"{upper_skip} {skip}")
+                        self.emit(f"jmp {arm_label}")
                 if idx + 1 < len(arm["patterns"]):
                     self.emit(skip + ":")
             self.emit(next_pattern + ":")
-        self.emit(f"jmp {no_match}")
+        if inline_arm is None:
+            self.emit(f"jmp {no_match}")
 
         # Arm bodies. If a guard fails, dispatch continues at the next arm.
-        for index, (arm, arm_label) in enumerate(zip(node["arms"], arm_labels, strict=False)):
-            self.emit(arm_label + ":")
-            binding = arm.get("_binding")
-            if binding is not None:
-                info = self.lookup(binding)
-                typ = info["type"]
-                if scrutinee[0] == "stack":
-                    self.emit("mov r11, qword [rsp]")
-                    source = "r11"
-                else:
-                    source = scrutinee[1]
-                if scalar_size(typ) == 1:
-                    source8 = {
-                        "rax": "al",
-                        "rbx": "bl",
-                        "rcx": "cl",
-                        "rdx": "dl",
-                        "rsi": "sil",
-                        "rdi": "dil",
-                        "r8": "r8b",
-                        "r9": "r9b",
-                        "r10": "r10b",
-                        "r11": "r11b",
-                        "r12": "r12b",
-                        "r13": "r13b",
-                        "r14": "r14b",
-                        "r15": "r15b",
-                    }[source]
-                    self.emit(f"mov byte [rbp - {info['offset']}], {source8}")
-                elif scalar_size(typ) == 2:
-                    source16 = self.REG_PARTS[source][1]
-                    self.emit(f"mov word [rbp - {info['offset']}], {source16}")
-                elif scalar_size(typ) == 4:
-                    source32 = {
-                        "rax": "eax",
-                        "rbx": "ebx",
-                        "rcx": "ecx",
-                        "rdx": "edx",
-                        "rsi": "esi",
-                        "rdi": "edi",
-                        "r8": "r8d",
-                        "r9": "r9d",
-                        "r10": "r10d",
-                        "r11": "r11d",
-                        "r12": "r12d",
-                        "r13": "r13d",
-                        "r14": "r14d",
-                        "r15": "r15d",
-                    }.get(source, source)
-                    self.emit(f"mov dword [rbp - {info['offset']}], {source32}")
-                else:
-                    self.emit(f"mov qword [rbp - {info['offset']}], {source}")
-            if arm.get("guard") is not None:
-                self.gen_expr(arm["guard"])
-                self.emit("test rax, rax")
-                fallback = test_labels[index + 1] if index + 1 < len(test_labels) else no_match
-                self.emit(f"jz {fallback}")
-            if arm.get("block") is not None:
-                self.gen_match_arm_block(arm["block"])
-            else:
-                self.gen_expr(arm["value"])
-            self.emit(f"jmp {done}")
+        # The inline arm comes first so the dispatch reaches it by falling
+        # through.
+        order = [inline_arm] if inline_arm is not None else []
+        order += [index for index in range(len(node["arms"])) if index != inline_arm]
+        for index in order:
+            self._emit_match_arm_body(
+                node["arms"][index], index, arm_labels[index], test_labels, scrutinee, done, no_match
+            )
         self.emit(no_match + ":")
         self.emit("ud2")
         self.emit(done + ":")
         self.release_temp(scrutinee)
+
+    @staticmethod
+    def _inline_match_arm(node: dict[str, Any]) -> int | None:
+        """The last arm when it is a single wildcard.
+
+        Nothing has to be tested to reach it, so its body can follow the
+        dispatch directly and the chain ends without a jump.
+        """
+        arms = node["arms"]
+        if not arms:
+            return None
+        patterns = arms[-1].get("patterns") or []
+        if len(patterns) != 1 or patterns[0].get("pattern_kind") not in ("wildcard", "binding"):
+            return None
+        return len(arms) - 1
+
+    def _emit_match_arm_body(
+        self,
+        arm: dict[str, Any],
+        index: int,
+        arm_label: str,
+        test_labels: list[str],
+        scrutinee: tuple[str, str | None],
+        done: str,
+        no_match: str,
+    ) -> None:
+        """Emit one arm block: the binding store, the guard and the value."""
+        self.emit(arm_label + ":")
+        binding = arm.get("_binding")
+        if binding is not None:
+            info = self.lookup(binding)
+            typ = info["type"]
+            if scrutinee[0] == "stack":
+                self.emit("mov r11, qword [rsp]")
+                source = "r11"
+            else:
+                source = scrutinee[1]
+            if scalar_size(typ) == 1:
+                source8 = {
+                    "rax": "al",
+                    "rbx": "bl",
+                    "rcx": "cl",
+                    "rdx": "dl",
+                    "rsi": "sil",
+                    "rdi": "dil",
+                    "r8": "r8b",
+                    "r9": "r9b",
+                    "r10": "r10b",
+                    "r11": "r11b",
+                    "r12": "r12b",
+                    "r13": "r13b",
+                    "r14": "r14b",
+                    "r15": "r15b",
+                }[source]
+                self.emit(f"mov byte [rbp - {info['offset']}], {source8}")
+            elif scalar_size(typ) == 2:
+                source16 = self.REG_PARTS[source][1]
+                self.emit(f"mov word [rbp - {info['offset']}], {source16}")
+            elif scalar_size(typ) == 4:
+                source32 = {
+                    "rax": "eax",
+                    "rbx": "ebx",
+                    "rcx": "ecx",
+                    "rdx": "edx",
+                    "rsi": "esi",
+                    "rdi": "edi",
+                    "r8": "r8d",
+                    "r9": "r9d",
+                    "r10": "r10d",
+                    "r11": "r11d",
+                    "r12": "r12d",
+                    "r13": "r13d",
+                    "r14": "r14d",
+                    "r15": "r15d",
+                }.get(source, source)
+                self.emit(f"mov dword [rbp - {info['offset']}], {source32}")
+            else:
+                self.emit(f"mov qword [rbp - {info['offset']}], {source}")
+        if arm.get("guard") is not None:
+            self.gen_expr(arm["guard"])
+            self.emit("test rax, rax")
+            fallback = test_labels[index + 1] if index + 1 < len(test_labels) else no_match
+            self.emit(f"jz {fallback}")
+        if arm.get("block") is not None:
+            self.gen_match_arm_block(arm["block"])
+        else:
+            self.gen_expr(arm["value"])
+        self.emit(f"jmp {done}")

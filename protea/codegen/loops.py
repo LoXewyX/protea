@@ -497,6 +497,187 @@ class LoopsMixin:
         self.emit(end + ":")
         return True
 
+    def _gen_while_i64_push_iota(self, st: dict[str, Any]) -> bool:
+        """Emit an SSE2 fill for `while i < N { if !a.push(i) { .. } i += 1 }`.
+
+        A counted append of the counter into a local `i64[]` is the same store
+        loop as `a[i] = i`, plus one length update. `push` only fails when the
+        table has to grow, so a single check of the free capacity before the
+        loop decides between the vector fill and the ordinary loop: when
+        `len + (N - i) <= capacity`, every push succeeds, the `if` body never
+        runs, and the length ends at `len + (N - i)`. Otherwise the original
+        loop is emitted unchanged, which keeps the growth and the failure path
+        exact. The counter and the array handle are locals, and the pushed
+        value is that counter, so nothing between the check and the stores can
+        change either one.
+        """
+        if st.get("_unrolled_by2") or st.get("_unrolled_by4"):
+            return False
+        if self._active_xmm_homes():
+            return False
+        cond = st.get("cond", {})
+        if cond.get("kind") == "compare_chain" and cond.get("ops") == ["<"] and len(cond.get("operands", [])) == 2:
+            index, bound = cond["operands"]
+        elif cond.get("kind") == "binary" and cond.get("op") == "<":
+            index, bound = cond.get("left", {}), cond.get("right", {})
+        else:
+            return False
+        if type(index) is not dict or index.get("kind") != "var":
+            return False
+        limit = self._literal_int_operand(bound)
+        if limit is None or limit < 16:
+            return False
+        index_name = index["name"]
+        index_info = self.lookup(index_name)
+        if index_info.get("type") != "i64":
+            return False
+        body = st.get("body", [])
+        if len(body) != 2:
+            return False
+        guard, step = body
+        if guard.get("kind") != "if" or guard.get("no"):
+            return False
+        step_target = step.get("target", {})
+        step_value = step.get("value", {})
+        if step.get("kind") != "assign" or step.get("op", "=") != "=":
+            return False
+        if step_target.get("kind") != "var" or step_target.get("name") != index_name:
+            return False
+        if step_value.get("kind") != "binary" or step_value.get("op") != "+":
+            return False
+        s_left, s_right = step_value.get("left", {}), step_value.get("right", {})
+        if s_left.get("kind") == "var" and s_left.get("name") == index_name:
+            increment = s_right
+        elif s_right.get("kind") == "var" and s_right.get("name") == index_name:
+            increment = s_left
+        else:
+            return False
+        if increment.get("kind") != "int" or int(increment["value"]) != 1:
+            return False
+        # The guard must be `!array_push(array, i)`: a failed push is the only
+        # way the body runs, so an empty body is allowed as well.
+        guard_cond = guard.get("cond", {})
+        if guard_cond.get("kind") != "unary" or guard_cond.get("op") != "!":
+            return False
+        call = guard_cond.get("value", {})
+        if type(call) is not dict or call.get("kind") != "call" or len(call.get("args", [])) != 2:
+            return False
+        signature = self.compiler.externs.get(call.get("name"))
+        if not signature or signature.get("link_name") != "array_push":
+            return False
+        receiver, argument = call["args"]
+        if receiver.get("kind") != "var":
+            return False
+        offset = 0
+        if argument.get("kind") == "var" and argument.get("name") == index_name:
+            offset = 0
+        elif argument.get("kind") == "binary" and argument.get("op") == "+":
+            a_left, a_right = argument.get("left", {}), argument.get("right", {})
+            if a_left.get("kind") == "var" and a_left.get("name") == index_name:
+                offset_value = self._literal_int_operand(a_right)
+            elif a_right.get("kind") == "var" and a_right.get("name") == index_name:
+                offset_value = self._literal_int_operand(a_left)
+            else:
+                return False
+            if offset_value is None:
+                return False
+            offset = offset_value
+        else:
+            return False
+        array_info = self.vars.get(receiver["name"])
+        array_type = array_info.get("type") if array_info else None
+        if not isinstance(array_type, DynamicArrayType) or array_type.element != "i64":
+            return False
+        dynamic_handle = self._local_operand(array_info)
+
+        index_operand = self._local_operand(index_info)
+        end = self.label("endwhile")
+        scalar = self.label("append_iota_scalar_loop")
+        vector_loop = self.label("simd_while_append")
+        tail_loop = self.label("simd_append_tail")
+        tail_done = self.label("simd_append_tail_done")
+
+        self.emit(f"mov r10, {index_operand}")
+        self.emit(f"cmp r10, {limit}")
+        self.emit(f"jge {end}")
+        # rcx = N - i (the number of pushes still to do), r8 = len + rcx.
+        self.emit(f"mov rcx, {limit}")
+        self.emit("sub rcx, r10")
+        self.emit(f"jo {scalar}")
+        self.emit(f"mov r11, {dynamic_handle}")
+        self.emit("test r11, r11")
+        self.emit(f"jz {scalar}")
+        self.emit("mov rax, qword [r11]")
+        self.emit("mov r8, rax")
+        self.emit("add r8, rcx")
+        self.emit(f"jo {scalar}")
+        self.emit("cmp r8, qword [r11 + 8]")
+        self.emit(f"ja {scalar}")
+        self.emit("mov rdx, qword [r11 + 16]")
+        # Nothing below can fail, so the new length is committed once here and
+        # r8 is free for the fill.
+        self.emit("mov qword [r11], r8")
+        self.emit("lea r11, [rdx + rax*8]")
+        self.emit("mov rdx, rcx")
+        self.emit("shr rdx, 4")
+        self.emit("mov r9, rdx")
+        self.emit("shl r9, 4")
+        self.emit(f"jz {tail_loop}")
+
+        # xmm11 = [1, 1]; xmm12 = [0, 1]; xmm10 = [2, 2]; xmm9 = [16, 16].
+        self.emit("pcmpeqd xmm11, xmm11")
+        self.emit("psrlq xmm11, 63")
+        self.emit("movdqa xmm12, xmm11")
+        self.emit("pslldq xmm12, 8")
+        self.emit("movdqa xmm10, xmm11")
+        self.emit("paddq xmm10, xmm11")
+        self.emit("movdqa xmm9, xmm10")
+        self.emit("paddq xmm9, xmm9")
+        self.emit("paddq xmm9, xmm9")
+        self.emit("paddq xmm9, xmm9")
+        # xmm8 = broadcast(i + K); xmm0..xmm7 = the next 16 values.
+        self.emit("mov rax, r10")
+        if offset:
+            self.emit(f"add rax, {offset}")
+        self.emit("movq xmm8, rax")
+        self.emit("punpcklqdq xmm8, xmm8")
+        self.emit("movdqa xmm0, xmm8")
+        self.emit("paddq xmm0, xmm12")
+        for lane in range(1, 8):
+            self.emit(f"movdqa xmm{lane}, xmm{lane - 1}")
+            self.emit(f"paddq xmm{lane}, xmm10")
+        self.emit(vector_loop + ":")
+        for lane in range(8):
+            self.emit(f"movdqu [r11 + {lane * 16}], xmm{lane}")
+        self.emit("add r11, 128")
+        for lane in range(8):
+            self.emit(f"paddq xmm{lane}, xmm9")
+        self.emit("dec rdx")
+        self.emit(f"jnz {vector_loop}")
+        self.emit("add r10, r9")
+        self.emit(tail_loop + ":")
+        self.emit("and rcx, 15")
+        self.emit(f"jz {tail_done}")
+        scalar_tail = self.label("simd_append_scalar")
+        self.emit(scalar_tail + ":")
+        if offset:
+            self.emit("mov rax, r10")
+            self.emit(f"add rax, {offset}")
+            self.emit("mov qword [r11], rax")
+        else:
+            self.emit("mov qword [r11], r10")
+        self.emit("add r11, 8")
+        self.emit("inc r10")
+        self.emit("dec rcx")
+        self.emit(f"jnz {scalar_tail}")
+        self.emit(tail_done + ":")
+        self._store_local_immediate(index_info, limit)
+        self.emit(f"jmp {end}")
+        self.emit(scalar + ":")
+        self._gen_stmt_while_with_homes(st)
+        self.emit(end + ":")
+        return True
+
     def _emit_fixed_counted_while_guard(self, statement: dict[str, Any]) -> int | None:
         """Prove `i >= 0` for a fixed array indexed by a counted `while` loop.
 
@@ -814,6 +995,208 @@ class LoopsMixin:
                 self.bounds_fail_used = True
         return guards, caches
 
+    def _emit_counted_loop_slab_table_cache(
+        self,
+        statement: dict[str, Any],
+        update: dict[str, Any],
+        array_caches: list[tuple[str, str, str]],
+    ) -> list[tuple[str, str, str | None, str | None]]:
+        """Keep a stable `std::slab` table pointer in a register for a counted loop.
+
+        The inlined slab operations receive the table pointer in RDI and load it
+        from its frame slot at every call.  A loop whose slab calls all use one
+        immutable local can load that pointer once before the body and reuse a
+        callee-saved temporary across iterations, including across the cold
+        runtime fallback; the fallback copies it back to RDI before the call.
+        """
+        if int(self.compiler.program.get("_opt_level", 1)) < 2:
+            return []
+        if statement.get("_unrolled_by2") or statement.get("_unrolled_by4"):
+            return []
+        slab_links = {
+            "protea_slab_insert",
+            "protea_slab_get",
+            "protea_slab_remove",
+        }
+        names: set[str] = set()
+        links: set[str] = set()
+        calls = 0
+
+        def walk(node: Any, loop_depth: int = 0) -> None:
+            nonlocal calls
+            if type(node) is dict:
+                kind = node.get("kind")
+                if loop_depth == 0 and kind == "call" and self._external_link_name(node) in slab_links:
+                    args = node.get("args", [])
+                    if args and args[0].get("kind") == "var":
+                        names.add(args[0]["name"])
+                        links.add(self._external_link_name(node))
+                        calls += 1
+                next_depth = loop_depth + (1 if kind in ("while", "for", "for_in") else 0)
+                for key, child in node.items():
+                    if key != "_type":
+                        walk(child, next_depth)
+            elif type(node) is list or type(node) is tuple:
+                for child in node:
+                    walk(child, loop_depth)
+
+        walk(statement.get("body", []))
+        if calls == 0 or len(names) != 1:
+            return []
+        table_name = next(iter(names))
+        info = self.vars.get(table_name)
+        if info is None or info.get("external_global") or info.get("mutable"):
+            return []
+        if info.get("arg_reg"):
+            return []
+        existing_reg = info.get("reg")
+        if existing_reg in CALLEE_SAVED_TEMP_REGS:
+            return [(table_name, existing_reg, None, None)]
+        unavailable = (
+            set(self.local_regs)
+            | set(self.loop_constant_regs.values())
+            | set(self.reserved_loop_regs)
+        )
+        operand = info.get("reg") or info.get("arg_reg") or f"qword [rbp - {info['offset']}]"
+        for candidate in ("r15", "r14"):
+            if candidate not in self.temp_regs or candidate in unavailable:
+                continue
+            self.emit(f"mov {candidate}, {operand}")
+            self.reserved_loop_regs.add(candidate)
+            return [(table_name, candidate, None, None)]
+        cached_arrays = {cache[0] for cache in array_caches}
+        if "r11" not in self.reserved_loop_regs and self._loop_body_safe_for_r11(
+            statement.get("body", []), table_name, cached_arrays
+        ):
+            self.emit(f"mov r11, {operand}")
+            use_free_head = (
+                links == {"protea_slab_remove"}
+                and "r10" not in self.reserved_loop_regs
+                and self._loop_body_safe_for_r11(
+                    statement.get("body", []),
+                    table_name,
+                    cached_arrays,
+                    allow_mod=False,
+                    forbid_control=True,
+                )
+            )
+            nonnull = self.label("slab_table_nonnull")
+            if use_free_head:
+                null_table = self.label("slab_table_null")
+                ready = self.label("slab_table_ready")
+                self.emit("test r11, r11")
+                self.emit(f"jz {null_table}")
+                self.emit("mov r10, qword [r11 + 24]")
+                self.emit(f"jmp {ready}")
+                self.emit(f"{null_table}:")
+                self.emit("lea r11, [rel protea_slab_null_probe]")
+                self.emit(f"{ready}:")
+                free_head_reg = "r10"
+            else:
+                self.emit("test r11, r11")
+                self.emit(f"jnz {nonnull}")
+                self.emit("lea r11, [rel protea_slab_null_probe]")
+                self.emit(f"{nonnull}:")
+                free_head_reg = None
+            return [(table_name, "r11", operand, free_head_reg)]
+        return []
+
+    def _loop_body_safe_for_r11(
+        self,
+        body: Any,
+        table_name: str,
+        cached_arrays: set[str],
+        *,
+        allow_mod: bool = True,
+        forbid_control: bool = False,
+    ) -> bool:
+        """Whether a loop body never uses R11 as an expression scratch register.
+
+        Only simple scalar arithmetic, cached array subscripts and the slab
+        calls themselves are accepted; division, casts, aggregates, strings,
+        uncached subscripts and any other call stay on the callee-saved path.
+        """
+        slab_links = {
+            "protea_slab_insert",
+            "protea_slab_get",
+            "protea_slab_remove",
+        }
+
+        def safe(node: Any) -> bool:
+            if type(node) is dict:
+                kind = node.get("kind")
+                if kind in ("var", "int", "float", "bool", "null"):
+                    return True
+                if kind == "unary":
+                    return node.get("op") in ("+", "-", "!", "~") and safe(node.get("value"))
+                if kind == "binary":
+                    op = node.get("op")
+                    if op == "%":
+                        right = node.get("right", {})
+                        left = node.get("left", {})
+                        # A constant remainder of a direct variable uses R10
+                        # for the magic multiplier and never touches R11.
+                        if not allow_mod:
+                            return False
+                        if not (
+                            type(right) is dict
+                            and right.get("kind") == "int"
+                            and right.get("value", 0) > 1
+                            and type(left) is dict
+                            and left.get("kind") == "var"
+                            and safe(left)
+                        ):
+                            return False
+                        return True
+                    if op in ("/", "**", "in"):
+                        return False
+                    return safe(node.get("left")) and safe(node.get("right"))
+                if kind == "index":
+                    base = node.get("base", {})
+                    return (
+                        base.get("kind") == "var"
+                        and base.get("name") in cached_arrays
+                        and safe(node.get("index"))
+                    )
+                if kind == "call":
+                    args = node.get("args", [])
+                    return (
+                        self._external_link_name(node) in slab_links
+                        and bool(args)
+                        and args[0].get("kind") == "var"
+                        and args[0].get("name") == table_name
+                        and all(safe(arg) for arg in args[1:])
+                    )
+                if kind == "assign":
+                    target = node.get("target", {})
+                    if target.get("kind") == "var":
+                        return safe(node.get("value"))
+                    if target.get("kind") == "index":
+                        return safe(target) and safe(node.get("value"))
+                    return False
+                if kind in ("let", "var_decl"):
+                    return safe(node.get("value")) if node.get("value") is not None else True
+                if kind == "assign_multi":
+                    return safe(node.get("value"))
+                if kind in ("expr", "eval"):
+                    return safe(node.get("value"))
+                if kind == "if":
+                    if not safe(node.get("cond")):
+                        return False
+                    return all(safe(stmt) for stmt in node.get("yes", [])) and all(
+                        safe(stmt) for stmt in node.get("no", [])
+                    )
+                if kind == "block":
+                    return all(safe(stmt) for stmt in node.get("body", []))
+                if kind in ("break", "skip", "continue"):
+                    return not forbid_control
+                return False
+            if type(node) is list or type(node) is tuple:
+                return all(safe(child) for child in node)
+            return True
+
+        return safe(body)
+
     def _counted_while_update(self, statement: dict[str, Any]) -> dict[str, Any] | None:
         """Recognize while i < bound { ...; i = i + 1 } with stable locals.
 
@@ -1118,6 +1501,8 @@ class LoopsMixin:
             return
         if self._gen_while_i64_iota(st):
             return
+        if self._gen_while_i64_push_iota(st):
+            return
         counter = self._loop_counter_candidate(st)
         counter_reg = None
         if counter is not None:
@@ -1350,10 +1735,16 @@ class LoopsMixin:
                 loop_array_guards, loop_array_caches = (
                     self._emit_counted_loop_array_guards(st, counted_update) if pair_bound_operand is None else ([], [])
                 )
-                # 32-byte entry: a 16-byte-aligned loop can start across a
-                # fetch window and cost 2.5x on this CPU (the arity-5 row of
-                # `benchmarks/calls` did); the padding is at most 16 bytes.
-                self.emit("align 32")
+                loop_slab_caches = (
+                    self._emit_counted_loop_slab_table_cache(st, counted_update, loop_array_caches)
+                    if pair_bound_operand is None
+                    else []
+                )
+                # 64-byte entry: the hot loops of `benchmarks/range_match` cost
+                # 1.4% fewer cycles than with a 32-byte entry, and a
+                # 16-byte-aligned loop can start across a fetch window and cost
+                # 2.5x on this CPU (the arity-5 row of `benchmarks/calls` did).
+                self.emit("align 64")
                 self.emit(start + ":")
                 # A source-level continue jumps to the condition latch,
                 # correctly skipping the explicit increment at the end.
@@ -1390,6 +1781,11 @@ class LoopsMixin:
                     self.loop_array_bounds.extend(loop_array_guards)
                 if loop_array_caches:
                     self.loop_array_data_regs.extend(loop_array_caches)
+                if loop_slab_caches:
+                    self.loop_slab_table_regs.extend(loop_slab_caches)
+                    for _cache in loop_slab_caches:
+                        if _cache[1] == "r11":
+                            self.slab_sentinel_regs.add("r11")
                 if countdown_reg is not None:
                     self.reserved_loop_regs.add(countdown_reg)
                 self._gen_scoped_statements(st["body"][:-1])
@@ -1399,6 +1795,12 @@ class LoopsMixin:
                     for _cache in loop_array_caches:
                         self.loop_array_data_regs.pop()
                         self.reserved_loop_regs.discard(_cache[2])
+                if loop_slab_caches:
+                    for _cache in loop_slab_caches:
+                        self.loop_slab_table_regs.pop()
+                        self.reserved_loop_regs.discard(_cache[1])
+                        if _cache[1] == "r11":
+                            self.slab_sentinel_regs.discard("r11")
                 if loop_array_guards:
                     for _guard in loop_array_guards:
                         self.loop_array_bounds.pop()
@@ -1423,6 +1825,16 @@ class LoopsMixin:
                     self.emit(f"jne {start}")
                 elif not self._emit_counted_while_backedge(st["cond"], start, st):
                     self.gen_cond_jump(st["cond"], start, True)
+                for _cache in loop_slab_caches:
+                    _head_reg = _cache[3]
+                    if _head_reg:
+                        _table_reg = _cache[1]
+                        _skip_commit = self.label("slab_head_commit_skip")
+                        self.emit("lea rcx, [rel protea_slab_null_probe]")
+                        self.emit(f"cmp {_table_reg}, rcx")
+                        self.emit(f"je {_skip_commit}")
+                        self.emit(f"mov qword [{_table_reg} + 24], {_head_reg}")
+                        self.emit(f"{_skip_commit}:")
                 self.emit(end + ":")
             else:
                 retry_emitted = self._emit_spsc_try_send_retry_while(st, start, end)
@@ -1445,7 +1857,7 @@ class LoopsMixin:
                         fixed_literal_limit = self._emit_fixed_counted_while_guard(st)
                     else:
                         self.emit(f"jmp {test}")
-                    self.emit("align 32")
+                    self.emit("align 64")
                     self.emit(start + ":")
                     self._push_loop(end, test, st.get("label"))
                     self.loop_scope_depths.append(len(self.scope_cleanup_stack))

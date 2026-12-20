@@ -250,9 +250,7 @@ pub fn decode_bytes_literal(raw: &str) -> Option<Vec<u8>> {
         return None;
     }
     let out = decode_body(&chars, 1, '"', Mode::Bytes)?;
-    out.iter()
-        .map(|c| u8::try_from(*c as u32).ok())
-        .collect()
+    out.iter().map(|c| u8::try_from(*c as u32).ok()).collect()
 }
 
 #[pyfunction]
@@ -263,4 +261,3 @@ pub fn decode_char_literal(raw: &str) -> Option<String> {
     }
     decode_body(&chars, 0, '\'', Mode::Str).map(|out| out.into_iter().collect())
 }
-

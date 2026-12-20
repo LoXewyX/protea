@@ -733,6 +733,47 @@ class AllocationMixin:
             leaf_pressure = pressure_profile.maximum()
             self.temp_regs = leaf_temp_pool[:leaf_pressure]
             return
+        compound_loop_targets: set[str] = set()
+
+        def subtree_has_call(node: Any) -> bool:
+            if type(node) is dict:
+                if node.get("kind") == "call":
+                    return True
+                return any(subtree_has_call(child) for key, child in node.items() if key != "_type")
+            if type(node) is list or type(node) is tuple:
+                return any(subtree_has_call(child) for child in node)
+            return False
+
+        def collect_compound_loop_targets(node: Any, in_call_loop: bool = False) -> None:
+            if type(node) is dict:
+                kind = node.get("kind")
+                if kind == "assign" and in_call_loop:
+                    target = node.get("target", {})
+                    if target.get("kind") == "var" and target.get("name"):
+                        value = node.get("value", {})
+                        if value.get("kind") == "binary":
+                            left = value.get("left", {})
+                            right = value.get("right", {})
+                            if (
+                                left.get("kind") == "var" and left.get("name") == target["name"]
+                            ) or (
+                                right.get("kind") == "var" and right.get("name") == target["name"]
+                            ):
+                                compound_loop_targets.add(target["name"])
+                child_in_call_loop = in_call_loop
+                if kind in ("while", "for", "for_in"):
+                    # Only count a self-update when the loop itself contains a
+                    # call; a call-free arithmetic loop keeps its expression
+                    # temporaries in registers instead.
+                    child_in_call_loop = subtree_has_call(node.get("body", []))
+                for key, child in node.items():
+                    if key != "_type":
+                        collect_compound_loop_targets(child, child_in_call_loop)
+            elif type(node) is list or type(node) is tuple:
+                for child in node:
+                    collect_compound_loop_targets(child, in_call_loop)
+
+        collect_compound_loop_targets(self.fn.get("body", []))
         for name in set(all_counts) | set(loop_scores):
             count = all_counts.get(name, 0)
             in_loop = loop_scores.get(name, 0)
@@ -948,7 +989,25 @@ class AllocationMixin:
                     - sum(1 for used_reg in trial_regs if used_reg in CALLEE_SAVED_TEMP_REGS)
                     + r10_expression_slots
                 )
-                if adjusted <= available_temps:
+                # A loop-carried mutable scalar (for example a running sum) is
+                # read and written on every iteration. Keeping it in memory
+                # turns each update into a serial store-to-load chain, which
+                # costs more than the saved expression temporary slot. Let such
+                # a local borrow one preserved register beyond the temporary
+                # budget; the unused/extra temporary is pruned later if the
+                # lowering really needs fewer slots.
+                extra_accumulator = (
+                    1
+                    if function_has_call
+                    and not spsc_plan_candidate
+                    and name in compound_loop_targets
+                    and self.vars.get(name, {}).get("mutable")
+                    and is_numeric(self.vars.get(name, {}).get("type"))
+                    and in_loop >= 1
+                    and not self.vars.get(name, {}).get("hidden")
+                    else 0
+                )
+                if adjusted <= available_temps + extra_accumulator:
                     chosen_reg = reg
                     required_temps = adjusted
                     break
@@ -1016,7 +1075,10 @@ class AllocationMixin:
         # Hoist up to two distinct large loop literals, using only registers
         # that are not needed by hot locals or expression temporaries.
         available = [reg for reg in register_pool if reg not in self.local_regs]
-        const_budget = max(0, len(register_pool) - required_temps - len(self.local_regs))
+        # Only registers the call-free pool can really spare. Volatile locals
+        # such as R9 are not part of `register_pool`, so counting every
+        # allocated name here used to leave no room for a hoisted literal.
+        const_budget = max(0, len(available) - required_temps)
         for literal, _count in sorted(const_counts.items(), key=lambda item: (-item[1], item[0])):
             if not available or len(self.loop_constant_regs) >= min(2, const_budget):
                 break

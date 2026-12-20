@@ -694,3 +694,13 @@ def eliminate_dead_loop_accumulators(statements: Any) -> Any:
         return _opt.eliminate_dead_loop_accumulators(statements)
     finally:
         _opt._accel_disabled = _prev
+
+
+def peephole_chunks(chunks: list[str], slots: dict[str, int]) -> list[str] | None:
+    """Rewrite independent assembly chunks in the native peephole pass."""
+    if _native is None:
+        return None
+    try:
+        return list(_native.peephole_chunks(chunks, list(slots.items())))
+    except Exception:
+        return None

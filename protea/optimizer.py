@@ -4,7 +4,7 @@ import math
 import struct
 import sys
 from copy import deepcopy
-from typing import Any
+from typing import Any, NamedTuple
 
 from .intrinsics import FLOAT_INTRINSICS, FMA_INTRINSICS, ROUNDING_INTRINSICS
 from .ir import IRProgram
@@ -18,6 +18,7 @@ from .typesys import (
     RangeType,
     StructType,
     integer_bits,
+    is_ref_type,
     is_signed_integer,
     is_str_type,
     is_unsigned_integer,
@@ -2565,7 +2566,7 @@ def _if_statement_as_expression(statement: dict[str, Any], result_type: Any) -> 
     }
 
 
-def _pure_block(statements: Any, allow_cast: bool) -> bool:
+def _pure_block(statements: Any, allow_cast: bool, allow_load: bool = False) -> bool:
     """Whether a block only computes a value: pure `let`s plus one tail."""
     if type(statements) is not list or not statements:
         return False
@@ -2575,9 +2576,9 @@ def _pure_block(statements: Any, allow_cast: bool) -> bool:
     for statement in statements[:-1]:
         if statement.get("kind") != "var" or statement.get("mutable"):
             return False
-        if not _pure_expr(statement.get("init"), allow_cast=allow_cast):
+        if not _pure_expr(statement.get("init"), allow_cast=allow_cast, allow_load=allow_load):
             return False
-    return _pure_expr(last.get("value"), allow_cast=allow_cast)
+    return _pure_expr(last.get("value"), allow_cast=allow_cast, allow_load=allow_load)
 
 
 def _inlinable_body(
@@ -2628,6 +2629,140 @@ def _inlinable_body(
         declarations.append((name, init))
         seen.add(name)
     return declarations, expression
+
+
+class _InlineCandidate(NamedTuple):
+    """One inlinable helper: its parameters, its local chain, and its value."""
+
+    params: list[str]
+    declarations: list[tuple[str, dict[str, Any]]]
+    expression: dict[str, Any]
+    use_counts: dict[str, int]
+    load_only: bool
+    unsafe: bool
+
+
+def _inlinable_reference_leaf(
+    function: Any, scalar_types: set[str]
+) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any]] | None:
+    """Split an `inline` helper that reads through a reference parameter.
+
+    A helper such as `inline fn key_base(target: &Dict) -> i64 {\n
+    target.capacity * 32\n}` is one load and one multiply, but the scalar
+    inliner cannot see it: its parameter is a reference. The same `let`-chain
+    rule applies, except that a field read and a subscript are accepted as pure
+    loads. Only `inline fn` declarations are eligible, because moving a load
+    past a store is easier to get wrong than moving arithmetic, and the opt-in
+    keeps the rules for automatic inlining unchanged.
+    """
+    if not function.inline:
+        return None
+    if function.return_type not in scalar_types:
+        return None
+    parameter_types = [typ for _name, typ in function.params]
+    if not any(is_ref_type(typ) or is_str_type(typ) for typ in parameter_types):
+        return None
+    if any(typ not in scalar_types and not (is_ref_type(typ) or is_str_type(typ)) for typ in parameter_types):
+        return None
+    body = function.body
+    if not body:
+        return None
+    statement = body[-1]
+    if statement.get("kind") not in ("tail", "ret") or statement.get("values") is not None:
+        return None
+    expression = statement.get("value")
+    if type(expression) is not dict or not _pure_expr(expression, allow_cast=True, allow_load=True):
+        return None
+    declarations: list[tuple[str, dict[str, Any]]] = []
+    seen = {name for name, _typ in function.params}
+    for declaration in body[:-1]:
+        if declaration.get("kind") != "var" or declaration.get("mutable"):
+            return None
+        name = declaration.get("name")
+        init = declaration.get("init")
+        if not isinstance(name, str) or name in seen or type(init) is not dict:
+            return None
+        if declaration.get("type") not in scalar_types or init.get("_type") != declaration.get("type"):
+            return None
+        if not _pure_expr(init, allow_cast=True, allow_load=True):
+            return None
+        declarations.append((name, init))
+        seen.add(name)
+    return declarations, expression
+
+
+def _inline_candidate(function: Any) -> _InlineCandidate | None:
+    """Build the inlining record for one function, or return None."""
+    scalar_types = INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}
+    parameter_names = [name for name, _typ in function.params]
+    parameter_types = [typ for _name, typ in function.params]
+    scalar_parameters = all(typ in scalar_types for typ in parameter_types)
+    split = _inlinable_body(function, scalar_types) if scalar_parameters and function.return_type in scalar_types else None
+    load_only = False
+    if split is None:
+        split = _inlinable_reference_leaf(function, scalar_types)
+        load_only = split is not None
+    if split is None:
+        return None
+    declarations, expression = split
+    node_count, use_counts = 0, {}
+    sizes: dict[str, int] = {}
+    for name, init in declarations:
+        size, counts = _expression_stats(init)
+        sizes[name] = size
+        node_count += size
+        for key, count in counts.items():
+            use_counts[key] = use_counts.get(key, 0) + count
+    size, counts = _expression_stats(expression)
+    node_count += size
+    for key, count in counts.items():
+        use_counts[key] = use_counts.get(key, 0) + count
+    # The budget is the size of the expression that actually lands at
+    # the call site: each local reference is replaced by its inlined
+    # initializer, and a local nothing reads takes its initializer with
+    # it. Counting the body before substitution would reject a helper
+    # whose one-expression form is already inside the limit.
+    for name, _init in declarations:
+        uses = use_counts.get(name, 0)
+        node_count -= sizes[name] if uses == 0 else uses
+    if not set(use_counts).issubset(parameter_names + [name for name, _init in declarations]):
+        return None
+    if any(use_counts.get(name, 0) > 1 for name, _init in declarations):
+        return None
+    # Module boundaries are compile-time organization, not runtime ABI
+    # boundaries: tiny pure functions are eligible after expansion. A load-only
+    # body is mostly address arithmetic, so one expanded expression costs about
+    # what a scalar one of half the node count does: `entries[entry * 6 + 2]`
+    # is eight nodes and two instructions. The budget stays bounded because only
+    # `inline fn` declarations qualify.
+    limit = 40 if load_only else 26 if function.inline else 8
+    if node_count > limit:
+        return None
+    return _InlineCandidate(
+        parameter_names,
+        [(name, deepcopy(init)) for name, init in declarations],
+        deepcopy(expression),
+        use_counts,
+        load_only,
+        "unsafe" in (function.attributes or ()),
+    )
+
+
+def _trivial_inline_argument(node: Any) -> bool:
+    """Whether an argument may be evaluated more than once without cost.
+
+    A name, a literal, or the address of a name has no work to repeat. Any
+    other argument is only duplicated when it is at most two nodes long, which
+    is the existing rule for scalar inlining.
+    """
+    if type(node) is not dict:
+        return False
+    if node.get("kind") in ("int", "float", "bool", "char", "null", "var"):
+        return True
+    if node.get("kind") == "unary" and node.get("op") in ("&", "&mut", "&raw"):
+        target = node.get("value")
+        return type(target) is dict and target.get("kind") == "var"
+    return False
 
 
 def inline_forwarding_calls(program: IRProgram) -> int:
@@ -2755,84 +2890,67 @@ def inline_small_functions(program: IRProgram) -> int:
     total_inlined = 0
 
     while True:
-        candidates: dict[str, tuple[list[str], list[tuple[str, dict[str, Any]]], dict[str, Any], dict[str, int]]] = {}
+        candidates: dict[str, _InlineCandidate] = {}
         for function in program.functions:
             if function.noinline or function.name == "main":
                 continue
-            parameter_names = [name for name, _typ in function.params]
-            parameter_types = [typ for _name, typ in function.params]
-            if any(typ not in (INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}) for typ in parameter_types):
-                continue
-            if function.return_type not in (INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"}):
-                continue
-            split = _inlinable_body(function, INTEGER_TYPES | set(FLOAT_TYPES) | {"char", "bool"})
-            if split is None:
-                continue
-            declarations, expression = split
-            node_count, use_counts = 0, {}
-            sizes: dict[str, int] = {}
-            for name, init in declarations:
-                size, counts = _expression_stats(init)
-                sizes[name] = size
-                node_count += size
-                for key, count in counts.items():
-                    use_counts[key] = use_counts.get(key, 0) + count
-            size, counts = _expression_stats(expression)
-            node_count += size
-            for key, count in counts.items():
-                use_counts[key] = use_counts.get(key, 0) + count
-            # The budget is the size of the expression that actually lands at
-            # the call site: each local reference is replaced by its inlined
-            # initializer, and a local nothing reads takes its initializer with
-            # it. Counting the body before substitution would reject a helper
-            # whose one-expression form is already inside the limit.
-            for name, _init in declarations:
-                uses = use_counts.get(name, 0)
-                node_count -= sizes[name] if uses == 0 else uses
-            if not set(use_counts).issubset(parameter_names + [name for name, _init in declarations]):
-                continue
-            if any(use_counts.get(name, 0) > 1 for name, _init in declarations):
-                continue
-            # Module boundaries are compile-time organization, not runtime ABI
-            # boundaries: tiny pure functions are eligible after expansion.
-            automatic_limit = 8
-            if node_count > (26 if function.inline else automatic_limit):
-                continue
-            candidates[function.name] = (
-                parameter_names,
-                [(name, deepcopy(init)) for name, init in declarations],
-                deepcopy(expression),
-                use_counts,
-            )
+            candidate = _inline_candidate(function)
+            if candidate is not None:
+                candidates[function.name] = candidate
 
         if not candidates:
             break
 
         inlined_this_round = 0
 
-        def rewrite(value: Any, candidates: dict[str, Any] = candidates) -> Any:
+        def rewrite(
+            value: Any,
+            current: Any,
+            candidates: dict[str, _InlineCandidate] = candidates,
+        ) -> Any:
             nonlocal inlined_this_round
             if type(value) is list:
-                return [rewrite(item) for item in value]
+                return [rewrite(item, current) for item in value]
             if type(value) is tuple:
-                return tuple(rewrite(item) for item in value)
+                return tuple(rewrite(item, current) for item in value)
             if type(value) is not dict:
                 return value
             if value.get("kind") == "call":
                 name = value.get("name")
                 candidate = candidates.get(name)
                 if candidate is not None:
-                    params, declarations, body_expression, use_counts = candidate
+                    params = candidate.params
+                    declarations = candidate.declarations
+                    body_expression = candidate.expression
+                    use_counts = candidate.use_counts
                     args = value.get("args", [])
                     if (
                         len(params) == len(args)
+                        # An unsafe helper keeps its `@unsafe` requirement: a
+                        # safe caller must not gain a raw load through
+                        # inlining. The trusted standard-library sources may
+                        # call unsafe helpers, so they may inline them too.
+                        and (
+                            not candidate.unsafe
+                            or current.trusted
+                            or "unsafe" in (current.attributes or ())
+                        )
                         # The same purity the body needed: a non-`f16` cast is
                         # one instruction and cannot trap, so an argument that
                         # contains one may be moved (or, when the parameter is
-                        # read once, evaluated where it used to be).
-                        and all(_pure_expr(arg, allow_cast=True) for arg in args)
+                        # read once, evaluated where it used to be). A load
+                        # candidate repeats an argument only when that argument
+                        # is a name or the address of a name.
                         and all(
-                            _expression_stats(arg)[0] <= 2 or use_counts.get(param, 0) <= 1
+                            _pure_expr(
+                                arg, allow_cast=True, allow_load=candidate.load_only
+                            )
+                            for arg in args
+                        )
+                        and all(
+                            use_counts.get(param, 0) <= 1
+                            or _expression_stats(arg)[0] <= 2
+                            or _trivial_inline_argument(arg)
                             for param, arg in zip(params, args, strict=False)
                         )
                     ):
@@ -2861,14 +2979,16 @@ def inline_small_functions(program: IRProgram) -> int:
                         if "_coerce_to" in value:
                             expanded["_coerce_to"] = value["_coerce_to"]
                         inlined_this_round += 1
-                        return rewrite(expanded)
+                        return rewrite(expanded, current)
             return {
-                key: rewrite(child) if (type(child) is dict or type(child) is list or type(child) is tuple) else child
+                key: rewrite(child, current)
+                if (type(child) is dict or type(child) is list or type(child) is tuple)
+                else child
                 for key, child in value.items()
             }
 
         for function in program.functions:
-            function.body = rewrite(function.body)
+            function.body = rewrite(function.body, function)
 
         total_inlined += inlined_this_round
         if inlined_this_round == 0:
@@ -6640,7 +6760,7 @@ def _expr_parity(node: Any, parity: dict[str, int]) -> int | None:
     return None
 
 
-def _pure_expr(node: Any, *, allow_cast: bool = False) -> bool:
+def _pure_expr(node: Any, *, allow_cast: bool = False, allow_load: bool = False) -> bool:
     """Whether an expression is free of calls, effects, and observable traps.
 
     `allow_cast` additionally accepts a scalar conversion. Every conversion
@@ -6648,8 +6768,13 @@ def _pure_expr(node: Any, *, allow_cast: bool = False) -> bool:
     (`cvtsi2sd`/`cvttsd2si`, or a branch for `u64` to float) and none of them
     traps, so a cast can be duplicated or moved into a caller expression. The
     inliner asks for that; the other callers keep the stricter default.
+
+    `allow_load` additionally accepts a field read (`value.field`) and a
+    subscript (`words[i]`). Both are loads with no effect, so they can be
+    moved or repeated as long as no store crosses them; only the
+    reference-argument inliner asks for that, and only inside one expression.
     """
-    if not allow_cast:
+    if not allow_cast and not allow_load:
         try:
             from .accel import available as _accel_avail
             from .accel import pure_expr as _accel_pe
@@ -6688,8 +6813,23 @@ def _pure_expr(node: Any, *, allow_cast: bool = False) -> bool:
             # `f16` conversions are runtime calls, not instructions.
             return False
         return _pure_expr(node["value"], allow_cast=True)
+    if kind == "member":
+        # A field read is a pure load when its base is: no call, no store.
+        return allow_load and _pure_expr(
+            node.get("base"), allow_cast=allow_cast, allow_load=allow_load
+        )
+    if kind == "index":
+        # `words[slot]` is a pure load. A bounds test on a slice stays a trap,
+        # but repeating a trap in the same statement cannot be observed, and
+        # the loop-invariant pass never hoists an index, so a load cannot move
+        # across a store.
+        return allow_load and _pure_expr(
+            node.get("base"), allow_cast=allow_cast, allow_load=allow_load
+        ) and _pure_expr(node.get("index"), allow_cast=allow_cast, allow_load=allow_load)
     if kind == "unary":
-        return node.get("op") != "*" and _pure_expr(node["value"], allow_cast=allow_cast)
+        return node.get("op") != "*" and _pure_expr(
+            node["value"], allow_cast=allow_cast, allow_load=allow_load
+        )
     if kind == "binary":
         op = node.get("op")
         if op in ("/", "%"):
@@ -6712,28 +6852,34 @@ def _pure_expr(node: Any, *, allow_cast: bool = False) -> bool:
                 return False
         if op in ("&&", "||", "and", "or"):
             # A candidate cannot move work across a short-circuit boundary.
-            return _pure_expr(node["left"], allow_cast=allow_cast) and _pure_expr(node["right"], allow_cast=allow_cast)
-        return _pure_expr(node["left"], allow_cast=allow_cast) and _pure_expr(node["right"], allow_cast=allow_cast)
+            return _pure_expr(node["left"], allow_cast=allow_cast, allow_load=allow_load) and _pure_expr(node["right"], allow_cast=allow_cast, allow_load=allow_load)
+        return _pure_expr(node["left"], allow_cast=allow_cast, allow_load=allow_load) and _pure_expr(node["right"], allow_cast=allow_cast, allow_load=allow_load)
     if kind == "if_expr":
         # A value-level `if` is a select: it runs one branch and no statement
         # in either branch may have an effect. `max_f64` and `min_f64` are
         # written this way, and recognizing it is what lets their callers see
         # a `maxsd`/`minsd` instead of a call.
         return (
-            _pure_expr(node.get("cond"), allow_cast=allow_cast)
-            and _pure_block(node.get("yes"), allow_cast)
-            and _pure_block(node.get("no"), allow_cast)
+            _pure_expr(node.get("cond"), allow_cast=allow_cast, allow_load=allow_load)
+            and _pure_block(node.get("yes"), allow_cast, allow_load)
+            and _pure_block(node.get("no"), allow_cast, allow_load)
         )
     if kind == "compare_chain":
-        return all(_pure_expr(item, allow_cast=allow_cast) for item in node["operands"])
-    if kind == "arraylit":
-        return all(_pure_expr(item, allow_cast=allow_cast) for item in node["items"])
-    if kind == "range":
-        return _pure_expr(node.get("start"), allow_cast=allow_cast) and _pure_expr(
-            node.get("end"), allow_cast=allow_cast
+        return all(
+            _pure_expr(item, allow_cast=allow_cast, allow_load=allow_load)
+            for item in node["operands"]
         )
-    # Calls, dereferences, indexing (which may bounds-trap), and postfix updates
-    # are observable and are deliberately retained.
+    if kind == "arraylit":
+        return all(
+            _pure_expr(item, allow_cast=allow_cast, allow_load=allow_load)
+            for item in node["items"]
+        )
+    if kind == "range":
+        return _pure_expr(
+            node.get("start"), allow_cast=allow_cast, allow_load=allow_load
+        ) and _pure_expr(node.get("end"), allow_cast=allow_cast, allow_load=allow_load)
+    # Calls, dereferences, and postfix updates are observable and are
+    # deliberately retained.
     return False
 
 

@@ -138,6 +138,12 @@ class ExpressionsMixin:
                 ):
                     info = self.lookup(node["base"]["name"])
                     displacement = node["index"]["value"] * type_size(elem_type)
+                    if info.get("external_global"):
+                        # A module-level table lives at a fixed symbol, so the
+                        # element is addressed off RIP with the same offset.
+                        site = f"{info['link_name']}" if not displacement else f"{info['link_name']} + {displacement}"
+                        self.emit(f"lea rax, [rel {site}]")
+                        return
                     self.emit(f"lea rax, {self.mem_at('rbp', info['offset'], displacement)}")
                     return
             elif isinstance(base_type, SliceType):
@@ -192,7 +198,14 @@ class ExpressionsMixin:
             if stack_base_offset is not None:
                 base_temp = None
             elif cached_base is None:
-                self.gen_expr(node["base"])
+                base_node = node["base"]
+                base_info = self.lookup(base_node["name"]) if base_node.get("kind") == "var" else None
+                if isinstance(base_type, ArrayType) and base_info is not None and base_info.get("external_global"):
+                    # A module-level table has no frame slot: its base is the
+                    # RIP-relative symbol, so no value is loaded from it.
+                    self.emit(f"lea rax, [rel {base_info['link_name']}]")
+                else:
+                    self.gen_expr(node["base"])
                 if is_raw_pointer_type(base_type) and not self._trusted_raw_pointer(node["base"]):
                     self.emit("test rax, rax")
                     self.emit(f"jz {self.null_fail_label}")
@@ -431,6 +444,21 @@ class ExpressionsMixin:
             return False
         if self._scalar_leaf_into_register_supported(node, target):
             return True
+        if kind == "cast":
+            # An integer cast that keeps the width keeps the same bit pattern,
+            # so `(x >> 40) & 7) as i64` can be built in the destination
+            # register instead of RAX plus a copy.
+            inner = node.get("value") or {}
+            inner_type = self.expr_type(inner)
+            target_type = node.get("target") or typ
+            if not (
+                is_integer_type(inner_type)
+                and is_integer_type(target_type)
+                and scalar_size(inner_type) == 8
+                and scalar_size(target_type) == 8
+            ):
+                return False
+            return self._scalar_into_register_supported(inner, target)
         if kind == "unary" and node.get("op") in ("+", "-", "~"):
             return self._scalar_into_register_supported(node.get("value", {}), target)
         if kind != "binary" or node.get("op") not in ("+", "-", "*", "&", "|", "^", "<<", ">>", ">>>"):
@@ -459,6 +487,8 @@ class ExpressionsMixin:
         if not self._scalar_into_register_supported(node, target):
             return False
         kind = node.get("kind")
+        if kind == "cast":
+            return self.gen_scalar_expr_into_register(node.get("value", {}), target)
         if kind == "unary":
             if not self.gen_scalar_expr_into_register(node.get("value", {}), target):
                 return False
@@ -487,6 +517,9 @@ class ExpressionsMixin:
         if right.get("kind") == "int" and self._fits_signed_imm32(int(right.get("value", 0))):
             left_operand = self._direct_i64_operand(left)
             value = int(right.get("value", 0))
+            if op == "&" and self._drop_mask_after_logical_shift(left, node.get("_type"), value):
+                # The mask keeps only bits this shift already kept.
+                return self.gen_scalar_expr_into_register(left, target)
             if (
                 op in ("+", "-")
                 and left_operand is not None
@@ -1463,10 +1496,27 @@ class ExpressionsMixin:
                 # leaves a dead MOV when the source is already a register.
                 source = self._direct_i64_operand(node["left"])
                 magnitude = abs(imm_value)
-                if source is not None and not source.startswith("qword [") and magnitude in (3, 5, 9):
+                if (
+                    source is not None
+                    and not source.startswith(("qword [", "dword [", "word [", "byte ["))
+                    and magnitude in (3, 5, 9)
+                ):
                     self.emit(f"lea rax, [{source} + {source}*{magnitude - 1}]")
                     if imm_value < 0:
                         self.emit("neg rax")
+                    return
+                if (
+                    source is not None
+                    and not source.startswith(("qword [", "dword [", "word [", "byte ["))
+                    and -(1 << 31) <= imm_value < (1 << 31)
+                    # Powers of two stay shifts; the generic `elif` below
+                    # handles those and the 2**k +/- 1 shapes.
+                    and magnitude & (magnitude - 1)
+                ):
+                    # The three-operand IMUL reads the source directly, so a
+                    # register-resident factor needs no copy into RAX first:
+                    # `y * 11` is one instruction instead of MOV plus IMUL.
+                    self.emit(f"imul rax, {source}, {imm_value}")
                     return
             if op in ("+", "-"):
                 # An indexed loop expression such as `i + 1` is often
@@ -1910,6 +1960,11 @@ class ExpressionsMixin:
             base_type = base_info["type"]
             if isinstance(base_type, ArrayType):
                 displacement = target["index"]["value"] * type_size(base_type.element)
+                if base_info.get("external_global"):
+                    # A module-level table is a fixed symbol, so a constant
+                    # subscript is one RIP-relative memory operand.
+                    site = base_info["link_name"] if not displacement else f"{base_info['link_name']} + {displacement}"
+                    return f"[rel {site}]"
                 return self.mem_at("rbp", base_info["offset"], displacement)
         return None
 
