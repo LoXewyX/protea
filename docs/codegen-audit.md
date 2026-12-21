@@ -1450,3 +1450,41 @@ número de saltos. Por eso el hueco frente a C se cerró con marcos de llamada y
 con la sonda, no con instrucciones. Lo que queda es el hueco de ramas: cada
 consulta pasa por `get_or` y `find` porque el inliner no acepta un cuerpo con
 bucles y tiendas.
+
+## 26. La última expresión de un `if` usada como sentencia (2026-12-21)
+
+`orb_drift` no podía borrar pistas en el editor: el botón `-` llamaba a
+`remove_editor_section`, que devolvía `true` y no cambiaba nada. La causa no
+estaba en el juego sino en el parser.
+
+Una rama de `if` se analiza con cola permitida, porque la rama puede ser el
+valor de su padre: `fn f() -> i64 { if c { 1 } else { 2 } }` necesita que `1` y
+`2` sean el retorno. Pero esa permisión se heredaba sin condición. Cuando el
+`if` era una **sentencia**, la última expresión de su rama se marcaba como cola
+y el generador la emitía como `ret` de la función. Así:
+
+```protea
+while i < sections {
+    if i != remove_index { built.push((*score)[masks_at + i]) }
+    i += 1;
+}
+```
+
+compilaba a `if i != remove_index { ret built.push(...) }`: la función volvía con
+el resultado de `push` (`true`) y se saltaba todo lo que venía después. Se veía
+en el IR: `ret ...__push(...)  ; implicit` dentro del `if`, y ninguna sentencia
+posterior. El juego recibía `true` y la tabla quedaba igual, por eso el botón de
+quitar una sección no hacía nada y el de añadir sí.
+
+El arreglo está en `parse_block` (`protea/parser.py`): al cerrar un bloque,
+`_normalize_tail_positions` deja una cola sólo en el último enunciado, y
+`_demote_tails` convierte las colas de los demás en `expr` (valor descartado),
+también dentro de las ramas de un `if`, de las ramas de un `match` y de los
+bloques anidados. Una cola en posición de valor se conserva: si el último
+enunciado es un `if`, sus ramas siguen en posición de valor, de forma recursiva,
+que es lo que mantiene funcionando `fn pick(c) -> i64 { if c { 1 } else { 2 } }`.
+
+Pruebas: `tests/test_compiler.py::ImplicitTailInsideStatementTests` cubre las dos
+caras (una sentencia después del `if` con `push` sí se ejecuta; un `if` en
+posición de cola sigue devolviendo su rama, también anidado). Sin el arreglo, la
+primera falla.

@@ -152,6 +152,71 @@ def _load_attribute_specs() -> dict[str, Any]:
     return attributes.load_spec()["attributes"]
 
 
+def _demote_tails(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Turn every implicit `ret` inside a statement into a discarded value.
+
+    Walks the nested statement lists of an `if`, a `match` arm, a plain block
+    and the loop bodies, and rewrites a trailing expression that the parser
+    marked as a `tail` into an `expr`. Used where a value block is not in value
+    position, so its trailing expression has no caller to return to.
+    """
+
+    for statement in statements:
+        if type(statement) is not dict:
+            continue
+        kind = statement.get("kind")
+        if kind == "tail" and statement.get("values") is None:
+            statement["kind"] = "expr"
+        elif kind == "if":
+            _demote_tails(statement.get("yes") or [])
+            _demote_tails(statement.get("no") or [])
+        elif kind == "match":
+            for arm in statement.get("arms") or []:
+                _demote_tails(arm.get("block") or [])
+        elif kind in ("block", "while", "for", "loop"):
+            _demote_tails(statement.get("body") or [])
+    return statements
+
+
+def _value_statements(statement: dict[str, Any] | None) -> list[list[dict[str, Any]]]:
+    """Return the statement lists that hold a statement's own value, if any."""
+
+    if type(statement) is not dict:
+        return []
+    kind = statement.get("kind")
+    if kind == "if":
+        return [statement.get("yes") or [], statement.get("no") or []]
+    if kind == "match":
+        return [arm.get("block") or [] for arm in statement.get("arms") or []]
+    if kind == "block":
+        return [statement.get("body") or []]
+    return []
+
+
+def _normalize_tail_positions(statements: list[dict[str, Any]], allow_tail: bool) -> list[dict[str, Any]]:
+    """Keep implicit `ret` only where a block is a value: its final statement.
+
+    `parse_block` is called with tails allowed for function bodies and for the
+    branches of an `if` or a `match`, because such a block can be the value of
+    its parent. That permission is inherited, not absolute: when the block is
+    itself a statement, only its last statement can produce the enclosing
+    value, and everything before it discards its trailing expression.
+    """
+
+    for index, statement in enumerate(statements):
+        last = index == len(statements) - 1
+        if allow_tail and last:
+            # The last statement is the block's value: a `tail` stays, and the
+            # branches of an `if`/`match` keep their own value position. A loop
+            # has no value, and its body is parsed with tails disallowed.
+            for inner in _value_statements(statement):
+                _normalize_tail_positions(inner, True)
+            continue
+        if type(statement) is dict:
+            _demote_tails([statement])
+    return statements
+
+
 class Parser:
     # Pratt precedence, low to high. `in` is a membership operator over fixed arrays.
     PRECEDENCE = {
@@ -2253,11 +2318,18 @@ class Parser:
                     raise ProteaError(f"{token.line}:{token.col}: a block's implicit value must be its final statement")
         self.expect("}")
         self._allow_tail = previous_allow_tail
+        # An `if`/`match` branch is parsed with tails allowed, because a branch
+        # block can be the value of its parent. That permission only holds while
+        # the parent is itself in value position: a branch of an `if` used as a
+        # statement discards its trailing expression. Without this pass a
+        # statement such as `if ok { table.push(value) }` compiles the push as an
+        # implicit `ret`, which returns from the function with the push result
+        # and skips every later statement.
+        body = _normalize_tail_positions(body, allow_tail)
         return body
 
     def _parse_pattern_binding(self) -> str:
-        name = self.ident()
-        return name
+        return self.ident()
 
     def _parse_struct_pattern(self, mutable: bool, consume_semicolon: bool) -> dict[str, Any]:
         if not consume_semicolon:

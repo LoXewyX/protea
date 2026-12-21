@@ -10888,3 +10888,91 @@ class CountedAppendIotaRunTests(unittest.TestCase):
             "len 32 failures 0",
             "656",
         ])
+
+
+class ImplicitTailInsideStatementTests(unittest.TestCase):
+    """A trailing expression of an `if` used as a statement is a value, not a `ret`.
+
+    The parser allows the branches of an `if` to end in an implicit return,
+    because the `if` can be the value of a function. When the `if` is a plain
+    statement its branch value has no caller, so the statement after the `if`
+    must still run. orb_drift's music editor lost the second half of
+    `remove_editor_section` to this: `if i != skip { kept.push(value) }`
+    compiled the push as a return and the array was never rebuilt.
+    """
+
+    def run_program(self, source_text: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="protea-tail-stmt-") as temp:
+            source = Path(temp) / "case.p"
+            executable = Path(temp) / "case"
+            source.write_text(source_text, encoding="utf-8")
+            compiled = subprocess.run(
+                [str(ROOT / "proteac.py"), str(source), "-O1", "-o", str(executable)],
+                cwd=ROOT,
+                check=False,
+                text=True,
+                capture_output=True,
+            )
+            if compiled.returncode:
+                raise AssertionError(compiled.stderr)
+            return subprocess.run([str(executable)], check=False, text=True, capture_output=True)
+
+    def test_statements_after_a_push_inside_an_if_still_run(self):
+        result = self.run_program("""
+            use std::array::new as arr;
+            use std::io;
+
+            fn remove_one(values: &mut i64[], skip: i64) -> bool {
+                var kept: i64[] = arr<i64>(8);
+                var i: i64 = 0;
+                while i < 6 {
+                    let value: i64 = (*values)[i];
+                    if i != skip { kept.push(value) }
+                    i += 1;
+                }
+                values.clear();
+                i = 0;
+                while i < kept.len() {
+                    values.push(kept[i]);
+                    i += 1;
+                }
+                kept.free();
+                true
+            }
+
+            fn main() {
+                var values: i64[] = arr<i64>(8);
+                var i: i64 = 0;
+                while i < 6 {
+                    values.push(i * 10);
+                    i += 1;
+                }
+                let ok: bool = remove_one(&mut values, 2);
+                io::println("ok ", ok, " len ", len(values), " tercero ", values[2]);
+            }
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["ok true len 5 tercero 30"])
+
+    def test_an_if_in_tail_position_still_returns_its_branch(self):
+        result = self.run_program("""
+            use std::io;
+
+            fn pick(flag: bool) -> i64 {
+                if flag { 1 } else { 2 }
+            }
+
+            fn nested(flag: bool) -> i64 {
+                if flag {
+                    if !flag { 3 } else { 4 }
+                } else {
+                    5
+                }
+            }
+
+            fn main() {
+                io::println(pick(true), " ", pick(false), " ", nested(true), " ", nested(false));
+            }
+        """)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["1 2 4 5"])
