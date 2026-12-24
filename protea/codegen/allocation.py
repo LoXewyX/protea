@@ -972,6 +972,10 @@ class AllocationMixin:
             if self.vars.get(name, {}).get("reg") or self.vars.get(name, {}).get("arg_reg"):
                 continue
             bounds = intervals.get(name, (0, 1 << 60))
+            # Use this candidate's own loop weight. Reading `in_loop` from the
+            # candidate-building loop above left the last set element's value
+            # here, making register allocation depend on hash order.
+            in_loop = loop_scores.get(name, 0)
             chosen_reg = None
             # Pressure depends only on which locals are register-backed, not on
             # which physical register receives the next one. The profile

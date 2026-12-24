@@ -117,42 +117,52 @@ def lower_to_ir(program: dict[str, Any], *, take_ownership: bool = False) -> IRP
     return IRProgram(imports, externs, functions, hooks)
 
 
-def _expressions(statements: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
-    def walk(value: Any) -> Iterator[dict[str, Any]]:
-        if type(value) is dict:
-            is_expr = value.get("kind") in {
-                "int",
-                "bool",
-                "char",
-                "null",
-                "string",
-                "bytes",
-                "arraylit",
-                "index",
-                "member",
-                "struct_lit",
-                "fn_ref",
-                "unary",
-                "call",
-                "binary",
-                "compare_chain",
-                "postfix",
-                "try",
-                "match",
-                "if_expr",
-                "range",
-            }
-            is_var_expr = value.get("kind") == "var" and "type" not in value
-            if is_expr or is_var_expr:
-                yield value
-            for key, child in value.items():
-                if key != "_type":
-                    yield from walk(child)
-        elif type(value) is list:
-            for child in value:
-                yield from walk(child)
+_EXPRESSION_KINDS = frozenset(
+    {
+        "int",
+        "bool",
+        "char",
+        "null",
+        "string",
+        "bytes",
+        "arraylit",
+        "index",
+        "member",
+        "struct_lit",
+        "fn_ref",
+        "unary",
+        "call",
+        "binary",
+        "compare_chain",
+        "postfix",
+        "try",
+        "match",
+        "if_expr",
+        "range",
+    }
+)
 
-    yield from walk(statements)
+
+def _expressions(statements: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    stack: list[Any] = [statements]
+    while stack:
+        value = stack.pop()
+        kind = type(value)
+        if kind is dict:
+            node_kind = value.get("kind")
+            if node_kind in _EXPRESSION_KINDS or (node_kind == "var" and "type" not in value):
+                yield value
+            for key in reversed(value):
+                if key != "_type":
+                    child = value[key]
+                    child_kind = type(child)
+                    if child_kind is dict or child_kind is list:
+                        stack.append(child)
+        elif kind is list:
+            for child in reversed(value):
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list:
+                    stack.append(child)
 
 
 def format_ir(program: IRProgram) -> str:

@@ -168,14 +168,22 @@ def _module_name(path: str | Path) -> str:
 
 def _rewrite_ast(value: Any, visit: Callable[[dict[str, Any]], bool]) -> None:
     """Walk an AST once, allowing a visitor to replace a node in place."""
-    if type(value) is dict:
-        if visit(value):
-            return
-        for child in value.values():
-            _rewrite_ast(child, visit)
-    elif type(value) is list or type(value) is tuple:
-        for child in value:
-            _rewrite_ast(child, visit)
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            if visit(node):
+                continue
+            for child in reversed(node.values()):
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
+        elif kind is list or kind is tuple:
+            for child in reversed(node):
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
 
 
 def _parse_manifest_signatures(

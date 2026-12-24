@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import multiprocessing
+import os
 import struct
 import sys
 from copy import deepcopy as _stdlib_deepcopy
@@ -4762,8 +4764,177 @@ def fold_adjacent_literal_appends(statements: list[dict[str, Any]]) -> int:
     return merged
 
 
+def _optimize_function_body(
+    fn: Any,
+    level: int,
+    read_only_globals: dict[str, Any],
+    known_functions: frozenset[str],
+    pure_scalar_leaf_names: frozenset[str] | set[str],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Optimize one function body; independent of every other function."""
+    counts = {
+        "protected": 0,
+        "invariant_expressions_hoisted": 0,
+        "common_subexpressions_eliminated": 0,
+        "vectorized_array_reductions": 0,
+        "vectorized_array_maps": 0,
+        "vectorized_dynamic_array_reductions": 0,
+        "hoisted_simd_reductions": 0,
+        "vectorized_affine_reductions": 0,
+        "vectorized_xor_reductions": 0,
+        "vectorized_pointer_sum_reductions": 0,
+        "loop_unrolls": 0,
+        "constant_trip_unrolls": 0,
+        "periodic_loop_unrolls": 0,
+        "unswitched_guards": 0,
+        "negated_induction_strength_reductions": 0,
+        "affine_induction_strength_reductions": 0,
+        "immutable_literal_substitutions": 0,
+        "immutable_scalar_inlines": 0,
+        "literal_appends_folded": 0,
+        "literal_dispatches_folded": 0,
+        "affine_exponentiations_applied": 0,
+    }
+    body = fn.body
+    if _uses_external_global(body):
+        counts["protected"] = 1
+        # Functions that touch a global skip the speculative passes, but a
+        # read of a global the whole program never writes is a plain load:
+        # hoisting it out of a loop is safe on its own.
+        hoistable = read_only_globals.get(fn.name)
+        if level >= 3 and hoistable:
+            body, hoisted = loop_invariant_code_motion(body, hoistable, known_functions)
+            counts["invariant_expressions_hoisted"] += hoisted
+        # If every global this function reads is read-only within its call
+        # graph, the global is effectively a constant for the whole function
+        # and the speculative passes are sound: run them instead of skipping.
+        read_set, _w, _e, _c, unknown = _scan_global_effects(body)
+        all_read_only = (not unknown) and read_set.issubset(read_only_globals.get(fn.name, frozenset()))
+        if not all_read_only:
+            return body, counts
+    body = optimize_block(body)
+    # Range-to-fixed-array conversions from named compile-time ranges are
+    # folded before removing only the now-redundant Range/array bindings.
+    # General dead-store elimination stays at O2 to preserve O1's existing
+    # output and optimization contract for unrelated local values.
+    body = propagate_constant_ranges(body)
+    body = eliminate_unused_range_cast_bindings(body)
+    if level >= 2:
+        body = propagate_constants(body)
+        body = optimize_block(body)
+        body = eliminate_dead_loop_accumulators(body)
+        body = eliminate_dead_stores(body)
+        body = optimize_block(body)
+    counts["immutable_literal_substitutions"] += substitute_immutable_scalar_literals(
+        body, only_immediates=level < 3, subscripts_only=level < 3
+    )
+    body, folded_dispatches = fold_literal_dispatch_chains(body)
+    counts["literal_dispatches_folded"] += folded_dispatches
+    counts["literal_dispatches_folded"] += _fold_if_expr_dispatch(body)
+    body = optimize_block(body)
+    if level >= 3:
+        # Iterate to a small fixed point: propagating a constant can expose
+        # a constant branch, which in turn exposes more dead stores.
+        for _ in range(4):
+            before = _strip_locations(body)
+            body = propagate_constants(body)
+            body = optimize_block(body)
+            body = eliminate_dead_loop_accumulators(body)
+            body = eliminate_dead_stores(body)
+            body = optimize_block(body)
+            if _structural_equal(before, body):
+                break
+        counts["immutable_scalar_inlines"] += inline_single_use_immutable_scalars(body)
+        body = optimize_block(body)
+        body, affine_exponentiations = exponentiate_affine_recurrences(body)
+        counts["affine_exponentiations_applied"] += affine_exponentiations
+        # Run LICM after affine exponentiation. The matcher relies on the
+        # original state/counter declarations remaining adjacent to the
+        # source loop; generated logarithmic loops are then ordinary IR.
+        body, hoisted = loop_invariant_code_motion(body)
+        counts["invariant_expressions_hoisted"] += hoisted
+    # At O2, CSE runs directly on the source loop body. At O3, defer it
+    # until after counted-loop unrolling: materializing a repeated expression
+    # as a per-iteration temporary declaration changes the loop-body shape
+    # and can prevent the unroller from recognizing an otherwise canonical
+    # counted loop. Running CSE after unrolling keeps both optimizations.
+    if level == 2:
+        body, cse_count = common_subexpression_elimination(
+            body, reserved_names={name for name, _typ in fn.params}
+        )
+        counts["common_subexpressions_eliminated"] += cse_count
+    if level >= 3:
+        counts["vectorized_pointer_sum_reductions"] += mark_vectorizable_i64_pointer_sums(body, fn.params)
+        # Replace repeated unary negations of a canonical induction variable
+        # with a mirrored running value before specializing affine call args.
+        body, negated_induction_reductions = strength_reduce_negated_induction_values(body, fn.params)
+        counts["negated_induction_strength_reductions"] += negated_induction_reductions
+        # Identify the induction-XOR reduction before generic unrolling so
+        # its vector form retains the simple scalar induction condition.
+        counts["vectorized_affine_reductions"] += mark_vectorizable_affine_i64_reductions(body)
+        counts["vectorized_xor_reductions"] += mark_vectorizable_i64_xor_reductions(body, fn.params)
+        body, strength_reduced = strength_reduce_induction_affine_expressions(body, fn.params)
+        counts["affine_induction_strength_reductions"] += strength_reduced
+        body, periodic_unrolled = unroll_periodic_bit_branch_by_mask(body, fn.params)
+        counts["periodic_loop_unrolls"] += periodic_unrolled
+        if periodic_unrolled:
+            # The periodic rewrite turns branch selectors into literals;
+            # fold those selectors before CSE and backend lowering.
+            body = optimize_block(body)
+        body, fully_unrolled = unroll_constant_trip_loops(body, fn.params)
+        counts["constant_trip_unrolls"] += fully_unrolled
+        if fully_unrolled:
+            # Fold the induction variable into immediates before the by-two
+            # unroller sees the (now gone) loop.
+            body = optimize_block(body)
+        body, unrolled = unroll_simple_counted_while_by2(body, fn.params, pure_scalar_leaf_names)
+        counts["loop_unrolls"] += unrolled
+        # Fold expressions exposed by unrolling (e.g. i + 1 modulo) while
+        # non-negativity information is still available.
+        body = optimize_block(body)
+        counts["vectorized_array_reductions"] += mark_vectorizable_array_reductions(body)
+        counts["vectorized_array_maps"] += mark_vectorizable_array_maps(body)
+        counts["vectorized_dynamic_array_reductions"] += mark_vectorizable_dynamic_array_xor_reductions(body)
+        counts["hoisted_simd_reductions"] += mark_hoistable_dynamic_simd_reductions(body)
+        counts["hoisted_simd_reductions"] += mark_hoistable_fixed_array_simd_reductions(body)
+        body, cse_count = common_subexpression_elimination(
+            body, reserved_names={name for name, _typ in fn.params}
+        )
+        counts["common_subexpressions_eliminated"] += cse_count
+        body, unswitched = unswitch_invariant_loop_guards(body, fn.params, pure_scalar_leaf_names)
+        counts["unswitched_guards"] += unswitched
+    counts["literal_appends_folded"] += fold_adjacent_literal_appends(body)
+    return body, counts
+
+
+_OPTIMIZER_CONTEXT: tuple[int, dict[str, Any], frozenset[str], frozenset[str] | set[str], list[Any]] | None = None
+
+
+def _optimizer_batch_worker(batch: list[int]) -> list[tuple[int, list[dict[str, Any]], dict[str, int]]]:
+    context = _OPTIMIZER_CONTEXT
+    assert context is not None
+    level, read_only_globals, known_functions, pure_scalar_leaf_names, functions = context
+    results: list[tuple[int, list[dict[str, Any]], dict[str, int]]] = []
+    for index in batch:
+        fn = functions[index]
+        body, counts = _optimize_function_body(fn, level, read_only_globals, known_functions, pure_scalar_leaf_names)
+        results.append((index, body, counts))
+    return results
+
+
+def _optimizer_jobs() -> int:
+    raw = os.environ.get("PROTEA_OPT_JOBS")
+    if raw is not None:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            return 1
+    return min(16, os.cpu_count() or 1)
+
+
 def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     """Run progressively stronger, semantics-preserving optimization passes."""
+    global _OPTIMIZER_CONTEXT
     total_functions = len(program.functions)
     report("Optimizing", f"level {level}: {total_functions} functions")
     if level <= 0:
@@ -4780,140 +4951,92 @@ def optimize(program: IRProgram, level: int = 1) -> IRProgram:
     forwarded_calls = inline_forwarding_calls(program)
     read_only_globals = _read_only_globals_by_function(program)
     known_functions = frozenset(fn.name for fn in program.functions)
-    affine_exponentiations_applied = 0
-    invariant_expressions_hoisted = 0
-    common_subexpressions_eliminated = 0
-    vectorized_array_reductions = 0
-    vectorized_array_maps = 0
-    vectorized_dynamic_array_reductions = 0
-    hoisted_simd_reductions = 0
-    vectorized_affine_reductions = 0
-    vectorized_xor_reductions = 0
-    vectorized_pointer_sum_reductions = 0
-    loop_unrolls = 0
-    constant_trip_unrolls = 0
-    periodic_loop_unrolls = 0
-    unswitched_guards = 0
-    negated_induction_strength_reductions = 0
-    affine_induction_strength_reductions = 0
-    immutable_literal_substitutions = 0
-    immutable_scalar_inlines = 0
     pure_scalar_leaf_names = _pure_scalar_leaf_names(program)
-    protected_functions = 0
-    literal_appends_folded = 0
-    literal_dispatches_folded = 0
+    totals = {
+        "protected": 0,
+        "affine_exponentiations_applied": 0,
+        "invariant_expressions_hoisted": 0,
+        "common_subexpressions_eliminated": 0,
+        "vectorized_array_reductions": 0,
+        "vectorized_array_maps": 0,
+        "vectorized_dynamic_array_reductions": 0,
+        "hoisted_simd_reductions": 0,
+        "vectorized_affine_reductions": 0,
+        "vectorized_xor_reductions": 0,
+        "vectorized_pointer_sum_reductions": 0,
+        "loop_unrolls": 0,
+        "constant_trip_unrolls": 0,
+        "periodic_loop_unrolls": 0,
+        "unswitched_guards": 0,
+        "negated_induction_strength_reductions": 0,
+        "affine_induction_strength_reductions": 0,
+        "immutable_literal_substitutions": 0,
+        "immutable_scalar_inlines": 0,
+        "literal_appends_folded": 0,
+        "literal_dispatches_folded": 0,
+    }
+    functions = program.functions
     progress_step = max(1, total_functions // 10)
-    for function_index, fn in enumerate(program.functions, 1):
-        if function_index == 1 or function_index % progress_step == 0 or function_index == total_functions:
-            report("Optimizing", f"level {level}: {function_index}/{total_functions} functions")
-        if _uses_external_global(fn.body):
-            protected_functions += 1
-            # Functions that touch a global skip the speculative passes, but a
-            # read of a global the whole program never writes is a plain load:
-            # hoisting it out of a loop is safe on its own.
-            hoistable = read_only_globals.get(fn.name)
-            if level >= 3 and hoistable:
-                fn.body, hoisted = loop_invariant_code_motion(fn.body, hoistable, known_functions)
-                invariant_expressions_hoisted += hoisted
-            # If every global this function reads is read-only within its call
-            # graph, the global is effectively a constant for the whole function
-            # and the speculative passes are sound: run them instead of skipping.
-            read_set, _w, _e, _c, unknown = _scan_global_effects(fn.body)
-            all_read_only = (not unknown) and read_set.issubset(read_only_globals.get(fn.name, frozenset()))
-            if not all_read_only:
-                continue
-        fn.body = optimize_block(fn.body)
-        # Range-to-fixed-array conversions from named compile-time ranges are
-        # folded before removing only the now-redundant Range/array bindings.
-        # General dead-store elimination stays at O2 to preserve O1's existing
-        # output and optimization contract for unrelated local values.
-        fn.body = propagate_constant_ranges(fn.body)
-        fn.body = eliminate_unused_range_cast_bindings(fn.body)
-        if level >= 2:
-            fn.body = propagate_constants(fn.body)
-            fn.body = optimize_block(fn.body)
-            fn.body = eliminate_dead_loop_accumulators(fn.body)
-            fn.body = eliminate_dead_stores(fn.body)
-            fn.body = optimize_block(fn.body)
-        immutable_literal_substitutions += substitute_immutable_scalar_literals(
-            fn.body, only_immediates=level < 3, subscripts_only=level < 3
-        )
-        fn.body, folded_dispatches = fold_literal_dispatch_chains(fn.body)
-        literal_dispatches_folded += folded_dispatches
-        literal_dispatches_folded += _fold_if_expr_dispatch(fn.body)
-        fn.body = optimize_block(fn.body)
-        if level >= 3:
-            # Iterate to a small fixed point: propagating a constant can expose
-            # a constant branch, which in turn exposes more dead stores.
-            for _ in range(4):
-                before = _strip_locations(fn.body)
-                fn.body = propagate_constants(fn.body)
-                fn.body = optimize_block(fn.body)
-                fn.body = eliminate_dead_loop_accumulators(fn.body)
-                fn.body = eliminate_dead_stores(fn.body)
-                fn.body = optimize_block(fn.body)
-                if _structural_equal(before, fn.body):
-                    break
-            immutable_scalar_inlines += inline_single_use_immutable_scalars(fn.body)
-            fn.body = optimize_block(fn.body)
-            fn.body, affine_exponentiations = exponentiate_affine_recurrences(fn.body)
-            affine_exponentiations_applied += affine_exponentiations
-            # Run LICM after affine exponentiation. The matcher relies on the
-            # original state/counter declarations remaining adjacent to the
-            # source loop; generated logarithmic loops are then ordinary IR.
-            fn.body, hoisted = loop_invariant_code_motion(fn.body)
-            invariant_expressions_hoisted += hoisted
-        # At O2, CSE runs directly on the source loop body. At O3, defer it
-        # until after counted-loop unrolling: materializing a repeated expression
-        # as a per-iteration temporary declaration changes the loop-body shape
-        # and can prevent the unroller from recognizing an otherwise canonical
-        # counted loop. Running CSE after unrolling keeps both optimizations.
-        if level == 2:
-            fn.body, cse_count = common_subexpression_elimination(
-                fn.body, reserved_names={name for name, _typ in fn.params}
+    jobs = _optimizer_jobs()
+    context = None
+    if total_functions >= 8 and jobs > 1:
+        try:
+            context = multiprocessing.get_context("fork")
+        except ValueError:
+            context = None
+    if context is not None and total_functions >= 8 and jobs > 1:
+        worker_count = min(jobs, total_functions)
+        batches = [list(range(worker, total_functions, worker_count)) for worker in range(worker_count)]
+        _OPTIMIZER_CONTEXT = (level, read_only_globals, known_functions, pure_scalar_leaf_names, functions)
+        try:
+            results: list[tuple[int, list[dict[str, Any]], dict[str, int]]] = []
+            processed = 0
+            reported = 0
+            with context.Pool(processes=worker_count) as pool:
+                for batch_results in pool.imap_unordered(_optimizer_batch_worker, batches):
+                    results.extend(batch_results)
+                    processed += len(batch_results)
+                    if processed - reported >= progress_step or processed >= total_functions:
+                        reported = processed
+                        report("Optimizing", f"level {level}: {min(processed, total_functions)}/{total_functions} functions")
+            results.sort(key=lambda item: item[0])
+            for index, body, counts in results:
+                functions[index].body = body
+                for key, value in counts.items():
+                    totals[key] += value
+        finally:
+            _OPTIMIZER_CONTEXT = None
+    else:
+        for function_index, fn in enumerate(functions, 1):
+            if function_index == 1 or function_index % progress_step == 0 or function_index == total_functions:
+                report("Optimizing", f"level {level}: {function_index}/{total_functions} functions")
+            body, counts = _optimize_function_body(
+                fn, level, read_only_globals, known_functions, pure_scalar_leaf_names
             )
-            common_subexpressions_eliminated += cse_count
-        if level >= 3:
-            vectorized_pointer_sum_reductions += mark_vectorizable_i64_pointer_sums(fn.body, fn.params)
-            # Replace repeated unary negations of a canonical induction variable
-            # with a mirrored running value before specializing affine call args.
-            fn.body, negated_induction_reductions = strength_reduce_negated_induction_values(fn.body, fn.params)
-            negated_induction_strength_reductions += negated_induction_reductions
-            # Identify the induction-XOR reduction before generic unrolling so
-            # its vector form retains the simple scalar induction condition.
-            vectorized_affine_reductions += mark_vectorizable_affine_i64_reductions(fn.body)
-            vectorized_xor_reductions += mark_vectorizable_i64_xor_reductions(fn.body, fn.params)
-            fn.body, strength_reduced = strength_reduce_induction_affine_expressions(fn.body, fn.params)
-            affine_induction_strength_reductions += strength_reduced
-            fn.body, periodic_unrolled = unroll_periodic_bit_branch_by_mask(fn.body, fn.params)
-            periodic_loop_unrolls += periodic_unrolled
-            if periodic_unrolled:
-                # The periodic rewrite turns branch selectors into literals;
-                # fold those selectors before CSE and backend lowering.
-                fn.body = optimize_block(fn.body)
-            fn.body, fully_unrolled = unroll_constant_trip_loops(fn.body, fn.params)
-            constant_trip_unrolls += fully_unrolled
-            if fully_unrolled:
-                # Fold the induction variable into immediates before the by-two
-                # unroller sees the (now gone) loop.
-                fn.body = optimize_block(fn.body)
-            fn.body, unrolled = unroll_simple_counted_while_by2(fn.body, fn.params, pure_scalar_leaf_names)
-            loop_unrolls += unrolled
-            # Fold expressions exposed by unrolling (e.g. i + 1 modulo) while
-            # non-negativity information is still available.
-            fn.body = optimize_block(fn.body)
-            vectorized_array_reductions += mark_vectorizable_array_reductions(fn.body)
-            vectorized_array_maps += mark_vectorizable_array_maps(fn.body)
-            vectorized_dynamic_array_reductions += mark_vectorizable_dynamic_array_xor_reductions(fn.body)
-            hoisted_simd_reductions += mark_hoistable_dynamic_simd_reductions(fn.body)
-            hoisted_simd_reductions += mark_hoistable_fixed_array_simd_reductions(fn.body)
-            fn.body, cse_count = common_subexpression_elimination(
-                fn.body, reserved_names={name for name, _typ in fn.params}
-            )
-            common_subexpressions_eliminated += cse_count
-            fn.body, unswitched = unswitch_invariant_loop_guards(fn.body, fn.params, pure_scalar_leaf_names)
-            unswitched_guards += unswitched
-        literal_appends_folded += fold_adjacent_literal_appends(fn.body)
+            fn.body = body
+            for key, value in counts.items():
+                totals[key] += value
+    affine_exponentiations_applied = totals["affine_exponentiations_applied"]
+    invariant_expressions_hoisted = totals["invariant_expressions_hoisted"]
+    common_subexpressions_eliminated = totals["common_subexpressions_eliminated"]
+    vectorized_array_reductions = totals["vectorized_array_reductions"]
+    vectorized_array_maps = totals["vectorized_array_maps"]
+    vectorized_dynamic_array_reductions = totals["vectorized_dynamic_array_reductions"]
+    hoisted_simd_reductions = totals["hoisted_simd_reductions"]
+    vectorized_affine_reductions = totals["vectorized_affine_reductions"]
+    vectorized_xor_reductions = totals["vectorized_xor_reductions"]
+    vectorized_pointer_sum_reductions = totals["vectorized_pointer_sum_reductions"]
+    loop_unrolls = totals["loop_unrolls"]
+    constant_trip_unrolls = totals["constant_trip_unrolls"]
+    periodic_loop_unrolls = totals["periodic_loop_unrolls"]
+    unswitched_guards = totals["unswitched_guards"]
+    negated_induction_strength_reductions = totals["negated_induction_strength_reductions"]
+    affine_induction_strength_reductions = totals["affine_induction_strength_reductions"]
+    immutable_literal_substitutions = totals["immutable_literal_substitutions"]
+    immutable_scalar_inlines = totals["immutable_scalar_inlines"]
+    protected_functions = totals["protected"]
+    literal_appends_folded = totals["literal_appends_folded"]
+    literal_dispatches_folded = totals["literal_dispatches_folded"]
     program.passes.extend(["constant-folding", "control-flow-simplification", "dead-code-elimination"])
     if literal_appends_folded:
         program.passes.append("literal-append-run-folding")

@@ -154,13 +154,19 @@ def _fuse_tail_loop_backedges(text: str) -> str:
     lines = text.splitlines()
     labels: dict[str, int] = {}
     for index, line in enumerate(lines):
+        if ":" not in line or line.startswith(";"):
+            continue
         stripped = line.strip()
-        if stripped.endswith(":") and not stripped.startswith(";"):
+        if stripped.endswith(":"):
             labels.setdefault(stripped[:-1], index)
 
     pending: list[tuple[int, int, int, str, str, str]] = []
+    tail_jump_re = re.compile(r"\s*jmp\s+(\S+)\s*")
+    branch_target_re = re.compile(r"\s*j(?:e|z)\s+(\S+)\s*")
     for jump_index, line in enumerate(lines):
-        match = re.fullmatch(r"\s*jmp\s+(\S+)\s*", line)
+        if "jmp" not in line:
+            continue
+        match = tail_jump_re.fullmatch(line)
         if match is None:
             continue
         label_index = labels.get(match.group(1))
@@ -177,7 +183,7 @@ def _fuse_tail_loop_backedges(text: str) -> str:
         if len(block) != 3:
             continue
         (compare_mnemonic, compare_operands), (branch_mnemonic, branch_operands), (after_mnemonic, _) = block
-        branch_target = re.fullmatch(r"\s*j(?:e|z)\s+(\S+)\s*", lines[label_index + 2])
+        branch_target = branch_target_re.fullmatch(lines[label_index + 2])
         if (
             compare_mnemonic != "cmp"
             or len(compare_operands) != 2
@@ -1198,12 +1204,17 @@ _FUNCTION_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*:$")
 _ASM_LABEL_LINE_RE = re.compile(r"^([A-Za-z_.$][A-Za-z0-9_.$]*):")
 _ASM_TOKEN_RE = re.compile(r"[A-Za-z_.$][A-Za-z0-9_.$]*")
 _RBP_SLOT_RE = re.compile(r"\[rbp\s*-\s*\d+\]")
+# Only these .rodata labels are ever queried by _strip_unused_rodata, so count
+# just their tokens instead of every identifier in the multi-megabyte text.
+_RODATA_LABEL_RE = re.compile(r"__protea_(?:string|output)_[A-Za-z0-9_.$?@]*")
 
 
 def _asm_label_counts(lines: list[str]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for line in lines:
-        for token in _ASM_TOKEN_RE.findall(line):
+        if "__protea_" not in line:
+            continue
+        for token in _RODATA_LABEL_RE.findall(line):
             counts[token] = counts.get(token, 0) + 1
     return counts
 
@@ -1281,7 +1292,6 @@ def strip_dead_assembly(text: str) -> str:
     """
     lines = text.splitlines()
     for _ in range(4):
-        counts = _asm_label_counts(lines)
         trimmed = _strip_unreachable_instructions(lines)
         counts = _asm_label_counts(trimmed)
         cleaned = _strip_unused_rodata(trimmed, counts)
@@ -1309,6 +1319,7 @@ def align_function_entries(text: str) -> str:
             in_text = line.strip() == "section .text"
         elif (
             in_text
+            and (":" in line or line.endswith(" "))
             and _FUNCTION_LABEL_RE.match(line)
             # The compiler already aligns every function entry; do not stack a
             # second directive on top of an existing one.
@@ -1386,7 +1397,7 @@ def _split_function_chunks(source: list[str]) -> list[list[str]]:
         if line.startswith("section "):
             in_text = line.strip() == "section .text"
             continue
-        if in_text and _FUNCTION_LABEL_RE.match(line) and index > start:
+        if in_text and index > start and (":" in line or line.endswith(" ")) and _FUNCTION_LABEL_RE.match(line):
             chunks.append(source[start:index])
             start = index
     chunks.append(source[start:])
@@ -2390,9 +2401,14 @@ def _run_chunks(
     job: Any, payloads: list[Any], pool: ProcessPoolExecutor | None
 ) -> tuple[list[Any], ProcessPoolExecutor | None]:
     """Run ``job`` over independent chunks, in the pool when one is available."""
-    if pool is not None and len(payloads) > 1:
+    # Sending only a handful of chunks through the pool costs more in pickling
+    # and IPC than the serial calls take; the fixed-point passes usually touch
+    # just a few functions, so keep those serial.
+    if pool is not None and len(payloads) > 8:
         try:
-            return list(pool.map(job, payloads, chunksize=1)), pool
+            workers = max(1, int(getattr(pool, "_max_workers", 8)))
+            chunksize = max(1, len(payloads) // (workers * 4))
+            return list(pool.map(job, payloads, chunksize=chunksize)), pool
         except (BrokenProcessPool, OSError, RuntimeError):
             _shutdown_peephole_pool()
     return [job(payload) for payload in payloads], None

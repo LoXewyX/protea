@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import copy
+import multiprocessing
+import os
 import re
 import struct
 from typing import (
     Any,
+    Iterator,
 )
 
 from ..errors import (
@@ -53,6 +56,49 @@ from .function import (
 # text once with this pattern matches the whole-token boundary semantics used
 # when pruning `extern` declarations.
 _ASM_TOKEN = re.compile(r"[A-Za-z0-9_.$?@]+")
+_MATCH_VALUE_LABEL_RE = re.compile(r"__protea_match_values_(\d+)")
+
+
+def _iter_ast_dicts(value: Any) -> Iterator[dict[str, Any]]:
+    """Yield every dict node in an AST/list tree in pre-order, without recursion."""
+    stack: list[Any] = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind is dict:
+            yield node
+            for key in reversed(node):
+                child = node[key]
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
+        elif kind is list or kind is tuple:
+            for child in reversed(node):
+                child_kind = type(child)
+                if child_kind is dict or child_kind is list or child_kind is tuple:
+                    stack.append(child)
+
+# Fork-based code generation: each worker inherits the prepared compiler and
+# compiles an independent batch of functions. The mutable label state is
+# returned per function and merged in function order, so the generated
+# assembly is byte-for-byte identical to the serial path.
+_CODEGEN_COMPILER: Compiler | None = None
+
+
+def _codegen_batch_worker(batch: list[int]) -> list[dict[str, Any]]:
+    compiler = _CODEGEN_COMPILER
+    assert compiler is not None
+    return compiler._compile_function_batch(batch)
+
+
+def _codegen_jobs() -> int:
+    raw = os.environ.get("PROTEA_CODEGEN_JOBS")
+    if raw is not None:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            return 1
+    return min(16, os.cpu_count() or 1)
 
 
 class Compiler:
@@ -108,16 +154,7 @@ class Compiler:
         # Imported modules declare generic process-exit hooks in their manifests.
         self.process_exit_hooks = list(program.get("_process_exit_hooks", []))
 
-        def walk_program_nodes(value: Any):
-            if type(value) is dict:
-                yield value
-                for child in value.values():
-                    yield from walk_program_nodes(child)
-            elif type(value) is list or type(value) is tuple:
-                for child in value:
-                    yield from walk_program_nodes(child)
-
-        nodes = list(walk_program_nodes(program.get("funcs", [])))
+        nodes = list(_iter_ast_dicts(program.get("funcs", [])))
         displays = [node for node in nodes if node.get("kind") == "call" and node.get("_native_lowering") == "display"]
 
         def static_integer(expr: dict[str, Any]) -> int | None:
@@ -185,42 +222,31 @@ class Compiler:
 
             collect_locals(body)
             assigned: set[str] = set()
-
-            def collect_assignments(
-                value: Any,
-                assigned: set[str] = assigned,
-            ) -> None:
-                if type(value) is dict:
-                    if value.get("kind") in ("assign", "postfix"):
-                        target = value.get("target", {})
+            for node in _iter_ast_dicts(body):
+                node_kind = node.get("kind")
+                if node_kind in ("assign", "postfix"):
+                    target = node.get("target", {})
+                    while type(target) is dict and target.get("kind") in ("index", "member"):
+                        target = target.get("base", {})
+                    if type(target) is dict and target.get("kind") == "var":
+                        assigned.add(str(target.get("name", "")))
+                elif node_kind == "assign_multi":
+                    # Both outputs of a multi-result call are writes.  If
+                    # these targets are not recorded, a local initialized
+                    # with a literal (often zero) can be mistaken for an
+                    # immutable constant and substituted into later
+                    # display calls, even though the call overwrote it.
+                    for target in node.get("targets", []):
                         while type(target) is dict and target.get("kind") in ("index", "member"):
                             target = target.get("base", {})
                         if type(target) is dict and target.get("kind") == "var":
                             assigned.add(str(target.get("name", "")))
-                    elif value.get("kind") == "assign_multi":
-                        # Both outputs of a multi-result call are writes.  If
-                        # these targets are not recorded, a local initialized
-                        # with a literal (often zero) can be mistaken for an
-                        # immutable constant and substituted into later
-                        # display calls, even though the call overwrote it.
-                        for target in value.get("targets", []):
-                            while type(target) is dict and target.get("kind") in ("index", "member"):
-                                target = target.get("base", {})
-                            if type(target) is dict and target.get("kind") == "var":
-                                assigned.add(str(target.get("name", "")))
-                    if value.get("kind") == "unary" and value.get("op") in ("&", "&mut"):
-                        target = value.get("value", {})
-                        if type(target) is dict and target.get("kind") == "var":
-                            # Address-taking can expose a local to code that
-                            # mutates it; keep its normal runtime storage.
-                            assigned.add(str(target.get("name", "")))
-                    for child in value.values():
-                        collect_assignments(child)
-                elif type(value) is list:
-                    for child in value:
-                        collect_assignments(child)
-
-            collect_assignments(body)
+                elif node_kind == "unary" and node.get("op") in ("&", "&mut"):
+                    target = node.get("value", {})
+                    if type(target) is dict and target.get("kind") == "var":
+                        # Address-taking can expose a local to code that
+                        # mutates it; keep its normal runtime storage.
+                        assigned.add(str(target.get("name", "")))
             constants: dict[str, dict[str, Any]] = {}
             removable: set[str] = set()
             for name, entries in declarations.items():
@@ -371,38 +397,27 @@ class Compiler:
                         if type(child) is list:
                             collect_static_candidates(child, depth + 1)
 
-            def collect_mutations(
-                value: Any,
-                assigned: set[str] = assigned,
-                address_taken: set[str] = address_taken,
-            ) -> None:
-                if type(value) is dict:
-                    if value.get("kind") in ("assign", "postfix"):
-                        target = value.get("target", {})
+            collect_static_candidates(body)
+            for node in _iter_ast_dicts(body):
+                node_kind = node.get("kind")
+                if node_kind in ("assign", "postfix"):
+                    target = node.get("target", {})
+                    while type(target) is dict and target.get("kind") in ("index", "member"):
+                        target = target.get("base", {})
+                    if type(target) is dict and target.get("kind") == "var":
+                        assigned.add(str(target.get("name", "")))
+                elif node_kind == "assign_multi":
+                    for target in node.get("targets", []):
                         while type(target) is dict and target.get("kind") in ("index", "member"):
                             target = target.get("base", {})
                         if type(target) is dict and target.get("kind") == "var":
                             assigned.add(str(target.get("name", "")))
-                    if value.get("kind") == "assign_multi":
-                        for target in value.get("targets", []):
-                            while type(target) is dict and target.get("kind") in ("index", "member"):
-                                target = target.get("base", {})
-                            if type(target) is dict and target.get("kind") == "var":
-                                assigned.add(str(target.get("name", "")))
-                    if value.get("kind") == "unary" and value.get("op") in ("&", "&mut", "&raw"):
-                        target = value.get("value", {})
-                        while type(target) is dict and target.get("kind") in ("index", "member"):
-                            target = target.get("base", {})
-                        if type(target) is dict and target.get("kind") == "var":
-                            address_taken.add(str(target.get("name", "")))
-                    for child in value.values():
-                        collect_mutations(child)
-                elif type(value) is list:
-                    for child in value:
-                        collect_mutations(child)
-
-            collect_static_candidates(body)
-            collect_mutations(body)
+                elif node_kind == "unary" and node.get("op") in ("&", "&mut", "&raw"):
+                    target = node.get("value", {})
+                    while type(target) is dict and target.get("kind") in ("index", "member"):
+                        target = target.get("base", {})
+                    if type(target) is dict and target.get("kind") == "var":
+                        address_taken.add(str(target.get("name", "")))
             static_bindings: dict[str, dict[str, Any]] = {}
             used_static_bindings: set[str] = set()
 
@@ -695,7 +710,7 @@ class Compiler:
                         and static_integer(item["init"]) is not None
                     )
                 ]
-                nodes = list(walk_program_nodes(program.get("funcs", [])))
+                nodes = list(_iter_ast_dicts(program.get("funcs", [])))
                 displays = [
                     node for node in nodes if node.get("kind") == "call" and node.get("_native_lowering") == "display"
                 ]
@@ -792,7 +807,14 @@ class Compiler:
 
         for fn in program["funcs"]:
             try:
-                function = FunctionCompiler(self, fn)
+                # Validate the System V signature without constructing a whole
+                # FunctionCompiler. The full constructor runs register
+                # allocation and pressure analysis, which this check never
+                # needs and used to repeat for every function before codegen.
+                function = FunctionCompiler.__new__(FunctionCompiler)
+                function.fn = fn
+                function.name = fn["name"]
+                function.asm_name = self.symbol_for(fn["name"])
                 function._param_slots()
                 # An aggregate return carries a hidden destination pointer in
                 # the slot after the declared arguments. Validate it for every
@@ -877,53 +899,39 @@ class Compiler:
     @staticmethod
     def _body_uses_fma(fn: dict[str, Any]) -> bool:
         """Whether a function body calls `fma_f64` anywhere."""
-
-        def walk(value: Any) -> bool:
-            if type(value) is dict:
-                if value.get("kind") == "call" and value.get("name") in FMA_INTRINSICS:
-                    return True
-                return any(walk(child) for child in value.values())
-            if type(value) is list or type(value) is tuple:
-                return any(walk(child) for child in value)
-            return False
-
-        return walk(fn.get("body", []))
+        return any(
+            node.get("kind") == "call" and node.get("name") in FMA_INTRINSICS
+            for node in _iter_ast_dicts(fn.get("body", []))
+        )
 
     @staticmethod
     def _required_cpu_features(program: dict[str, Any]) -> set[str]:
         required: set[str] = set()
         shift_ops = {"<<", ">>", ">>>"}
         compound_shift_ops = {"<<=", ">>=", ">>>="}
-
-        def walk(value: Any) -> None:
-            if type(value) is dict:
-                kind = value.get("kind")
-                if kind == "call" and value.get("name") in INTRINSICS:
-                    required.add(INTRINSICS[value["name"]][2])
-                elif kind == "call" and value.get("name") in ROUNDING_INTRINSICS:
+        for value in _iter_ast_dicts(program.get("funcs", [])):
+            kind = value.get("kind")
+            if kind == "call":
+                name = value.get("name")
+                if name in INTRINSICS:
+                    required.add(INTRINSICS[name][2])
+                elif name in ROUNDING_INTRINSICS:
                     required.add("sse41")
-                elif kind == "call" and value.get("name") in FMA_INTRINSICS:
+                elif name in FMA_INTRINSICS:
                     required.add("fma")
-                elif kind == "call" and value.get("name") in SIMD_INTRINSICS:
-                    required.add(SIMD_INTRINSICS[value["name"]]["feature"])
-                elif kind == "call" and value.get("name") in AVX2_COMPARE_INTRINSICS:
-                    required.add(AVX2_COMPARE_INTRINSICS[value["name"]]["feature"])
-                elif kind == "binary" and value.get("op") in shift_ops:
-                    # Immediate shifts already have a baseline encoding. BMI2 is
-                    # useful only when the shift count is computed at runtime.
-                    rhs = value.get("right", {})
-                    if rhs.get("kind") not in ("int", "bool", "char"):
-                        required.add("bmi2")
-                elif kind == "assign" and value.get("op") in compound_shift_ops:
-                    # Compound shifts currently use a register-held count.
+                elif name in SIMD_INTRINSICS:
+                    required.add(SIMD_INTRINSICS[name]["feature"])
+                elif name in AVX2_COMPARE_INTRINSICS:
+                    required.add(AVX2_COMPARE_INTRINSICS[name]["feature"])
+            elif kind == "binary" and value.get("op") in shift_ops:
+                # Immediate shifts already have a baseline encoding. BMI2 is
+                # useful only when the shift count is computed at runtime.
+                rhs = value.get("right", {})
+                if rhs.get("kind") not in ("int", "bool", "char"):
                     required.add("bmi2")
-                for child in value.values():
-                    walk(child)
-            elif type(value) is list or type(value) is tuple:
-                for child in value:
-                    walk(child)
-
-        walk(program.get("funcs", []))
+            elif kind == "assign" and value.get("op") in compound_shift_ops:
+                # Compound shifts currently use a register-held count.
+                required.add("bmi2")
         return required
 
     def cpu_detector_lines(self) -> list[str]:
@@ -1231,56 +1239,222 @@ class Compiler:
         split = lines.index("global __protea_f32_to_f16")
         return (lines[:split] if to_f32 else []) + (lines[split:] if to_f16 else [])
 
+    def _compile_function_elements(self, fn: dict[str, Any]) -> dict[str, Any]:
+        """Compile one function and return its assembly lines plus new labels.
+
+        Function compilation is independent of every other function except for
+        the shared .rodata label tables. The newly added entries are recorded
+        here so a worker process can compile a batch and the parent can merge
+        the results in function order, keeping the output deterministic.
+        """
+        if self.inline_standalone_main and fn["name"] == "main":
+            return {
+                "elements": [],
+                "f64": [],
+                "f64v": [],
+                "serial_start": self.match_value_serial,
+                "tables": [],
+            }
+        f64_before = len(self.float64_constants)
+        f64v_before = len(self.float64_vector_constants)
+        serial_before = self.match_value_serial
+        table_before = len(self.match_value_tables)
+        elements: list[str] = ["align 16"]
+        try:
+            if self.probe_cpu and fn["name"] != "main" and self._body_uses_fma(fn):
+                # Two bodies, one jump. A body that calls `fma_f64` used to probe
+                # per call, which costs more in a Horner chain than the fused
+                # instruction saves; picking the body once here makes each step
+                # a single instruction. Smaller CPUs only ever run the export
+                # label below, so the dispatch is one compare and a jump.
+                symbol = self.symbol_for(fn["name"])
+                portable_name = f"__protea_sse2_{fn['name']}"
+                hardware_name = f"__protea_fma_{fn['name']}"
+                elements += [
+                    f"{symbol}:",
+                    f"    cmp byte [rel {FEATURE_FLAGS['fma']}], 0",
+                    f"    je {portable_name}",
+                    f"    jmp {hardware_name}",
+                    "",
+                ]
+                for variant_name, mode in ((hardware_name, "hardware"), (portable_name, "portable")):
+                    variant = {**fn, "name": variant_name, "body": copy.deepcopy(fn["body"])}
+                    elements.append("align 16")
+                    variant_compiler = FunctionCompiler(self, variant)
+                    variant_compiler.fma_mode = mode
+                    elements.append(variant_compiler.compile())
+                    elements.append("")
+            else:
+                compiled_fn = FunctionCompiler(self, fn).compile()
+                elements.append(compiled_fn)
+                elements.append("")
+        except ProteaError as exc:
+            exc.add_location(path=fn.get("path"), line=fn.get("line"), col=fn.get("col"))
+            return {"error": exc}
+        # The match tables are merged by the parent in function order, so
+        # this function's tables must not stay attached to the compiler yet.
+        tables = list(self.match_value_tables[table_before:])
+        del self.match_value_tables[table_before:]
+        self.match_value_serial = serial_before
+        return {
+            "elements": elements,
+            "f64": list(self.float64_constants.items())[f64_before:],
+            "f64v": list(self.float64_vector_constants.items())[f64v_before:],
+            "serial_start": serial_before,
+            "tables": tables,
+        }
+
+    def _compile_function_batch(self, batch: list[int]) -> list[dict[str, Any]]:
+        """Compile a batch of function indices inside a worker process."""
+        results: list[dict[str, Any]] = []
+        functions = self.program["funcs"]
+        for index in batch:
+            result = self._compile_function_elements(functions[index])
+            result["index"] = index
+            results.append(result)
+            if "error" in result:
+                # The parent raises the lowest-index error; no later function in
+                # this worker can change which error wins.
+                return [result]
+        return results
+
+    def _append_function_result(self, lines: list[str], result: dict[str, Any]) -> None:
+        """Merge one function's labels and assembly lines in function order."""
+        for key, label in result["f64"]:
+            self.float64_constants.setdefault(key, label)
+        for key, label in result["f64v"]:
+            self.float64_vector_constants.setdefault(key, label)
+        serial_map: dict[int, int] = {}
+        for offset, (_old_label, values) in enumerate(result["tables"]):
+            serial = len(self.match_value_tables)
+            serial_map[result["serial_start"] + offset] = serial
+            self.match_value_tables.append((f"__protea_match_values_{serial}", values))
+        elements = result["elements"]
+        if serial_map:
+            def rename(match: re.Match[str]) -> str:
+                old = int(match.group(1))
+                return f"__protea_match_values_{serial_map.get(old, old)}"
+
+            elements = [_MATCH_VALUE_LABEL_RE.sub(rename, item) for item in elements]
+        lines.extend(elements)
+
+    def _compile_functions_serial(self, functions: list[dict[str, Any]]) -> list[str]:
+        lines: list[str] = []
+        total = len(functions)
+        progress_step = max(1, total // 10)
+        for function_index, fn in enumerate(functions, 1):
+            if function_index == 1 or function_index % progress_step == 0 or function_index == total:
+                report("Generating", f"code: {function_index}/{total} functions")
+            result = self._compile_function_elements(fn)
+            if "error" in result:
+                raise result["error"]
+            self._append_function_result(lines, result)
+        return lines
+
+    def _compile_functions_parallel(self, functions: list[dict[str, Any]], jobs: int) -> list[str]:
+        global _CODEGEN_COMPILER
+        total = len(functions)
+        worker_count = min(jobs, total)
+        try:
+            context = multiprocessing.get_context("fork")
+        except ValueError:
+            return self._compile_functions_serial(functions)
+        batch_count = min(total, worker_count * 4)
+        base, extra = divmod(total, batch_count)
+        batches: list[list[int]] = []
+        start = 0
+        for batch_index in range(batch_count):
+            size = base + (1 if batch_index < extra else 0)
+            batches.append(list(range(start, start + size)))
+            start += size
+        _CODEGEN_COMPILER = self
+        results: list[dict[str, Any] | None] = [None] * total
+        processed = 0
+        reported = 0
+        progress_step = max(1, total // 10)
+        try:
+            with context.Pool(processes=worker_count) as pool:
+                for batch_results in pool.imap_unordered(_codegen_batch_worker, batches):
+                    for result in batch_results:
+                        results[result["index"]] = result
+                    processed += len(batch_results)
+                    if processed - reported >= progress_step or processed >= total:
+                        reported = processed
+                        report("Generating", f"code: {min(processed, total)}/{total} functions")
+            errors = [result for result in results if result is not None and "error" in result]
+            if errors:
+                errors.sort(key=lambda result: result["index"])
+                raise errors[0]["error"]
+            lines: list[str] = []
+            for result in results:
+                assert result is not None
+                self._append_function_result(lines, result)
+            return lines
+        finally:
+            _CODEGEN_COMPILER = None
+
     def collect_strings(self) -> None:
-        def walk(value: Any) -> None:
-            if type(value) is dict:
-                if value.get("kind") == "string":
+        stack: list[Any] = [self.program["funcs"]]
+        while stack:
+            value = stack.pop()
+            kind = type(value)
+            if kind is dict:
+                node_kind = value.get("kind")
+                if node_kind == "string":
                     s = value["value"]
                     if s not in self.string_labels:
                         self.string_labels[s] = f"__protea_string_{len(self.string_labels)}"
-                if value.get("kind") == "bytes":
+                elif node_kind == "bytes":
                     data = value["value"]
                     if data not in self.bytes_labels:
                         self.bytes_labels[data] = f"__protea_bytes_{len(self.bytes_labels)}"
-                if value.get("kind") == "call" and value.get("_native_lowering") == "format":
-                    for s in value.get("_format_parts", []):
-                        if s not in self.string_labels:
+                elif node_kind == "call":
+                    lowering = value.get("_native_lowering")
+                    if lowering == "format":
+                        for s in value.get("_format_parts", []):
+                            if s not in self.string_labels:
+                                self.string_labels[s] = f"__protea_string_{len(self.string_labels)}"
+                    elif value.get("name") == "type":
+                        s = value.get("_type_display")
+                        if isinstance(s, str) and s not in self.string_labels:
                             self.string_labels[s] = f"__protea_string_{len(self.string_labels)}"
-                if value.get("kind") == "call" and value.get("name") == "type":
-                    s = value.get("_type_display")
-                    if isinstance(s, str) and s not in self.string_labels:
-                        self.string_labels[s] = f"__protea_string_{len(self.string_labels)}"
-                if value.get("kind") == "call" and value.get("_native_lowering") == "display":
-                    descriptor = value.get("_native_descriptor", {})
-                    formatters = descriptor.get("formatters", {})
-                    for ft in value.get("_format_types", []):
-                        if isinstance(ft, StructType):
-                            for text in struct_display_strings(ft, formatters):
-                                if text not in self.string_labels:
-                                    self.string_labels[text] = f"__protea_string_{len(self.string_labels)}"
+                    elif lowering == "display":
+                        descriptor = value.get("_native_descriptor", {})
+                        formatters = descriptor.get("formatters", {})
+                        for ft in value.get("_format_types", []):
+                            if isinstance(ft, StructType):
+                                for text in struct_display_strings(ft, formatters):
+                                    if text not in self.string_labels:
+                                        self.string_labels[text] = f"__protea_string_{len(self.string_labels)}"
+                                continue
+                            if str(ft) not in formatters:
+                                tn = type_name(ft)
+                                if tn not in self.string_labels:
+                                    self.string_labels[tn] = f"__protea_string_{len(self.string_labels)}"
+                        if value.get("_standalone_syscall"):
+                            key = (tuple(value.get("_standalone_text_parts", ())), bool(value.get("_format_newline")))
+                            raw = b"".join(part.encode("utf-8") for part in key[0]) + (b"\n" if key[1] else b"")
+                            if raw and key not in self.output_string_labels:
+                                self.output_string_labels[key] = f"__protea_output_{len(self.output_string_labels)}"
+                            # These literal nodes are consumed by the static write blob;
+                            # do not also emit NUL-terminated copies for the (&str) ABI.
+                            for key_name in reversed(value):
+                                if key_name != "args":
+                                    child = value[key_name]
+                                    child_kind = type(child)
+                                    if child_kind is dict or child_kind is list or child_kind is tuple:
+                                        stack.append(child)
                             continue
-                        if str(ft) not in formatters:
-                            tn = type_name(ft)
-                            if tn not in self.string_labels:
-                                self.string_labels[tn] = f"__protea_string_{len(self.string_labels)}"
-                    if value.get("_standalone_syscall"):
-                        key = (tuple(value.get("_standalone_text_parts", ())), bool(value.get("_format_newline")))
-                        raw = b"".join(part.encode("utf-8") for part in key[0]) + (b"\n" if key[1] else b"")
-                        if raw and key not in self.output_string_labels:
-                            self.output_string_labels[key] = f"__protea_output_{len(self.output_string_labels)}"
-                        # These literal nodes are consumed by the static write blob;
-                        # do not also emit NUL-terminated copies for the (&str) ABI.
-                        for key_name, child in value.items():
-                            if key_name != "args":
-                                walk(child)
-                        return
-                for item in value.values():
-                    walk(item)
-            elif type(value) is list or type(value) is tuple:
-                for item in value:
-                    walk(item)
-
-        walk(self.program["funcs"])
+                for key_name in reversed(value):
+                    child = value[key_name]
+                    child_kind = type(child)
+                    if child_kind is dict or child_kind is list or child_kind is tuple:
+                        stack.append(child)
+            elif kind is list or kind is tuple:
+                for child in reversed(value):
+                    child_kind = type(child)
+                    if child_kind is dict or child_kind is list or child_kind is tuple:
+                        stack.append(child)
 
     def _global_array_data(self, info: dict[str, Any]) -> str:
         """Emit one initialized fixed-size global array as a single data line.
@@ -1425,86 +1599,79 @@ class Compiler:
                 lines.append(f"global {info['link_name']}")
         native_symbols: set[str] = set()
 
-        def find_native_symbols(value: Any) -> None:
-            if type(value) is dict:
-                if value.get("kind") == "call" and value.get("_native_lowering") == "format":
-                    native_symbols.add("io_write_str")
-                    format_symbols = {
-                        "i64": "io_write_i64",
-                        "u8": "io_write_i64",
-                        "u16": "io_write_i64",
-                        "u32": "io_write_i64",
-                        "u64": "__protea_io_print_u64",
-                        "i8": "io_write_i64",
-                        "i16": "io_write_i64",
-                        "i32": "io_write_i64",
-                        "bool": "__protea_io_print_bool",
-                        "char": "io_write_char",
-                        "error": "__protea_io_print_error",
-                        "f16": "__protea_io_print_f16",
-                    }
-                    native_symbols.update(
-                        format_symbols[typ] for typ in value.get("_format_types", []) if typ in format_symbols
-                    )
-                if value.get("kind") == "call" and value.get("_native_lowering") == "display":
-                    descriptor = value.get("_native_descriptor", {})
-                    formatters = descriptor.get("formatters", {})
-                    for ft in value.get("_format_types", []):
-                        if isinstance(ft, StructType):
-                            for text in struct_display_strings(ft, formatters):
-                                if text not in self.string_labels:
-                                    self.string_labels[text] = f"__protea_string_{len(self.string_labels)}"
-                            continue
-                        if str(ft) not in formatters:
-                            tn = type_name(ft)
-                            if tn not in self.string_labels:
-                                self.string_labels[tn] = f"__protea_string_{len(self.string_labels)}"
-                    if value.get("_standalone_syscall"):
-                        for child in value.values():
-                            find_native_symbols(child)
-                        return
-                    if descriptor.get("stream", "stdout") == "stderr":
-                        native_symbols.add(descriptor["stderr_symbol"])
-                        native_symbols.add("io_write_stderr_str")
-                        native_symbols.add(descriptor["flush_symbol"])
-                    else:
-                        for ptype in value.get("_format_types", []):
-                            if isinstance(ptype, ArrayType):
-                                leaf_type = ptype
-                                while isinstance(leaf_type, ArrayType):
-                                    leaf_type = leaf_type.element
-                                scalar_symbol = descriptor.get("formatters", {}).get(type_name(leaf_type))
-                                if scalar_symbol:
-                                    native_symbols.add(scalar_symbol)
-                                    native_symbols.add("io_write_char")
-                            elif isinstance(ptype, DynamicArrayType):
-                                symbol = descriptor.get("array_formatters", {}).get(str(ptype.element))
-                                if symbol:
-                                    native_symbols.add(symbol)
-                            elif isinstance(ptype, StructType):
-                                # Named-field display formats every scalar
-                                # field through the usual scalar formatters.
-                                native_symbols.update(struct_display_symbols(ptype, descriptor.get("formatters", {})))
-                            elif isinstance(ptype, RangeType):
-                                # Range display calls the scalar formatter
-                                # for both endpoints and writes `..` / `..=`.
-                                symbol = descriptor.get("formatters", {}).get(type_name(ptype.element))
-                                if symbol:
-                                    native_symbols.add(symbol)
-                                    native_symbols.add("io_write_char")
-                            else:
-                                symbol = descriptor.get("formatters", {}).get(str(ptype))
-                                if symbol:
-                                    native_symbols.add(symbol)
-                        if value.get("_format_newline"):
-                            native_symbols.add(descriptor["newline_symbol"])
-                for child in value.values():
-                    find_native_symbols(child)
-            elif type(value) is list or type(value) is tuple:
-                for child in value:
-                    find_native_symbols(child)
-
-        find_native_symbols(self.program.get("funcs", []))
+        format_symbols = {
+            "i64": "io_write_i64",
+            "u8": "io_write_i64",
+            "u16": "io_write_i64",
+            "u32": "io_write_i64",
+            "u64": "__protea_io_print_u64",
+            "i8": "io_write_i64",
+            "i16": "io_write_i64",
+            "i32": "io_write_i64",
+            "bool": "__protea_io_print_bool",
+            "char": "io_write_char",
+            "error": "__protea_io_print_error",
+            "f16": "__protea_io_print_f16",
+        }
+        for value in _iter_ast_dicts(self.program.get("funcs", [])):
+            if value.get("kind") != "call":
+                continue
+            lowering = value.get("_native_lowering")
+            if lowering == "format":
+                native_symbols.add("io_write_str")
+                native_symbols.update(
+                    format_symbols[typ] for typ in value.get("_format_types", []) if typ in format_symbols
+                )
+            elif lowering == "display":
+                descriptor = value.get("_native_descriptor", {})
+                formatters = descriptor.get("formatters", {})
+                for ft in value.get("_format_types", []):
+                    if isinstance(ft, StructType):
+                        for text in struct_display_strings(ft, formatters):
+                            if text not in self.string_labels:
+                                self.string_labels[text] = f"__protea_string_{len(self.string_labels)}"
+                        continue
+                    if str(ft) not in formatters:
+                        tn = type_name(ft)
+                        if tn not in self.string_labels:
+                            self.string_labels[tn] = f"__protea_string_{len(self.string_labels)}"
+                if value.get("_standalone_syscall"):
+                    continue
+                if descriptor.get("stream", "stdout") == "stderr":
+                    native_symbols.add(descriptor["stderr_symbol"])
+                    native_symbols.add("io_write_stderr_str")
+                    native_symbols.add(descriptor["flush_symbol"])
+                else:
+                    for ptype in value.get("_format_types", []):
+                        if isinstance(ptype, ArrayType):
+                            leaf_type = ptype
+                            while isinstance(leaf_type, ArrayType):
+                                leaf_type = leaf_type.element
+                            scalar_symbol = descriptor.get("formatters", {}).get(type_name(leaf_type))
+                            if scalar_symbol:
+                                native_symbols.add(scalar_symbol)
+                                native_symbols.add("io_write_char")
+                        elif isinstance(ptype, DynamicArrayType):
+                            symbol = descriptor.get("array_formatters", {}).get(str(ptype.element))
+                            if symbol:
+                                native_symbols.add(symbol)
+                        elif isinstance(ptype, StructType):
+                            # Named-field display formats every scalar
+                            # field through the usual scalar formatters.
+                            native_symbols.update(struct_display_symbols(ptype, descriptor.get("formatters", {})))
+                        elif isinstance(ptype, RangeType):
+                            # Range display calls the scalar formatter
+                            # for both endpoints and writes `..` / `..=`.
+                            symbol = descriptor.get("formatters", {}).get(type_name(ptype.element))
+                            if symbol:
+                                native_symbols.add(symbol)
+                                native_symbols.add("io_write_char")
+                        else:
+                            symbol = descriptor.get("formatters", {}).get(str(ptype))
+                            if symbol:
+                                native_symbols.add(symbol)
+                    if value.get("_format_newline"):
+                        native_symbols.add(descriptor["newline_symbol"])
 
         has_hook_error = any(hook.get("error_register") for hook in self.process_exit_hooks)
         native_symbols.update(hook["symbol"] for hook in self.process_exit_hooks)
@@ -1665,51 +1832,12 @@ class Compiler:
             lines.extend(self.cpu_detector_lines())
         functions = self.program["funcs"]
         total_functions = len(functions)
-        progress_step = max(1, total_functions // 10)
-        for function_index, fn in enumerate(functions, 1):
-            if function_index == 1 or function_index % progress_step == 0 or function_index == total_functions:
-                report("Generating", f"code: {function_index}/{total_functions} functions")
-            if self.inline_standalone_main and fn["name"] == "main":
-                continue
-            # Align public function entry points as LLVM does. Frequently
-            # called leaf functions otherwise inherit arbitrary padding from
-            # the preceding function and can straddle a decode boundary.
-            lines.append("align 16")
-            if self.probe_cpu and fn["name"] != "main" and self._body_uses_fma(fn):
-                # Two bodies, one jump. A body that calls `fma_f64` used to probe
-                # per call, which costs more in a Horner chain than the fused
-                # instruction saves; picking the body once here makes each step
-                # a single instruction. Smaller CPUs only ever run the export
-                # label below, so the dispatch is one compare and a jump.
-                symbol = self.symbol_for(fn["name"])
-                portable_name = f"__protea_sse2_{fn['name']}"
-                hardware_name = f"__protea_fma_{fn['name']}"
-                lines += [
-                    f"{symbol}:",
-                    f"    cmp byte [rel {FEATURE_FLAGS['fma']}], 0",
-                    f"    je {portable_name}",
-                    f"    jmp {hardware_name}",
-                    "",
-                ]
-                for variant_name, mode in ((hardware_name, "hardware"), (portable_name, "portable")):
-                    variant = {**fn, "name": variant_name, "body": copy.deepcopy(fn["body"])}
-                    lines.append("align 16")
-                    try:
-                        variant_compiler = FunctionCompiler(self, variant)
-                        variant_compiler.fma_mode = mode
-                        lines.append(variant_compiler.compile())
-                    except ProteaError as exc:
-                        exc.add_location(path=fn.get("path"), line=fn.get("line"), col=fn.get("col"))
-                        raise
-                    lines.append("")
-            else:
-                try:
-                    compiled_fn = FunctionCompiler(self, fn).compile()
-                except ProteaError as exc:
-                    exc.add_location(path=fn.get("path"), line=fn.get("line"), col=fn.get("col"))
-                    raise
-                lines.append(compiled_fn)
-                lines.append("")
+        jobs = _codegen_jobs()
+        if jobs > 1 and total_functions >= 8:
+            report("Generating", f"code: 0/{total_functions} functions")
+            lines.extend(self._compile_functions_parallel(functions, jobs))
+        else:
+            lines.extend(self._compile_functions_serial(functions))
         if self.float64_constants:
             # Declared after the function bodies so every constant the SSE
             # lowering asked for is already registered; NASM accepts a second
