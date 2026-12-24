@@ -61,6 +61,154 @@ fn wrap_i64(value: i128) -> i64 {
     value as i64
 }
 
+const MASK64: u128 = (1 << 64) - 1;
+
+/// Width in bits and signedness for a scalar integer type name.
+fn integer_width(typ: &str) -> (u32, bool) {
+    match typ {
+        "i8" => (8, true),
+        "i16" => (16, true),
+        "i32" => (32, true),
+        "i64" => (64, true),
+        "u8" => (8, false),
+        "u16" => (16, false),
+        "u32" => (32, false),
+        "u64" => (64, false),
+        "char" => (32, false),
+        _ => (64, true),
+    }
+}
+
+fn normalize_int(value: i128, typ: &str) -> i128 {
+    let (bits, signed) = integer_width(typ);
+    let mask: u128 = if bits == 128 {
+        MASK64
+    } else {
+        (1u128 << bits) - 1
+    };
+    let raw = (value as u128) & mask;
+    if signed && raw >= (1u128 << (bits - 1)) {
+        raw as i128 - (1i128 << bits)
+    } else {
+        raw as i128
+    }
+}
+
+#[pyfunction]
+pub fn normalize_int_literal(value: i128, typ: String) -> i128 {
+    normalize_int(value, &typ)
+}
+
+fn checked_quotient(a: i128, b: i128) -> i128 {
+    let q = a.abs() / b.abs();
+    if (a < 0) != (b < 0) {
+        -q
+    } else {
+        q
+    }
+}
+
+#[pyfunction]
+pub fn fold_integer_binary(op: String, a: i128, b: i128, typ: String) -> Option<i128> {
+    let (bits, signed) = integer_width(&typ);
+    let a = normalize_int(a, &typ);
+    let b = normalize_int(b, &typ);
+    let shift_mask = (bits - 1) as i128;
+    let signed_min = if signed { -(1i128 << (bits - 1)) } else { 0 };
+    let value: i128 = match op.as_str() {
+        "+" => a + b,
+        "-" => a - b,
+        "*" => a * b,
+        "/" => {
+            if b == 0 || (signed && a == signed_min && b == -1) {
+                return None;
+            }
+            checked_quotient(a, b)
+        }
+        "%" => {
+            // x86 `idiv` also faults on the signed minimum divided by -1, so
+            // that case must stay at runtime to keep the controlled trap.
+            if b == 0 || (signed && a == signed_min && b == -1) {
+                return None;
+            }
+            a - checked_quotient(a, b) * b
+        }
+        "&" => a & b,
+        "|" => a | b,
+        "^" => a ^ b,
+        "<<" => a << ((b & shift_mask) as u32),
+        ">>" => {
+            let shift = (b & shift_mask) as u32;
+            if signed {
+                a >> shift
+            } else {
+                ((a as u128 & ((1u128 << bits) - 1)) >> shift) as i128
+            }
+        }
+        ">>>" => {
+            let shift = (b & shift_mask) as u32;
+            ((a as u128 & ((1u128 << bits) - 1)) >> shift) as i128
+        }
+        "**" => {
+            // Exponentiation is an i64 operation with a non-negative exponent.
+            if typ != "i64" || b < 0 {
+                return None;
+            }
+            let mut exponent = b as u64;
+            let mut base = (a as u128) & MASK64;
+            let mut result: u128 = 1;
+            while exponent > 0 {
+                if exponent & 1 == 1 {
+                    result = result.wrapping_mul(base) & MASK64;
+                }
+                exponent >>= 1;
+                if exponent > 0 {
+                    base = base.wrapping_mul(base) & MASK64;
+                }
+            }
+            result as i128
+        }
+        _ => return None,
+    };
+    Some(normalize_int(value, &typ))
+}
+
+#[pyfunction]
+pub fn compare_int_literals(
+    op: String,
+    a: i128,
+    b: i128,
+    typ_a: String,
+    typ_b: String,
+) -> Option<bool> {
+    let a = normalize_int(a, &typ_a);
+    let b = normalize_int(b, &typ_b);
+    let (_, signed_a) = integer_width(&typ_a);
+    let (_, signed_b) = integer_width(&typ_b);
+    if !signed_a || !signed_b {
+        let a = a as u128 & MASK64;
+        let b = b as u128 & MASK64;
+        return match op.as_str() {
+            "<" => Some(a < b),
+            "<=" => Some(a <= b),
+            ">" => Some(a > b),
+            ">=" => Some(a >= b),
+            "==" => Some(a == b),
+            "!=" => Some(a != b),
+            _ => None,
+        };
+    }
+    match op.as_str() {
+        "<" => Some(a < b),
+        "<=" => Some(a <= b),
+        ">" => Some(a > b),
+        ">=" => Some(a >= b),
+        "==" => Some(a == b),
+        "!=" => Some(a != b),
+        _ => None,
+    }
+}
+
 #[pyfunction]
 pub fn try_fold_binary(
     op: String,

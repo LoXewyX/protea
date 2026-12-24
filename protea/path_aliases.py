@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .accel import match_path_alias as _native_match_path_alias
+from .accel import path_alias_entry as _native_path_alias_entry
 from .errors import ProteaError
 
 
@@ -28,40 +30,16 @@ class PathAlias:
         return specifier[len(self.prefix) : end]
 
 
-def _targets_from_value(value: Any, *, pattern: str, source: str) -> tuple[str, ...]:
-    if isinstance(value, str):
-        raw_targets: Sequence[Any] = (value,)
-    elif isinstance(value, (list, tuple)) and value:
-        raw_targets = value
-    else:
-        raise ProteaError(
-            f"{source}: path alias {pattern!r} must map to a non-empty string or an array of non-empty strings"
-        )
-    targets: list[str] = []
-    for target in raw_targets:
-        if not isinstance(target, str) or not target:
-            raise ProteaError(
-                f"{source}: path alias {pattern!r} contains an invalid target; expected non-empty strings"
-            )
-        if target.count("*") > 1:
-            raise ProteaError(f"{source}: path alias {pattern!r} target {target!r} contains more than one '*'")
-        if "*" in pattern and "*" not in target:
-            raise ProteaError(f"{source}: path alias {pattern!r} target {target!r} must contain one '*'")
-        if "*" not in pattern and "*" in target:
-            raise ProteaError(
-                f"{source}: path alias {pattern!r} cannot target {target!r} because the pattern has no '*'"
-            )
-        if target not in targets:
-            targets.append(target)
-    return tuple(targets)
-
-
 def parse_path_aliases(
     value: Any,
     *,
     source: str = "paths",
 ) -> tuple[PathAlias, ...]:
-    """Validate a TOML ``paths`` table and preserve target fallback order."""
+    """Validate a TOML ``paths`` table and preserve target fallback order.
+
+    The validation rules live in the Rust accelerator (``path_alias_entry``);
+    ``_parse_path_aliases_python`` is the reference fallback.
+    """
 
     if value is None:
         return ()
@@ -73,12 +51,15 @@ def parse_path_aliases(
             raise ProteaError(f"{source} contains an invalid path pattern")
         if pattern.count("*") > 1:
             raise ProteaError(f"{source}: path alias {pattern!r} contains more than one '*'")
-        targets = _targets_from_value(raw_targets, pattern=pattern, source=source)
-        if "*" in pattern:
-            prefix, suffix = pattern.split("*", 1)
-        else:
-            prefix = suffix = ""
-        aliases.append(PathAlias(pattern=pattern, targets=targets, prefix=prefix, suffix=suffix))
+        try:
+            native = _native_path_alias_entry(pattern, raw_targets, source)
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            name, targets, prefix, suffix = native
+            aliases.append(PathAlias(pattern=name, targets=tuple(targets), prefix=prefix, suffix=suffix))
+            continue
+        aliases.append(_python_path_alias(pattern, raw_targets, source=source))
     return tuple(aliases)
 
 
@@ -86,9 +67,16 @@ def match_path_alias(specifier: str, aliases: Sequence[PathAlias]) -> tuple[Path
     """Return the most specific matching alias and its wildcard capture.
 
     Exact keys win. Wildcard keys are selected by the longest prefix before
-    ``*``, then the longest suffix, matching TypeScript's ``paths`` behavior.
+    ``*``, then the longest suffix. The choice is made in the Rust accelerator
+    when it is available.
     """
 
+    native = _native_match_path_alias(specifier, [alias.pattern for alias in aliases])
+    if native is not None:
+        if not native:
+            return None
+        index, capture = native[0]
+        return aliases[index], capture
     exact: tuple[PathAlias, str] | None = None
     wildcard: tuple[int, int, int, PathAlias, str] | None = None
     for index, alias in enumerate(aliases):
@@ -122,6 +110,39 @@ def alias_target_paths(
         path = Path(expanded)
         candidates.append(path if path.is_absolute() else project_root / path)
     return candidates
+
+
+def _python_path_alias(pattern: str, raw_targets: Any, *, source: str) -> PathAlias:
+    """Pure-Python validation of one ``paths`` entry."""
+    if isinstance(raw_targets, str):
+        raw_values: Sequence[Any] = (raw_targets,)
+    elif isinstance(raw_targets, (list, tuple)) and raw_targets:
+        raw_values = raw_targets
+    else:
+        raise ProteaError(
+            f"{source}: path alias {pattern!r} must map to a non-empty string or an array of non-empty strings"
+        )
+    targets: list[str] = []
+    for target in raw_values:
+        if not isinstance(target, str) or not target:
+            raise ProteaError(
+                f"{source}: path alias {pattern!r} contains an invalid target; expected non-empty strings"
+            )
+        if target.count("*") > 1:
+            raise ProteaError(f"{source}: path alias {pattern!r} target {target!r} contains more than one '*'")
+        if "*" in pattern and "*" not in target:
+            raise ProteaError(f"{source}: path alias {pattern!r} target {target!r} must contain one '*'")
+        if "*" not in pattern and "*" in target:
+            raise ProteaError(
+                f"{source}: path alias {pattern!r} cannot target {target!r} because the pattern has no '*'"
+            )
+        if target not in targets:
+            targets.append(target)
+    if "*" in pattern:
+        prefix, suffix = pattern.split("*", 1)
+    else:
+        prefix = suffix = ""
+    return PathAlias(pattern=pattern, targets=tuple(targets), prefix=prefix, suffix=suffix)
 
 
 __all__ = [

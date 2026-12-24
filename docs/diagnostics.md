@@ -50,7 +50,8 @@ published; a new condition gets a new code. Families:
 | `E0401`-`E0403` | Types: mismatched argument or return types, conversions |
 | `E0501`-`E0503` | Ownership: borrows, reads of uninitialized values, moves |
 | `E0601`-`E0602` | Safety and visibility: `@unsafe` boundaries, private members |
-| `E0701`-`E0704` | Modules: missing modules, assembly imports, non-public items |
+| `E0701`-`E0704` | Modules: missing modules, assembly imports, non-public items, memory-mapping syscalls in imported assembly |
+| `E0705`-`E0709` | Imported assembly: missing export, unbalanced stack, clobbered callee-saved register, constant return out of range, division by a constant zero |
 | `E0801` | Constant folding: division or remainder by zero |
 
 Diagnostics that have not been classified yet carry no code, and the JSON
@@ -67,6 +68,10 @@ finishes.
 | --- | --- |
 | `W0101` | `@unused` on a local binding, function, type, global, or constant that is used; the attribute is unnecessary |
 | `W0301` | A statement follows an unconditional `ret`, `break`, or `continue` in the same block |
+| `W0401` | A fully constant arithmetic expression wraps at its declared width; the check is compile-time only and adds no runtime code |
+| `W0501` | The stack analysis of an imported assembly function did not settle: a loop changes `rsp` or an indirect jump hides the exit |
+| `W0504` | An imported assembly shift count is at least the register width, so the result wraps instead of overflowing |
+| `W0505` | An imported assembly `jmp` targets an expression the verifier cannot follow, so that path's stack balance is unproven |
 
 Pass `--deny-warnings` to report the same warnings and then fail the build;
 the compiler exits non-zero with a summary diagnostic.

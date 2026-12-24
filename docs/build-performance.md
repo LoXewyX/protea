@@ -283,3 +283,38 @@ instrucciones del programa un 10 %; los ciclos, en cambio, dependen del lugar
 donde cae el bucle, y por eso `loops.py` lo alinea a 64 bytes (medido: 2,30 G a
 16, 2,37 G a 32 y 2,24 G a 64 para el mismo cuerpo). Detalle en
 `benchmarks/range_match/RESULTS.md`.
+
+## Actualización 2026-12-24: menos copias, recorridos y búsquedas repetidas
+
+Medido sobre `examples/orb_drift` en la misma máquina, con el acelerador Rust
+compilado y sin carga ajena:
+
+| Comprobación | Antes | Después | Mejora |
+|---|---|---|---|
+| `protea.py check --force` | 5,43 s | 4,11-4,18 s | ~24 % menos |
+| `protea.py build --force` (dev) | 18,99 s | 16,69 s | ~12 % menos |
+
+Cambios:
+
+- `modules.py`: se eliminó la caché de AST parseado que copiaba cada módulo con
+  `deepcopy` y nunca se reutilizaba, porque el namespace canónico ya carga cada
+  archivo una sola vez. Las comprobaciones de módulos estándar ya no recorren
+  toda la librería para construir sugerencias cuando sólo preguntan si existe;
+  las resoluciones de manifiestos y las comprobaciones de módulos locales se
+  memoizan. Además, `prune_unused_module_declarations` guarda las referencias
+  de cada función y deja de recorrer todas las referencias en cada paso.
+- `ast.rs`: `ast_clone` copia árboles AST en Rust (con respaldo `deepcopy` para
+  hojas de tipo personalizadas) y se usa en `modules.py`, `sema.py`,
+  `optimizer.py` e `ir.py`. Copiar un AST es unas 5 veces más rápido que
+  `copy.deepcopy`.
+- `sema.py`: `_collect_raw_type_names` y `_check_unused_declarations` usan un
+  escáner nativo de referencias de tipo; se quitó el segundo recorrido
+  redundante de `_check_unused_declarations`.
+- `allocation.py`: seis recorridos por función pasan a Rust: intervalos de vida
+  de variables, constantes de bucle, objetivos de bucles con llamadas, arrays
+  dinámicos marcados, brazos de `match` y llamadas de display. El codegen deja
+  de hacer esos recorridos recursivos en Python.
+- `modules.py` usa un conjunto de referencias nativo para decidir qué
+  declaraciones importadas se conservan.
+
+La suite completa pasa: 1 514 tests, 2 omitidos, 678 subtests.

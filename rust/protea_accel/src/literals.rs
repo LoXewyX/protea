@@ -7,6 +7,7 @@
 //! two paths byte-for-byte identical.
 
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use pyo3::IntoPyObjectExt;
 
 const FLOAT_SUFFIXES: &[&str] = &["f16", "f32", "f64"];
@@ -61,9 +62,37 @@ fn parse_integer_digits(digits: &str) -> Option<i128> {
     Some(value)
 }
 
+/// `parse_integer_token`: the value of a NUMBER token in a pattern.
+///
+/// `Ok(None)` means the digits need Python (`int(digits, 0)` may reject them);
+/// `Err` is the message a floating-point suffix raises.
+pub fn parse_integer_token(text: &str) -> Result<Option<i128>, &'static str> {
+    let (digits, suffix) = split_numeric_literal(text);
+    if let Some(sfx) = suffix.as_deref() {
+        if FLOAT_SUFFIXES.contains(&sfx) {
+            return Err("expected an integer literal, got a floating-point suffix");
+        }
+    }
+    Ok(parse_integer_digits(&digits))
+}
+
 #[pyfunction]
 pub fn parse_integer_digits_py(digits: &str) -> Option<i128> {
     parse_integer_digits(digits)
+}
+
+fn python_int(py: Python<'_>, clean: &str) -> PyResult<Py<PyAny>> {
+    Ok(py
+        .import("builtins")?
+        .call_method1("int", (clean, 0))?
+        .unbind())
+}
+
+fn python_float(py: Python<'_>, clean: &str) -> PyResult<Py<PyAny>> {
+    Ok(py
+        .import("builtins")?
+        .call_method1("float", (clean,))?
+        .unbind())
 }
 
 #[pyfunction]
@@ -71,31 +100,31 @@ pub fn decode_number(
     py: Python<'_>,
     kind: &str,
     text: &str,
-) -> Option<(String, Py<PyAny>, Option<String>)> {
+) -> PyResult<Option<(String, Py<PyAny>, Option<String>)>> {
     let (digits, suffix) = split_numeric_literal(text);
+    let clean: String = digits.chars().filter(|c| *c != '_').collect();
     if kind == "NUMBER" {
+        let integer = match parse_integer_digits(&digits) {
+            Some(value) => value.into_py_any(py)?,
+            None => python_int(py, &clean)?,
+        };
         match suffix.as_deref() {
             Some(sfx) if FLOAT_SUFFIXES.contains(&sfx) => {
-                let value = parse_integer_digits(&digits)?;
-                let as_float = value as f64;
-                if as_float.is_infinite() && value != 0 {
-                    return None; // Python raises OverflowError here.
-                }
-                let obj = as_float.into_py_any(py).ok()?;
-                Some(("float".to_string(), obj, suffix))
+                let obj = py
+                    .import("builtins")?
+                    .call_method1("float", (integer.bind(py),))?
+                    .unbind();
+                Ok(Some(("float".to_string(), obj, suffix)))
             }
-            _ => {
-                let value = parse_integer_digits(&digits)?;
-                let obj = value.into_py_any(py).ok()?;
-                Some(("int".to_string(), obj, suffix))
-            }
+            _ => Ok(Some(("int".to_string(), integer, suffix))),
         }
     } else {
-        let clean: String = digits.chars().filter(|c| *c != '_').collect();
-        let value: f64 = clean.parse().ok()?;
         let suffix = Some(suffix.unwrap_or_else(|| "f64".to_string()));
-        let obj = value.into_py_any(py).ok()?;
-        Some(("float".to_string(), obj, suffix))
+        let obj = match clean.parse::<f64>() {
+            Ok(value) => value.into_py_any(py)?,
+            Err(_) => python_float(py, &clean)?,
+        };
+        Ok(Some(("float".to_string(), obj, suffix)))
     }
 }
 
@@ -181,6 +210,7 @@ fn decode_body(chars: &[char], start: usize, quote: char, mode: Mode) -> Option<
                 out.push(char::from_u32(value)?);
                 i += 10;
             }
+            'N' if mode == Mode::Str => return None,
             '0'..='7' => {
                 let mut value = escape.to_digit(8)?;
                 let mut used = 1;
@@ -196,7 +226,13 @@ fn decode_body(chars: &[char], start: usize, quote: char, mode: Mode) -> Option<
                 out.push(char::from_u32(value)?);
                 i += 1 + used;
             }
-            _ => return None,
+            // Python keeps an unknown escape as a literal backslash plus the
+            // character, so `"\d"` decodes to the two characters `\\d`.
+            _ => {
+                out.push('\\');
+                out.push(escape);
+                i += 2;
+            }
         }
     }
     None
@@ -231,33 +267,76 @@ fn raw_string_content(chars: &[char]) -> Option<String> {
     Some(chars[i..end].iter().collect())
 }
 
-#[pyfunction]
-pub fn decode_string_literal(raw: &str) -> Option<String> {
-    let chars: Vec<char> = raw.chars().collect();
-    if chars.first() == Some(&'r') {
-        return raw_string_content(&chars);
-    }
-    if chars.first() != Some(&'"') {
-        return None;
-    }
-    decode_body(&chars, 0, '"', Mode::Str).map(|out| out.into_iter().collect())
+fn python_literal_eval(py: Python<'_>, raw: &str) -> PyResult<Py<PyAny>> {
+    Ok(py
+        .import("ast")?
+        .call_method1("literal_eval", (raw,))?
+        .unbind())
+}
+
+fn python_bytes_literal(py: Python<'_>, raw: &str) -> PyResult<Vec<u8>> {
+    let text = &raw[1..];
+    let ast = py.import("ast")?;
+    let literal_eval = ast.getattr("literal_eval")?;
+    let bytes_obj = match literal_eval.call1((format!("b{text}"),)) {
+        Ok(value) => value,
+        Err(_) => {
+            let string_obj = literal_eval.call1((text,))?;
+            string_obj.call_method1("encode", ("utf-8",))?
+        }
+    };
+    Ok(bytes_obj.cast::<PyBytes>()?.as_bytes().to_vec())
 }
 
 #[pyfunction]
-pub fn decode_bytes_literal(raw: &str) -> Option<Vec<u8>> {
+pub fn decode_string_literal(py: Python<'_>, raw: &str) -> PyResult<Option<String>> {
+    let chars: Vec<char> = raw.chars().collect();
+    let decoded = if chars.first() == Some(&'r') {
+        raw_string_content(&chars)
+    } else if chars.first() == Some(&'"') {
+        decode_body(&chars, 0, '"', Mode::Str).map(|out| out.into_iter().collect())
+    } else {
+        None
+    };
+    if let Some(value) = decoded {
+        return Ok(Some(value));
+    }
+    let value = python_literal_eval(py, raw)?;
+    Ok(Some(value.bind(py).extract::<String>()?))
+}
+
+#[pyfunction]
+pub fn decode_bytes_literal(py: Python<'_>, raw: &str) -> PyResult<Option<Vec<u8>>> {
     let chars: Vec<char> = raw.chars().collect();
     if chars.first() != Some(&'b') || chars.get(1) != Some(&'"') {
-        return None;
+        return Ok(Some(python_bytes_literal(py, raw)?));
     }
-    let out = decode_body(&chars, 1, '"', Mode::Bytes)?;
-    out.iter().map(|c| u8::try_from(*c as u32).ok()).collect()
+    if chars.get(2..).is_some_and(|rest| rest.iter().any(|c| !c.is_ascii())) {
+        // Python rejects non-ASCII source in a bytes literal and decodes the
+        // same quoted text as a string, then encodes it as UTF-8.
+        if let Some(decoded) = decode_body(&chars[1..], 0, '"', Mode::Str) {
+            let text: String = decoded.into_iter().collect();
+            return Ok(Some(text.into_bytes()));
+        }
+        return Ok(Some(python_bytes_literal(py, raw)?));
+    }
+    if let Some(out) = decode_body(&chars, 1, '"', Mode::Bytes) {
+        let bytes: Option<Vec<u8>> = out.iter().map(|c| u8::try_from(*c as u32).ok()).collect();
+        if let Some(bytes) = bytes {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(Some(python_bytes_literal(py, raw)?))
 }
 
 #[pyfunction]
-pub fn decode_char_literal(raw: &str) -> Option<String> {
+pub fn decode_char_literal(py: Python<'_>, raw: &str) -> PyResult<Option<String>> {
     let chars: Vec<char> = raw.chars().collect();
-    if chars.first() != Some(&'\'') {
-        return None;
+    if chars.first() == Some(&'\'') {
+        if let Some(decoded) = decode_body(&chars, 0, '\'', Mode::Str) {
+            return Ok(Some(decoded.into_iter().collect()));
+        }
     }
-    decode_body(&chars, 0, '\'', Mode::Str).map(|out| out.into_iter().collect())
+    let value = python_literal_eval(py, raw)?;
+    Ok(Some(value.bind(py).extract::<String>()?))
 }

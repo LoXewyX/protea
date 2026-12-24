@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable
-from copy import deepcopy
+from copy import deepcopy as _stdlib_deepcopy
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -11,12 +11,18 @@ from typing import Any
 import tomllib
 import yaml
 
+from . import accel
 from .cfg import CfgContext
 from .errors import ProteaError, suggest_name
-from .lexer import tokenize
-from .parser import Parser
 from .path_aliases import PathAlias, alias_target_paths, match_path_alias
 from .typesys import ArrayType, type_name
+
+
+def deepcopy(value: Any) -> Any:
+    native = accel.ast_clone(value)
+    if native is not None or value is None:
+        return native
+    return _stdlib_deepcopy(value)
 
 ASSEMBLY_SUFFIXES = frozenset({".asm", ".s", ".S"})
 YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
@@ -194,11 +200,11 @@ def _parse_manifest_signatures(
         source_lines.append(f"extern fn {name}({param_text}) -> {ret};")
 
     try:
-        parsed = Parser(
-            tokenize("\n".join(source_lines)),
+        parsed = accel.parse_source(
+            "\n".join(source_lines),
             path=path,
             allow_await_identifier=True,
-        ).parse()
+        )
     except ProteaError as exc:
         exc.add_location(path=path)
         raise
@@ -312,6 +318,7 @@ def expand_protea_modules(
     std_assembly_imports: set[str] = set()
     explicit_assembly_imports: set[str] = set()
     asm_globals: dict[str, dict[str, Any]] = {}
+    asm_import_signatures: dict[str, list[tuple[str, str]]] = {}
     process_exit_hooks: list[dict[str, Any]] = []
     native_specs: dict[str, dict[str, Any]] = {}
 
@@ -440,12 +447,10 @@ def expand_protea_modules(
 
     active_paths: list[Path] = []
     loaded_protea_modules: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
-    # The same source file is loaded under one namespace per importer, and each
-    # namespace rewrites the parsed tree. Parse each file once per compilation
-    # and hand every other importer a deep copy instead of re-tokenizing it.
-    parsed_module_cache: dict[tuple[Path, int], dict[str, Any]] = {}
-    cfg_cache_id = id(cfg)
     loaded_protea_constants: dict[tuple[Path, tuple[str, ...]], dict[str, dict[str, Any]]] = {}
+    std_manifest_cache: dict[str, Path] = {}
+    std_exists_cache: dict[str, bool] = {}
+    module_exists_cache: dict[tuple[str, str, Path], bool] = {}
     loaded_protea_globals: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
     loaded_protea_types: dict[tuple[Path, tuple[str, ...]], dict[str, str]] = {}
     # A source file is compiled once, under the namespace of its first importer.
@@ -585,11 +590,16 @@ def expand_protea_modules(
                 candidate.relative_to(std_root)
             except ValueError as exc:
                 raise ProteaError(f"standard module path {raw!r} escapes the standard-library root") from exc
+        cached = std_manifest_cache.get(raw)
+        if cached is not None:
+            return cached
         for manifest in manifest_candidates:
             if manifest.is_file():
+                std_manifest_cache[raw] = manifest
                 return manifest
         for source_module in source_candidates:
             if source_module.is_file():
+                std_manifest_cache[raw] = source_module
                 return source_module
         available: set[str] = set()
         standard_tree = std_root / "std"
@@ -623,15 +633,39 @@ def expand_protea_modules(
         )
 
     def _std_module_exists(path: str) -> bool:
-        try:
-            resolve_std_manifest(path)
-            return True
-        except ProteaError:
+        cached = std_exists_cache.get(path)
+        if cached is not None:
+            return cached
+        parts = path.split("::")
+        if len(parts) < 2 or parts[0] != "std" or any(not part.isidentifier() for part in parts):
+            std_exists_cache[path] = False
             return False
+        relative = Path(*parts)
+        module_dir = std_root / relative.parent / relative.name
+        candidates = (
+            (module_dir / f"{relative.name}.pmod.yaml").resolve(),
+            (std_root / relative.parent / f"{relative.name}.pmod.yaml").resolve(),
+            (module_dir / f"{relative.name}.p").resolve(),
+            (std_root / relative.with_suffix(".p")).resolve(),
+        )
+        for candidate in candidates:
+            try:
+                candidate.relative_to(std_root)
+            except ValueError:
+                std_exists_cache[path] = False
+                return False
+        exists = any(candidate.is_file() for candidate in candidates)
+        std_exists_cache[path] = exists
+        return exists
 
     def _module_exists(path_kind: str, path: str, base_dir: Path) -> bool:
+        cached = module_exists_cache.get((path_kind, path, base_dir))
+        if cached is not None:
+            return cached
         if path_kind == "module" and (path == "std" or path.startswith("std::")):
-            return _std_module_exists(path)
+            result = _std_module_exists(path)
+            module_exists_cache[(path_kind, path, base_dir)] = result
+            return result
         probe: dict[str, Any] = {
             "kind": path_kind,
             "path": path,
@@ -643,9 +677,11 @@ def expand_protea_modules(
         }
         try:
             resolve_protea_path(probe, base_dir)
-            return True
+            result = True
         except ProteaError:
-            return False
+            result = False
+        module_exists_cache[(path_kind, path, base_dir)] = result
+        return result
 
     def normalize_import_item(item: dict[str, Any], base_dir: Path) -> list[dict[str, Any]]:
         """Resolve ``module::symbol`` and namespace groups into canonical imports.
@@ -764,6 +800,9 @@ def expand_protea_modules(
             declaration["link_name"] = link_name
             declaration["external"] = True
             declarations.append(declaration)
+            asm_import_signatures.setdefault(str(asm_path), []).append(
+                (link_name, type_name(declaration.get("ret")))
+            )
             exports[original_name] = internal_name
         merge_externs(declarations)
         return asm_path, module_name, exports
@@ -1297,18 +1336,11 @@ def expand_protea_modules(
                 module_text = resolved.read_text(encoding="utf-8")
             except (OSError, UnicodeError) as exc:
                 raise ProteaError(f"cannot read Protea module {resolved}: {exc}", path=resolved) from exc
-            parsed_key = (resolved, cfg_cache_id)
-            cached_parsed = parsed_module_cache.get(parsed_key)
-            if cached_parsed is None:
-                try:
-                    parsed = Parser(tokenize(module_text), cfg=cfg, path=resolved).parse()
-                except ProteaError as exc:
-                    exc.add_location(path=resolved)
-                    raise
-                # The cache owns a pristine copy; callers freely rewrite theirs.
-                parsed_module_cache[parsed_key] = deepcopy(parsed)
-            else:
-                parsed = deepcopy(cached_parsed)
+            try:
+                parsed = accel.parse_source(module_text, cfg=cfg, path=resolved)
+            except ProteaError as exc:
+                exc.add_location(path=resolved)
+                raise
             if any(fn["name"] == "main" for fn in parsed.get("funcs", [])):
                 raise ProteaError(f"module {resolved} cannot define an entry-point function named main")
 
@@ -2166,6 +2198,9 @@ def expand_protea_modules(
     program["_standard_library_root"] = str(std_root)
     program["_std_assembly_imports"] = sorted(std_assembly_imports)
     program["_explicit_assembly_imports"] = sorted(explicit_assembly_imports)
+    program["_asm_import_signatures"] = {
+        path: sorted(set(signatures)) for path, signatures in asm_import_signatures.items()
+    }
     return program
 
 
@@ -2218,6 +2253,12 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
             marked_types(item, found)
 
     def collect_references(value: Any, referenced: set[str], types: set[str]) -> None:
+        native = accel.ast_reference_sets(value)
+        if native is not None:
+            local_references, local_types = native
+            referenced.update(local_references)
+            types.update(local_types)
+            return
         if type(value) is dict:
             if value.get("kind") in ("call", "fn_ref", "var"):
                 name = value.get("name")
@@ -2242,10 +2283,23 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
 
     referenced: set[str] = set()
     used_types: set[str] = set()
-    for name in roots:
+    function_references: dict[str, set[str]] = {}
+
+    def collect_function(name: str) -> set[str]:
+        cached = function_references.get(name)
+        if cached is not None:
+            return cached
         fn = by_name.get(name)
-        if fn is not None:
-            collect_references(fn, referenced, used_types)
+        if fn is None:
+            return set()
+        refs: set[str] = set()
+        collect_references(fn, refs, used_types)
+        referenced.update(refs)
+        function_references[name] = refs
+        return refs
+
+    for name in roots:
+        collect_function(name)
     for key in ("globals", "constants", "type_aliases"):
         collect_references(program.get(key, []), referenced, used_types)
 
@@ -2253,11 +2307,7 @@ def prune_unused_module_declarations(program: dict[str, Any]) -> dict[str, Any]:
     pending = list(roots)
     while pending:
         name = pending.pop()
-        fn = by_name.get(name)
-        if fn is None:
-            continue
-        collect_references(fn, referenced, used_types)
-        for target in list(referenced):
+        for target in collect_function(name):
             if target in by_name and target not in kept:
                 kept.add(target)
                 pending.append(target)
@@ -2327,6 +2377,9 @@ def prune_unused_module_functions(program: dict[str, Any]) -> dict[str, Any]:
             kept.add(fn["name"])
 
     def references(value: Any) -> set[str]:
+        native = accel.ast_reference_sets(value)
+        if native is not None:
+            return native[0]
         found: set[str] = set()
 
         def walk(node: Any) -> None:

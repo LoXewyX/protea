@@ -3,9 +3,10 @@ from __future__ import annotations
 import math
 import struct
 import sys
-from copy import deepcopy
+from copy import deepcopy as _stdlib_deepcopy
 from typing import Any, NamedTuple
 
+from . import accel
 from .intrinsics import FLOAT_INTRINSICS, FMA_INTRINSICS, ROUNDING_INTRINSICS
 from .ir import IRProgram
 from .progress import report
@@ -24,6 +25,13 @@ from .typesys import (
     is_unsigned_integer,
     scalar_size,
 )
+
+
+def deepcopy(value: Any) -> Any:
+    native = accel.ast_clone(value)
+    if native is not None or value is None:
+        return native
+    return _stdlib_deepcopy(value)
 
 # Set while the pure-Python fallback runs so the native bridge cannot recurse.
 _accel_disabled = False
@@ -88,6 +96,132 @@ def _structural_equal(left: Any, right: Any) -> bool:
 def _wrap_i64(value: int) -> int:
     value &= MASK64
     return value - (1 << 64) if value >= (1 << 63) else value
+
+
+def _normalize_int_literal_py(value: int, typ: Any) -> int:
+    """Reference truncation of a folded constant to its declared type."""
+    if typ in INTEGER_TYPES:
+        bits = integer_bits(typ)
+        value &= (1 << bits) - 1
+        if is_signed_integer(typ) and value >= (1 << (bits - 1)):
+            value -= 1 << bits
+        return value
+    if typ == "char":
+        return value & 0xFFFFFFFF
+    return _wrap_i64(value)
+
+
+def _normalize_int_literal(value: int, typ: Any) -> int:
+    """Truncate a folded constant to the width of its declared type.
+
+    Folding runs in Python integers, but the generated code performs the
+    operation at the operand width. A constant that leaves the type range
+    (``u8`` 10 - 20, for instance) would otherwise reach code generation as a
+    negative literal and be compared or stored with the wrong value.
+    """
+    if not _accel_disabled and isinstance(typ, str):
+        try:
+            from .accel import normalize_int_literal as _native_normalize
+
+            result = _native_normalize(value, typ)
+            if result is not None:
+                return int(result)
+        except Exception:
+            pass
+    return _normalize_int_literal_py(value, typ)
+
+
+def compare_int_literals(op: str, a: int, b: int, typ_a: Any, typ_b: Any) -> bool | None:
+    """Compare two literal integers with the signedness of their types."""
+    if not _accel_disabled and isinstance(typ_a, str) and isinstance(typ_b, str):
+        try:
+            from .accel import compare_int_literals as _native_compare
+
+            result = _native_compare(op, a, b, typ_a, typ_b)
+            if result is not None:
+                return bool(result)
+        except Exception:
+            pass
+    left = _normalize_int_literal_py(a, typ_a)
+    right = _normalize_int_literal_py(b, typ_b)
+    if is_unsigned_integer(typ_a) or is_unsigned_integer(typ_b):
+        left &= MASK64
+        right &= MASK64
+    return {
+        "<": left < right,
+        "<=": left <= right,
+        ">": left > right,
+        ">=": left >= right,
+        "==": left == right,
+        "!=": left != right,
+    }[op]
+
+
+def fold_integer_binary(op: str, a: int, b: int, typ: Any) -> int | None:
+    """Fold a literal integer operation with the language's width rules.
+
+    Returns ``None`` when the operation must stay at runtime: division by
+    zero, a signed minimum divided by -1 (which traps), or an operator this
+    helper does not model.
+    """
+    if not _accel_disabled and isinstance(typ, str):
+        try:
+            from .accel import fold_integer_binary as _native_fold
+
+            result = _native_fold(op, a, b, typ)
+            if result is not None:
+                return int(result)
+        except Exception:
+            pass
+    if typ not in INTEGER_TYPES and typ != "char":
+        typ = "i64"
+    a = _normalize_int_literal_py(a, typ)
+    b = _normalize_int_literal_py(b, typ)
+    bits = 32 if typ == "char" else integer_bits(typ)
+    signed = is_signed_integer(typ)
+    shift_mask = bits - 1
+    if op == "+":
+        result = a + b
+    elif op == "-":
+        result = a - b
+    elif op == "*":
+        result = a * b
+    elif op == "/":
+        if b == 0 or (signed and a == -(1 << (bits - 1)) and b == -1):
+            return None
+        quotient = abs(a) // abs(b)
+        result = -quotient if (a < 0) != (b < 0) else quotient
+    elif op == "%":
+        # x86 `idiv` also faults on the signed minimum divided by -1, so keep
+        # that case at runtime to preserve the controlled trap.
+        if b == 0 or (signed and a == -(1 << (bits - 1)) and b == -1):
+            return None
+        quotient = abs(a) // abs(b)
+        quotient = -quotient if (a < 0) != (b < 0) else quotient
+        result = a - quotient * b
+    elif op == "&":
+        result = a & b
+    elif op == "|":
+        result = a | b
+    elif op == "^":
+        result = a ^ b
+    elif op == "<<":
+        result = a << (b & shift_mask)
+    elif op == ">>":
+        if signed:
+            result = a >> (b & shift_mask)
+        else:
+            result = (a & ((1 << bits) - 1)) >> (b & shift_mask)
+    elif op == ">>>":
+        result = (a & ((1 << bits) - 1)) >> (b & shift_mask)
+    elif op == "**":
+        # Exponentiation is an i64 operation; a negative exponent traps.
+        if typ != "i64" or b < 0:
+            return None
+        result = pow(a, b, 1 << bits)
+    else:
+        return None
+    return _normalize_int_literal_py(result, typ)
 
 
 def mark_vectorizable_array_reductions(statements: list[dict[str, Any]]) -> int:
@@ -8344,25 +8478,26 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             pass
         if inner["kind"] in ("int", "bool"):
+            typ = node.get("_type", "i64")
             if node["op"] == "-" and inner["kind"] == "int":
                 return {
                     "kind": "int",
-                    "value": _wrap_i64(-inner["value"]),
-                    "_type": node.get("_type", "i64"),
+                    "value": _normalize_int_literal(-int(inner["value"]), typ),
+                    "_type": typ,
                 }
             if node["op"] == "!" and inner["kind"] == "bool":
                 return {"kind": "bool", "value": not inner["value"], "_type": "bool"}
             if node["op"] == "~" and inner["kind"] == "int":
                 return {
                     "kind": "int",
-                    "value": _wrap_i64(~inner["value"]),
-                    "_type": node.get("_type", "i64"),
+                    "value": _normalize_int_literal(~int(inner["value"]), typ),
+                    "_type": typ,
                 }
             if node["op"] == "+" and inner["kind"] == "int":
                 return {
                     "kind": "int",
-                    "value": _wrap_i64(inner["value"]),
-                    "_type": node.get("_type", "i64"),
+                    "value": _normalize_int_literal(int(inner["value"]), typ),
+                    "_type": typ,
                 }
         # Double negation / complement cancel out (two's complement / bitwise).
         if inner.get("kind") == "unary" and inner.get("op") == node.get("op") and node.get("op") in ("-", "~"):
@@ -8434,26 +8569,27 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
         return node
     if kind == "compare_chain":
         node["operands"] = [fold_expr(item) for item in node["operands"]]
-        values = []
+        operands: list[tuple[int, Any] | None] = []
         for operand in node["operands"]:
             if operand.get("kind") == "int":
-                values.append(_wrap_i64(operand["value"]))
+                typ = operand.get("_type", "i64")
+                operands.append((_normalize_int_literal(int(operand["value"]), typ), typ))
             elif operand.get("kind") == "char":
-                values.append(int(operand["value"]))
+                operands.append((int(operand["value"]), "char"))
             else:
-                values = []
+                operands = []
                 break
-        if values:
+        if operands:
             tests = []
-            for op, left, right in zip(node["ops"], values, values[1:], strict=False):
-                tests.append(
-                    {
-                        "<": left < right,
-                        "<=": left <= right,
-                        ">": left > right,
-                        ">=": left >= right,
-                    }[op]
-                )
+            for op, left, right in zip(node["ops"], operands, operands[1:], strict=False):
+                assert left is not None and right is not None
+                (left_value, left_type), (right_value, right_type) = left, right
+                # Unsigned types and `char` compare by unsigned ordering, so a
+                # u64 value above i64::MAX must not be treated as negative.
+                result = compare_int_literals(op, left_value, right_value, left_type, right_type)
+                if result is None:
+                    return node
+                tests.append(result)
             return {"kind": "bool", "value": all(tests), "_type": "bool"}
         return node
     if kind == "binary":
@@ -8739,48 +8875,17 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 }[op]
                 return {"kind": "bool", "value": value, "_type": "bool"}
         if left["kind"] == right["kind"] == "int":
-            a, b = left["value"], right["value"]
-            if op == "+":
-                value = _wrap_i64(a + b)
-            elif op == "-":
-                value = _wrap_i64(a - b)
-            elif op == "*":
-                value = _wrap_i64(a * b)
-            elif op == "**" and b >= 0:
-                value = _wrap_i64(pow(a, b, 1 << 64))
-            elif op == "/" and b != 0 and not (a == -(1 << 63) and b == -1):
-                q = abs(a) // abs(b)
-                value = _wrap_i64(-q if (a < 0) != (b < 0) else q)
-            elif op == "%" and b != 0 and not (a == -(1 << 63) and b == -1):
-                q = abs(a) // abs(b)
-                q = -q if (a < 0) != (b < 0) else q
-                value = _wrap_i64(a - q * b)
-            elif op == "&":
-                value = _wrap_i64(a & b)
-            elif op == "|":
-                value = _wrap_i64(a | b)
-            elif op == "^":
-                value = _wrap_i64(a ^ b)
-            elif op == "<<":
-                value = _wrap_i64(a << (b & 63))
-            elif op == ">>":
-                value = _wrap_i64(a >> (b & 63))
-            elif op == ">>>":
-                value = _wrap_i64((a & MASK64) >> (b & 63))
-            elif op == "==":
-                value = a == b
-            elif op == "!=":
-                value = a != b
-            elif op == "<":
-                value = a < b
-            elif op == "<=":
-                value = a <= b
-            elif op == ">":
-                value = a > b
-            elif op == ">=":
-                value = a >= b
+            a, b = int(left["value"]), int(right["value"])
+            if op in ("==", "!=", "<", "<=", ">", ">="):
+                value = compare_int_literals(
+                    op, a, b, left.get("_type", "i64"), right.get("_type", "i64")
+                )
+                if value is None:
+                    return node
             else:
-                return node
+                value = fold_integer_binary(op, a, b, node.get("_type", "i64"))
+                if value is None:
+                    return node
             result_kind = "bool" if op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||", "and", "or") else "int"
             return {
                 "kind": result_kind,
@@ -8869,9 +8974,10 @@ def fold_expr(node: dict[str, Any]) -> dict[str, Any]:
                 and _structural_equal(left, right.get("left"))
             ):
                 return right.get("right")
-            # x % -1 == 0 (remainder is always zero).
-            if op == "%" and right.get("kind") == "int" and right.get("value") == -1:
-                return {"kind": "int", "value": 0, "_type": typ}
+            # `x % -1` is not folded: the remainder is zero, but a signed
+            # minimum divided by -1 faults at runtime and folding would hide
+            # that trap. For unsigned types -1 means the type maximum, where
+            # the remainder is not zero either.
             # x ^ -1 == ~x (XOR with all-ones is bitwise NOT).
             if op == "^" and (
                 (left.get("kind") == "int" and left.get("value") == -1)

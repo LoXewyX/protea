@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from copy import deepcopy
+from copy import deepcopy as _stdlib_deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
 from .errors import ProteaError
+from . import accel
 from .typesys import type_name
+
+
+def deepcopy(value: Any) -> Any:
+    native = accel.ast_clone(value)
+    if native is not None or value is None:
+        return native
+    return _stdlib_deepcopy(value)
 
 
 @dataclass

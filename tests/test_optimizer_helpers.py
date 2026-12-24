@@ -16,6 +16,40 @@ def to_bits(value):
     return struct.unpack("<Q", struct.pack("<d", value))[0]
 
 
+def _int(value, typ="i64"):
+    return {"kind": "int", "value": value, "_type": typ}
+
+
+def test_fold_wraps_narrow_unsigned_arithmetic():
+    node = {"kind": "binary", "op": "-", "left": _int(10, "u8"), "right": _int(20, "u8"), "_type": "u8"}
+    assert fold_expr(node) == {"kind": "int", "value": 246, "_type": "u8"}
+    node = {"kind": "binary", "op": "+", "left": _int(250, "u8"), "right": _int(10, "u8"), "_type": "u8"}
+    assert fold_expr(node)["value"] == 4
+    node = {"kind": "binary", "op": "-", "left": _int(-1, "i8"), "right": _int(127, "i8"), "_type": "i8"}
+    assert fold_expr(node)["value"] == 128 - 256
+
+
+def test_fold_masks_shift_counts_at_the_operand_width():
+    node = {"kind": "binary", "op": "<<", "left": _int(1, "u8"), "right": _int(8, "u8"), "_type": "u8"}
+    assert fold_expr(node)["value"] == 1
+    node = {"kind": "binary", "op": "<<", "left": _int(1, "u8"), "right": _int(9, "u8"), "_type": "u8"}
+    assert fold_expr(node)["value"] == 2
+
+
+def test_fold_compares_unsigned_literals_by_unsigned_order():
+    chain = {"kind": "compare_chain", "operands": [_int(18446744073709551615, "u64"), _int(0, "u64")], "ops": [">"]}
+    assert fold_expr(chain) == {"kind": "bool", "value": True, "_type": "bool"}
+    chain = {"kind": "compare_chain", "operands": [_int(200, "u8"), _int(250, "u8")], "ops": [">"]}
+    assert fold_expr(chain) == {"kind": "bool", "value": False, "_type": "bool"}
+
+
+def test_fold_keeps_narrow_minimum_division_at_runtime():
+    node = {"kind": "binary", "op": "/", "left": _int(-128, "i8"), "right": _int(-1, "i8"), "_type": "i8"}
+    assert fold_expr(node) == node
+    node = {"kind": "binary", "op": "%", "left": _int(-128, "i8"), "right": _int(-1, "i8"), "_type": "i8"}
+    assert fold_expr(node) == node
+
+
 def _bool(value=True):
     return {"kind": "bool", "value": value}
 

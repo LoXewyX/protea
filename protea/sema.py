@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from copy import deepcopy
+from copy import deepcopy as _stdlib_deepcopy
 from typing import Any
 
 from . import accel
@@ -55,6 +55,13 @@ from .typesys import (
     type_size,
 )
 
+
+def deepcopy(value: Any) -> Any:
+    native = accel.ast_clone(value)
+    if native is not None or value is None:
+        return native
+    return _stdlib_deepcopy(value)
+
 SCALAR_TRAIT_TARGETS = frozenset(INTEGER_TYPES) | {
     "f16",
     "f32",
@@ -65,7 +72,7 @@ SCALAR_TRAIT_TARGETS = frozenset(INTEGER_TYPES) | {
 }
 
 
-def _has_unsupported_range_return(typ: Any) -> bool:
+def _has_unsupported_range_return_python(typ: Any) -> bool:
     """Whether a function ret shape contains a Range<T> value.
 
     A bare `Range<T>` return uses the caller-provided aggregate buffer, but
@@ -74,10 +81,21 @@ def _has_unsupported_range_return(typ: Any) -> bool:
     if isinstance(typ, RangeType):
         return True
     if isinstance(typ, MultiReturnType):
-        return any(_has_unsupported_range_return(item) for item in typ.items)
+        return any(_has_unsupported_range_return_python(item) for item in typ.items)
     if isinstance(typ, FunctionType):
-        return _has_unsupported_range_return(typ.ret)
+        return _has_unsupported_range_return_python(typ.ret)
     return False
+
+
+def _has_unsupported_range_return(typ: Any) -> bool:
+    native = accel.sema_has_unsupported_range_return(typ)
+    if native is not None:
+        return native
+    return _has_unsupported_range_return_python(typ)
+
+
+def _unsupported_range_return_position_python(typ: Any) -> bool:
+    return not isinstance(typ, RangeType) and _has_unsupported_range_return_python(typ)
 
 
 def _unsupported_range_return_position(typ: Any) -> bool:
@@ -86,10 +104,15 @@ def _unsupported_range_return_position(typ: Any) -> bool:
     `fn f() -> Range<T>` is supported; a Range inside a function type or a
     multi-ret tuple still has no value convention.
     """
-    return not isinstance(typ, RangeType) and _has_unsupported_range_return(typ)
+    native = accel.sema_unsupported_range_return_position(typ)
+    if native is not None:
+        return native
+    return _unsupported_range_return_position_python(typ)
 
 
-def _infer_generic_arguments(param_types: list[Any], arg_types: list[Any], type_params: list[str]) -> dict[str, Any]:
+def _infer_generic_arguments_python(
+    param_types: list[Any], arg_types: list[Any], type_params: list[str]
+) -> dict[str, Any]:
     """Bind type parameters from the shape of each call argument.
 
     A parameter that is exactly a type parameter binds directly; a reference,
@@ -135,20 +158,35 @@ def _infer_generic_arguments(param_types: list[Any], arg_types: list[Any], type_
     return bindings
 
 
-def _explicit_lifetimes(typ: Any) -> set[str]:
+def _infer_generic_arguments(param_types: list[Any], arg_types: list[Any], type_params: list[str]) -> dict[str, Any]:
+    native = accel.sema_infer_generic_arguments(param_types, arg_types, type_params)
+    if native is not None:
+        return native
+    return _infer_generic_arguments_python(param_types, arg_types, type_params)
+
+
+def _explicit_lifetimes_python(typ: Any) -> set[str]:
     """Collect source-level lifetime annotations without changing runtime types."""
     lifetime = getattr(typ, "lifetime", None)
     result = {lifetime} if lifetime is not None else set()
     if isinstance(typ, FunctionType):
         for item in typ.params:
-            result.update(_explicit_lifetimes(item))
-        result.update(_explicit_lifetimes(typ.ret))
+            result.update(_explicit_lifetimes_python(item))
+        result.update(_explicit_lifetimes_python(typ.ret))
     elif isinstance(typ, (ArrayType, DynamicArrayType, RangeType)):
-        result.update(_explicit_lifetimes(typ.element))
+        result.update(_explicit_lifetimes_python(typ.element))
     elif isinstance(typ, MultiReturnType):
         for item in typ.items:
-            result.update(_explicit_lifetimes(item))
+            result.update(_explicit_lifetimes_python(item))
     return result
+
+
+def _explicit_lifetimes(typ: Any) -> set[str]:
+    """Collect source-level lifetime annotations without changing runtime types."""
+    native = accel.sema_explicit_lifetimes(typ)
+    if native is not None:
+        return native
+    return _explicit_lifetimes_python(typ)
 
 
 class SemanticAnalyzer:
@@ -257,6 +295,20 @@ class SemanticAnalyzer:
 
     def _collect_raw_type_names(self, program: dict[str, Any]) -> None:
         """Capture type references before aliases are resolved into ABI types."""
+        keys = (
+            "funcs",
+            "externs",
+            "globals",
+            "constants",
+            "structs",
+            "enums",
+            "type_aliases",
+            "impls",
+        )
+        native = accel.ast_type_references([program.get(key, []) for key in keys])
+        if native is not None:
+            self._raw_declared_type_names.update(native)
+            return
 
         def mark_type(typ: Any) -> None:
             if typ is None or (type(typ) is dict or type(typ) is list or type(typ) is tuple):
@@ -947,6 +999,17 @@ class SemanticAnalyzer:
     def _check_unused_declarations(self) -> None:
         """Require `@unused` on a root type/global/constant nothing references."""
         names: set[str] = set(self._raw_declared_type_names)
+        keys = (
+            "funcs",
+            "externs",
+            "globals",
+            "constants",
+            "structs",
+            "enums",
+            "type_aliases",
+            "impls",
+        )
+        native = accel.ast_type_references([self.program.get(key, []) for key in keys])
 
         def mark_type(typ: Any) -> None:
             if typ is None or (type(typ) is dict or type(typ) is list or type(typ) is tuple):
@@ -1005,17 +1068,11 @@ class SemanticAnalyzer:
                 for child in value:
                     walk(child)
 
-        for key in (
-            "funcs",
-            "externs",
-            "globals",
-            "constants",
-            "structs",
-            "enums",
-            "type_aliases",
-            "impls",
-        ):
-            walk(self.program.get(key, []))
+        if native is not None:
+            names.update(native)
+        else:
+            for key in keys:
+                walk(self.program.get(key, []))
         declared_types = {
             item["name"]: item
             for key in ("structs", "enums", "type_aliases")
@@ -1042,10 +1099,6 @@ class SemanticAnalyzer:
             )
 
         referenced: set[str] = set()
-        for fn in self.program["funcs"]:
-            walk(fn.get("body", []))
-        for key in ("globals", "constants"):
-            walk(self.program.get(key, []))
         for key, kind in (("globals", "variable"), ("constants", "constant")):
             for declaration in self.program.get(key, []):
                 if declaration.get("_imported_module"):
@@ -1729,6 +1782,7 @@ class FunctionSemantics:
                     initial.add(name)
         self._check_unused_bindings()
         self._check_unreachable()
+        self._check_constant_overflow()
         self._definite_init_block(self.fn["body"], initial)
         self._ownership_check()
         self._resource_scope_check()
@@ -1906,6 +1960,117 @@ class FunctionSemantics:
 
         walk(self.fn["body"])
 
+    def _check_constant_overflow(self) -> None:
+        """Warn when a fully constant expression wraps at its declared width.
+
+        Protea defines integer arithmetic as wrapping, so a wrap is valid.
+        It is still almost always a mistake, and a constant makes it provable
+        before code generation. The check is compile-time only: it emits a
+        warning and never changes the generated code, so it costs nothing at
+        run time. Only expressions whose operands are all literals are
+        reported; a value read from memory or a call is left alone.
+        """
+        from .optimizer import _normalize_int_literal, fold_integer_binary
+
+        def constant_value(node: Any) -> int | None:
+            if type(node) is not dict:
+                return None
+            kind = node.get("kind")
+            if kind == "int":
+                try:
+                    return int(node["value"])
+                except (TypeError, ValueError, KeyError):
+                    return None
+            if kind == "cast":
+                target = node.get("target")
+                if target not in INTEGER_TYPES:
+                    return None
+                inner = constant_value(node.get("value"))
+                return None if inner is None else _normalize_int_literal(inner, target)
+            if kind == "unary" and node.get("op") in ("-", "+", "~"):
+                inner = constant_value(node.get("value"))
+                if inner is None:
+                    return None
+                typ = node.get("_type", "i64")
+                if typ not in INTEGER_TYPES:
+                    return None
+                value = {"-": -inner, "+": inner, "~": ~inner}[node["op"]]
+                return _normalize_int_literal(value, typ)
+            if kind == "binary":
+                typ = node.get("_type")
+                if typ not in INTEGER_TYPES:
+                    return None
+                left = constant_value(node.get("left"))
+                right = constant_value(node.get("right"))
+                if left is None or right is None:
+                    return None
+                return fold_integer_binary(node.get("op", ""), left, right, typ)
+            return None
+
+        def check(node: dict[str, Any]) -> None:
+            typ = node.get("_type")
+            op = node.get("op")
+            if typ not in INTEGER_TYPES or op not in ("+", "-", "*", "**", "<<"):
+                return
+            left = constant_value(node.get("left"))
+            right = constant_value(node.get("right"))
+            if left is None or right is None:
+                return
+            bits = integer_bits(typ)
+            shift_mask = bits - 1
+            overflowed = False
+            exact: int | None = None
+            if op == "+":
+                exact = left + right
+            elif op == "-":
+                exact = left - right
+            elif op == "*":
+                exact = left * right
+            elif op == "<<":
+                exact = left << (right & shift_mask)
+            elif op == "**":
+                if typ != "i64" or right < 0:
+                    return
+                if left in (-1, 0, 1):
+                    exact = -1 if left == -1 and right % 2 else (0 if left == 0 else 1)
+                elif right >= 64:
+                    overflowed = True
+                else:
+                    exact = left**right
+            if overflowed:
+                emit_warning(
+                    f"function {self.name}: constant expression overflows {typ} and wraps",
+                    path=node.get("path"),
+                    line=node.get("_line"),
+                    col=node.get("_col"),
+                    code="W0401",
+                )
+                return
+            if exact is None:
+                return
+            wrapped = _normalize_int_literal(exact, typ)
+            if wrapped != exact:
+                emit_warning(
+                    f"function {self.name}: constant expression overflows {typ} ({exact}) and wraps to {wrapped}",
+                    path=node.get("path"),
+                    line=node.get("_line"),
+                    col=node.get("_col"),
+                    code="W0401",
+                )
+
+        def walk(value: Any) -> None:
+            if type(value) is dict:
+                if value.get("kind") == "binary":
+                    check(value)
+                for key, child in value.items():
+                    if not key.startswith("_"):
+                        walk(child)
+            elif type(value) is list or type(value) is tuple:
+                for child in value:
+                    walk(child)
+
+        walk(self.fn["body"])
+
     def _find_decl(self, name: str) -> dict[str, Any] | None:
         def walk(items: list[dict[str, Any]]) -> dict[str, Any] | None:
             for st in items:
@@ -1964,7 +2129,7 @@ class FunctionSemantics:
             f"function {self.name}: {verb} unsafe function {source_name!r} requires the caller to be marked @unsafe"
         )
 
-    def _parse_braced_format(self, template: str, label: str) -> tuple[list[str], list[int], bool]:
+    def _parse_braced_format_python(self, template: str, label: str) -> tuple[list[str], list[int], bool]:
         """Split a `{}`/`{N}` template into literal parts and argument indices."""
         parts: list[str] = []
         arg_indices: list[int] = []
@@ -2010,6 +2175,13 @@ class FunctionSemantics:
                 index += 1
         parts.append("".join(current))
         return parts, arg_indices, saw_explicit_index
+
+    def _parse_braced_format(self, template: str, label: str) -> tuple[list[str], list[int], bool]:
+        """Split a `{}`/`{N}` template into literal parts and argument indices."""
+        native = accel.sema_parse_braced_format(template, label, self.name)
+        if native is not None:
+            return native
+        return self._parse_braced_format_python(template, label)
 
     def _expand_braced_printf_args(self, node: dict[str, Any], descriptor: dict[str, Any]) -> list[dict[str, Any]]:
         """Lower `printf("a={} b={}", x, y)` into display arguments."""
@@ -2060,11 +2232,19 @@ class FunctionSemantics:
         }
     )
 
-    def _is_array_new_name(self, name: str) -> bool:
+    @staticmethod
+    def _is_array_new_name_python(name: str) -> bool:
         if name in ("array::new", "std::array::new") or name.endswith("::array::new"):
             return True
         # Mangled module form produced by module resolution.
         return name.endswith("__new") and "array" in name
+
+    @staticmethod
+    def _is_array_new_name(name: str) -> bool:
+        native = accel.sema_is_array_new_name(name)
+        if native is not None:
+            return native
+        return FunctionSemantics._is_array_new_name_python(name)
 
     def _rewrite_array_new(self, node: dict[str, Any]) -> None:
         """Rewrite `array::new<T>(capacity)` to the concrete constructor.
@@ -2097,11 +2277,19 @@ class FunctionSemantics:
         node["name"] = f"{node['name']}_{suffix}"
         node["type_args"] = None
 
-    def _is_map_get_name(self, name: str) -> bool:
+    @staticmethod
+    def _is_map_get_name_python(name: str) -> bool:
         if name in ("map::get", "std::map::get") or name.endswith("::map::get"):
             return True
         # Mangled module form; `hashmap` also contains "map" and is not this.
         return name.endswith("__get") and "map" in name and "hashmap" not in name
+
+    @staticmethod
+    def _is_map_get_name(name: str) -> bool:
+        native = accel.sema_is_map_get_name(name)
+        if native is not None:
+            return native
+        return FunctionSemantics._is_map_get_name_python(name)
 
     _MAP_GET_SUFFIXES = {
         "i64": "i64",
@@ -4151,11 +4339,18 @@ class FunctionSemantics:
             FunctionSemantics._mark_float_literal_coercion(node["value"], expected)
 
     @staticmethod
-    def is_lvalue(node: dict[str, Any]) -> bool:
+    def is_lvalue_python(node: dict[str, Any]) -> bool:
         return node["kind"] in ("var", "index", "member") or (node["kind"] == "unary" and node["op"] == "*")
 
     @staticmethod
-    def _is_map_initializer(node: dict[str, Any]) -> bool:
+    def is_lvalue(node: dict[str, Any]) -> bool:
+        native = accel.sema_is_lvalue(node)
+        if native is not None:
+            return native
+        return FunctionSemantics.is_lvalue_python(node)
+
+    @staticmethod
+    def _is_map_initializer_python(node: dict[str, Any]) -> bool:
         """Whether a call constructs JSON map text."""
         if node.get("kind") != "call":
             return False
@@ -4172,6 +4367,13 @@ class FunctionSemantics:
             "keys_json",
         )
 
+    @staticmethod
+    def _is_map_initializer(node: dict[str, Any]) -> bool:
+        native = accel.sema_is_map_initializer(node)
+        if native is not None:
+            return native
+        return FunctionSemantics._is_map_initializer_python(node)
+
     def _mark_import_used(self, path: str) -> None:
         """Keep an import that sema reached only through synthesized code."""
         unused = self.owner.program.get("_unused_imports")
@@ -4185,13 +4387,21 @@ class FunctionSemantics:
         self._mark_import_used("std::map")
 
     @staticmethod
-    def _is_text_type(typ: Any) -> bool:
+    def _is_text_type_python(typ: Any) -> bool:
         """Whether a value is text for Python-style indexing and slicing.
 
         `String` is `i8[]` in the backend, so byte buffers spelled `i8[]` get
         the same treatment; `u8[]` remains the numeric byte buffer.
         """
         return typ == "&str" or (isinstance(typ, DynamicArrayType) and typ.element == "i8")
+
+    @staticmethod
+    def _is_text_type(typ: Any) -> bool:
+        """Whether a value is text for Python-style indexing and slicing."""
+        native = accel.sema_is_text_type(typ)
+        if native is not None:
+            return native
+        return FunctionSemantics._is_text_type_python(typ)
 
     def _require_string_helper(self, leaf: str) -> None:
         name = f"__protea_mod_std__string__{leaf}"
@@ -6374,7 +6584,7 @@ _ARRAY_RUNTIME_BASE_SYMBOLS = frozenset(
 )
 
 
-def _is_array_runtime_symbol(name: str) -> bool:
+def _is_array_runtime_symbol_python(name: str) -> bool:
     return name in _ARRAY_RUNTIME_BASE_SYMBOLS or name.startswith(
         (
             "array_new_",
@@ -6388,7 +6598,14 @@ def _is_array_runtime_symbol(name: str) -> bool:
     )
 
 
-def _is_array_mutating_symbol(name: str) -> bool:
+def _is_array_runtime_symbol(name: str) -> bool:
+    native = accel.sema_is_array_runtime_symbol(name)
+    if native is not None:
+        return native
+    return _is_array_runtime_symbol_python(name)
+
+
+def _is_array_mutating_symbol_python(name: str) -> bool:
     return name in {
         "array_push",
         "array_set",
@@ -6400,26 +6617,49 @@ def _is_array_mutating_symbol(name: str) -> bool:
     } or name.startswith(("array_push_", "array_pop_", "array_remove_"))
 
 
-def _call_expressions(value: Any):
+def _is_array_mutating_symbol(name: str) -> bool:
+    native = accel.sema_is_array_mutating_symbol(name)
+    if native is not None:
+        return native
+    return _is_array_mutating_symbol_python(name)
+
+
+def _call_expressions_python(value: Any):
     if type(value) is dict:
         if value.get("kind") == "call":
             yield value
         for child in value.values():
-            yield from _call_expressions(child)
+            yield from _call_expressions_python(child)
     elif type(value) is list:
         for child in value:
-            yield from _call_expressions(child)
+            yield from _call_expressions_python(child)
 
 
-def _move_out_nodes(value: Any):
+def _call_expressions(value: Any):
+    native = accel.sema_call_expressions(value)
+    if native is not None:
+        yield from native
+        return
+    yield from _call_expressions_python(value)
+
+
+def _move_out_nodes_python(value: Any):
     if type(value) is dict:
         if value.get("kind") == "var" and value.get("_move_out"):
             yield value
         for child in value.values():
-            yield from _move_out_nodes(child)
+            yield from _move_out_nodes_python(child)
     elif type(value) is list or type(value) is tuple:
         for child in value:
-            yield from _move_out_nodes(child)
+            yield from _move_out_nodes_python(child)
+
+
+def _move_out_nodes(value: Any):
+    native = accel.sema_move_out_nodes(value)
+    if native is not None:
+        yield from native
+        return
+    yield from _move_out_nodes_python(value)
 
 
 def _names_used(st: dict[str, Any]) -> set[str]:
@@ -6444,7 +6684,7 @@ def _names_used(st: dict[str, Any]) -> set[str]:
     return result
 
 
-def _check_suffixed_literal(node: dict[str, Any], suffix: str, function_name: str) -> None:
+def _check_suffixed_literal_python(node: dict[str, Any], suffix: str, function_name: str) -> None:
     """Check that an explicitly typed literal fits its destination type."""
     value = node["value"]
     if suffix in FLOAT_TYPES:
@@ -6466,67 +6706,88 @@ def _check_suffixed_literal(node: dict[str, Any], suffix: str, function_name: st
         raise ProteaError(f"function {function_name}: integer literal {integer} does not fit in {suffix}")
 
 
-def _wrap_const_i64(value: int) -> int:
+def _check_suffixed_literal(node: dict[str, Any], suffix: str, function_name: str) -> None:
+    """Check that an explicitly typed literal fits its destination type."""
+    if accel.sema_check_suffixed_literal(node, suffix, function_name):
+        return
+    _check_suffixed_literal_python(node, suffix, function_name)
+
+
+def _wrap_const_i64_python(value: int) -> int:
     value &= (1 << 64) - 1
     return value - (1 << 64) if value >= (1 << 63) else value
 
 
-def _const_int(node: dict[str, Any]) -> int | None:
+def _wrap_const_i64(value: int) -> int:
+    native = accel.sema_wrap_const_i64(value)
+    if native is not None and native[0]:
+        return native[1]
+    return _wrap_const_i64_python(value)
+
+
+def _const_int_python(node: dict[str, Any]) -> int | None:
     kind = node.get("kind")
     if kind == "int":
-        return _wrap_const_i64(int(node["value"]))
+        return _wrap_const_i64_python(int(node["value"]))
     if kind == "unary":
-        value = _const_int(node["value"])
+        value = _const_int_python(node["value"])
         if value is None:
             return None
         if node.get("op") == "-":
-            return _wrap_const_i64(-value)
+            return _wrap_const_i64_python(-value)
         if node.get("op") == "+":
             return value
         if node.get("op") == "~":
-            return _wrap_const_i64(~value)
+            return _wrap_const_i64_python(~value)
     if kind == "binary":
-        left, right = _const_int(node["left"]), _const_int(node["right"])
+        left, right = _const_int_python(node["left"]), _const_int_python(node["right"])
         if left is None or right is None:
             return None
         op = node["op"]
         if op == "+":
-            return _wrap_const_i64(left + right)
+            return _wrap_const_i64_python(left + right)
         if op == "-":
-            return _wrap_const_i64(left - right)
+            return _wrap_const_i64_python(left - right)
         if op == "*":
-            return _wrap_const_i64(left * right)
+            return _wrap_const_i64_python(left * right)
         if op == "/" and right != 0 and not (left == -(1 << 63) and right == -1):
-            return _wrap_const_i64(abs(left) // abs(right) * (-1 if (left < 0) != (right < 0) else 1))
+            return _wrap_const_i64_python(abs(left) // abs(right) * (-1 if (left < 0) != (right < 0) else 1))
         if op == "%" and right != 0 and not (left == -(1 << 63) and right == -1):
             quotient = abs(left) // abs(right) * (-1 if (left < 0) != (right < 0) else 1)
-            return _wrap_const_i64(left - quotient * right)
+            return _wrap_const_i64_python(left - quotient * right)
         if op == "&":
-            return _wrap_const_i64(left & right)
+            return _wrap_const_i64_python(left & right)
         if op == "|":
-            return _wrap_const_i64(left | right)
+            return _wrap_const_i64_python(left | right)
         if op == "^":
-            return _wrap_const_i64(left ^ right)
+            return _wrap_const_i64_python(left ^ right)
         if op == "<<":
-            return _wrap_const_i64(left << (right & 63))
+            return _wrap_const_i64_python(left << (right & 63))
         if op == ">>":
-            return _wrap_const_i64(left >> (right & 63))
+            return _wrap_const_i64_python(left >> (right & 63))
         if op == ">>>":
-            return _wrap_const_i64((left & ((1 << 64) - 1)) >> (right & 63))
+            return _wrap_const_i64_python((left & ((1 << 64) - 1)) >> (right & 63))
         if op == "**" and right >= 0:
-            return _wrap_const_i64(pow(left, right, 1 << 64))
+            return _wrap_const_i64_python(pow(left, right, 1 << 64))
     return None
 
 
-def _const_bool(node: dict[str, Any]) -> bool | None:
+def _const_int(node: dict[str, Any]) -> int | None:
+    native = accel.sema_const_int(node)
+    if native is not None and native[0]:
+        return native[1]
+    return _const_int_python(node)
+
+
+def _const_bool_python(node: dict[str, Any]) -> bool | None:
     kind = node.get("kind")
     if kind == "bool":
         return bool(node["value"])
     if kind == "unary" and node.get("op") == "!":
-        value = _const_bool(node["value"])
+        value = _const_bool_python(node["value"])
         return not value if value is not None else None
     if kind == "compare_chain":
-        values = [_const_int(item) for item in node["operands"]]
+        values = [_const_int_python(item) for item in node["operands"]]
         if any(value is None for value in values):
             return None
         for op, left, right in zip(node["ops"], values, values[1:], strict=False):
@@ -6541,15 +6802,15 @@ def _const_bool(node: dict[str, Any]) -> bool | None:
     if kind == "binary":
         op = node["op"]
         if op in ("&&", "||", "and", "or"):
-            left = _const_bool(node["left"])
-            right = _const_bool(node["right"])
+            left = _const_bool_python(node["left"])
+            right = _const_bool_python(node["right"])
             if op in ("&&", "and") and left is False:
                 return False
             if op in ("||", "or") and left is True:
                 return True
             if left is not None and right is not None:
                 return left and right if op in ("&&", "and") else left or right
-        left, right = _const_int(node["left"]), _const_int(node["right"])
+        left, right = _const_int_python(node["left"]), _const_int_python(node["right"])
         if left is not None and right is not None:
             return {
                 "==": left == right,
@@ -6562,20 +6823,34 @@ def _const_bool(node: dict[str, Any]) -> bool | None:
     return None
 
 
-def _find_returns(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _const_bool(node: dict[str, Any]) -> bool | None:
+    native = accel.sema_const_bool(node)
+    if native is not None and native[0]:
+        return native[1]
+    return _const_bool_python(node)
+
+
+def _find_returns_python(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
     found: list[dict[str, Any]] = []
     for st in statements:
         if st["kind"] == "ret":
             found.append(st)
         elif st["kind"] == "if":
-            found.extend(_find_returns(st["yes"]))
-            found.extend(_find_returns(st["no"]))
+            found.extend(_find_returns_python(st["yes"]))
+            found.extend(_find_returns_python(st["no"]))
         elif st["kind"] in ("while", "block", "for", "for_in"):
-            found.extend(_find_returns(st["body"]))
+            found.extend(_find_returns_python(st["body"]))
     return found
 
 
-def _rough_expr_type(
+def _find_returns(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    native = accel.sema_find_returns(statements)
+    if native is not None:
+        return native
+    return _find_returns_python(statements)
+
+
+def _rough_expr_type_python(
     node: dict[str, Any],
     funcs: dict[str, dict[str, Any]],
     externs: dict[str, dict[str, Any]],
@@ -6642,7 +6917,7 @@ def _rough_expr_type(
         return sig["ret"] if sig else "i64"
     if kind == "unary":
         op = node["op"]
-        inner = _rough_expr_type(node["value"], funcs, externs)
+        inner = _rough_expr_type_python(node["value"], funcs, externs)
         if op == "&":
             return "&" + type_name(inner)
         if op == "&mut":
@@ -6661,15 +6936,15 @@ def _rough_expr_type(
     if kind == "postfix":
         return "i64"
     if kind == "if_expr":
-        return _rough_expr_type(node["yes"][-1]["value"], funcs, externs) if node["yes"] else "i64"
+        return _rough_expr_type_python(node["yes"][-1]["value"], funcs, externs) if node["yes"] else "i64"
     if kind == "match":
         first = node["arms"][0]
         if first.get("block") is not None:
             for stmt in reversed(first["block"]):
                 if stmt["kind"] == "tail" and stmt.get("values") is None:
-                    return _rough_expr_type(stmt["value"], funcs, externs)
+                    return _rough_expr_type_python(stmt["value"], funcs, externs)
             return "void"
-        return _rough_expr_type(first["value"], funcs, externs)
+        return _rough_expr_type_python(first["value"], funcs, externs)
     if kind == "var":
         return "i64"
     if kind == "index":
@@ -6677,7 +6952,18 @@ def _rough_expr_type(
     return "i64"
 
 
-def _statements_terminate(statements: list[dict[str, Any]]) -> bool:
+def _rough_expr_type(
+    node: dict[str, Any],
+    funcs: dict[str, dict[str, Any]],
+    externs: dict[str, dict[str, Any]],
+) -> Any:
+    native = accel.sema_rough_expr_type(node, funcs, externs)
+    if native is not None:
+        return native
+    return _rough_expr_type_python(node, funcs, externs)
+
+
+def _statements_terminate_python(statements: list[dict[str, Any]]) -> bool:
     """Whether a statement list always leaves the function on its own.
 
     Mirrors the backend's block-termination test, except that a `tail`
@@ -6693,25 +6979,39 @@ def _statements_terminate(statements: list[dict[str, Any]]) -> bool:
     if kind == "tail":
         return last.get("value") is not None or last.get("values") is not None
     if kind == "block":
-        return _statements_terminate(last["body"])
+        return _statements_terminate_python(last["body"])
     if kind == "if" and last.get("no"):
-        return _statements_terminate(last["yes"]) and _statements_terminate(last["no"])
+        return _statements_terminate_python(last["yes"]) and _statements_terminate_python(last["no"])
     if kind in ("while", "for"):
         condition = last.get("cond", {})
         if condition.get("kind") == "bool" and condition.get("value"):
-            return not _statements_have_break(last["body"])
+            return not _statements_have_break_python(last["body"])
     return False
 
 
-def _statements_have_break(statements: list[dict[str, Any]]) -> bool:
+def _statements_terminate(statements: list[dict[str, Any]]) -> bool:
+    native = accel.sema_statements_terminate(statements)
+    if native is not None:
+        return native
+    return _statements_terminate_python(statements)
+
+
+def _statements_have_break_python(statements: list[dict[str, Any]]) -> bool:
     for st in statements:
         kind = st.get("kind")
         if kind == "break":
             return True
         if kind in ("while", "for", "for_in"):
             continue
-        if kind == "if" and (_statements_have_break(st["yes"]) or _statements_have_break(st["no"])):
+        if kind == "if" and (_statements_have_break_python(st["yes"]) or _statements_have_break_python(st["no"])):
             return True
-        if kind == "block" and _statements_have_break(st["body"]):
+        if kind == "block" and _statements_have_break_python(st["body"]):
             return True
     return False
+
+
+def _statements_have_break(statements: list[dict[str, Any]]) -> bool:
+    native = accel.sema_statements_have_break(statements)
+    if native is not None:
+        return native
+    return _statements_have_break_python(statements)

@@ -14,10 +14,8 @@ import json
 import re
 from typing import Any
 
-from . import attributes
+from . import accel, attributes
 from .errors import ProteaError
-from .lexer import tokenize
-from .parser import Parser
 from .typesys import type_name
 
 _CAPTURE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -273,5 +271,5 @@ def _synthesize_dispatch(program: dict[str, Any], spec: dict[str, Any], dispatch
             "path_variable": path_variable,
         },
     )
-    parsed = Parser(tokenize(source)).parse()
+    parsed = accel.parse_source(source)
     program["funcs"].extend(parsed["funcs"])

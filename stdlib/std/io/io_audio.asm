@@ -272,6 +272,7 @@ io_audio_write:
     push r12
     push r13
     push r14
+    push r15
     mov rbx, rdi                    ; fd
     mov r12, rsi                    ; sample pointer
     mov r13, rdx                    ; frames remaining
@@ -323,6 +324,7 @@ io_audio_write:
 .empty:
     xor eax, eax
 .done:
+    pop r15
     pop r14
     pop r13
     pop r12

@@ -2707,7 +2707,6 @@ def _remove_redundant_parentheses(line: str) -> str:
 
 _PIPE_CALLEE = re.compile(r"^[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$")
 _PIPE_METHOD_REF = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\]]*\])*\.[A-Za-z_]\w*$")
-_PIPE_METHOD_CALL = re.compile(r"^(?P<receiver>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\]]*\])*)\.(?P<method>[A-Za-z_]\w*)$")
 _PIPE_ATOM = re.compile(
     r"^(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\.[A-Za-z_]\w*)*(?:\[[^\]]+\])*|"
     r"-?\d+(?:\.\d+)?(?:[iu]\d+|f\d+)?|\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')$"
@@ -4353,10 +4352,6 @@ def _format_method_blocks(lines: list[str], remove_semicolons: bool) -> list[str
 def _is_protected_block_open(line: str) -> bool:
     stripped = line.strip()
     return bool(_METHOD_BLOCK_OPEN.match(stripped) or _MODULE_BLOCK_OPEN.match(stripped))
-
-
-def _is_declaration_block_open(line: str) -> bool:
-    return bool(_DECLARATION_BLOCK.match(line.strip()))
 
 
 def _apply_pipe_style_lines(lines: list[str], style: PipeStyle) -> list[str]:

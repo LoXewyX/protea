@@ -43,6 +43,56 @@ class WarningTests(unittest.TestCase):
         self.assertIn("warning[W0101]", stderr)
         self.assertIn("@unused on local variable 'value' is unnecessary", stderr)
 
+    def test_constant_narrow_overflow_warns(self):
+        stderr = self.emit("""
+            use std::io;
+            fn main() {
+                var a: u8 = (200 as u8) + (100 as u8);
+                var b: i8 = (100 as i8) + (100 as i8);
+                io::println(a as i64);
+                io::println(b as i64);
+            }
+        """)
+        self.assertIn("warning[W0401]", stderr)
+        self.assertIn("overflows u8 (300) and wraps to 44", stderr)
+        self.assertIn("overflows i8 (200) and wraps to -56", stderr)
+
+    def test_in_range_constant_does_not_warn(self):
+        stderr = self.emit("""
+            use std::io;
+            fn main() {
+                var a: u8 = (200 as u8) + (50 as u8);
+                var b: u8 = (200 as u8) - (20 as u8);
+                var c: u8 = (100 as u8) << (1 as u8);
+                io::println(a as i64);
+                io::println(b as i64);
+                io::println(c as i64);
+            }
+        """)
+        self.assertNotIn("W0401", stderr)
+
+    def test_runtime_value_overflow_does_not_warn(self):
+        stderr = self.emit("""
+            use std::io;
+            fn double(value: u8) -> u8 { value + value }
+            fn main() {
+                var value: u8 = 200;
+                io::println(double(value) as i64);
+            }
+        """)
+        self.assertNotIn("W0401", stderr)
+
+    def test_overflow_denied_by_warning_level(self):
+        with self.assertRaises(ProteaError):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.emit("""
+                    use std::io;
+                    fn main() {
+                        var a: u8 = (200 as u8) + (100 as u8);
+                        io::println(a as i64);
+                    }
+                """, deny_warnings=True)
+
     def test_clean_program_emits_no_warning(self):
         stderr = self.emit("""
             use std::io;

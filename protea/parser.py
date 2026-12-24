@@ -71,7 +71,19 @@ def _json_quote(text: str) -> str:
 
 
 def _json_constant_text(node: dict[str, Any]) -> str | None:
-    """JSON spelling of a constant expression, or None when it is not one."""
+    """JSON spelling of a constant expression, or None when it is not one.
+
+    The Rust accelerator does the work; `_json_constant_text_python` is the
+    reference fallback.
+    """
+    native = accel.json_constant_text(node)
+    if native is not None:
+        return native[0]
+    return _json_constant_text_python(node)
+
+
+def _json_constant_text_python(node: dict[str, Any]) -> str | None:
+    """Pure-Python reference implementation of `_json_constant_text`."""
     kind = node.get("kind")
     if kind == "string":
         return _json_quote(node["value"])
@@ -101,8 +113,17 @@ def _json_object_text(fields: list[tuple[str, dict[str, Any]]]) -> str | None:
     """Compact JSON object for a map literal whose values are all constants.
 
     Returns None as soon as one value needs to be evaluated at run time, in
-    which case the literal falls back to one `map::set` per member.
+    which case the literal falls back to one `map::set` per member. The Rust
+    accelerator does the work; `_json_object_text_python` is the fallback.
     """
+    native = accel.json_object_text(fields)
+    if native is not None:
+        return native[0]
+    return _json_object_text_python(fields)
+
+
+def _json_object_text_python(fields: list[tuple[str, dict[str, Any]]]) -> str | None:
+    """Pure-Python reference implementation of `_json_object_text`."""
     parts: list[str] = []
     for key, value in fields:
         text = _json_constant_text(value)
@@ -132,6 +153,14 @@ _STATIC_CALL_TYPES = {
 
 def _trait_owner_symbol(name: str) -> str:
     """Build the function-name prefix used for methods of a target type."""
+    native = accel.trait_owner_symbol(name)
+    if native is not None:
+        return native
+    return _trait_owner_symbol_python(name)
+
+
+def _trait_owner_symbol_python(name: str) -> str:
+    """Pure-Python reference implementation of `_trait_owner_symbol`."""
     return "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in name.replace("[]", "_array"))
 
 
@@ -201,7 +230,20 @@ def _normalize_tail_positions(statements: list[dict[str, Any]], allow_tail: bool
     its parent. That permission is inherited, not absolute: when the block is
     itself a statement, only its last statement can produce the enclosing
     value, and everything before it discards its trailing expression.
+
+    The rule lives in the Rust accelerator (`normalize_tail_positions`);
+    `_normalize_tail_positions_python` is the reference fallback.
     """
+
+    if accel.normalize_tail_positions(statements, allow_tail) is not None:
+        return statements
+    return _normalize_tail_positions_python(statements, allow_tail)
+
+
+def _normalize_tail_positions_python(
+    statements: list[dict[str, Any]], allow_tail: bool
+) -> list[dict[str, Any]]:
+    """Pure-Python reference implementation of `_normalize_tail_positions`."""
 
     for index, statement in enumerate(statements):
         last = index == len(statements) - 1
@@ -350,6 +392,23 @@ class Parser:
         raise ProteaError(f"{token.line}:{token.col}: expected ';', found {token.value!r}")
 
     def ident(self) -> str:
+        """Parse one identifier, natively when available."""
+        try:
+            native = accel.ident_at(
+                self._cursor(),
+                self.i,
+                allow_await_identifier=self.allow_await_identifier,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            name, next_index = native
+            self.i = next_index
+            return str(name)
+        return self._ident_python()
+
+    def _ident_python(self) -> str:
+        """Reference implementation of `ident`, and the fallback."""
         token = self.tok()
         if token.kind != "ID":
             raise ProteaError(f"{token.line}:{token.col}: expected an identifier, found {token.value!r}")
@@ -388,14 +447,45 @@ class Parser:
         return tok.kind == "ID"
 
     def parse_type(self) -> Any:
-        result = self._parse_type_atom()
+        """Parse one type, using the Rust grammar when it is available."""
+        try:
+            native = accel.parse_type_at(
+                self._cursor(),
+                self.i,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_type_python()
+
+    def _cursor(self) -> Any:
+        """The Rust cursor for this parse, built on first use (None if absent)."""
+        if not hasattr(self, "_native_cursor"):
+            self._native_cursor = accel.create_parser_cursor(self._token_payload(), self.path)
+        return self._native_cursor
+
+    def _token_payload(self) -> list[tuple[str, str, int, int]]:
+        """Token tuples for the native cursor, built once per parse."""
+        payload = getattr(self, "_payload", None)
+        if payload is None:
+            payload = [(token.kind, token.value, token.line, token.col) for token in self.toks]
+            self._payload = payload
+        return payload
+
+    def _parse_type_python(self) -> Any:
+        result = self._parse_type_atom_python()
         while True:
             if self.tok().value == "?":
                 self.take()
                 result = NullableType(result)
             elif self.tok().value == "|" and self._peek_starts_type():
                 self.take()
-                other = self._parse_type_atom()
+                other = self._parse_type_atom_python()
                 # Collect into a flat list of members, dropping redundant nulls
                 # into nullability when a single non-null side is present.
                 left_members = list(result.members) if isinstance(result, UnionType) else [result]
@@ -430,7 +520,7 @@ class Parser:
             return ArrayType(self._array_of_pointer(typ.element), typ.count)
         return "*" + type_name(typ)
 
-    def _parse_type_atom(self) -> Any:
+    def _parse_type_atom_python(self) -> Any:
         if self.at("fn"):
             self.take()
             self.expect("(")
@@ -663,6 +753,26 @@ class Parser:
         return base
 
     def parse_params(self) -> list[tuple[str, Any]]:
+        """Parse one parameter list, natively when available."""
+        try:
+            native = accel.parse_params_at(
+                self._cursor(),
+                self.i,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return list(result)
+        return self._parse_params_python()
+
+    def _parse_params_python(self) -> list[tuple[str, Any]]:
+        """Reference implementation of `parse_params`, and the fallback."""
         params: list[tuple[str, Any]] = []
         self.expect("(")
         if not self.at(")"):
@@ -703,6 +813,28 @@ class Parser:
         return MultiReturnType(tuple(items))
 
     def parse_return_type(self, default: Any, allow_bare_multi: bool = False) -> Any:
+        """Parse an optional return type, natively when available."""
+        try:
+            native = accel.parse_return_type_at(
+                self._cursor(),
+                self.i,
+                default,
+                allow_bare_multi=allow_bare_multi,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_return_type_python(default, allow_bare_multi)
+
+    def _parse_return_type_python(self, default: Any, allow_bare_multi: bool = False) -> Any:
+        """Reference implementation of `parse_return_type`, and the fallback."""
         if not self.at("->"):
             return default
         self.take()
@@ -727,6 +859,30 @@ class Parser:
         return typ
 
     def parse_type_decl(self) -> dict[str, Any]:
+        """Parse a `type` declaration, using the Rust grammar when available.
+
+        Returns None only when the Python `Parser` object is absent; the caller
+        then uses `_parse_type_decl_python`.
+        """
+        try:
+            native = accel.parse_type_decl_at(
+                self._cursor(),
+                self.i,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            declaration, next_index = native
+            self.i = next_index
+            return declaration
+        return self._parse_type_decl_python()
+
+    def _parse_type_decl_python(self) -> dict[str, Any]:
+        """Reference implementation of `parse_type_decl`, and the fallback."""
         self.expect("type")
         name = self.ident()
         if name in self.struct_names:
@@ -800,7 +956,26 @@ class Parser:
         }
 
     def _parse_type_alias_target(self) -> Any:
-        """Parse the right-hand side of `type Name = ...;`.
+        """Parse the right-hand side of `type Name = ...;`, natively if possible."""
+        try:
+            native = accel.parse_type_alias_target_at(
+                self._cursor(),
+                self.i,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_type_alias_target_python()
+
+    def _parse_type_alias_target_python(self) -> Any:
+        """Reference implementation of `_parse_type_alias_target`, and the fallback.
 
         Tuple aliases reuse the existing two-value ABI type. This keeps the
         alias syntax useful without introducing a separate tuple layout.
@@ -818,6 +993,26 @@ class Parser:
         return MultiReturnType(tuple(items))
 
     def parse_enum_decl(self) -> dict[str, Any]:
+        """Parse an `enum` declaration, natively when available."""
+        try:
+            native = accel.parse_enum_decl_at(
+                self._cursor(),
+                self.i,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            declaration, next_index = native
+            self.i = next_index
+            return declaration
+        return self._parse_enum_decl_python()
+
+    def _parse_enum_decl_python(self) -> dict[str, Any]:
+        """Reference implementation of `parse_enum_decl`, and the fallback."""
         self.expect("enum")
         name = self.ident()
         self.expect("{")
@@ -852,6 +1047,64 @@ class Parser:
         attributes: list[str] | None = None,
         attribute_data: dict[str, dict[str, str]] | None = None,
     ) -> dict[str, Any]:
+        """Parse one function or method, using the Rust grammar when available.
+
+        The native parser covers the signature (generic and lifetime parameters,
+        `parse_params`, the return type with its multi-return checks) and the
+        body through the native block parser. It returns None only when the
+        Python `Parser` object is absent, and then `_parse_function_decl_python`
+        parses the whole declaration.
+        """
+        try:
+            native = accel.parse_function_decl_at(
+                self._cursor(),
+                self.i,
+                public=public,
+                protected=protected,
+                method_owner=method_owner,
+                trait_name=trait_name,
+                declaration_only=declaration_only,
+                noinline=noinline,
+                inline=inline,
+                attributes=attributes,
+                attribute_data=attribute_data,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            declaration, next_index = native
+            self.i = next_index
+            return declaration
+        return self._parse_function_decl_python(
+            public=public,
+            protected=protected,
+            method_owner=method_owner,
+            trait_name=trait_name,
+            declaration_only=declaration_only,
+            noinline=noinline,
+            inline=inline,
+            attributes=attributes,
+            attribute_data=attribute_data,
+        )
+
+    def _parse_function_decl_python(
+        self,
+        *,
+        public: bool = False,
+        protected: bool = False,
+        method_owner: str | None = None,
+        trait_name: str | None = None,
+        declaration_only: bool = False,
+        noinline: bool = False,
+        inline: bool = False,
+        attributes: list[str] | None = None,
+        attribute_data: dict[str, dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Reference implementation of `_parse_function_decl`, and the fallback."""
         start = self.tok()
         is_async = False
         if self.at("async"):
@@ -917,6 +1170,27 @@ class Parser:
         }
 
     def _parse_cfg_expression(self) -> bool:
+        """Parse one cfg predicate, natively when available."""
+        try:
+            native = accel.parse_cfg_expression_at(
+                self._cursor(),
+                self.i,
+                cfg=self.cfg,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return bool(result)
+        return self._parse_cfg_expression_python()
+
+    def _parse_cfg_expression_python(self) -> bool:
+        """Reference implementation of `_parse_cfg_expression`, and the fallback."""
         token = self.tok()
         if token.kind != "ID":
             raise ProteaError(f"{token.line}:{token.col}: expected a cfg predicate")
@@ -1069,6 +1343,26 @@ class Parser:
         return None
 
     def _parse_function_attributes(self) -> tuple[list[str], bool]:
+        """Parse the attributes of a function item, natively when available."""
+        try:
+            native = accel.parse_function_attributes_at(
+                self._cursor(),
+                self.i,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            parser_result, next_index = native
+            self.i = next_index
+            attributes, enabled = parser_result
+            return list(attributes), bool(enabled)
+        return self._parse_function_attributes_python()
+
+    def _parse_function_attributes_python(self) -> tuple[list[str], bool]:
+        """Reference implementation of `_parse_function_attributes`."""
         attributes: list[str] = []
         enabled = True
         while self._at_attribute_start():
@@ -1097,6 +1391,28 @@ class Parser:
     def _parse_item_attributes(
         self,
     ) -> tuple[list[str], bool, bool, list[str], dict[str, dict[str, str]]]:
+        """Parse the attributes of a top-level item, natively when available."""
+        try:
+            native = accel.parse_item_attributes_at(
+                self._cursor(),
+                self.i,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            parser_result, next_index = native
+            self.i = next_index
+            attributes, enabled, repr_c, derives, attribute_data = parser_result
+            return list(attributes), bool(enabled), bool(repr_c), list(derives), dict(attribute_data)
+        return self._parse_item_attributes_python()
+
+    def _parse_item_attributes_python(
+        self,
+    ) -> tuple[list[str], bool, bool, list[str], dict[str, dict[str, str]]]:
+        """Reference implementation of `_parse_item_attributes`."""
         attribute_specs = _load_attribute_specs()
         attributes: list[str] = []
         enabled = True
@@ -1167,6 +1483,13 @@ class Parser:
         Protea template that is rendered with the declaration's field context
         and parsed like ordinary source; others only declare requirements.
         """
+        native = accel.derive_impl(self, declaration, derives)
+        if native is not None:
+            return native
+        return self._derive_impl_python(declaration, derives)
+
+    def _derive_impl_python(self, declaration: dict[str, Any], derives: list[str]) -> dict[str, Any]:
+        """Reference implementation of `_derive_impl`, and the fallback."""
         from . import attributes
 
         name = declaration["name"]
@@ -1201,7 +1524,26 @@ class Parser:
         }
 
     def _parse_generic_params(self) -> tuple[list[str], list[str]]:
-        """Parse `<T, U, 'a>` into type and lifetime parameters."""
+        """Parse `<T, U, 'a>` into type and lifetime parameters, natively if possible."""
+        try:
+            native = accel.parse_generic_params_at(
+                self._cursor(),
+                self.i,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_generic_params_python()
+
+    def _parse_generic_params_python(self) -> tuple[list[str], list[str]]:
+        """Reference implementation of `_parse_generic_params`, and the fallback."""
         if not self.at("<"):
             return [], []
         self.take()
@@ -1230,6 +1572,19 @@ class Parser:
         return type_params, lifetimes
 
     def _parse_lifetime_params(self) -> list[str]:
+        """Parse an optional lifetime list, natively when available."""
+        try:
+            native = accel.parse_lifetime_params_at(self._cursor(), self.i)
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return [str(item) for item in result]
+        return self._parse_lifetime_params_python()
+
+    def _parse_lifetime_params_python(self) -> list[str]:
+        """Reference implementation of `_parse_lifetime_params`, and the fallback."""
         if not self.at("<"):
             return []
         self.take()
@@ -1251,6 +1606,25 @@ class Parser:
         return lifetimes
 
     def parse_iface_decl(self) -> dict[str, Any]:
+        """Parse an `iface` declaration, natively when available."""
+        try:
+            native = accel.parse_iface_decl_at(
+                self._cursor(),
+                self.i,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            declaration, next_index = native
+            self.i = next_index
+            return declaration
+        return self._parse_iface_decl_python()
+
+    def _parse_iface_decl_python(self) -> dict[str, Any]:
         self.expect("iface")
         name = self.ident()
         self.expect("{")
@@ -1274,6 +1648,26 @@ class Parser:
         return {"name": name, "methods": methods}
 
     def parse_trait_block(self, *, class_visibility: str = "priv") -> dict[str, Any]:
+        """Parse a `class`/`impl` block, natively when available."""
+        try:
+            native = accel.parse_trait_block_at(
+                self._cursor(),
+                self.i,
+                class_visibility=class_visibility,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            declaration, next_index = native
+            self.i = next_index
+            return declaration
+        return self._parse_trait_block_python(class_visibility=class_visibility)
+
+    def _parse_trait_block_python(self, *, class_visibility: str = "priv") -> dict[str, Any]:
         if self.at("class"):
             self.take()
         else:
@@ -1332,6 +1726,29 @@ class Parser:
         }
 
     def _parse_lambda(self, *, empty: bool = False) -> dict[str, Any]:
+        """Parse one lambda, natively when available."""
+        try:
+            native = accel.parse_lambda_at(
+                self._cursor(),
+                self.i,
+                empty=empty,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index, saw_regex_literal = native
+            self.i = next_index
+            if saw_regex_literal:
+                self.saw_regex_literal = True
+            return result
+        return self._parse_lambda_python(empty=empty)
+
+    def _parse_lambda_python(self, *, empty: bool = False) -> dict[str, Any]:
+        """Reference implementation of `_parse_lambda`, and the fallback."""
         if empty:
             self.expect("||")
         else:
@@ -1369,8 +1786,200 @@ class Parser:
         )
         return {"kind": "fn_ref", "name": name, "lambda": True}
 
+    def _parse_use_imports(self, attributes: list[str]) -> list[dict[str, Any]]:
+        """Parse one `use` declaration, natively when available."""
+        try:
+            native = accel.parse_use_imports_at(
+                self._cursor(),
+                self.i,
+                attributes=attributes,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_use_imports_python(attributes)
+
+    def _parse_use_imports_python(self, attributes: list[str]) -> list[dict[str, Any]]:
+        """Reference implementation of `_parse_use_imports`, and the fallback."""
+        keyword_token = self.tok()
+        self.take()
+        alias: str | None = None
+        selected: list[dict[str, str]] = []
+        symbols: list[dict[str, Any]] = []
+        asm_declaration_block = False
+        selected_only = False
+        wildcard = False
+        imports: list[dict[str, Any]] = []
+
+        if self.tok().kind == "STRING":
+            kind, path = self._parse_import_path()
+            if self.at("::") and self.peek().value == "{":
+                self.take()
+                selected_only = True
+                selected = self._parse_import_selection()
+                if any("children" in item for item in selected):
+                    raise ProteaError("nested import groups require a module path, not a quoted file")
+            elif self.at("::") and self.peek().value == "*":
+                self.take()
+                self.take()
+                wildcard = True
+            elif kind == "protea" and self.at("{"):
+                # Also accept the declaration-style spelling for quoted
+                # source files: use "math.p" { double, LIMIT }.
+                selected_only = True
+                selected = self._parse_import_selection()
+            if self.at("as"):
+                self.take()
+                alias = self.ident()
+            if kind == "asm":
+                asm_declaration_block = self.at("{")
+                symbols = self._parse_asm_symbol_declarations()
+        elif self.tok().kind == "ID":
+            parts = [self.ident()]
+            while self.at("::") and self.peek().value != "{" and self.peek().kind == "ID":
+                self.take()
+                parts.append(self.ident())
+
+            if self.at("::") and self.peek().value == "{":
+                self.take()
+                selected_only = True
+                selected = self._parse_import_selection()
+                kind, path = "module", "::".join(parts)
+            elif self.at("::") and self.peek().value == "*":
+                self.take()
+                self.take()
+                wildcard = True
+                kind, path = "module", "::".join(parts)
+            elif self.at("as"):
+                self.take()
+                if self.tok().kind != "ID" or self.peek().value == "::":
+                    token = self.tok()
+                    raise ProteaError(
+                        f"{token.line}:{token.col}: import aliases must follow the module path, e.g. `use std::io as io;`"
+                    )
+                kind, path = "module", "::".join(parts)
+                alias = self.ident()
+            else:
+                kind, path = "module", "::".join(parts)
+        else:
+            token = self.tok()
+            raise ProteaError(
+                f"{token.line}:{token.col}: use expects a module path or quoted .p/.asm/.s/.S file; select functions with `module::{{name}}`"
+            )
+
+        if kind == "asm" and asm_declaration_block:
+            if self.at(";"):
+                self.take()
+        else:
+            self.optional_semicolon()
+        if kind == "asm":
+            if selected:
+                raise ProteaError(
+                    "selected imports from Assembly files are not supported; declare imported fn signatures in the use statement"
+                )
+            imports.append(
+                {
+                    "kind": "asm",
+                    "path": path,
+                    "alias": alias,
+                    "symbols": symbols,
+                    "selected": [],
+                    "selected_only": False,
+                    "wildcard": False,
+                    "attributes": attributes,
+                    "line": keyword_token.line,
+                    "col": keyword_token.col,
+                }
+            )
+        elif selected:
+            for spec in self._flatten_import_selection(
+                path,
+                selected,
+                allow_nested=kind != "protea",
+            ):
+                imports.append(
+                    {
+                        "kind": "protea" if kind == "protea" else "module",
+                        "path": spec["path"],
+                        "alias": None,
+                        "selected": spec["selected"],
+                        "selected_only": True,
+                        "wildcard": False,
+                        "attributes": attributes,
+                        "line": keyword_token.line,
+                        "col": keyword_token.col,
+                    }
+                )
+        else:
+            imports.append(
+                {
+                    "kind": "protea" if kind == "protea" else "module",
+                    "path": path,
+                    "alias": alias,
+                    "selected": [],
+                    "selected_only": selected_only,
+                    "wildcard": wildcard,
+                    "attributes": attributes,
+                    "line": keyword_token.line,
+                    "col": keyword_token.col,
+                }
+            )
+        return imports
+
+    def _parse_extern_decl(self) -> dict[str, Any]:
+        """Parse one `extern fn` declaration, natively when available."""
+        try:
+            native = accel.parse_extern_decl_at(self._cursor(), self.i, parser=self)
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_extern_decl_python()
+
+    def _parse_extern_decl_python(self) -> dict[str, Any]:
+        """Reference implementation of `_parse_extern_decl`, and the fallback."""
+        self.take()  # extern
+        abi = "protea"
+        if self.tok().kind == "STRING":
+            abi = ast.literal_eval(self.take().value)
+            if abi != "C":
+                raise ProteaError(f'unsupported external ABI {abi!r}; only "C" is supported')
+        self.expect("fn")
+        name = self.ident()
+        lifetimes = self._parse_lifetime_params()
+        params = self.parse_params()
+        ret = self.parse_return_type("void", allow_bare_multi=True)
+        self.expect(";")
+        return {
+            "name": name,
+            "params": params,
+            "ret": ret,
+            "lifetimes": lifetimes,
+            "abi": abi,
+            "external": True,
+            "unsafe": True,
+        }
+
     def _parse_import_path(self) -> tuple[str, str]:
-        """Parse a qualified module path or a quoted source/native file path."""
+        """Parse a qualified module path or a quoted source/native file path, natively if possible."""
+        try:
+            native = accel.parse_import_path_at(self._cursor(), self.i, parser=self)
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_import_path_python()
+
+    def _parse_import_path_python(self) -> tuple[str, str]:
+        """Reference implementation of `_parse_import_path`, and the fallback."""
         token = self.tok()
         if token.kind == "STRING":
             path = ast.literal_eval(self.take().value)
@@ -1389,7 +1998,19 @@ class Parser:
         return "module", "::".join(parts)
 
     def _parse_import_selection(self) -> list[dict[str, Any]]:
-        """Parse a Rust-style use tree such as ``{a::{b, c}, d::e}``."""
+        """Parse a Rust-style use tree such as ``{a::{b, c}, d::e}``, natively if possible."""
+        try:
+            native = accel.parse_import_selection_at(self._cursor(), self.i, parser=self)
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_import_selection_python()
+
+    def _parse_import_selection_python(self) -> list[dict[str, Any]]:
+        """Reference implementation of `_parse_import_selection`, and the fallback."""
         self.expect("{")
         selected: list[dict[str, Any]] = []
         while not self.at("}"):
@@ -1443,7 +2064,25 @@ class Parser:
     def _flatten_import_selection(
         self, base: str, selected: list[dict[str, Any]], *, allow_nested: bool = True
     ) -> list[dict[str, Any]]:
-        """Turn one nested use tree into imports grouped by module path."""
+        """Turn one nested use tree into imports grouped by module path, natively if possible."""
+        try:
+            native = accel.flatten_import_selection_at(
+                self._cursor(),
+                base,
+                selected,
+                allow_nested=allow_nested,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            return native
+        return self._flatten_import_selection_python(base, selected, allow_nested=allow_nested)
+
+    def _flatten_import_selection_python(
+        self, base: str, selected: list[dict[str, Any]], *, allow_nested: bool = True
+    ) -> list[dict[str, Any]]:
+        """Reference implementation of `_flatten_import_selection`, and the fallback."""
         leaves: list[dict[str, str]] = []
         nested: list[dict[str, Any]] = []
         for item in selected:
@@ -1462,6 +2101,19 @@ class Parser:
         return imports
 
     def _parse_asm_symbol_declarations(self) -> list[dict[str, Any]]:
+        """Parse an Assembly import symbol block, natively if possible."""
+        try:
+            native = accel.parse_asm_symbol_declarations_at(self._cursor(), self.i, parser=self)
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_asm_symbol_declarations_python()
+
+    def _parse_asm_symbol_declarations_python(self) -> list[dict[str, Any]]:
+        """Reference implementation of `_parse_asm_symbol_declarations`, and the fallback."""
         declarations: list[dict[str, Any]] = []
         if not self.at("{"):
             return declarations
@@ -1552,6 +2204,23 @@ class Parser:
 
     def _parse_inline_module_body(self) -> dict[str, Any]:
         """Parse the body of `mod name { ... }` as a nested item list."""
+        try:
+            native = accel.parse_inline_module_body_at(
+                self._cursor(),
+                self.i,
+                cfg=self.cfg,
+                allow_await_identifier=self.allow_await_identifier,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            body, next_index = native
+            self.i = next_index
+            return body
+        return self._parse_inline_module_body_python()
+
+    def _parse_inline_module_body_python(self) -> dict[str, Any]:
+        """Reference implementation of `_parse_inline_module_body`, and the fallback."""
         self.expect("{")
         start = self.i
         depth = 1
@@ -1582,6 +2251,17 @@ class Parser:
         return name
 
     def _rewrite_inline_type(self, typ: Any, names: dict[str, str]) -> Any:
+        """Rewrite one inline-module type, natively when possible."""
+        try:
+            native = accel.rewrite_inline_type_at(self._cursor(), typ, names)
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            return native
+        return self._rewrite_inline_type_python(typ, names)
+
+    def _rewrite_inline_type_python(self, typ: Any, names: dict[str, str]) -> Any:
+        """Reference implementation of `_rewrite_inline_type`, and the fallback."""
         if isinstance(typ, str):
             replacement = names.get(typ)
             if replacement is not None:
@@ -1589,29 +2269,40 @@ class Parser:
             for prefix in ("&mut ", "&", "*"):
                 if typ.startswith(prefix):
                     inner = typ[len(prefix) :]
-                    return prefix + type_name(self._rewrite_inline_type(inner, names))
+                    return prefix + type_name(self._rewrite_inline_type_python(inner, names))
             if typ.endswith("[]"):
-                element = self._rewrite_inline_type(typ[:-2], names)
+                element = self._rewrite_inline_type_python(typ[:-2], names)
                 return type_name(element) + "[]"
             return typ
         if isinstance(typ, ArrayType):
-            return ArrayType(self._rewrite_inline_type(typ.element, names), typ.count)
+            return ArrayType(self._rewrite_inline_type_python(typ.element, names), typ.count)
         if isinstance(typ, DynamicArrayType):
-            return DynamicArrayType(self._rewrite_inline_type(typ.element, names), typ.growth)
+            return DynamicArrayType(self._rewrite_inline_type_python(typ.element, names), typ.growth)
         if isinstance(typ, SliceType):
-            return SliceType(self._rewrite_inline_type(typ.element, names), typ.mutable, typ.step)
+            return SliceType(self._rewrite_inline_type_python(typ.element, names), typ.mutable, typ.step)
         if isinstance(typ, RangeType):
-            return RangeType(self._rewrite_inline_type(typ.element, names))
+            return RangeType(self._rewrite_inline_type_python(typ.element, names))
         if isinstance(typ, MultiReturnType):
-            return MultiReturnType(tuple(self._rewrite_inline_type(item, names) for item in typ.items))
+            return MultiReturnType(tuple(self._rewrite_inline_type_python(item, names) for item in typ.items))
         if isinstance(typ, FunctionType):
             return FunctionType(
-                tuple(self._rewrite_inline_type(item, names) for item in typ.params),
-                self._rewrite_inline_type(typ.ret, names),
+                tuple(self._rewrite_inline_type_python(item, names) for item in typ.params),
+                self._rewrite_inline_type_python(typ.ret, names),
             )
         return typ
 
     def _rewrite_inline_ast(self, value: Any, names: dict[str, str], types: dict[str, str]) -> None:
+        """Rewrite names and types inside one inline-module AST, natively if possible."""
+        try:
+            native = accel.rewrite_inline_ast_at(self._cursor(), value, names, types)
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            return
+        self._rewrite_inline_ast_python(value, names, types)
+
+    def _rewrite_inline_ast_python(self, value: Any, names: dict[str, str], types: dict[str, str]) -> None:
+        """Reference implementation of `_rewrite_inline_ast`, and the fallback."""
         if type(value) is dict:
             kind = value.get("kind")
             if kind in ("call", "fn_ref") and value.get("name") in names:
@@ -1625,10 +2316,10 @@ class Parser:
                     if child in types:
                         value[key] = types[child]
                     continue
-                self._rewrite_inline_ast(child, names, types)
+                self._rewrite_inline_ast_python(child, names, types)
         elif type(value) is list:
             for child in value:
-                self._rewrite_inline_ast(child, names, types)
+                self._rewrite_inline_ast_python(child, names, types)
 
     def _merge_inline_module(
         self,
@@ -1637,6 +2328,17 @@ class Parser:
         target: dict[str, list[Any]],
     ) -> None:
         """Flatten an inline module into namespaced top-level declarations."""
+        if accel.merge_inline_module(name, parsed, target, self.struct_names):
+            return
+        self._merge_inline_module_python(name, parsed, target)
+
+    def _merge_inline_module_python(
+        self,
+        name: str,
+        parsed: dict[str, Any],
+        target: dict[str, list[Any]],
+    ) -> None:
+        """Reference implementation of `_merge_inline_module`, and the fallback."""
         if parsed.get("externs") or parsed.get("traits") or parsed.get("impls"):
             raise ProteaError("extern functions, traits, and impl blocks are not supported inside inline modules")
         unsupported_imports = [item for item in parsed.get("imports", []) if item.get("kind") != "inline"]
@@ -1725,6 +2427,89 @@ class Parser:
             token = self.toks[min(self.i, len(self.toks) - 1)]
             exc.add_location(path=self.path, line=token.line, col=token.col)
             raise
+
+    def _parse_program(self) -> dict[str, Any]:
+        """Parse a whole program, natively when available."""
+        native = accel.parse_program_tokens(
+            self._token_payload(),
+            cfg=self.cfg,
+            path=self.path,
+            allow_await_identifier=self.allow_await_identifier,
+        )
+        if native is not None:
+            return native
+        return self._parse_program_python()
+
+    def _parse_module_consts(
+        self, public: bool, protected: bool | None, attributes: list[str]
+    ) -> list[dict[str, Any]]:
+        """Parse module constants, natively when available."""
+        try:
+            native = accel.parse_module_consts_at(
+                self._cursor(),
+                self.i,
+                public=public,
+                protected=protected,
+                attributes=attributes,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_module_consts_python(public, protected, attributes)
+
+    def _parse_module_consts_python(
+        self, public: bool, protected: bool | None, attributes: list[str]
+    ) -> list[dict[str, Any]]:
+        """Reference implementation of `_parse_module_consts`, and the fallback."""
+        if self.at("{"):
+            return list(self._parse_grouped_module_consts(public, protected, attributes))
+        entry = self._parse_module_const_entry(public, protected, attributes)
+        self.optional_semicolon()
+        return [entry]
+
+    def _parse_module_globals(
+        self,
+        mutable: bool,
+        public: bool,
+        protected: bool | None,
+        attributes: list[str],
+    ) -> list[dict[str, Any]]:
+        """Parse module globals, natively when available."""
+        try:
+            native = accel.parse_module_globals_at(
+                self._cursor(),
+                self.i,
+                mutable=mutable,
+                public=public,
+                protected=protected,
+                attributes=attributes,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            result, next_index = native
+            self.i = next_index
+            return result
+        return self._parse_module_globals_python(mutable, public, protected, attributes)
+
+    def _parse_module_globals_python(
+        self,
+        mutable: bool,
+        public: bool,
+        protected: bool | None,
+        attributes: list[str],
+    ) -> list[dict[str, Any]]:
+        """Reference implementation of `_parse_module_globals`, and the fallback."""
+        if self.at("{"):
+            return list(self._parse_grouped_module_globals(mutable, public, protected, attributes))
+        entry = self._parse_module_global_entry(mutable, public, protected, attributes)
+        self.optional_semicolon()
+        return [entry]
 
     def _parse_module_const_entry(self, public: bool, protected: bool | None, attributes: list[str]) -> dict[str, Any]:
         name = self.ident()
@@ -1835,7 +2620,8 @@ class Parser:
         finally:
             self._comma_separated_block = previous
 
-    def _parse_program(self) -> dict[str, Any]:
+    def _parse_program_python(self) -> dict[str, Any]:
+        """Reference implementation of `_parse_program`, and the fallback."""
         imports: list[dict[str, Any]] = []
         externs: list[dict[str, Any]] = []
         globals: list[dict[str, Any]] = []
@@ -1986,192 +2772,30 @@ class Parser:
                 token = self.tok()
                 raise ProteaError(f"{token.line}:{token.col}: the `import` keyword was removed; use `use` instead")
             elif self.at("use"):
-                keyword_token = self.tok()
-                self.take()
-                alias: str | None = None
-                selected: list[dict[str, str]] = []
-                symbols: list[dict[str, Any]] = []
-                asm_declaration_block = False
-                selected_only = False
-                wildcard = False
-
-                if self.tok().kind == "STRING":
-                    kind, path = self._parse_import_path()
-                    if self.at("::") and self.peek().value == "{":
-                        self.take()
-                        selected_only = True
-                        selected = self._parse_import_selection()
-                        if any("children" in item for item in selected):
-                            raise ProteaError("nested import groups require a module path, not a quoted file")
-                    elif self.at("::") and self.peek().value == "*":
-                        self.take()
-                        self.take()
-                        wildcard = True
-                    elif kind == "protea" and self.at("{"):
-                        # Also accept the declaration-style spelling for quoted
-                        # source files: use "math.p" { double, LIMIT }.
-                        selected_only = True
-                        selected = self._parse_import_selection()
-                    if self.at("as"):
-                        self.take()
-                        alias = self.ident()
-                    if kind == "asm":
-                        asm_declaration_block = self.at("{")
-                        symbols = self._parse_asm_symbol_declarations()
-                elif self.tok().kind == "ID":
-                    parts = [self.ident()]
-                    while self.at("::") and self.peek().value != "{" and self.peek().kind == "ID":
-                        self.take()
-                        parts.append(self.ident())
-
-                    if self.at("::") and self.peek().value == "{":
-                        self.take()
-                        selected_only = True
-                        selected = self._parse_import_selection()
-                        kind, path = "module", "::".join(parts)
-                    elif self.at("::") and self.peek().value == "*":
-                        self.take()
-                        self.take()
-                        wildcard = True
-                        kind, path = "module", "::".join(parts)
-                    elif self.at("as"):
-                        self.take()
-                        if self.tok().kind != "ID" or self.peek().value == "::":
-                            token = self.tok()
-                            raise ProteaError(
-                                f"{token.line}:{token.col}: import aliases must follow the module path, e.g. `use std::io as io;`"
-                            )
-                        kind, path = "module", "::".join(parts)
-                        alias = self.ident()
-                    else:
-                        kind, path = "module", "::".join(parts)
-                else:
-                    token = self.tok()
-                    raise ProteaError(
-                        f"{token.line}:{token.col}: use expects a module path or quoted .p/.asm/.s/.S file; select functions with `module::{{name}}`"
-                    )
-
-                if kind == "asm" and asm_declaration_block:
-                    if self.at(";"):
-                        self.take()
-                else:
-                    self.optional_semicolon()
-                if kind == "asm":
-                    if selected:
-                        raise ProteaError(
-                            "selected imports from Assembly files are not supported; declare imported fn signatures in the use statement"
-                        )
-                    imports.append(
-                        {
-                            "kind": "asm",
-                            "path": path,
-                            "alias": alias,
-                            "symbols": symbols,
-                            "selected": [],
-                            "selected_only": False,
-                            "wildcard": False,
-                            "attributes": attributes,
-                            "line": keyword_token.line,
-                            "col": keyword_token.col,
-                        }
-                    )
-                elif selected:
-                    for spec in self._flatten_import_selection(
-                        path,
-                        selected,
-                        allow_nested=kind != "protea",
-                    ):
-                        imports.append(
-                            {
-                                "kind": "protea" if kind == "protea" else "module",
-                                "path": spec["path"],
-                                "alias": None,
-                                "selected": spec["selected"],
-                                "selected_only": True,
-                                "wildcard": False,
-                                "attributes": attributes,
-                                "line": keyword_token.line,
-                                "col": keyword_token.col,
-                            }
-                        )
-                else:
-                    imports.append(
-                        {
-                            "kind": "protea" if kind == "protea" else "module",
-                            "path": path,
-                            "alias": alias,
-                            "selected": [],
-                            "selected_only": selected_only,
-                            "wildcard": wildcard,
-                            "attributes": attributes,
-                            "line": keyword_token.line,
-                            "col": keyword_token.col,
-                        }
-                    )
+                imports.extend(self._parse_use_imports(attributes))
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif self.at("extern"):
-                self.take()
-                abi = "protea"
-                if self.tok().kind == "STRING":
-                    abi = ast.literal_eval(self.take().value)
-                    if abi != "C":
-                        raise ProteaError(f'unsupported external ABI {abi!r}; only "C" is supported')
-                self.expect("fn")
-                name = self.ident()
-                lifetimes = self._parse_lifetime_params()
-                params = self.parse_params()
-                ret = self.parse_return_type("void", allow_bare_multi=True)
-                self.expect(";")
-                externs.append(
-                    {
-                        "name": name,
-                        "params": params,
-                        "ret": ret,
-                        "lifetimes": lifetimes,
-                        "abi": abi,
-                        "external": True,
-                        # A raw extern declaration has no compiler-checkable
-                        # body, so calls require an explicit @unsafe caller.
-                        "unsafe": True,
-                    }
-                )
+                externs.append(self._parse_extern_decl())
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
             elif (self.at("pub") or self.at("prot")) and self.peek().value in ("var", "let", "const"):
                 protected = self.at("prot")
                 self.take()
                 if self.at("const"):
                     self.take()
-                    if self.at("{"):
-                        constants.extend(self._parse_grouped_module_consts(True, protected, attributes))
-                    else:
-                        constants.append(self._parse_module_const_entry(True, protected, attributes))
-                        self.optional_semicolon()
-                    self._rollback_item(enabled, lengths, struct_names, generated_before)
-                    continue
-                mutable = self.take().value == "var"
-                if self.at("{"):
-                    globals.extend(self._parse_grouped_module_globals(mutable, True, protected, attributes))
+                    constants.extend(self._parse_module_consts(True, protected, attributes))
                 else:
-                    globals.append(self._parse_module_global_entry(mutable, True, protected, attributes))
-                    self.optional_semicolon()
+                    mutable = self.take().value == "var"
+                    globals.extend(self._parse_module_globals(mutable, True, protected, attributes))
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
                 continue
             elif self.at("const"):
                 self.take()
-                if self.at("{"):
-                    constants.extend(self._parse_grouped_module_consts(False, None, attributes))
-                else:
-                    constants.append(self._parse_module_const_entry(False, None, attributes))
-                    self.optional_semicolon()
+                constants.extend(self._parse_module_consts(False, None, attributes))
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
                 continue
             elif self.at("var") or self.at("let"):
                 mutable = self.take().value == "var"
-                if self.at("{"):
-                    globals.extend(self._parse_grouped_module_globals(mutable, False, None, attributes))
-                else:
-                    globals.append(self._parse_module_global_entry(mutable, False, None, attributes))
-                    self.optional_semicolon()
+                globals.extend(self._parse_module_globals(mutable, False, None, attributes))
                 self._rollback_item(enabled, lengths, struct_names, generated_before)
                 continue
             elif self.at("thread"):
@@ -2264,6 +2888,36 @@ class Parser:
         }
 
     def parse_block(self, allow_tail: bool = False) -> list[dict[str, Any]]:
+        """Parse one `{ ... }` block, using the Rust grammar when it is available.
+
+        The native parser covers the control-flow statements and the expression
+        statements. It returns None only when the Python `Parser` object is
+        absent, and then `_parse_block_python` parses that whole block.
+        """
+        previous_allow_tail = getattr(self, "_allow_tail", True)
+        self._allow_tail = allow_tail
+        try:
+            native = accel.parse_block_at(
+                self._cursor(),
+                self.i,
+                allow_tail=allow_tail,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        finally:
+            self._allow_tail = previous_allow_tail
+        if native is not None:
+            body, next_index = native
+            self.i = next_index
+            return body
+        return self._parse_block_python(allow_tail)
+
+    def _parse_block_python(self, allow_tail: bool = False) -> list[dict[str, Any]]:
+        """Reference implementation of `parse_block`, and the fallback."""
         previous_allow_tail = getattr(self, "_allow_tail", True)
         self._allow_tail = allow_tail
         self.expect("{")
@@ -2489,6 +3143,12 @@ class Parser:
         }
 
     def parse_var_decl(self, consume_semicolon: bool = True, allow_infer: bool = True) -> dict[str, Any]:
+        """Parse a `let`/`var` declaration, in every form.
+
+        Reference implementation, used without the accelerator and by
+        `_parse_stmt_body` when the declaration carries attributes;
+        `rust/protea_accel/src/stmt.rs` parses the same declarations.
+        """
         mutable = self.take().value == "var"
         if self.at("{"):
             if not consume_semicolon:
@@ -2941,6 +3601,12 @@ class Parser:
         return attributes, enabled
 
     def parse_stmt(self) -> dict[str, Any] | None:
+        """Parse one statement, or None when `@cfg` disables it.
+
+        `parse_block` parses the block in Rust, and the native parser calls this
+        method only for a `var`/`let` declaration, for a statement that carries
+        attributes, or for `if let`/`while let`: those forms still live here.
+        """
         start = self.tok()
         attributes, enabled = self._parse_statement_attributes()
         generated_before = len(self.generated_functions)
@@ -2951,6 +3617,11 @@ class Parser:
         return self._attach_location(statement, start)
 
     def _parse_stmt_body(self, attributes: list[str]) -> dict[str, Any]:
+        """Reference implementation of the statement grammar, and the fallback.
+
+        `rust/protea_accel/src/stmt.rs` parses the same statements; this method
+        is the reference that `NativeBlockParityTests` compares against.
+        """
         if attributes:
             if not (self.at("var") or self.at("let")):
                 token = self.tok()
@@ -3375,6 +4046,38 @@ class Parser:
         return self._attach_location(node, token)
 
     def parse_expr(self, min_prec: int = 0) -> dict[str, Any]:
+        """Parse one expression, using the Rust grammar when it is available.
+
+        The native parser covers the literals, names, calls, index and slice
+        forms, casts, lambdas, pipelines, `match`/`if` expressions, module and
+        method blocks, UFCS calls, the postfix operators and the binary operator
+        table. It returns None only for the `f16` suffix and for a cast without
+        the type converter, and then `_parse_expr_python` parses that whole
+        expression.
+        """
+        try:
+            native = accel.parse_expr_at(
+                self._cursor(),
+                self.i,
+                min_prec,
+                function_depth=self._function_depth > 0,
+                f16_allowed=self._f16_allowed,
+                struct_names=self.struct_names,
+                parser=self,
+            )
+        except ValueError as exc:
+            raise ProteaError(str(exc)) from exc
+        if native is not None:
+            node, next_index, saw_regex_literal = native
+            self.i = next_index
+            if saw_regex_literal:
+                self.saw_regex_literal = True
+            return node
+        return self._parse_expr_python(min_prec)
+
+    def _parse_expr_python(self, min_prec: int = 0) -> dict[str, Any]:
+        """Reference implementation, used without the accelerator."""
+        """Reference implementation of `parse_expr`, and the fallback."""
         token = self.tok()
         if token.value in ("|", "||"):
             left = self._parse_lambda(empty=token.value == "||")

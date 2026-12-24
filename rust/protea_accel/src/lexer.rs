@@ -11,7 +11,7 @@
 
 use pyo3::prelude::*;
 
-type TokenTuple = (String, String, u32, u32);
+pub(crate) type TokenTuple = (String, String, u32, u32);
 /// ``(error_kind, snippet, line, col)``; kind 1 means an unterminated raw string.
 type LexError = (u8, String, u32, u32);
 

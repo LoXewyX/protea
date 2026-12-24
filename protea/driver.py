@@ -12,15 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import __version__
-from .accel import scan_nasm_files
+from .accel import parse_source, scan_nasm_files, verify_asm_module
 from .async_lower import (
     lower_async_await,
 )
 from .cfg import CfgContext
 from .codegen import Compiler as AssemblyCompiler
-from .errors import ProteaError, clear_warnings, pending_warnings, render_error, render_json
+from .errors import ProteaError, clear_warnings, emit_warning, pending_warnings, render_error, render_json
 from .ir import format_ir, lower_to_ir
-from .lexer import tokenize
 from .modules import (
     expand_protea_modules,
     prune_unused_module_declarations,
@@ -28,7 +27,6 @@ from .modules import (
     resolve_assembly_path,
 )
 from .optimizer import optimize
-from .parser import Parser
 from .path_aliases import PathAlias, parse_path_aliases
 from .progress import report
 from .sema import SemanticAnalyzer
@@ -155,7 +153,7 @@ def compile_source(
     except (OSError, UnicodeError) as exc:
         raise ProteaError(f"cannot read source file {source_path}: {exc}", path=source_path) from exc
     try:
-        parsed = Parser(tokenize(source), cfg=cfg_context, path=source_path).parse()
+        parsed = parse_source(source, cfg=cfg_context, path=source_path)
     except ProteaError as exc:
         exc.add_location(path=source_path)
         raise
@@ -173,7 +171,7 @@ def compile_source(
         )
         source = f'{source}\nfn main() {{\n    std::io::println("1..{len(tests)}");\n{calls}\n}}\n'
         try:
-            parsed = Parser(tokenize(source), cfg=cfg_context, path=source_path).parse()
+            parsed = parse_source(source, cfg=cfg_context, path=source_path)
         except ProteaError as exc:
             exc.add_location(path=source_path)
             raise
@@ -217,6 +215,7 @@ def compile_source(
         # Type checking ends at the typed IR. Generating assembly here used to
         # dominate `check` and the result was thrown away; only the imported
         # assembly list is still needed for the mapping-syscall validation.
+        validate_static_imports(imports, checked.get("_asm_import_signatures"))
         report_warnings(deny_warnings, warn_levels)
         return "", imports, ir_text
     compiler_program = ir.to_dict()
@@ -236,6 +235,7 @@ def compile_source(
         assembly,
         std_assembly_imports - explicit_assembly_imports,
     )
+    validate_static_imports(imports, checked.get("_asm_import_signatures"))
     report_warnings(deny_warnings, warn_levels)
     return assembly, imports, ir_text
 
@@ -298,8 +298,23 @@ def split_asm_sections(text: str) -> str:
 _MAPPING_SYSCALL = re.compile(r"\bSYS_MMAP\b|\bSYS_MUNMAP\b|\bSYS_MREMAP\b|\bmov\s+eax\s*,\s*(?:9|11|25)\b")
 
 
-def validate_static_imports(imports: list[Path]) -> None:
-    """Reject imported assembly that asks the kernel for memory mappings."""
+def validate_static_imports(
+    imports: list[Path],
+    signatures: dict[str, list[tuple[str, str]]] | None = None,
+) -> None:
+    """Check imported assembly before it is assembled and linked.
+
+    Two layers run here. The mapping-syscall check applies to every imported
+    module, including the standard library. For third-party modules the Rust
+    verifier (`protea_accel.verify_asm_module`) proves, from the text alone,
+    that the module keeps the System V ABI contract: every `ret` balances the
+    stack, callee-saved registers are saved, no exported symbol is missing, a
+    constant return fits the declared type, and no division by a literal zero
+    traps. Violations are compile-time errors; alignments the verifier cannot
+    prove are warnings. Nothing is added to the generated program.
+    """
+    trusted_root = Path(__file__).resolve().parent.parent / "stdlib"
+    signatures = signatures or {}
     for path in imports:
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -309,6 +324,31 @@ def validate_static_imports(imports: list[Path]) -> None:
             raise ProteaError(
                 f"imported assembly module {path} allocates memory with a mapping syscall; remove the mapping"
             )
+        if path.suffix != ".asm" or _is_trusted_stdlib(path, trusted_root):
+            continue
+        exports = signatures.get(str(path)) or signatures.get(str(path.resolve())) or []
+        diagnostics = verify_asm_module(text, exports)
+        if not diagnostics:
+            continue
+        failures = [item for item in diagnostics if item[0] == "error"]
+        for severity, code, line, message in diagnostics:
+            if severity == "warning":
+                emit_warning(message, path=path, line=line or None, code=code)
+        if failures:
+            severity, code, line, message = failures[0]
+            hint = "fix this module and recompile"
+            if len(failures) > 1:
+                hint = f"{len(failures) - 1} more error(s) in the same module; fix this one and recompile"
+            raise ProteaError(message, path=path, line=line or None, hint=hint)
+
+
+def _is_trusted_stdlib(path: Path, trusted_root: Path) -> bool:
+    """Return True for modules shipped with the Protea standard library."""
+    try:
+        path.resolve().relative_to(trusted_root)
+    except ValueError:
+        return False
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -455,7 +495,6 @@ def main(argv: list[str] | None = None) -> int:
             check_only=args.check,
             allow_unused=args.allow_unused,
         )
-        validate_static_imports(imports)
         if ir_text is not None:
             print(ir_text)
         if args.check:

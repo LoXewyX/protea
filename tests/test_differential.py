@@ -108,6 +108,26 @@ fn main() {
     io::println(total);
 }
 """,
+        # Folded constants must keep the width and signedness of their type.
+        # `u8` subtraction wraps, `u64` literals compare unsigned, and a
+        # narrow signed minimum divided by -1 traps instead of wrapping.
+        "narrow-level-folding": """use std::io;
+
+const BIG: u64 = 18446744073709551615;
+const SMALL: u8 = 200;
+const BIG8: u8 = 250;
+
+fn main() {
+    var ten: u8 = 10;
+    var wrapped: u8 = ten - 20;
+    io::println(wrapped as i64);
+    io::println((wrapped > BIG8) as i64);
+    if BIG > 9223372036854775807 { io::println(1); } else { io::println(0); }
+    if SMALL > BIG8 { io::println(1); } else { io::println(0); }
+    var shifted: u8 = 1;
+    io::println((shifted << 8) as i64);
+}
+""",
     }
 
     def test_register_pressure_paths_match_O0(self):

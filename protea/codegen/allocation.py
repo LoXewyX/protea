@@ -42,6 +42,9 @@ from .common import (
 class AllocationMixin:
     @staticmethod
     def _marked_dynamic_array_names(value: Any) -> set[str]:
+        native = accel.ast_dynamic_array_names(value)
+        if native is not None:
+            return native
         names: set[str] = set()
         stack: list[Any] = [value]
         while stack:
@@ -119,6 +122,9 @@ class AllocationMixin:
         back edge. Values declared outside the body (including for-init values)
         remain live across the complete loop region.
         """
+        native = accel.ast_variable_live_intervals(statements, params)
+        if native is not None:
+            return native
         intervals: dict[str, list[int]] = {}
         position = 0
 
@@ -381,6 +387,9 @@ class AllocationMixin:
         into preserved registers avoids repeating that setup on every iteration.
         Small signed-32-bit immediates remain encoded directly in instructions.
         """
+        native = accel.ast_loop_constant_counts(statements)
+        if native is not None:
+            return native
         counts: dict[int, int] = {}
         foldable_ops = {"+", "-", "*", "&", "|", "^"}
 
@@ -733,47 +742,51 @@ class AllocationMixin:
             leaf_pressure = pressure_profile.maximum()
             self.temp_regs = leaf_temp_pool[:leaf_pressure]
             return
-        compound_loop_targets: set[str] = set()
+        native_compound_targets = accel.ast_compound_loop_targets(self.fn.get("body", []))
+        if native_compound_targets is not None:
+            compound_loop_targets = native_compound_targets
+        else:
+            compound_loop_targets = set()
 
-        def subtree_has_call(node: Any) -> bool:
-            if type(node) is dict:
-                if node.get("kind") == "call":
-                    return True
-                return any(subtree_has_call(child) for key, child in node.items() if key != "_type")
-            if type(node) is list or type(node) is tuple:
-                return any(subtree_has_call(child) for child in node)
-            return False
+            def subtree_has_call(node: Any) -> bool:
+                if type(node) is dict:
+                    if node.get("kind") == "call":
+                        return True
+                    return any(subtree_has_call(child) for key, child in node.items() if key != "_type")
+                if type(node) is list or type(node) is tuple:
+                    return any(subtree_has_call(child) for child in node)
+                return False
 
-        def collect_compound_loop_targets(node: Any, in_call_loop: bool = False) -> None:
-            if type(node) is dict:
-                kind = node.get("kind")
-                if kind == "assign" and in_call_loop:
-                    target = node.get("target", {})
-                    if target.get("kind") == "var" and target.get("name"):
-                        value = node.get("value", {})
-                        if value.get("kind") == "binary":
-                            left = value.get("left", {})
-                            right = value.get("right", {})
-                            if (
-                                left.get("kind") == "var" and left.get("name") == target["name"]
-                            ) or (
-                                right.get("kind") == "var" and right.get("name") == target["name"]
-                            ):
-                                compound_loop_targets.add(target["name"])
-                child_in_call_loop = in_call_loop
-                if kind in ("while", "for", "for_in"):
-                    # Only count a self-update when the loop itself contains a
-                    # call; a call-free arithmetic loop keeps its expression
-                    # temporaries in registers instead.
-                    child_in_call_loop = subtree_has_call(node.get("body", []))
-                for key, child in node.items():
-                    if key != "_type":
-                        collect_compound_loop_targets(child, child_in_call_loop)
-            elif type(node) is list or type(node) is tuple:
-                for child in node:
-                    collect_compound_loop_targets(child, in_call_loop)
+            def collect_compound_loop_targets(node: Any, in_call_loop: bool = False) -> None:
+                if type(node) is dict:
+                    kind = node.get("kind")
+                    if kind == "assign" and in_call_loop:
+                        target = node.get("target", {})
+                        if target.get("kind") == "var" and target.get("name"):
+                            value = node.get("value", {})
+                            if value.get("kind") == "binary":
+                                left = value.get("left", {})
+                                right = value.get("right", {})
+                                if (
+                                    left.get("kind") == "var" and left.get("name") == target["name"]
+                                ) or (
+                                    right.get("kind") == "var" and right.get("name") == target["name"]
+                                ):
+                                    compound_loop_targets.add(target["name"])
+                    child_in_call_loop = in_call_loop
+                    if kind in ("while", "for", "for_in"):
+                        # Only count a self-update when the loop itself contains a
+                        # call; a call-free arithmetic loop keeps its expression
+                        # temporaries in registers instead.
+                        child_in_call_loop = subtree_has_call(node.get("body", []))
+                    for key, child in node.items():
+                        if key != "_type":
+                            collect_compound_loop_targets(child, child_in_call_loop)
+                elif type(node) is list or type(node) is tuple:
+                    for child in node:
+                        collect_compound_loop_targets(child, in_call_loop)
 
-        collect_compound_loop_targets(self.fn.get("body", []))
+            collect_compound_loop_targets(self.fn.get("body", []))
         for name in set(all_counts) | set(loop_scores):
             count = all_counts.get(name, 0)
             in_loop = loop_scores.get(name, 0)
@@ -1311,36 +1324,44 @@ class AllocationMixin:
 
         walk(stmts)
 
-        def collect_match_bindings(value: Any) -> None:
-            if type(value) is dict:
-                if value.get("kind") == "match":
-                    for arm in value["arms"]:
-                        if arm.get("block") is not None:
-                            walk(arm["block"])
-                        name = arm.get("_binding")
-                        if name is not None:
-                            typ = arm["_binding_type"]
-                            if name in self.vars:
-                                info = self.vars[name]
-                                if not info.get("match_binding") or info["type"] != typ:
-                                    raise ProteaError(
-                                        f"function {self.name}: match binding {name!r} conflicts with another variable"
-                                    )
-                            else:
-                                self.vars[name] = {
-                                    "type": typ,
-                                    "param": False,
-                                    "mutable": False,
-                                    "init": True,
-                                    "match_binding": True,
-                                }
-                for child in value.values():
-                    collect_match_bindings(child)
-            elif type(value) is list:
-                for child in value:
-                    collect_match_bindings(child)
+        def process_match_arm(arm: dict[str, Any]) -> None:
+            if arm.get("block") is not None:
+                walk(arm["block"])
+            name = arm.get("_binding")
+            if name is not None:
+                typ = arm["_binding_type"]
+                if name in self.vars:
+                    info = self.vars[name]
+                    if not info.get("match_binding") or info["type"] != typ:
+                        raise ProteaError(
+                            f"function {self.name}: match binding {name!r} conflicts with another variable"
+                        )
+                else:
+                    self.vars[name] = {
+                        "type": typ,
+                        "param": False,
+                        "mutable": False,
+                        "init": True,
+                        "match_binding": True,
+                    }
 
-        collect_match_bindings(stmts)
+        native_match_arms = accel.ast_match_arms(stmts)
+        if native_match_arms is not None:
+            for arm in native_match_arms:
+                process_match_arm(arm)
+        else:
+            def collect_match_bindings(value: Any) -> None:
+                if type(value) is dict:
+                    if value.get("kind") == "match":
+                        for arm in value["arms"]:
+                            process_match_arm(arm)
+                    for child in value.values():
+                        collect_match_bindings(child)
+                elif type(value) is list:
+                    for child in value:
+                        collect_match_bindings(child)
+
+            collect_match_bindings(stmts)
 
         # Range<T> arguments are passed as pointers to caller-owned descriptors.
         # Materialize a temporary descriptor for each range literal at a call
@@ -1537,7 +1558,7 @@ class AllocationMixin:
         range_print_index = 0
         struct_print_index = 0
 
-        def collect_array_display_temps(value: Any) -> None:
+        def collect_array_display_temps(value: Any, recurse: bool = True) -> None:
             nonlocal array_print_index, range_print_index, struct_print_index
             if type(value) is dict:
                 if (
@@ -1679,13 +1700,20 @@ class AllocationMixin:
                                 "array_print_base": True,
                             }
                             argument["_array_print_base_name"] = base_name
-                for child in value.values():
-                    collect_array_display_temps(child)
+                if recurse:
+                    for child in value.values():
+                        collect_array_display_temps(child)
             elif type(value) is list or type(value) is tuple:
-                for child in value:
-                    collect_array_display_temps(child)
+                if recurse:
+                    for child in value:
+                        collect_array_display_temps(child)
 
-        collect_array_display_temps(stmts)
+        native_display_calls = accel.ast_display_calls(stmts)
+        if native_display_calls is not None:
+            for call_node in native_display_calls:
+                collect_array_display_temps(call_node, recurse=False)
+        else:
+            collect_array_display_temps(stmts)
 
     def _saved_local_regs(self) -> list[str]:
         # R8/R9 may hold locals in call-free scalar leaf functions. They are

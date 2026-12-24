@@ -215,6 +215,11 @@ def _compiled_template(path: str) -> list[Any]:
 
 
 def render_template(path: Path, context: dict[str, Any]) -> str:
+    from . import accel
+
+    native = accel.render_template(str(path), context)
+    if native is not None:
+        return native
     return _render(_compiled_template(str(path)), context)
 
 
@@ -353,8 +358,8 @@ def derive_methods(parser, declaration: dict[str, Any], name: str) -> list[dict[
     }
     source = render_template(path, context)
 
-    from .lexer import tokenize
-    from .parser import Parser
+    from . import accel
 
-    generated = Parser(tokenize(source), path=parser.path).parse()
+    generated = accel.parse_source(source, path=parser.path)
     return [method for implementation in generated.get("impls", []) for method in implementation.get("methods", [])]
+

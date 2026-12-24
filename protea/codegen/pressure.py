@@ -887,20 +887,15 @@ class PressureMixin:
             if lhs is None or rhs is None:
                 return False
 
-        unsigned = is_unsigned_integer(lhs[2])
+        unsigned = is_unsigned_integer(lhs[2]) or is_unsigned_integer(rhs[2])
         if lhs[0] == "imm" and rhs[0] == "imm":
-            a, b = int(lhs[1]), int(rhs[1])
-            if unsigned:
-                a &= 0xFF
-                b &= 0xFF
-            result = {
-                "<": a < b,
-                "<=": a <= b,
-                ">": a > b,
-                ">=": a >= b,
-                "==": a == b,
-                "!=": a != b,
-            }[op]
+            # Fold at the operand width and signedness. Masking every value to
+            # one byte made `u64` and `u32` literals compare equal.
+            from ..optimizer import compare_int_literals
+
+            result = compare_int_literals(op, int(lhs[1]), int(rhs[1]), lhs[2], rhs[2])
+            if result is None:
+                return False
             if result == jump_when_true:
                 self.emit(f"jmp {target}")
             return True

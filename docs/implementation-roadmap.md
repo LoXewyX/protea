@@ -2,6 +2,8 @@
 
 ## Current baseline
 
+- The compiler is written in Python and uses an optional Rust accelerator (`rust/protea_accel/`). The plan to move the compiler itself to Rust, with its order, oracle and acceptance rules, is [`rust-migration.md`](rust-migration.md); the AST the Rust parser must reproduce is [`ast-schema.md`](ast-schema.md).
+
 - `.p` is the sole supported Protea source-file and quoted source-module extension.
 - `.pmod.yaml` is the sole supported standard-library manifest format.
 - Legacy `.protea`, `.pmod.json`, and `.pmod.toml` inputs are rejected or no longer discovered.

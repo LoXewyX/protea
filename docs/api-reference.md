@@ -1733,6 +1733,39 @@ source and when the import is re-exported through another Protea source module. 
 imports support `bool` and integer scalar types up to 64 bits. The assembly
 source must export the named symbol (`global` in NASM or `.globl` in GNU AS).
 
+### Compile-time verification of imported assembly
+
+Every NASM module that a `.p` file imports is checked before `nasm` runs, unless
+the file belongs to the bundled `stdlib/` directory. The check lives in the Rust
+accelerator (`verify_asm_module`), reads the text only, and adds nothing to the
+generated program: the cost is compile time only. It proves the following, so a
+third-party module cannot silently corrupt the program:
+
+- Every symbol the import declares is defined by the module (`global` or a label).
+- Each `ret` on every control-flow path balances the stack, and each function
+  restores what it pushed. A path the verifier cannot follow (an indirect `jmp`)
+  is reported as `W0505` instead of being assumed correct.
+- Every callee-saved register the module writes (`rbx`, `rbp`, `r12`-`r15`) is
+  saved and restored.
+- A constant written to `rax` before a `ret` fits the integer type the import
+  declares, so a `-> u8` function cannot return 300 and wrap to 44.
+- `div`/`idiv` never divide by a constant zero, which would raise `#DE`.
+- The module does not call a memory-mapping syscall, and does not fall through
+  the end of an exported function.
+
+A proven fault is a compile error with a code: `E0704` (mapping syscall),
+`E0705` (missing symbol), `E0706` (stack or control flow), `E0707` (clobbered
+callee-saved register), `E0708` (constant return out of range), `E0709`
+(division by zero). Alignment and wrap risks that depend on values the text does
+not fix are warnings: `W0501` (stack analysis did not settle), `W0504` (a shift
+by at least the register width, which wraps), and `W0505` (indirect jump).
+Set a level for a code in `Protea.toml` or with `--warn W0505=deny`:
+
+```toml
+[warnings]
+W0504 = "deny"    # allow, warn (default), or deny
+```
+
 C-compatible structs can be referenced through raw pointers when their Protea
 declaration uses `@repr(C)`; the supported field subset is integer, boolean,
 floating-point, raw-pointer, and nested `@repr(C)` struct fields. Layout uses

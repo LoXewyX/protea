@@ -2164,3 +2164,195 @@ class ModuleGlobalArrayTests(unittest.TestCase):
                     @unused var first: i64 = tables::SHIFTED[0];
                 }
             """)
+
+
+class ImportedAssemblyVerifierTests(unittest.TestCase):
+    """Compile-time checks on imported NASM modules (`verify_asm_module`)."""
+
+    GOOD_MODULE = """
+        default rel
+        section .text
+        global native_add
+        native_add:
+            mov rax, rdi
+            add rax, rsi
+            ret
+    """
+
+    def setUp(self):
+        from protea.accel import verify_asm_module
+
+        if verify_asm_module("", []) is None:
+            self.skipTest("protea_accel is not built")
+        self.temp = tempfile.TemporaryDirectory(prefix="protea-asm-verify-")
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def write(self, name: str, source: str) -> Path:
+        path = self.root / name
+        path.write_text(source, encoding="utf-8")
+        return path
+
+    def compile_with(self, asm: str, declaration: str):
+        self.write("native.asm", asm)
+        source = self.write(
+            "main.p",
+            f"""
+                use "native.asm" {{ {declaration} }}
+                @unsafe
+                fn main() {{ @unused let value: i64 = native::native_add(2, 3); }}
+            """,
+        )
+        return compile_source(source, dump_ir=True, optimize_level=2)
+
+    def test_accepts_a_module_that_keeps_the_abi(self):
+        asm, imports, _ir = self.compile_with(
+            self.GOOD_MODULE, "fn native_add(a: i64, b: i64) -> i64;"
+        )
+        self.assertRegex(asm, r"(?:call|jmp) native_add")
+        self.assertEqual(imports, [(self.root / "native.asm").resolve()])
+
+    def test_rejects_a_stack_that_is_not_balanced_at_ret(self):
+        with self.assertRaisesRegex(ProteaError, r"`ret` in `native_add` leaves the stack unbalanced"):
+            self.compile_with(
+                """
+                default rel
+                section .text
+                global native_add
+                native_add:
+                    push rbx
+                    mov rax, rdi
+                    ret
+                """,
+                "fn native_add(a: i64, b: i64) -> i64;",
+            )
+
+    def test_rejects_a_callee_saved_register_without_a_save(self):
+        with self.assertRaisesRegex(ProteaError, r"writes `rbx` but never saves it"):
+            self.compile_with(
+                """
+                default rel
+                section .text
+                global native_add
+                native_add:
+                    mov rbx, rdi
+                    mov rax, rbx
+                    ret
+                """,
+                "fn native_add(a: i64, b: i64) -> i64;",
+            )
+
+    def test_rejects_a_constant_return_wider_than_the_declared_type(self):
+        self.write(
+            "native.asm",
+            """
+            default rel
+            section .text
+            global native_add
+            native_add:
+                mov eax, 300
+                ret
+            """,
+        )
+        source = self.write(
+            "main.p",
+            """
+                use "native.asm" { fn native_add(a: i64, b: i64) -> u8; }
+                @unsafe
+                fn main() { @unused let value: u8 = native::native_add(2, 3); }
+            """,
+        )
+        with self.assertRaisesRegex(ProteaError, r"returns the constant 300 but its declaration says `u8`"):
+            compile_source(source, dump_ir=True, optimize_level=2)
+
+    def test_rejects_a_declared_symbol_the_module_does_not_define(self):
+        with self.assertRaisesRegex(ProteaError, r"does not define the exported symbol `native_add`"):
+            self.compile_with(self.GOOD_MODULE, "fn native_add(a: i64, b: i64) -> i64;")
+            self.write(
+                "native.asm",
+                "default rel\nsection .text\nglobal other\na:\n    mov rax, 0\n    ret\n",
+            )
+            source = self.write(
+                "main.p",
+                """
+                    use "native.asm" { fn native_add(a: i64, b: i64) -> i64; }
+                    @unsafe
+                    fn main() { @unused let value: i64 = native::native_add(2, 3); }
+                """,
+            )
+            compile_source(source, dump_ir=True, optimize_level=2)
+
+    def test_rejects_division_by_a_literal_zero(self):
+        with self.assertRaisesRegex(ProteaError, r"divides by the literal zero"):
+            self.compile_with(
+                """
+                default rel
+                section .text
+                global native_add
+                native_add:
+                    xor edx, edx
+                    mov rax, rdi
+                    mov rcx, 0
+                    div rcx
+                    ret
+                """,
+                "fn native_add(a: i64, b: i64) -> i64;",
+            )
+
+    def test_check_mode_runs_the_verifier_too(self):
+        self.write(
+            "native.asm",
+            """
+            default rel
+            section .text
+            global native_add
+            native_add:
+                push rbx
+                mov rax, rdi
+                ret
+            """,
+        )
+        source = self.write(
+            "main.p",
+            """
+                use "native.asm" { fn native_add(a: i64, b: i64) -> i64; }
+                @unsafe
+                fn main() { @unused let value: i64 = native::native_add(2, 3); }
+            """,
+        )
+        with self.assertRaisesRegex(ProteaError, r"leaves the stack unbalanced"):
+            compile_source(source, check_only=True, optimize_level=2)
+
+    def test_verifier_warns_on_a_shift_wider_than_the_register(self):
+        from protea.accel import verify_asm_module
+
+        diagnostics = verify_asm_module(
+            """
+            default rel
+            section .text
+            global native_add
+            native_add:
+                mov rax, rdi
+                shl rax, 64
+                ret
+            """,
+            [("native_add", "i64")],
+        )
+        if diagnostics is None:
+            self.skipTest("protea_accel is not built")
+        self.assertEqual([code for _severity, code, _line, _message in diagnostics], ["W0504"])
+
+    def test_shipped_standard_library_assembly_passes_the_verifier(self):
+        from protea.accel import verify_asm_module
+
+        if verify_asm_module("", []) is None:
+            self.skipTest("protea_accel is not built")
+        failures = []
+        for path in sorted((ROOT / "stdlib").rglob("*.asm")):
+            diagnostics = verify_asm_module(path.read_text(encoding="utf-8"), [])
+            for severity, code, line, message in diagnostics or []:
+                if severity == "error":
+                    failures.append(f"{path}:{line}: {code} {message}")
+        self.assertEqual(failures, [])
